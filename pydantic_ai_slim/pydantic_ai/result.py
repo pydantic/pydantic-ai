@@ -5,35 +5,49 @@ from contextlib import AbstractAsyncContextManager, aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from decimal import Decimal
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Generic, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Self, TypeAlias, cast, overload
 
 import anyio
 from pydantic import ValidationError
-from typing_extensions import Self
 
 from . import _utils, exceptions, messages as _messages, models
+from ._context_size import context_input_tokens
+from ._genai_prices import best_effort_price
 from ._output import (
+    BaseObjectOutputProcessor,
+    BaseOutputProcessor,
     OutputDataT_inv,
     OutputSchema,
     OutputValidator,
     OutputValidatorFunc,
+    TextFunctionOutputProcessor,
     TextOutputSchema,
+    are_tool_call_args_cut_off,
+    incomplete_tool_call_message,
+    is_incomplete_json,
+    output_pipeline_scope,
     run_image_process_hooks,
     run_output_with_hooks,
+    truncated_output_message,
 )
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, dispatch_event_stream, recorded_workspace_ref
 from ._sync_stream import SyncStreamBridge
 from .messages import AgentStreamEvent, ModelResponseStreamEvent
 from .output import (
     OutputDataT,
+    PendingModelResponse,
     ToolOutput,
 )
 from .tool_manager import ToolManager
 from .tools import DeferredToolRequests
 from .usage import RunUsage, UsageLimits
+from .workspaces import Workspace, WorkspaceRef
 
 if TYPE_CHECKING:
+    from ._agent_graph import GraphAgentState, ResponseRejection
+    from ._appended_messages import AppendedMessages
     from .capabilities.abstract import AbstractCapability
     from .run import AgentRunResult
 
@@ -45,6 +59,9 @@ __all__ = (
     'StreamedRunResultSync',
 )
 
+_ModelOrRejectionEvent: TypeAlias = ModelResponseStreamEvent | _messages.ModelResponseRejectedEvent
+"""An event of a request step's model stream, or the one reporting that its response was rejected."""
+
 
 @dataclass(kw_only=True)
 class AgentStream(Generic[AgentDepsT, OutputDataT]):
@@ -53,25 +70,62 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _model_request_parameters: models.ModelRequestParameters
     _output_validators: list[OutputValidator[AgentDepsT, OutputDataT]]
     _run_ctx: RunContext[AgentDepsT]
+    _carried_workspace_ref: WorkspaceRef | None = field(default=None, repr=False)
+    _model_id: str | None = field(default=None, repr=False)
+    """The identifier of the model the stream came from, which its response records as `model_id`."""
     _usage_limits: UsageLimits | None
     _tool_manager: ToolManager[AgentDepsT]
     _root_capability: AbstractCapability[AgentDepsT]
     _metadata_getter: Callable[[], dict[str, Any] | None] | None = field(default=None, repr=False)
     _event_stream_buffer_getter: Callable[[], list[AgentStreamEvent]] = field(default=list, repr=False)
+    _max_tokens_getter: Callable[[], int | None] = field(default=lambda: None, repr=False)
+    """The `max_tokens` the request was made with, for the error raised when the token limit cut off the output."""
+    _attempt: int = field(default=1, repr=False)
+    """The attempt at the request step that the stream came from, which its events' `origin` records."""
+    _origin: _messages.ModelResponseOrigin | None = field(default=None, init=False, repr=False)
+    """The origin the events of the current attempt are stamped with, built on its first event."""
 
-    _agent_stream_iterator: AsyncIterator[ModelResponseStreamEvent] | None = field(default=None, init=False)
+    _events_iterator: AsyncIterator[AgentStreamEvent] | None = field(default=None, init=False)
     _initial_run_ctx_usage: RunUsage = field(init=False)
     _cached_output: OutputDataT | None = field(default=None, init=False)
+    _output_validated: bool = field(default=False, init=False)
+    """Whether `_cached_output` holds the validated final output, which can itself be `None`."""
 
     _anext_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False)
+    _pull_scopes: set[anyio.CancelScope] = field(default_factory=lambda: set[anyio.CancelScope](), init=False)
+
+    _rejection: ResponseRejection | None = field(default=None, repr=False)
+    """Awaited once the model stream has finished or been abandoned, with what it streamed and whether it was cut
+    short, for the event reporting that its response was rejected, if it was."""
+
+    # Set by `_abandon_model_stream()`: awaited for the response that replaces the abandoned model stream.
+    _replacement_response: Callable[[], Awaitable[_messages.ModelResponse | None]] | None = field(
+        default=None, init=False, repr=False
+    )
+    _model_pull_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False)
+    _model_pull_scope: anyio.CancelScope | None = field(default=None, init=False)
+    _model_stream_finished: bool = field(default=False, init=False)
+    _response_usage_recorded: bool = field(default=False, init=False)
+    """Set once the request step has added this response's usage to the run's, as it does when the hooks have
+    passed their verdict on the finished stream."""
+    _initial_includes_response: bool = field(default=False, init=False)
+    """Whether `_initial_run_ctx_usage` was snapshotted after this response's usage was added to the run's."""
 
     def __post_init__(self):
+        self._refresh_initial_run_ctx_usage()
+
+    def _refresh_initial_run_ctx_usage(self) -> None:
+        """Snapshot the run's usage so far, which `usage` adds this response's usage on top of, unless it has it."""
         self._initial_run_ctx_usage = deepcopy(self._run_ctx.usage)
+        self._initial_includes_response = self._response_usage_recorded
+        # The step being streamed is counted in the run's usage once its response is committed, after
+        # the stream; count it here already so the stream's usage includes it.
+        self._initial_run_ctx_usage.requests += 1  # usage-attribution: a deepcopy, for the live usage view
 
     async def stream_output(self, *, debounce_by: float | None = 0.1) -> AsyncIterator[OutputDataT]:
         """Asynchronously stream the (validated) agent outputs."""
-        if self._cached_output is not None:
-            yield deepcopy(self._cached_output)
+        if self._output_validated:
+            yield deepcopy(cast(OutputDataT, self._cached_output))
             return
 
         last_response: _messages.ModelResponse | None = None
@@ -81,6 +135,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             ):
                 continue
             last_response = response
+            self._raise_if_interrupted()
 
             try:
                 yield await self.validate_response_output(response, allow_partial=True)
@@ -88,6 +143,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
 
         if self._raw_stream_response.final_result_event is not None:  # pragma: no branch
+            self._raise_if_interrupted()
             response = self.response
             # Final validation with allow_partial=False (the default).
             # We always yield the final result even if the content matches the last partial yield, because:
@@ -95,6 +151,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             #    and may behave differently based on that flag
             # 2. Users can rely on the last yielded item being the fully validated output
             self._cached_output = await self.validate_response_output(response)
+            self._output_validated = True
             yield deepcopy(self._cached_output)
 
     async def stream_response(self, *, debounce_by: float | None = 0.1) -> AsyncIterator[_messages.ModelResponse]:
@@ -102,11 +159,13 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
         Yields `ModelResponse` snapshots — `state='incomplete'` while streaming is in flight,
         followed by one final `state='complete'` snapshot (or `'interrupted'` if `cancel()` was
-        called). If the underlying response already has accumulated content when this is called,
-        a pre-stream yield surfaces it before iteration begins.
+        called, or `'incomplete'` if the model detected that the stream ended before the provider's
+        terminal event). If the underlying response already has accumulated content when this is
+        called, a pre-stream yield surfaces it before iteration begins.
         """
         msg = self.response
-        if msg.state == 'incomplete':
+        # A stream that ended before the provider's terminal event stays `'incomplete'`, and the final yield has it.
+        if msg.state == 'incomplete' and not self._model_stream_finished:
             for part in msg.parts:
                 if part.has_content():
                     yield msg
@@ -116,7 +175,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             async for _items in group_iter:
                 yield self.response  # state='incomplete' during streaming
 
-        yield self.response  # final state='complete' (or 'interrupted')
+        yield self.response  # final state='complete' (or 'interrupted', or 'incomplete' if cut off)
 
     async def stream_text(self, *, delta: bool = False, debounce_by: float | None = 0.1) -> AsyncIterator[str]:
         """Stream the text result as an async iterable.
@@ -148,12 +207,20 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 yield text
         else:
             async for text in self._stream_response_text(delta=False, debounce_by=debounce_by):
-                for validator in self._output_validators:
-                    text = await validator.validate(text, replace(self._run_ctx, partial_output=True))
+                with output_pipeline_scope():
+                    for validator in self._output_validators:
+                        text = await validator.validate(text, replace(self._run_ctx, partial_output=True))
                 yield text
 
     async def cancel(self) -> None:
-        """Cancel the stream, stopping token generation and closing the underlying connection."""
+        """Cancel local stream consumption and request provider shutdown.
+
+        Whether this stops remote generation or closes the underlying transport depends on the provider SDK.
+
+        This stops only the current model response; the run continues. To end the whole run,
+        use [`AgentRun.cancel()`][pydantic_ai.run.AgentRun.cancel] or
+        [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel].
+        """
         await self._raw_stream_response.cancel()
 
     async def drain(self) -> None:
@@ -188,7 +255,10 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     @property
     def response(self) -> _messages.ModelResponse:
         """Get the current state of the response."""
-        return self._raw_stream_response.get()
+        response = self._raw_stream_response.get()
+        response.model_id = response.model_id or self._model_id
+        response.workspace_ref = recorded_workspace_ref(self._run_ctx.workspace, self._carried_workspace_ref)
+        return response
 
     @property
     def usage(self) -> RunUsage:
@@ -197,7 +267,24 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         !!! note
             This won't return the full usage until the stream is finished.
         """
-        return self._initial_run_ctx_usage + self._raw_stream_response.usage
+        # Mid-stream, `_raw_stream_response.usage` carries no cost yet (it's filled in when the response is
+        # appended to history), so add a live best-effort estimate of this request's cost on top of the
+        # earlier requests' cost. Once the cost has been filled in, `+` already accounts for it.
+        if self._initial_includes_response:
+            return deepcopy(self._initial_run_ctx_usage)
+        usage = self._initial_run_ctx_usage + self._raw_stream_response.usage
+        if self._raw_stream_response.usage.cost is None:
+            price = best_effort_price(
+                self._raw_stream_response.usage,
+                model_name=self.response.model_name,
+                provider_api_url=self.response.provider_url,
+                provider_name=self.response.provider_name,
+                genai_request_timestamp=self.response.timestamp,
+                price_context=self.response.provider_details,
+            )
+            if price is not None:
+                usage.cost = (usage.cost or Decimal(0)) + price.total_price
+        return usage
 
     @property
     def timestamp(self) -> datetime:
@@ -206,21 +293,54 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
     async def get_output(self) -> OutputDataT:
         """Stream the whole response, validate the output and return it."""
-        if self._cached_output is not None:
-            return deepcopy(self._cached_output)
+        if self._output_validated:
+            return deepcopy(cast(OutputDataT, self._cached_output))
+
+        self._raise_if_interrupted()
 
         # Iterate through any stream events
         async for _ in self:
             pass
 
+        # `cancel()` may have landed while draining
+        self._raise_if_interrupted()
+
         # Final validation with `allow_partial=False` (default)
         self._cached_output = await self.validate_response_output(self.response)
+        self._output_validated = True
         return deepcopy(self._cached_output)
+
+    def _raise_if_interrupted(self) -> None:
+        """Refuse to validate an output once `cancel()` interrupted the response.
+
+        A response the provider had already finished when `cancel()` arrived stays `'complete'`, so it still has an output.
+        """
+        if self.cancelled and self.response.state != 'complete':
+            raise _cancelled_stream_error()
+
+    def _settled_output(self) -> tuple[OutputDataT, str | None]:
+        """The validated output and the name of the output tool that produced it, if any.
+
+        Every path that consumes a stream to the end validates the response and caches the result,
+        so by then `_cached_output` holds it. Cancelling an unfinished response does not: it marks the
+        stream complete without a final output, and there is no output to settle on. A response the provider had
+        already finished isn't affected.
+        """
+        if self._cached_output is None and self.cancelled:
+            raise _cancelled_stream_error()
+        final_result_event = self._raw_stream_response.final_result_event
+        return (
+            cast(OutputDataT, self._cached_output),
+            final_result_event.tool_name if final_result_event is not None else None,
+        )
 
     async def validate_response_output(
         self, message: _messages.ModelResponse, *, allow_partial: bool = False
     ) -> OutputDataT:
         """Validate a structured result message."""
+        if not allow_partial and message.state == 'suspended' and self._output_schema.allows_pending_model_response:
+            # The stream ended while the provider is still working on the response, as the run was asked to.
+            return cast(OutputDataT, PendingModelResponse(response=message))
         final_result_event = self._raw_stream_response.final_result_event
         if final_result_event is None:
             raise exceptions.UnexpectedModelBehavior('Invalid response, unable to find output')  # pragma: no cover
@@ -228,59 +348,98 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         output_tool_name = final_result_event.tool_name
 
         try:
-            if self._output_schema.toolset and output_tool_name is not None:
-                tool_call = next(
-                    (part for part in message.tool_calls if part.tool_name == output_tool_name),
-                    None,
-                )
-                if tool_call is None:
-                    raise exceptions.UnexpectedModelBehavior(  # pragma: no cover
-                        f'Invalid response, unable to find tool call for {output_tool_name!r}'
-                    )
-                return await self._tool_manager.handle_output_tool_call(
-                    tool_call,
-                    schema=self._output_schema,
-                    allow_partial=allow_partial,
-                    wrap_validation_errors=False,
-                )
-            elif deferred_tool_requests := _get_deferred_tool_requests(message.tool_calls, self._tool_manager):
-                if not self._output_schema.allows_deferred_tools:
-                    raise exceptions.UserError(
-                        'A deferred tool call was present, but `DeferredToolRequests` is not among output types. To resolve this, add `DeferredToolRequests` to the list of output types for this agent.'
-                    )
-                return cast(OutputDataT, deferred_tool_requests)
-            elif self._output_schema.allows_image and message.images:
-                return await self._validate_image_output(message.images[0], allow_partial=allow_partial)
-            elif text_processor := self._output_schema.text_processor:
-                text = ''
-                for part in message.parts:
-                    if isinstance(part, _messages.TextPart):
-                        text += part.content
-                    elif isinstance(part, _messages.NativeToolCallPart):
-                        # Text parts before a built-in tool call are essentially thoughts,
-                        # not part of the final result output, so we reset the accumulated text
-                        text = ''
-
-                run_ctx = replace(self._run_ctx, partial_output=allow_partial)
-                return await run_output_with_hooks(
-                    text_processor,
-                    text=text,
-                    run_context=run_ctx,
-                    capability=self._root_capability,
-                    schema=self._output_schema,
-                    allow_partial=allow_partial,
-                    wrap_validation_errors=False,
-                    output_validators=self._output_validators,
-                )
-            else:
-                raise exceptions.UnexpectedModelBehavior(  # pragma: no cover
-                    'Invalid response, unable to process text output'
-                )
+            return await self._validate_output(message, output_tool_name, allow_partial=allow_partial)
         except (ValidationError, exceptions.ModelRetry) as e:
             if not allow_partial:
                 raise exceptions.UnexpectedModelBehavior(
                     'Output validation failed during streaming, and retries are not supported in `run_stream()`'
                 ) from e
+            raise
+
+    async def _validate_output(
+        self, message: _messages.ModelResponse, output_tool_name: str | None, *, allow_partial: bool
+    ) -> OutputDataT:
+        """Validate `message` as the output kind it holds: an output tool call, deferred tool calls, an image or text."""
+        if self._output_schema.toolset and output_tool_name is not None:
+            tool_call = next(
+                (part for part in message.tool_calls if part.tool_name == output_tool_name),
+                None,
+            )
+            if tool_call is None:
+                raise exceptions.UnexpectedModelBehavior(  # pragma: no cover
+                    f'Invalid response, unable to find tool call for {output_tool_name!r}'
+                )
+            return await self._validate_tool_output(
+                tool_call,
+                # As in `CallToolsNode`, only the tool call the response ended on can have been cut off.
+                cut_off=message.finish_reason == 'length' and message.parts[-1] is tool_call,
+                allow_partial=allow_partial,
+            )
+        elif deferred_tool_requests := _get_deferred_tool_requests(message.tool_calls, self._tool_manager):
+            if not self._output_schema.allows_deferred_tools:
+                raise exceptions.UserError(
+                    'A deferred tool call was present, but `DeferredToolRequests` is not among output types. To resolve this, add `DeferredToolRequests` to the list of output types for this agent.'
+                )
+            return cast(OutputDataT, deferred_tool_requests)
+        elif self._output_schema.allows_image and message.images:
+            return await self._validate_image_output(message.images[0], allow_partial=allow_partial)
+        elif text_processor := self._output_schema.text_processor:
+            return await self._validate_text_output(
+                text_processor,
+                # `run_stream()` can't retry, so a transcript joins only text that is itself the output, not text that a
+                # schema or a `TextOutput` function parses.
+                _output_text(
+                    message,
+                    include_speech=not isinstance(
+                        text_processor, BaseObjectOutputProcessor | TextFunctionOutputProcessor
+                    ),
+                ),
+                # Only text parsed against a schema, as for `NativeOutput` and `PromptedOutput`, names the limit.
+                cut_off=message.finish_reason == 'length' and isinstance(text_processor, BaseObjectOutputProcessor),
+                allow_partial=allow_partial,
+            )
+        else:
+            raise exceptions.UnexpectedModelBehavior(  # pragma: no cover
+                'Invalid response, unable to process text output'
+            )
+
+    async def _validate_tool_output(
+        self, tool_call: _messages.ToolCallPart, *, cut_off: bool, allow_partial: bool
+    ) -> OutputDataT:
+        """Validate an output tool call, whose arguments the token limit may have `cut_off`."""
+        try:
+            return await self._tool_manager.handle_output_tool_call(
+                tool_call,
+                schema=self._output_schema,
+                allow_partial=allow_partial,
+                wrap_validation_errors=False,
+            )
+        except ValidationError as e:
+            # Say that the token limit cut the arguments off, as `CallToolsNode` does, rather than only that they're invalid.
+            if cut_off and not allow_partial and are_tool_call_args_cut_off(tool_call):
+                raise exceptions.IncompleteToolCall(incomplete_tool_call_message(self._max_tokens_getter())) from e
+            raise
+
+    async def _validate_text_output(
+        self, text_processor: BaseOutputProcessor[OutputDataT], text: str, *, cut_off: bool, allow_partial: bool
+    ) -> OutputDataT:
+        """Run process hooks (including output validators) for text output, which the token limit may have `cut_off`."""
+        run_ctx = replace(self._run_ctx, partial_output=allow_partial)
+        try:
+            return await run_output_with_hooks(
+                text_processor,
+                text=text,
+                run_context=run_ctx,
+                capability=self._root_capability,
+                schema=self._output_schema,
+                allow_partial=allow_partial,
+                wrap_validation_errors=False,
+                output_validators=self._output_validators,
+            )
+        except ValidationError as e:
+            # Say that the token limit cut the output off, as `CallToolsNode` does, rather than only that it's invalid.
+            if cut_off and not allow_partial and is_incomplete_json(e):
+                raise exceptions.OutputTokenLimitExceeded(truncated_output_message(self._max_tokens_getter())) from e
             raise
 
     async def _validate_image_output(self, image: _messages.BinaryImage, *, allow_partial: bool) -> OutputDataT:
@@ -303,45 +462,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     ) -> AsyncIterator[str]:
         """Stream the response as an async iterable of text."""
 
-        # Define a "merged" version of the iterator that will yield items that have already been retrieved
-        # and items that we receive while streaming. We define a dedicated async iterator for this so we can
-        # pass the combined stream to the group_by_temporal function within `_stream_text_deltas` below.
-        async def _stream_text_deltas_ungrouped() -> AsyncIterator[tuple[str, int]]:
-            # yields tuples of (text_content, part_index)
-            # we don't currently make use of the part_index, but in principle this may be useful
-            # so we retain it here for now to make possible future refactors simpler
-            msg = self.response
-            for i, part in enumerate(msg.parts):
-                if isinstance(part, _messages.TextPart) and part.content:
-                    yield part.content, i
-
-            last_text_index: int | None = None
-            async for event in self:
-                if (
-                    isinstance(event, _messages.PartStartEvent)
-                    and isinstance(event.part, _messages.TextPart)
-                    and event.part.content
-                ):
-                    last_text_index = event.index
-                    yield event.part.content, event.index
-                elif (
-                    isinstance(event, _messages.PartDeltaEvent)
-                    and isinstance(event.delta, _messages.TextPartDelta)
-                    and event.delta.content_delta
-                ):
-                    last_text_index = event.index
-                    yield event.delta.content_delta, event.index
-                elif (
-                    isinstance(event, _messages.PartStartEvent)
-                    and isinstance(event.part, _messages.NativeToolCallPart)
-                    and last_text_index is not None
-                ):
-                    # Text parts that are interrupted by a built-in tool call should not be joined together directly
-                    yield '\n\n', event.index
-                    last_text_index = None
-
         async def _stream_text_deltas() -> AsyncGenerator[str, None]:
-            async with _utils.group_by_temporal(_stream_text_deltas_ungrouped(), debounce_by) as group_iter:
+            async with _utils.group_by_temporal(self._stream_text_deltas_ungrouped(), debounce_by) as group_iter:
                 async for items in group_iter:
                     # Note: we are currently just dropping the part index on the group here
                     yield ''.join([content for content, _ in items])
@@ -354,20 +476,193 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 # a quick benchmark shows it's faster to build up a string with concat when we're
                 # yielding at each step
                 deltas: list[str] = []
+                live_stream = self._raw_stream_response
                 async for text in deltas_iter:
-                    deltas.append(text)
-                    yield ''.join(deltas)
+                    if self._raw_stream_response is live_stream:
+                        deltas.append(text)
+                        yield ''.join(deltas)
+                    else:
+                        # The model stream was replaced mid-stream (see `_abandon_model_stream`), voiding its text.
+                        parts = self.response.parts
+                        yield ''.join(part.content for part in parts if isinstance(part, _messages.TextPart))
+
+    async def _stream_text_deltas_ungrouped(self) -> AsyncIterator[tuple[str, int]]:
+        """A "merged" iterator of the text already retrieved and the text received while streaming.
+
+        `_stream_response_text` passes it to `_utils.group_by_temporal`.
+        """
+        # yields tuples of (text_content, part_index)
+        # we don't currently make use of the part_index, but in principle this may be useful
+        # so we retain it here for now to make possible future refactors simpler
+        msg = self.response
+        for i, part in enumerate(msg.parts):
+            if isinstance(part, _messages.TextPart) and part.content:
+                yield part.content, i
+
+        last_text_index: int | None = None
+        async for event in self:
+            if (
+                isinstance(event, _messages.PartStartEvent)
+                and isinstance(event.part, _messages.TextPart)
+                and event.part.content
+            ):
+                last_text_index = event.index
+                yield event.part.content, event.index
+            elif (
+                isinstance(event, _messages.PartDeltaEvent)
+                and isinstance(event.delta, _messages.TextPartDelta)
+                and event.delta.content_delta
+            ):
+                last_text_index = event.index
+                yield event.delta.content_delta, event.index
+            elif (
+                isinstance(event, _messages.PartStartEvent)
+                and isinstance(event.part, _messages.NativeToolCallPart)
+                and last_text_index is not None
+            ):
+                # Text parts that are interrupted by a built-in tool call should not be joined together directly
+                yield '\n\n', event.index
+                last_text_index = None
 
     def __aiter__(self) -> AsyncIterator[AgentStreamEvent]:
         """Stream [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, interleaving events emitted into the run's event buffer."""
-        if self._agent_stream_iterator is None:
-            self._agent_stream_iterator = _get_usage_checking_stream_response(
-                self._raw_stream_response, self._usage_limits, lambda: self.usage
+        if self._events_iterator is None:
+            # Token-limit checks run after every event and only look at token counts, so skip the per-event
+            # cost calculation that the `usage` property does and pass the cheaper token-only usage.
+            base_iter = _get_usage_checking_stream_response(
+                self._model_events(),
+                self._usage_limits,
+                lambda: self._initial_run_ctx_usage + self._raw_stream_response.usage,
+                lambda: context_input_tokens(self._raw_stream_response.get()),
+            )
+            # Wrap once, so a capability's `wrap_run_event_stream` sees each event exactly once no
+            # matter how many times this stream is iterated (e.g. `stream_text()` then a drain).
+            self._events_iterator = aiter(
+                self._root_capability.wrap_run_event_stream(
+                    self._run_ctx, stream=dispatch_event_stream(self._run_ctx, self._events_iter(base_iter))
+                )
             )
 
-        base_iter = self._agent_stream_iterator
+        return self._pull_shared(self._events_iterator)
 
-        return self._events_iter(base_iter)
+    async def aclose_events(self) -> None:
+        """Close the event stream when a consumer walks away before exhausting it.
+
+        The event iterator owns the capability chain, which can otherwise stay suspended with
+        resources held, like a `ProcessEventStream` handler task parked on its receive stream.
+
+        Any in-flight shared pull is cancelled and drained before the iterator is closed. The
+        close is shielded because graph teardown can run inside an already-cancelled scope.
+
+        The closed iterator is kept in place rather than discarded, so a later `__aiter__()` ends
+        immediately instead of building a second chain (and a second handler) over a spent stream.
+        """
+        events_iterator = self._events_iterator
+        if events_iterator is not None:
+            for scope in self._pull_scopes:
+                scope.cancel()
+            with anyio.CancelScope(shield=True):
+                async with self._anext_lock:
+                    await _utils.aclose_if_supported(events_iterator)
+
+    async def _abandon_model_stream(
+        self, replacement_response: Callable[[], Awaitable[_messages.ModelResponse | None]]
+    ) -> bool:
+        """Stop pulling the model stream, because its request is being torn down mid-stream.
+
+        A capability's `wrap_model_request` can stop its handler while the stream is being consumed, for
+        example a parallel input guardrail that blocks the prompt. Any in-flight pull is cancelled and drained,
+        so the model stream can be closed without racing it. The consumer's iteration then continues with the
+        events of the response `replacement_response` returns, ends if it returns `None`, or raises what it raises.
+
+        Returns whether the stream was cut short: `False` if the consumer had already received all of it.
+        """
+        if self._model_stream_finished:
+            return False
+        self._replacement_response = replacement_response
+        if self._model_pull_scope is not None:
+            self._model_pull_scope.cancel()
+        with anyio.CancelScope(shield=True):
+            async with self._model_pull_lock:
+                pass
+        return True
+
+    async def _rejected(
+        self, streamed: _messages.ModelResponse, *, cut_short: bool
+    ) -> _messages.ModelResponseRejectedEvent | None:
+        """The event reporting that `streamed` was rejected, if it was."""
+        if self._rejection is None:
+            return None
+        return await self._rejection(streamed, cut_short, self._attempt)
+
+    def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
+        """The event, stamped with the origin of the response it came from."""
+        if (origin := self._origin) is None:
+            run_id = self._run_ctx.run_id
+            assert run_id is not None, 'An agent run always has a `run_id`.'
+            origin = self._origin = _messages.ModelResponseOrigin(
+                run_id=run_id, run_step=self._run_ctx.run_step, attempt=self._attempt
+            )
+        return replace(event, origin=origin)
+
+    async def _model_events(self) -> AsyncIterator[_ModelOrRejectionEvent]:
+        """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin.
+
+        A rejection of the streamed response is reported between the two, or after the model stream's events
+        when nothing replaces them.
+        """
+        events = aiter(self._raw_stream_response)
+        while self._replacement_response is None:
+            event: ModelResponseStreamEvent | None = None
+            with anyio.CancelScope() as self._model_pull_scope:
+                async with self._model_pull_lock:
+                    try:
+                        event = await anext(events)
+                    except StopAsyncIteration:
+                        pass
+            if self._replacement_response is not None:
+                break
+            if event is None:
+                self._model_stream_finished = True
+                if rejected := await self._rejected(self.response, cut_short=False):
+                    yield rejected
+                return
+            yield self._with_origin(event)
+
+        streamed = self.response
+        response = await self._replacement_response()
+        if rejected := await self._rejected(streamed, cut_short=True):
+            yield rejected
+        if response is not None:
+            # The replacement is another response at the request step, streamed as its next attempt.
+            self._attempt += 1
+            self._origin = None
+            self._raw_stream_response = models.CompletedStreamedResponse(
+                response, model_request_parameters=self._model_request_parameters, replay_events=True
+            )
+            async for event in self._raw_stream_response:
+                yield self._with_origin(event)
+
+    async def _pull_shared(self, events_iterator: AsyncIterator[AgentStreamEvent]) -> AsyncIterator[AgentStreamEvent]:
+        # Serialize access to the shared iterator. An early break from stream_text() can leave a
+        # pending `anext()` task in group_by_temporal while cleanup/drain starts iterating the same
+        # stream.
+        while True:
+            async with self._anext_lock:
+                event: AgentStreamEvent | None = None
+                with anyio.CancelScope() as scope:
+                    self._pull_scopes.add(scope)
+                    try:
+                        try:
+                            event = await anext(events_iterator)
+                        except StopAsyncIteration:
+                            return
+                    finally:
+                        self._pull_scopes.discard(scope)
+                if scope.cancel_called:
+                    return
+                assert event is not None
+            yield event
 
     async def _model_response_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         """Iterate only the model response stream events, dropping events emitted into the run's event buffer."""
@@ -381,25 +676,23 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             ):
                 yield event
 
-    async def _events_iter(self, base_iter: AsyncIterator[ModelResponseStreamEvent]) -> AsyncIterator[AgentStreamEvent]:
-        # Serialize access to the shared base iterator. An early break from
-        # stream_text() can leave a pending `anext()` task in group_by_temporal
-        # while cleanup/drain starts iterating the same stream.
-        while True:
-            # Drain events emitted into the run's event buffer before each pull, so they interleave with the
-            # model's own events. Events emitted while a pull is in flight surface on the next pull,
-            # or through the response-handling node's stream once this stream is exhausted.
-            while buffer := self._event_stream_buffer_getter():
-                yield buffer.pop(0)
+    async def _events_iter(self, base_iter: AsyncIterator[_ModelOrRejectionEvent]) -> AsyncIterator[AgentStreamEvent]:
+        try:
+            while True:
+                # Drain events emitted into the run's event buffer before each pull, so they interleave with the
+                # model's own events. Events emitted while a pull is in flight surface on the next pull,
+                # or through the response-handling node's stream once this stream is exhausted.
+                while buffer := self._event_stream_buffer_getter():
+                    yield buffer.pop(0)
 
-            async with self._anext_lock:
                 try:
                     event = await anext(base_iter)
-
                 except StopAsyncIteration:
                     return
 
-            yield event
+                yield event
+        finally:
+            await _utils.aclose_if_supported(base_iter)
 
 
 @dataclass(init=False)
@@ -413,6 +706,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
     _on_complete: Callable[[], Awaitable[None]] | None = None
 
     _run_result: AgentRunResult[OutputDataT] | None = None
+
+    _settled_from: tuple[GraphAgentState, int] | None = None
+    """The run's state, and where the messages this result adds to its copy of the history start.
+
+    Set when the stream's own response ends the run, so the settled result keeps what the run's would: what saving the
+    conversation it was given needs, and the full history when a capability dropped or rewrote messages.
+    """
+
+    _settled: AgentRunResult[OutputDataT] | None = field(default=None, init=False)
+    """The settled result `result` built, so saving it to a store updates the one every later `result` returns."""
 
     is_complete: bool = field(default=False, init=False)
     """Whether the stream has all been received.
@@ -431,6 +734,8 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         new_message_index: int,
         stream_response: AgentStream[AgentDepsT, OutputDataT] | None,
         on_complete: Callable[[], Awaitable[None]] | None,
+        *,
+        compactions: list[_messages.CompactionRecord] | None = None,
     ) -> None: ...
 
     @overload
@@ -449,13 +754,97 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         stream_response: AgentStream[AgentDepsT, OutputDataT] | None = None,
         on_complete: Callable[[], Awaitable[None]] | None = None,
         run_result: AgentRunResult[OutputDataT] | None = None,
+        *,
+        compactions: list[_messages.CompactionRecord] | None = None,
     ) -> None:
         self._all_messages = all_messages
         self._new_message_index = new_message_index
+        self._compactions = compactions if compactions is not None else []
 
         self._stream_response = stream_response
         self._on_complete = on_complete
         self._run_result = run_result
+        self._traceparent_value: str | None = None
+        """Captured when the stream finishes, while the agent run span is still open.
+
+        A settled result is for handing the run to code that outlives the stream, which is exactly
+        when the span has closed and the ambient trace context is gone, so it cannot be read lazily.
+        """
+        self._completion_raised = False
+        """Whether finishing the run raised or was cancelled after the stream was received in full.
+
+        `is_complete` is already `True` by then, and the output can't tell either: a validated output
+        can be `None`, and a tool call can fail after the output was validated.
+        """
+
+    @property
+    def result(self) -> AgentRunResult[OutputDataT]:
+        """This run as an [`AgentRunResult`][pydantic_ai.run.AgentRunResult], once the stream has finished.
+
+        A `StreamedRunResult` reads its values off the stream that is producing them, so it lives only as
+        long as that stream does. `AgentRunResult` is the settled form of the same run — the same output,
+        messages, usage and IDs — and it has a
+        [serialized shape](../message-history.md#storing-complete-run-results) you can store and load. Reach
+        for this to hand the run to code that outlives the stream.
+
+        Raises:
+            UserError: If the stream hasn't finished, was cancelled before producing an output, or the run
+                stopped before it finished, so the run has no settled output to settle on.
+        """
+        from ._agent_graph import GraphAgentState
+        from .run import AgentRunResult
+
+        if (run_result := self._run_result or self._settled) is not None:
+            return run_result
+        elif self._stream_response is not None:
+            if not self.is_complete:
+                raise exceptions.UserError(
+                    'The run is still streaming, so it has no settled result yet. Await `stream_output()`, '
+                    '`stream_text()`, `stream_response()` or `get_output()` first.'
+                )
+            elif self._completion_raised:
+                raise exceptions.UserError(
+                    'The run stopped before it finished, so this run has no settled result. The messages recorded '
+                    'until it stopped are still available from `all_messages()`.'
+                )
+            output, output_tool_name = self._stream_response._settled_output()  # pyright: ignore[reportPrivateUsage]
+            state, start = self._settled_from or (GraphAgentState(), 0)
+            result = AgentRunResult(
+                output=output,
+                _output_tool_name=output_tool_name,
+                _state=replace(
+                    state,
+                    message_history=self._all_messages,
+                    usage=self.usage,
+                    run_id=self.run_id,
+                    conversation_id=self.conversation_id,
+                    metadata=self.metadata,
+                    compactions=self._compactions,
+                    appended_messages=self._settled_full_history(state.appended_messages, start),
+                ),
+                _new_message_index=self._new_message_index,
+                _traceparent_value=self._traceparent_value,
+            )
+            # As in AgentRun.result, this isn't a dataclass field because a live workspace can't be serialized.
+            result.__dict__['_workspace'] = self.workspace
+            self._settled = result
+            return result
+        else:
+            raise ValueError('No stream response or run result provided')  # pragma: no cover
+
+    def _settled_full_history(self, record: AppendedMessages, start: int) -> AppendedMessages:
+        """The full history for the settled result of a run whose history a capability rewrote, or an empty record."""
+        from ._appended_messages import AppendedMessages
+
+        if not record.full or record.messages is None:
+            return AppendedMessages()
+        # The run kept its full history when it ended, with the streamed response, which the run commits itself, but
+        # not the request with the tool returns the stream added to its copy after it. Content queued at a deferred
+        # pause is in both, recorded before the run committed the response, so the copy's order is kept for it.
+        added = [message for message in self._all_messages[start:] if isinstance(message, _messages.ModelRequest)]
+        in_copy = {id(message) for message in added}
+        kept = [message for message in record.messages if id(message) not in in_copy]
+        return AppendedMessages([*kept, *added], record.new_message_index, full=True)
 
     def all_messages(self, *, output_tool_return_content: str | None = None) -> list[_messages.ModelMessage]:
         """Return the history of _messages.
@@ -474,7 +863,7 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             raise NotImplementedError('Setting output tool return content is not supported for this result type.')
         return self._all_messages
 
-    def all_messages_json(self, *, output_tool_return_content: str | None = None) -> bytes:  # pragma: no cover
+    def all_messages_json(self, *, output_tool_return_content: str | None = None) -> bytes:
         """Return all messages from [`all_messages`][pydantic_ai.result.StreamedRunResult.all_messages] as JSON bytes.
 
         Args:
@@ -541,9 +930,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             yield self._run_result.output
             await self._marked_completed()
         elif self._stream_response is not None:
+            output: OutputDataT | None = None
             async for output in self._stream_response.stream_output(debounce_by=debounce_by):
                 yield output
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so the final output is yielded again if they changed it.
+                processed = await self._stream_response.get_output()
+                if processed != output:
+                    yield processed
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
 
@@ -583,6 +979,8 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         Each yielded `ModelResponse` is the current state of the response: `response.state` is
         `'incomplete'` while streaming is in flight and `'complete'` (or `'interrupted'` if
         [`cancel()`][pydantic_ai.result.StreamedRunResult.cancel] was called) on the final yield.
+        It stays `'incomplete'` on the final yield if the model detected that the stream ended before the
+        provider's terminal event.
 
         Args:
             debounce_by: by how much (if at all) to debounce/group the response chunks by. `None` means no debouncing.
@@ -617,6 +1015,10 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         elif self._stream_response is not None:
             output = await self._stream_response.get_output()
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so read it again.
+                output = await self._stream_response.get_output()
             return output
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
@@ -632,6 +1034,20 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             raise ValueError('No stream response or run result provided')  # pragma: no cover
 
     @property
+    def compactions(self) -> list[_messages.CompactionRecord]:
+        """The compactions this run kept so far, in the order it kept them.
+
+        The message history only shows the compacted history:
+        [`new_messages()`][pydantic_ai.result.StreamedRunResult.new_messages] are this run's messages still in it. Each
+        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says what it replaced, so you can tell which
+        messages were summarized, for example to store the conversation's full log. A compaction made for an attempt
+        that then failed isn't included.
+        """
+        if self._run_result is not None:
+            return self._run_result.compactions
+        return self._compactions
+
+    @property
     def metadata(self) -> dict[str, Any] | None:
         """Metadata associated with this agent run, if configured."""
         if self._run_result is not None:
@@ -640,6 +1056,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             return self._stream_response.metadata
         else:
             return None
+
+    @property
+    def workspace(self) -> Workspace:
+        """The workspace used by this run."""
+        if self._run_result is not None:
+            return self._run_result.workspace
+        elif self._stream_response is not None:
+            return self._stream_response._run_ctx.workspace  # pyright: ignore[reportPrivateUsage]
+        else:
+            raise ValueError('No stream response or run result provided')  # pragma: no cover
 
     @property
     def usage(self) -> RunUsage:
@@ -704,26 +1130,43 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         self._all_messages.append(message)
 
     async def _marked_completed(self, message: _messages.ModelResponse | None = None) -> None:
+        from ._instrumentation import current_otel_traceparent
+
         if self.is_complete:
             return
         self.is_complete = True
+        self._traceparent_value = current_otel_traceparent()
         if message is not None:
             self._record_response(message)
         if self._on_complete is not None:
-            await self._on_complete()
+            try:
+                await self._on_complete()
+            # `BaseException`, as a run cancelled while it finishes didn't finish either.
+            except BaseException:
+                self._completion_raised = True
+                raise
 
     async def cancel(self) -> None:
-        """Cancel the stream, stopping token generation and closing the underlying connection.
+        """Cancel local stream consumption and request provider shutdown.
+
+        Whether this stops remote generation or closes the underlying transport depends on the provider SDK.
 
         The interrupted response state is recorded in the message history so that
-        `all_messages()` includes it.
+        `all_messages()` includes it. If the provider had already finished the response when `cancel()` arrived,
+        there is nothing to interrupt: `cancel()` doesn't mark the run complete or record the response. It is
+        recorded, and `result` becomes available, once the stream is consumed (e.g. with `get_output()`).
+
+        This stops only the current model response; the run continues. To end the whole run,
+        use [`AgentRun.cancel()`][pydantic_ai.run.AgentRun.cancel] or
+        [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel].
         """
         if self._stream_response is not None:  # pragma: no branch
             await self._stream_response.cancel()
             # Record the interrupted response in _all_messages so all_messages()
             # includes it. is_complete guard prevents double-append if the stream
-            # was already fully consumed before cancel was called.
-            if not self.is_complete:
+            # was already fully consumed before cancel was called. A response the provider
+            # had already finished isn't interrupted, so the run still finishes normally.
+            if not self.is_complete and self.response.state != 'complete':
                 self.is_complete = True
                 self._record_response(self.response)
 
@@ -886,6 +1329,8 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
 
         Each yielded `ModelResponse` is the current state of the response: `response.state` is
         `'incomplete'` while streaming is in flight and `'complete'` on the final yield.
+        It stays `'incomplete'` on the final yield if the model detected that the stream ended before the
+        provider's terminal event.
 
         Args:
             debounce_by: by how much (if at all) to debounce/group the response chunks by. `None` means no debouncing.
@@ -936,6 +1381,19 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         """Metadata associated with this agent run, if configured."""
         return self._streamed_run_result.metadata
 
+    @property
+    def compactions(self) -> list[_messages.CompactionRecord]:
+        """The compactions this run kept so far.
+
+        See [`StreamedRunResult.compactions`][pydantic_ai.result.StreamedRunResult.compactions].
+        """
+        return self._streamed_run_result.compactions
+
+    @property
+    def workspace(self) -> Workspace:
+        """The workspace used by this run."""
+        return self._streamed_run_result.workspace
+
     def validate_response_output(self, message: _messages.ModelResponse, *, allow_partial: bool = False) -> OutputDataT:
         """Validate a structured result message."""
         return self._bridge.call(
@@ -971,22 +1429,37 @@ class FinalResult(Generic[OutputDataT]):
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+def _cancelled_stream_error() -> exceptions.UserError:
+    return exceptions.UserError(
+        'The stream was cancelled before it produced an output, so this run has no settled '
+        'result. The messages recorded up to the interruption are still available from '
+        '`all_messages()`.'
+    )
+
+
 def _get_usage_checking_stream_response(
-    stream_response: models.StreamedResponse,
+    events: AsyncIterator[_ModelOrRejectionEvent],
     limits: UsageLimits | None,
     get_usage: Callable[[], RunUsage],
-) -> AsyncIterator[ModelResponseStreamEvent]:
+    get_request_input_tokens: Callable[[], int],
+) -> AsyncIterator[_ModelOrRejectionEvent]:
     if limits is not None and limits.has_token_limits():
 
         async def _usage_checking_iterator():
-            async for item in stream_response:
-                limits.check_tokens(get_usage())
-                limits.check_per_request_input_tokens(stream_response.usage.input_tokens)
-                yield item
+            try:
+                async for item in events:
+                    # Omitted usage is warned about once the response completes, not on every event.
+                    limits._check_token_limits(get_usage())  # pyright: ignore[reportPrivateUsage]
+                    # `get_request_input_tokens` builds a response snapshot, so only pay for it when the limit is set.
+                    if limits.per_request_input_tokens_limit is not None:
+                        limits.check_per_request_input_tokens(get_request_input_tokens())
+                    yield item
+            finally:
+                await _utils.aclose_if_supported(events)
 
         return _usage_checking_iterator()
     else:
-        return aiter(stream_response)
+        return events
 
 
 def _get_deferred_tool_requests(
@@ -1008,3 +1481,21 @@ def _get_deferred_tool_requests(
         return None
 
     return DeferredToolRequests(calls=calls, approvals=approvals)
+
+
+def _output_text(message: _messages.ModelResponse, *, include_speech: bool) -> str:
+    """The text of a streamed response that `AgentStream.validate_response_output` validates as output."""
+    text = ''
+    text_before_native_tool_call = ''
+    for part in message.parts:
+        if isinstance(part, _messages.TextPart) or (include_speech and isinstance(part, _messages.SpeechPart)):
+            text += part.content
+        elif isinstance(part, _messages.NativeToolCallPart):
+            # Text parts before a built-in tool call are essentially thoughts,
+            # not part of the final result output, so we reset the accumulated text
+            text_before_native_tool_call = text or text_before_native_tool_call
+            text = ''
+    # Unless no text or function tool call follows the last native tool call (see `CallToolsNode`).
+    if not message.tool_calls:
+        text = text or text_before_native_tool_call
+    return text

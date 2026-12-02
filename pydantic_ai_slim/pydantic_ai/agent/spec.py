@@ -7,12 +7,17 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
 from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
 from pydantic_ai._agent_graph import EndStrategy
-from pydantic_ai._spec import CapabilitySpec, build_registry, build_schema_types
+from pydantic_ai._spec import (
+    CapabilitySpec,
+    build_registry,
+    build_schema_types,
+    has_generated_dataclass_init,
+)
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
@@ -65,7 +70,8 @@ class AgentSpec(BaseModel):
         """
         path = Path(path)
         fmt = _infer_fmt(path, fmt)
-        content = path.read_text(encoding='utf-8')
+        # Not `encoding='utf-8-sig'`: `read_text` returns '' for a lone b'\xef' or b'\xef\xbb' instead of raising.
+        content = path.read_text(encoding='utf-8').removeprefix('\ufeff')
         return cls.from_text(content, fmt=fmt)
 
     @classmethod
@@ -338,23 +344,50 @@ def load_capability_from_nested_spec(spec: CapabilitySpec | dict[str, Any] | str
 
 def _build_capability_schema_types(registry: Mapping[str, type[Any]]) -> list[Any]:
     """Build a list of schema types for capabilities from a registry."""
+    return build_schema_types(registry, get_schema_target=_capability_schema_target)
 
-    def _get_schema_target(cls: type[Any]) -> Any:
-        # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
-        # Use __init__ directly so build_schema_types sees the actual parameter types.
-        # Fall back to from_spec if __init__ hints can't be resolved (e.g. TYPE_CHECKING imports).
-        if 'from_spec' not in cls.__dict__:
-            try:
-                get_function_type_hints(cls.__init__)
-                return cls.__init__
-            except (NameError, TypeError, AttributeError):
-                pass
+
+def _capability_schema_target(cls: type[Any]) -> Any:
+    """The callable whose parameters the agent spec schema publishes for `cls`."""
+    if 'from_spec' in cls.__dict__:
         return cls.from_spec
+    # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
+    # Use __init__ directly so build_schema_types sees the actual parameter types.
+    try:
+        get_function_type_hints(cls.__init__)
+        return cls.__init__
+    except (NameError, TypeError, AttributeError):
+        pass
+    # build_schema_types resolves the hints of an `__init__` that `@dataclass` generated one parameter at a time, so a
+    # hint that doesn't resolve (e.g. a TYPE_CHECKING import) leaves only its own parameter unannotated. Any other
+    # `__init__` may take parameters its signature doesn't show. Fall back to from_spec, which publishes only the name,
+    # if a superclass overrides it (perhaps as a `staticmethod`), the `__init__` isn't generated, or the spec forms
+    # can't be built.
+    from pydantic_ai.capabilities.abstract import AbstractCapability
 
-    return build_schema_types(
-        registry,
-        get_schema_target=_get_schema_target,
-    )
+    overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
+    if overridden or not has_generated_dataclass_init(cls):
+        return cls.from_spec
+    # Any exception while building the spec forms keeps the class on from_spec, not only the ones a hint is known to
+    # raise: its name-only entry always builds.
+    try:
+        schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
+        # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
+        # one of their names renames both.
+        agent_spec_types = TypeAdapter(
+            tuple[ModelSettings, CapabilitySpec], config=ConfigDict(arbitrary_types_allowed=True)
+        )
+        _, combined = TypeAdapter.json_schemas(
+            [
+                ('agent_spec', 'validation', agent_spec_types),
+                *((index, 'validation', TypeAdapter(schema_type)) for index, schema_type in enumerate(schema_types)),
+            ]
+        )
+    except Exception:
+        return cls.from_spec
+    if schema_types and all(name in combined['$defs'] for name in ('ModelSettings', 'CapabilitySpec')):
+        return cls.__init__
+    return cls.from_spec
 
 
 def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:

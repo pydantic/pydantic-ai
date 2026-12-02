@@ -1,25 +1,37 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import inspect
 import json
 import math
-import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from functools import partial
+from datetime import timedelta
+from functools import partial, wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+import anyio
 import pytest
 import yaml
 from dirty_equals import HasRepr, IsNumber, IsOneOf
 from pydantic import BaseModel, TypeAdapter
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+
 from .._inline_snapshot import snapshot
+from ..clock_utils import LONG_TIMEOUT, Clock
 from ..conftest import IsStr, try_import
 from .utils import render_table
 
+if TYPE_CHECKING:
+    from decimal import Decimal
+
 with try_import() as imports_successful:
+    from rich.table import Table
+
+    from pydantic_ai.models.test import TestModel
     from pydantic_evals import Case, Dataset
     from pydantic_evals.dataset import increment_eval_metric, set_eval_attribute
     from pydantic_evals.evaluators import (
@@ -29,10 +41,22 @@ with try_import() as imports_successful:
         EvaluatorFailure,
         EvaluatorOutput,
         EvaluatorSpec,
+        HasMatchingSpan,
         LLMJudge,
+        MaxDuration,
     )
     from pydantic_evals.evaluators.context import EvaluatorContext
+    from pydantic_evals.generation import generate_dataset
+    from pydantic_evals.otel.span_tree import SpanQuery
     from pydantic_evals.reporting import EvaluationReport, ReportCase, ReportCaseAdapter, ReportCaseFailure
+
+    BareNoneDatasetCase = tuple[
+        type[Dataset[str | None, str | None, str | None]],
+        type[Dataset[str | None, str | None, str | None]],
+        str | None,
+        str | None,
+        str | None,
+    ]
 
     @dataclass
     class MockEvaluator(Evaluator[object, object, object]):
@@ -59,12 +83,12 @@ with try_import() as logfire_import_successful:
 
 
 with try_import() as tenacity_import_successful:
-    from tenacity import stop_after_attempt
+    from tenacity import retry_if_not_exception_type, stop_after_attempt
 
     from pydantic_ai.retries import RetryConfig
 
 
-pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed'), pytest.mark.anyio]
+pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
 
 needs_logfire = pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
 
@@ -74,12 +98,6 @@ needs_logfire = pytest.mark.skipif(not logfire_import_successful(), reason='logf
 _any_trace_id: str | None = IsOneOf(IsStr(), None)  # type: ignore[assignment]
 _any_span_id: str | None = IsOneOf(IsStr(), None)  # type: ignore[assignment]
 _any_duration: float = IsNumber()  # type: ignore[assignment]
-
-
-if sys.version_info < (3, 11):
-    from exceptiongroup import ExceptionGroup  # pragma: lax no cover
-else:
-    ExceptionGroup = ExceptionGroup  # pragma: lax no cover
 
 
 if logfire_import_successful():
@@ -187,7 +205,7 @@ def test_from_file_uses_filename_as_default_name(tmp_path: Path):
     """Test that from_file uses filename stem as name."""
     yaml_content = 'cases:\n- name: test\n  inputs:\n    query: hello\n'
     yaml_path = tmp_path / 'my_dataset.yaml'
-    yaml_path.write_text(yaml_content)
+    yaml_path.write_text(yaml_content, encoding='utf-8')
 
     dataset = Dataset[TaskInput, TaskOutput, TaskMetadata].from_file(yaml_path)
     assert dataset.name == 'my_dataset'
@@ -395,6 +413,51 @@ async def test_evaluate_sync(
             'trace_id': _any_trace_id,
         }
     )
+
+
+async def test_evaluate_async_callable_instance(
+    example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata],
+    simple_evaluator: type[Evaluator[TaskInput, TaskOutput, TaskMetadata]],
+):
+    """An async callable instance is awaited; this local task dispatch has no provider boundary to record."""
+    example_dataset.add_evaluator(simple_evaluator())
+
+    class AsyncCallable:
+        async def __call__(self, inputs: TaskInput) -> TaskOutput:
+            if inputs.query == 'What is 2+2?':
+                return TaskOutput(answer='4')
+            return TaskOutput(answer='Paris')
+
+    report = await example_dataset.evaluate(AsyncCallable(), progress=False)
+
+    assert len(report.cases) == 2
+    assert report.cases[0].output == TaskOutput(answer='4')
+    assert report.cases[1].output == TaskOutput(answer='Paris')
+    assert inspect.isawaitable(report.cases[0].output) is False
+    assert len(report.failures) == 0
+
+
+async def test_evaluate_sync_callable_returning_awaitable(
+    example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata],
+    simple_evaluator: type[Evaluator[TaskInput, TaskOutput, TaskMetadata]],
+):
+    """A sync task's awaitable result is awaited; this local dispatch has no provider boundary to record."""
+    example_dataset.add_evaluator(simple_evaluator())
+
+    def task(inputs: TaskInput) -> Awaitable[TaskOutput]:
+        async def result() -> TaskOutput:
+            if inputs.query == 'What is 2+2?':
+                return TaskOutput(answer='4')
+            return TaskOutput(answer='Paris')
+
+        return result()
+
+    report = await example_dataset.evaluate(task, progress=False)
+
+    assert len(report.cases) == 2
+    assert report.cases[0].output == TaskOutput(answer='4')
+    assert report.cases[1].output == TaskOutput(answer='Paris')
+    assert len(report.failures) == 0
 
 
 @pytest.mark.skipif(not tenacity_import_successful(), reason='tenacity not installed')
@@ -858,6 +921,7 @@ async def test_report_round_trip_serialization(example_dataset: Dataset[TaskInpu
             ],
             span_id=_any_span_id,
             trace_id=_any_trace_id,
+            dataset_name='example',
         )
     )
 
@@ -1047,6 +1111,80 @@ def test_serialization_errors(tmp_path: Path):
     )
 
 
+@pytest.fixture(
+    params=[
+        pytest.param((Dataset[None, str, str], Dataset[type(None), str, str], None, 'out', 'meta'), id='inputs'),
+        pytest.param((Dataset[str, None, str], Dataset[str, type(None), str], 'in', None, 'meta'), id='output'),
+        pytest.param((Dataset[str, str, None], Dataset[str, str, type(None)], 'in', 'out', None), id='metadata'),
+    ]
+    if imports_successful()
+    else [],
+)
+def bare_none_dataset_case(request: pytest.FixtureRequest) -> BareNoneDatasetCase:
+    return request.param
+
+
+def test_to_file_roundtrip_bare_none_type_argument(
+    tmp_path: Path,
+    bare_none_dataset_case: BareNoneDatasetCase,
+):
+    """A dataset parametrized with a bare `None` type argument serializes exactly like the `NoneType` spelling."""
+    dataset_type, none_type_dataset_type, inputs, expected_output, metadata = bare_none_dataset_case
+    bare_none = dataset_type(
+        name='test_cases',
+        cases=[Case(name='case1', inputs=inputs, expected_output=expected_output, metadata=metadata)],
+    )
+    none_type_spelling = none_type_dataset_type(
+        name='test_cases',
+        cases=[Case(name='case1', inputs=inputs, expected_output=expected_output, metadata=metadata)],
+    )
+
+    bare_dir, none_type_dir = tmp_path / 'bare', tmp_path / 'none_type'
+    bare_dir.mkdir()
+    none_type_dir.mkdir()
+    bare_none.to_file(bare_dir / 'test_cases.yaml')
+    none_type_spelling.to_file(none_type_dir / 'test_cases.yaml')
+
+    # The dataset file and its generated schema file must be byte-identical to the `NoneType` spelling's output.
+    assert (bare_dir / 'test_cases.yaml').read_bytes() == (none_type_dir / 'test_cases.yaml').read_bytes()
+    assert (bare_dir / 'test_cases_schema.json').read_bytes() == (none_type_dir / 'test_cases_schema.json').read_bytes()
+
+    loaded = dataset_type.from_file(bare_dir / 'test_cases.yaml')
+    assert loaded.cases[0].name == 'case1'
+    assert loaded.cases[0].inputs == inputs
+    assert loaded.cases[0].expected_output == expected_output
+    assert loaded.cases[0].metadata == metadata
+
+
+def test_from_file_schema_mismatch(tmp_path: Path):
+    path = tmp_path / 'test_cases.yaml'
+    path.write_text('cases: not-a-list\n')
+
+    with pytest.raises(ValueError, match=r'test_cases\.yaml contains data that does not match the schema for Dataset'):
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_file(path)
+
+
+@pytest.mark.parametrize('fmt', ['json', 'yaml'])
+def test_from_file_roundtrip_with_utf8_bom(tmp_path: Path, fmt: Literal['json', 'yaml']):
+    """A dataset file re-saved with a UTF-8 byte order mark still loads."""
+    dataset = Dataset[int, int, None](name='bom', cases=[Case(name='café ✓ 日本', inputs=1, expected_output=1)])
+    path = tmp_path / f'bom.{fmt}'
+    dataset.to_file(path)
+    path.write_bytes(b'\xef\xbb\xbf' + path.read_bytes())
+
+    assert Dataset[int, int, None].from_file(path) == dataset
+
+
+@pytest.mark.parametrize('content', [b'\xef', b'\xef\xbb'])
+def test_from_file_truncated_utf8_bom_raises(tmp_path: Path, content: bytes):
+    """A file holding only part of a byte order mark is not valid UTF-8."""
+    path = tmp_path / 'truncated.json'
+    path.write_bytes(content)
+
+    with pytest.raises(UnicodeDecodeError):
+        Dataset[int, int, None].from_file(path)
+
+
 async def test_from_text():
     """Test creating a dataset from text."""
     dataset_dict = {
@@ -1114,10 +1252,10 @@ async def test_from_text_failure():
                 '2 error(s) loading evaluators from registry',
                 [
                     ValueError(
-                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include its type in the `custom_evaluator_types` argument."
+                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
                     ),
                     ValueError(
-                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include its type in the `custom_evaluator_types` argument."
+                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
                     ),
                 ],
             )
@@ -1478,6 +1616,68 @@ async def test_dataset_evaluate_with_non_finite_evaluator_result(
         assert repr(output) in failure.error_message
 
 
+async def test_nonfinite_metric_renders_in_report():
+    """Non-finite metric values render in the report, and against a finite baseline show `old → new` with no diff text.
+
+    A `nan` change has no direction, so it gets neither the increase nor the decrease style.
+    """
+    dataset = Dataset[str, str, None](
+        name='non_finite',
+        cases=[Case(name=name, inputs=name) for name in ('inf', '-inf', 'nan')],
+    )
+
+    async def baseline_task(inputs: str) -> str:
+        increment_eval_metric('ratio', 1.5)
+        return inputs
+
+    async def task(inputs: str) -> str:
+        increment_eval_metric('ratio', float(inputs))
+        return inputs
+
+    baseline = await dataset.evaluate(baseline_task)
+    report = await dataset.evaluate(task)
+
+    assert render_table(report.console_table(include_durations=False)) == snapshot("""\
+ Evaluation Summary: task
+┏━━━━━━━━━━┳━━━━━━━━━━━━━┓
+┃ Case ID  ┃ Metrics     ┃
+┡━━━━━━━━━━╇━━━━━━━━━━━━━┩
+│ inf      │ ratio: inf  │
+├──────────┼─────────────┤
+│ -inf     │ ratio: -inf │
+├──────────┼─────────────┤
+│ nan      │ ratio: nan  │
+├──────────┼─────────────┤
+│ Averages │ ratio: nan  │
+└──────────┴─────────────┘
+""")
+    diff_table = report.console_table(baseline=baseline, include_durations=False)
+    assert isinstance(diff_table, Table)
+    assert render_table(diff_table) == snapshot("""\
+Evaluation Diff: baseline_task →
+              task
+┏━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID  ┃ Metrics            ┃
+┡━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━┩
+│ -inf     │ ratio: 1.50 → -inf │
+├──────────┼────────────────────┤
+│ inf      │ ratio: 1.50 → inf  │
+├──────────┼────────────────────┤
+│ nan      │ ratio: 1.50 → nan  │
+├──────────┼────────────────────┤
+│ Averages │ ratio: 1.50 → nan  │
+└──────────┴────────────────────┘
+""")
+    assert list(diff_table.columns[1].cells) == snapshot(
+        [
+            '[bold]ratio[/]: [green]1.50 → -inf[/]',
+            '[bold]ratio[/]: [red]1.50 → inf[/]',
+            'ratio: 1.50 → nan',
+            'ratio: 1.50 → nan',
+        ]
+    )
+
+
 async def test_dataset_evaluate_with_custom_name(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test evaluating a dataset with a custom task name."""
 
@@ -1497,6 +1697,38 @@ async def test_dataset_evaluate_with_sync_task(example_dataset: Dataset[TaskInpu
     report = await example_dataset.evaluate(sync_task)
     assert report.name == 'sync_task'
     assert len(report.cases) == 2
+
+
+async def test_evaluate_wrapped_partial_task_name():
+    """A task wrapped with `@wraps` around a partial infers the underlying function's name."""
+
+    def add(value: int, offset: int = 0) -> int:
+        return value + offset
+
+    @wraps(partial(add, offset=2))
+    async def wrapped_task(value: int) -> int:
+        return partial(add, offset=2)(value)
+
+    dataset = Dataset(name='example', cases=[Case(name='case', inputs=3)])
+    report = await dataset.evaluate(wrapped_task, progress=False)
+    assert report.cases[0].output == 5
+    assert report.name == 'add'
+
+
+def test_evaluate_sync_wrapped_partial_task_name():
+    """`evaluate_sync` infers the same underlying name for a `@wraps`-wrapped partial task."""
+
+    def add(value: int, offset: int = 0) -> int:
+        return value + offset
+
+    @wraps(partial(add, offset=2))
+    def wrapped_task(value: int) -> int:
+        return partial(add, offset=2)(value)
+
+    dataset = Dataset(name='example', cases=[Case(name='case', inputs=3)])
+    report = dataset.evaluate_sync(wrapped_task, progress=False)
+    assert report.cases[0].output == 5
+    assert report.name == 'add'
 
 
 async def test_dataset_evaluate_with_no_expected_output(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
@@ -1566,7 +1798,6 @@ async def test_dataset_evaluate_with_multiple_evaluators(example_dataset: Datase
     assert len(report.cases[0].scores) == 2
 
 
-@pytest.mark.anyio
 async def test_unnamed_cases():
     dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
         name='unnamed_cases',
@@ -1594,7 +1825,6 @@ async def test_unnamed_cases():
     assert [case.name for case in result.cases] == ['Case 1', 'My Case', 'Case 3']
 
 
-@pytest.mark.anyio
 async def test_duplicate_case_names():
     with pytest.raises(ValueError) as exc_info:
         Dataset[TaskInput, TaskOutput, TaskMetadata](
@@ -1653,6 +1883,172 @@ def test_add_invalid_evaluator():
     assert str(exc_info.value).startswith('All custom evaluator classes must be decorated with `@dataclass`')
 
 
+def test_evaluator_schema_with_type_checking_only_hint():
+    """A parameter whose hint resolves only under `TYPE_CHECKING` is left out of the schema.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class PricedEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        threshold: int = 1
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedEvaluator])
+    assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedEvaluator')} == snapshot(
+        {
+            'short_spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'title': 'Pricedevaluator', 'type': 'integer'}},
+                'required': ['PricedEvaluator'],
+                'title': 'short_spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'$ref': '#/$defs/spec_params_PricedEvaluator'}},
+                'required': ['PricedEvaluator'],
+                'title': 'spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_params_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
+                'title': 'spec_params_PricedEvaluator',
+                'type': 'object',
+            },
+        }
+    )
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_hand_written_init():
+    """An evaluator whose `__init__` `@dataclass` didn't generate has its hints resolved together, which raises here.
+
+    Its `__init__` may take parameters its signature doesn't show. Schema generation makes no model request, so there is
+    nothing to record.
+    """
+
+    @dataclass(init=False)
+    class PricedHandInitEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        threshold: int = 1
+        rate: Decimal | None = None
+
+        def __init__(self, threshold: int = 1, rate: Decimal | None = None) -> None: ...  # pragma: no cover
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    with pytest.raises(NameError, match="name 'Decimal' is not defined"):
+        Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHandInitEvaluator])
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
+    """An evaluator with a required `Callable` and a hint that doesn't resolve gets no spec form, and the schema builds.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class PricedHookEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        hook: Callable[[], None]
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHookEvaluator])
+    assert [key for key in schema['$defs'] if key.endswith('_PricedHookEvaluator')] == []
+
+
+def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
+    """An evaluator whose first parameter's hint doesn't resolve publishes the keyword form for the rest, not a short form.
+
+    The short form's positional value would load into the left-out parameter. Schema generation makes no model request,
+    so there is nothing to record.
+    """
+
+    @dataclass
+    class ScaleEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        rate: Decimal | None = None
+        n: int = 0
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([ScaleEvaluator])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_ScaleEvaluator')) == snapshot(
+        ['spec_ScaleEvaluator', 'spec_params_ScaleEvaluator']
+    )
+    assert list(schema['$defs']['spec_params_ScaleEvaluator']['properties']) == ['n']
+    doc = {'name': 'scaled', 'cases': [], 'evaluators': [{'ScaleEvaluator': {'n': 5}}]}
+    [evaluator] = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[ScaleEvaluator]).evaluators
+    )
+    assert evaluator == ScaleEvaluator(n=5)
+
+
+def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms():
+    """An evaluator on the per-parameter path gets a short form only for its first parameter, and a keyword form.
+
+    `Scored`'s short form would load into `scorer`, which has no JSON form. Schema generation makes no model request, so
+    there is nothing to record.
+    """
+
+    def score(output: str) -> float:  # pragma: no cover
+        return 0.0
+
+    @dataclass
+    class Scored(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        scorer: Callable[[str], float] = score
+        n: int = 0
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([Scored])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_Scored')) == snapshot(
+        ['spec_Scored', 'spec_params_Scored']
+    )
+    assert list(schema['$defs']['spec_params_Scored']['properties']) == ['n']
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_self_and_cls_fields():
+    """Fields named `self` and `cls` are spec parameters like any other when the hints are resolved one at a time.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class EvSelf(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        self: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    @dataclass
+    class EvCls(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        cls: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([EvSelf, EvCls])
+    assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in ('EvSelf', 'EvCls')} == (
+        snapshot({'EvSelf': ['self'], 'EvCls': ['cls']})
+    )
+    doc = {'name': 'fields', 'cases': [], 'evaluators': [{'EvSelf': 5}, {'EvSelf': {'self': 5}}, {'EvCls': {'cls': 5}}]}
+    evaluators = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[EvSelf, EvCls]).evaluators
+    )
+    assert evaluators == [EvSelf(self=5), EvSelf(self=5), EvCls(cls=5)]
+
+
 def test_import_generate_dataset():
     # This function is tough to test in an interesting way outside an example...
     # This at least ensures importing it doesn't fail.
@@ -1660,6 +2056,26 @@ def test_import_generate_dataset():
     from pydantic_evals.generation import generate_dataset
 
     assert generate_dataset
+
+
+async def test_generate_dataset_bare_none_type_argument_completes(
+    bare_none_dataset_case: BareNoneDatasetCase,
+):
+    """`generate_dataset` completes for a dataset type parametrized with a bare `None` type argument."""
+    dataset_type, _, inputs, expected_output, metadata = bare_none_dataset_case
+    dataset = await generate_dataset(
+        dataset_type=dataset_type,
+        model=TestModel(
+            custom_output_text=json.dumps(
+                {'cases': [{'inputs': inputs, 'expected_output': expected_output, 'metadata': metadata}]}
+            )
+        ),
+        n_examples=1,
+    )
+    assert len(dataset.cases) == 1
+    assert dataset.cases[0].inputs == inputs
+    assert dataset.cases[0].expected_output == expected_output
+    assert dataset.cases[0].metadata == metadata
 
 
 @needs_logfire
@@ -1751,6 +2167,7 @@ async def test_evaluate_async_logfire(
                             'n_cases': {},
                             'name': {},
                             'metadata': {'type': 'object'},
+                            'test.suite.name': {},
                             'logfire.experiment.metadata': {
                                 'type': 'object',
                                 'properties': {
@@ -1767,6 +2184,7 @@ async def test_evaluate_async_logfire(
                     },
                     'logfire.msg': 'evaluate mock_async_task',
                     'metadata': {'key': 'value'},
+                    'test.suite.name': 'example',
                     'logfire.msg_template': 'evaluate {name}',
                     'logfire.span_type': 'span',
                     'n_cases': 2,
@@ -1798,6 +2216,7 @@ async def test_evaluate_async_logfire(
                     'logfire.msg_template': 'case: {case_name}',
                     'logfire.msg': 'case: case1',
                     'logfire.span_type': 'span',
+                    'test.case.name': 'case1',
                     'output': {'answer': '4', 'confidence': 1.0},
                     'task_duration': _any_duration,
                     'metrics': {},
@@ -1837,6 +2256,7 @@ async def test_evaluate_async_logfire(
                                 'title': 'TaskOutput',
                                 'x-python-datatype': 'PydanticModel',
                             },
+                            'test.case.name': {},
                             'output': {'type': 'object', 'title': 'TaskOutput', 'x-python-datatype': 'PydanticModel'},
                             'task_duration': {},
                             'metrics': {'type': 'object'},
@@ -1869,6 +2289,7 @@ async def test_evaluate_async_logfire(
                     'logfire.msg_template': 'case: {case_name}',
                     'logfire.msg': 'case: case2',
                     'logfire.span_type': 'span',
+                    'test.case.name': 'case2',
                     'output': {'answer': 'Paris', 'confidence': 1.0},
                     'task_duration': _any_duration,
                     'metrics': {},
@@ -1908,6 +2329,7 @@ async def test_evaluate_async_logfire(
                                 'title': 'TaskOutput',
                                 'x-python-datatype': 'PydanticModel',
                             },
+                            'test.case.name': {},
                             'output': {'type': 'object', 'title': 'TaskOutput', 'x-python-datatype': 'PydanticModel'},
                             'task_duration': {},
                             'metrics': {'type': 'object'},
@@ -2419,3 +2841,210 @@ async def test_lifecycle_via_partial(example_dataset: Dataset[TaskInput, TaskOut
 
     lifecycle = partial(ConfigurableLifecycle, my_config=123)
     await example_dataset.evaluate(task, lifecycle=lifecycle)
+
+
+async def test_task_timeout_fails_only_the_slow_case():
+    cancelled = anyio.Event()
+
+    async def task(inputs: str) -> str:
+        if inputs == 'slow':
+            try:
+                await anyio.Event().wait()
+            finally:
+                cancelled.set()
+        return inputs.upper()
+
+    dataset = Dataset[str, str, None](
+        name='timeout', cases=[Case(name='slow', inputs='slow'), Case(name='fast', inputs='fast')]
+    )
+    report = await dataset.evaluate(task, task_timeout=0.01)
+
+    assert cancelled.is_set()
+    assert [(case.name, case.output) for case in report.cases] == [('fast', 'FAST')]
+    assert report.failures == snapshot(
+        [
+            ReportCaseFailure(
+                name='slow',
+                inputs='slow',
+                metadata=None,
+                expected_output=None,
+                error_message='TimeoutError: Task timed out after 0.01s',
+                error_stacktrace=IsStr(),
+                trace_id=_any_trace_id,
+                span_id=_any_span_id,
+            )
+        ]
+    )
+
+
+async def test_task_timeout_does_not_rewrite_task_raised_timeout_error():
+    async def task(inputs: str) -> str:
+        raise TimeoutError('provider deadline')
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(inputs='input')])
+    report = await dataset.evaluate(task, task_timeout=60)
+
+    assert report.failures[0].error_message == 'TimeoutError: provider deadline'
+
+
+@pytest.mark.skipif(not tenacity_import_successful(), reason='tenacity not installed')
+async def test_task_timeout_applies_to_each_retry_attempt():
+    attempts = 0
+
+    async def task(inputs: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await anyio.Event().wait()
+        return inputs.upper()
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(inputs='input')])
+    report = await dataset.evaluate(task, task_timeout=0.01, retry_task=RetryConfig(stop=stop_after_attempt(2)))
+
+    assert attempts == 2
+    assert report.failures == []
+    assert [case.output for case in report.cases] == ['INPUT']
+
+
+@pytest.mark.skipif(not tenacity_import_successful(), reason='tenacity not installed')
+async def test_task_timeout_can_be_excluded_from_retries():
+    attempts = 0
+
+    async def task(inputs: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        await anyio.Event().wait()
+        raise NotImplementedError
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(inputs='input')])
+    report = await dataset.evaluate(
+        task,
+        task_timeout=0.01,
+        retry_task=RetryConfig(
+            stop=stop_after_attempt(3), retry=retry_if_not_exception_type(TimeoutError), reraise=True
+        ),
+    )
+
+    assert attempts == 1
+    assert report.failures[0].error_message == 'TimeoutError: Task timed out after 0.01s'
+
+
+@pytest.mark.parametrize('task_timeout', [0, -1, math.inf, math.nan, True])
+async def test_task_timeout_validation(task_timeout: float):
+    async def task(inputs: str) -> str:
+        raise NotImplementedError
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(inputs='input')])
+    with pytest.raises(ValueError, match='`task_timeout` must be a finite number of seconds greater than 0, got '):
+        await dataset.evaluate(task, task_timeout=task_timeout)
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_task_timeout_abandons_sync_task_thread(anyio_backend: str, monkeypatch: pytest.MonkeyPatch):
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def task(inputs: str) -> str:
+        started.set()
+        try:
+            release.wait(READINESS_WAIT_TIMEOUT)
+            return inputs.upper()
+        finally:
+            finished.set()
+
+    # A deadline that passes before a worker thread picks the task up abandons a task that never ran.
+    clock = Clock()
+    clock.install(monkeypatch)
+
+    async def pass_deadline_once_started() -> None:
+        assert await anyio.to_thread.run_sync(started.wait, READINESS_WAIT_TIMEOUT)
+        clock.advance()
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(inputs='input')])
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(pass_deadline_once_started)
+            report = await dataset.evaluate(task, task_timeout=LONG_TIMEOUT, progress=False)
+
+            # The deadline is enforced before the worker thread returns: it is abandoned, not awaited.
+            assert not finished.is_set()
+            assert report.failures[0].error_message == 'TimeoutError: Task timed out after 10s'
+    finally:
+        release.set()
+    assert await anyio.to_thread.run_sync(finished.wait, READINESS_WAIT_TIMEOUT)
+
+
+def test_task_timeout_sync_task_within_deadline():
+    def task(inputs: str) -> str:
+        return inputs.upper()
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(inputs='input')])
+    report = dataset.evaluate_sync(task, task_timeout=60, progress=False)
+
+    assert [case.output for case in report.cases] == ['INPUT']
+
+
+@needs_logfire
+async def test_task_timeout_recorded_on_spans(capfire: CaptureLogfire):
+    async def task(inputs: str) -> str:
+        await anyio.Event().wait()
+        raise NotImplementedError
+
+    dataset = Dataset[str, str, None](name='timeout', cases=[Case(name='slow', inputs='input')])
+    await dataset.evaluate(task, task_timeout=0.01)
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    exception_events = {
+        span['name']: [
+            (event['attributes']['exception.type'], event['attributes']['exception.message'])
+            for event in span.get('events', [])
+            if event['name'] == 'exception'
+        ]
+        for span in spans
+        if span['name'] in ('case: {case_name}', 'execute {task}')
+    }
+    assert exception_events == snapshot(
+        {
+            'execute {task}': [('TimeoutError', 'Task timed out after 0.01s')],
+            'case: {case_name}': [('TimeoutError', 'Task timed out after 0.01s')],
+        }
+    )
+
+
+@needs_logfire
+@pytest.mark.parametrize('fmt', ['yaml', 'json'])
+def test_to_file_roundtrip_duration_evaluators(capfire: CaptureLogfire, tmp_path: Path, fmt: Literal['yaml', 'json']):
+    """Duration bounds still evaluate after `to_file` writes `timedelta` values as ISO-8601 strings."""
+    dataset_file = tmp_path / f'dataset.{fmt}'
+    dataset = Dataset[str, str, None](
+        name='durations',
+        cases=[Case(name='case', inputs='in', evaluators=(MaxDuration(seconds=timedelta(seconds=5)),))],
+        evaluators=[
+            MaxDuration(seconds=60.0),
+            HasMatchingSpan(
+                query=SpanQuery(name_equals='work span', min_duration=timedelta(0), max_duration=timedelta(hours=1)),
+                evaluation_name='bounded',
+            ),
+            HasMatchingSpan(
+                query=SpanQuery(
+                    name_equals='outer span',
+                    some_child_has=SpanQuery(name_equals='work span', max_duration=timedelta(0)),
+                ),
+                evaluation_name='nested_too_slow',
+            ),
+        ],
+    )
+    dataset.to_file(dataset_file)
+    serialized = dataset_file.read_text()
+    assert all(value in serialized for value in ('PT5S', 'PT0S', 'PT1H', '60.0'))
+
+    def run_task(inputs: str) -> str:
+        with logfire.span('outer span'), logfire.span('work span'):
+            return 'out'
+
+    case = Dataset[str, str, None].from_file(dataset_file).evaluate_sync(run_task, progress=False).cases[0]
+    assert case.evaluator_failures == []
+    assert {name: result.value for name, result in case.assertions.items()} == snapshot(
+        {'MaxDuration': True, 'MaxDuration_2': True, 'bounded': True, 'nested_too_slow': False}
+    )
