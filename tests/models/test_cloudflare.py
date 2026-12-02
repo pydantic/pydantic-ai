@@ -19,7 +19,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models import infer_model
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
@@ -85,6 +85,15 @@ async def test_chat(
     assert ExpectedChat(output, usage.input_tokens, usage.output_tokens) == EXPECTED_CHATS[model_name, stream]
     assert request_capture.body('/chat/completions')['model'] == model_name
     assert request_capture.body('/chat/completions')['stream'] is stream
+
+
+async def test_rejects_document_input(cloudflare_provider: CloudflareProvider, request_capture: RequestCapture):
+    agent = Agent(CloudflareChatModel('@cf/meta/llama-4-scout-17b-16e-instruct', provider=cloudflare_provider))
+
+    with pytest.raises(UserError, match=r"'cloudflare' provider does not support document input"):
+        await agent.run(['Summarize this document', BinaryContent(data=b'%PDF-1.7', media_type='application/pdf')])
+
+    assert request_capture.paths == []
 
 
 async def test_tool_roundtrip(cloudflare_provider: CloudflareProvider, request_capture: RequestCapture):

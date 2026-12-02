@@ -27,6 +27,7 @@ def cloudflare_model_profile(model_name: str) -> ModelProfile | None:
             supports_tools=is_llama_4_scout,
             supports_image_input=is_llama_4_scout,
             supports_document_input=False,
+            openai_chat_supports_document_input=False,
             supports_audio_file_input=False,
             supports_video_input=False,
             supports_json_schema_output=is_llama_4_scout,
