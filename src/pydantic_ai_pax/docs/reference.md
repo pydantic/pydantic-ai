@@ -123,13 +123,14 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"full"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
-| `accounts.pool` | `true` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does. PROVIDER@default:MODEL runs the default account alone. |
+| `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | User-only JSON list of user-global instruction files or directories loaded before repository instructions when `repo_context` `global_files` is on. Use `[]` to turn them off. |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
 
 ### Environment variables at a glance
@@ -340,6 +341,14 @@ When a newer build exists, the status row shows `update <version or commit>: /up
 Pax checks once at startup and again when you change the channel, and only for
 `uv tool` installs. Offline, it shows nothing.
 
+Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
+environment still installed as `pydantic-clai2`, the status row shows
+`move to pax: /update` even when nothing is newer: `/update` installs `pydantic-ai-pax`
+as its own `uv tool`, at the running version if that is the latest, and restarts as
+`pax` with the same conversation. Your settings and sessions carry over. The old tool and
+its `clai2` command stay until you remove them: once no session uses `clai2`, run
+`uv tool uninstall pydantic-clai2`.
+
 `/update` opens the **About Pax** menu: the running version, a line saying whether
 it is the latest on the channel or which newer one is out, and the `updates.channel` row.
 Opening it checks too, even from a source checkout, and waits up to a second for the
@@ -356,6 +365,9 @@ Installing replaces the files of the `uv tool` environment, which would break an
 `pax` process running from it. So on Linux and macOS, while another `pax` runs from that
 install, `/update now` and `pax update` install nothing and name the processes' IDs: quit
 them, then update again. A `pax` started while uv installs is not covered, so start none then.
+Once another process, or a `uv tool install` you ran, has replaced the install, the `pax`
+still running from it installs nothing either: it tells you to quit and run
+`pax --resume <ID>`, which continues the conversation in the new build.
 
 `pax update` (or `pax --update`) installs the same way without starting a session: it prints uv's output
 and a last line saying what it did, then exits instead of restarting, so the next `pax`
@@ -432,7 +444,7 @@ values for known settings and unsupported database schema versions still cause a
 /set display.thinking false
 /set run.request_limit 10000
 /set run.tool_retries 3
-/set accounts.pool false
+/set accounts.pool true
 ```
 
 `/set` on its own opens a full-screen menu, the same kind Code Puppy uses: the
@@ -596,13 +608,17 @@ every later session; `/plugins enable repo_context` brings it back. See
 
 ### Repository instructions
 
-`repo_context` reads the workspace's instruction file and those above it. Two
-user-only settings set where that walk stops, and which shared directories an
-instruction symlink may point into:
+`repo_context` reads the workspace's instruction file, those above it, and your
+user-global instruction files (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`,
+`~/.codex/AGENTS.md` by default, before repository instructions so repository rules
+take precedence where they conflict). Three user-only settings control where the
+walk stops, which shared directories an instruction symlink may point into, and
+which user-global files load:
 
 ```text
 /set repo_context.walk_up_roots '["~", "/srv/projects"]'
 /set repo_context.autoload_symlink_roots '["~/agent-context"]'
+/set repo_context.global_file_paths '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'
 ```
 
 The walk reads ancestors up to the nearest listed root that contains the
@@ -621,7 +637,19 @@ users can write to, such as `/tmp`. To scan only the workspace, turn the walk of
 it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
-Both settings are user-only, not plugin JSON options; `.clai/settings.json`
+`repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
+Missing files are skipped, identical targets or contents load once, and `self`
+delegates carry the same global instructions with `repo_context`. While the
+`repo_context` plugin is loaded with `global_files` on, these files receive
+`'operator'` authority on Pax's local workspace even in untrusted folders
+(skipping any entry that resolves to the workspace or one of its ancestors). Set
+`repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
+`repo_context` plugin to turn them off. `pax acp` honors saved
+`repo_context.global_file_paths` and saved `repo_context` plugin opt-outs on
+startup; `open_stock_agent` defaults `repo_context.global_files` off (pass
+`plugin_settings={'repo_context': {'global_files': True}}` to opt in).
+
+These settings are user-only, not plugin JSON options; `.clai/settings.json`
 rejects their fields. Use absolute paths, `~`, or `~/...`, not relative paths,
 `~other-user`, or environment-variable interpolation. Single-quote each whole
 JSON list as above, which also keeps paths containing spaces in one argument,
@@ -963,7 +991,7 @@ fails the turn until you pick another. The row
 shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
 environment's key; a profile such as `openai@work` keeps its own sign-in unless its
-own model sets `api_key`. While `accounts.pool` runs a plain model on every signed-in
+own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
 if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
@@ -1126,8 +1154,8 @@ Logins you already had show up on their own.
 - **r** gives an account a name to show, such as your email.
 - **d** signs out, after asking. For a plugin's account, it only leaves the list;
   the plugin keeps its own sign-in.
-- **[** and **]** reorder accounts. The order is the order `@*`, and a model
-  without an account, try them in.
+- **[** and **]** reorder accounts. The order is the order `@*` tries them in,
+  and a model without an account when `accounts.pool` is on.
 
 Each account shows its current usage as it loads, without holding up the menu:
 `5h 92% · 7d 43%` on the row, and a bar with the reset time for each limit on the
@@ -1153,12 +1181,11 @@ when a request fails with a model API error, such as a rate or usage limit. Sign
 in to another account adds it to the rotation, with nothing else to change. If
 every account fails, Pax lists why each one did.
 
-A model that names no account, such as `claude-code:claude-opus-5-5`, works the
-same way: once its provider has two or more signed-in accounts, it runs on all of
-them in `/accounts` order, as `@*` does. With one, it runs on that one. To run the
-default account alone, write `PROVIDER@default:MODEL`; picking an account in
-`/model add` saves it that way. `/set accounts.pool false` turns this off, so a
-model without an account runs on the default one only, as it did before.
+A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
+default account. `/set accounts.pool true` makes it work like `@*` instead: once its
+provider has two or more signed-in accounts, it runs on all of them in `/accounts`
+order. With one, it runs on that one. `PROVIDER@default:MODEL` runs the default
+account alone either way; picking an account in `/model add` saves it that way.
 
 Under the menus, an account other than the default is a profile, written
 `PROVIDER@PROFILE`. You can type it instead:
@@ -2168,8 +2195,11 @@ Under a bundled palette, your prompts sit on a grey background: the palette's
 background moved a little towards its text colour, lighter on a dark palette and
 darker on a light one. This needs a terminal that advertises 24-bit colour
 (`COLORTERM=truecolor`), since the nearest of 256 colours is often not grey; without
-it, prompts keep the bold text alone. Under `default` they keep the bold text alone
-too, on a light terminal background as on a dark one.
+it, prompts keep the bold text alone. Under `default` they get the same tint from
+the background the terminal itself reported (OSC 11): that colour moved towards white on a dark
+terminal and a little towards black on a light one, again with `COLORTERM=truecolor`. A background
+guessed from `COLORFGBG` only says light or dark, so it does not tint, and a terminal that does not
+answer keeps the bold text alone. A palette you choose with `/theme` keeps its own tint.
 
 All other choices come from Termflow's bundled registry, including
 `catppuccin_mocha`, `catppuccin_latte`, `tokyo_night`, and `github_light`. Pax adds
@@ -2619,6 +2649,47 @@ at the end of the first turn after the task finishes. A summary that is never us
 it counts toward the usage of the turn that started it, even when it finishes after that turn. It
 only applies with the `summarization` strategy.
 
+### Loop detection
+
+The built-in `detect_loops` plugin is on by default. It is harness
+[Detect Loops](../../../docs/harness/detect-loops.md) with `action='nudge'`: when the model
+repeats itself without making progress, Pax adds a short note asking it to change its approach or
+say what is blocking it, and the turn goes on. Until it finds a loop it adds nothing to a request,
+no instructions and no tools, so a turn without one sends what it would without the plugin.
+
+It looks for:
+
+| Loop | Found when |
+|---|---|
+| the same result | the same tool call (same tool, same arguments) returned the same result 3 times in a row |
+| two calls in turn | two tool calls alternated, A-B-A-B, for 3 cycles |
+| the same call | the same tool call was made 5 times within the last 10 tool calls |
+| the same answer | 3 responses in a row without tool calls had the same text, which takes a check on the answer that asks the model to retry more than once (Pax allows one output retry) |
+| the same call at once | one response made the same tool call 5 times |
+| repeated thinking | a response's thinking repeated the same passage back to back, past about 2,000 characters |
+
+The note joins the next request after the tool results, and stays in the conversation from then
+on; nothing earlier is rewritten. For repeated thinking, Pax instead stops that response and
+asks again with the note on that one request, which counts as one of the turn's output retries: a
+model that loops a second time ends the turn with `Exceeded maximum output retries`. Visible text and
+tool call arguments are not checked for repeated passages, since they can repeat on purpose, such as
+a line you asked for many times or a file of identical rows, and stopping them would end the turn.
+
+Only this turn's responses count, so a loop has to build up again after a new prompt or a resume.
+In code mode (`run.code_mode`, on by default) the model calls tools from inside `run_code`, and
+Pax compares the `run_code` calls themselves: running the same code again counts, but calling one
+tool the same way from code that differs each time does not.
+
+A note does not stop a model that ignores it; `run.request_limit` does. A tool polled on purpose
+until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
+`/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
+your own declaration of the harness capability under the same id, with the settings from its
+page:
+
+```text
+/plugins add detect_loops pydantic_ai_harness.detect_loops:DetectLoops '{"repeated_result_threshold": 5, "stream_channels": ["thinking"]}'
+```
+
 ### Task delegation
 
 The stock `coder` plugin exposes `delegate_task`, which starts a fresh conversation
@@ -2672,8 +2743,17 @@ activity, and failures each have their own role colour.
 
 #### Delegate models and review directory
 
-Enable **Sub-agents**, then configure **Delegate models** in `/plugins configure coder` to offer named model choices to
-`delegate_task`. An empty mapping keeps model inheritance unchanged. Each entry names a model
+With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
+and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
+`chain:cheap`), for a sub-agent. Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no
+setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
+sub-agent sends its task and any files it reads to the provider of the model it runs on. The
+list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
+do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.
+
+To offer named choices of your own instead, or to restrict which models delegation can use, configure **Delegate models**
+in `/plugins configure coder`. A configured mapping replaces the `/model` list. An empty mapping uses the saved
+`/model` list, or keeps model inheritance unchanged when no other model is saved. Each entry names a model
 (`PROVIDER[@ACCOUNT]:MODEL`) or saved chain, with an optional description and model settings:
 
 ```json
@@ -2719,7 +2799,7 @@ delegate_task(
 `/tasks` shows the selected directory. Review cannot resume or fan out. Its file tools reject writes
 and paths outside their root, including symlink escapes. This is a restriction on the tools and
 workspace API, not operating-system isolation. Review uses normal model inheritance unless a call
-selects a configured menu option; enabling Review does not choose a model. Review requires
+selects a model from the menu; enabling Review does not choose a model. Review requires
 **Sub-agents** and is off by default (`review_agent=false`). Its setting is tagged
 `coder-review-agent`, independently of the menu's `coder-delegate-models` tag. Older builds ignore
 settings they cannot read while preserving them for the next compatible build.
@@ -3034,8 +3114,9 @@ The browser follows Code Puppy's project/session design:
   token counts. Recent sorting groups cards under headings that widen with age:
   **TODAY**, **YESTERDAY**, **LAST 7 DAYS**, **LAST 30 DAYS**, then one per month,
   each older card showing its date.
-- `f` cycles which sessions are listed: all of them, Pax's own, or those from
-  Claude Code or Codex. The header names the source while one is chosen.
+- `f` cycles which sessions are listed: all of them, Pax's (its own and the ones
+  you imported), or those from Claude Code or Codex. The header names the current
+  choice, such as **Source: all**.
 - Enter opens a project or resumes a session. Right opens a scrollable transcript,
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
@@ -3093,10 +3174,19 @@ Plain `/resume` lists them too, beside Pax's own sessions, in the project they
 were started in, each card saying which agent it comes from, such as **Claude
 Code · to import** for one not imported yet: Enter imports and resumes it, and
 Right previews it. Rename or delete it after importing it. The imported copy
-keeps saying where it came from, also once Pax renames it, and the web UI's
-sidebar shows the same label beside its title. Codex sessions a
-script ran with `codex exec` are not listed, but `--resume-codex SESSION-ID`
-imports one.
+takes the original's place in the list, saying **Claude Code · imported**, also
+once Pax renames it, and the web UI's sidebar shows the agent's name beside its
+title. When the original has changed since it was imported, as when you went on
+in Claude Code, the card says **imported, changed since**. A copy Pax has not
+continued is read again from the original when you resume it; once Pax adds a
+turn, the copy is Pax's own and resuming it doesn't bring in the newer turns.
+`/resume claude`, `/resume codex`, and their flags open the same browser with only
+that agent's sessions listed, and `f` lists the others.
+
+Sessions a script ran are not listed: Codex sessions run with `codex exec`, and
+Claude Code sessions run through the Agent SDK or `claude -p`. Sub-agents' transcripts
+are imported with their session, not listed on their own. `--resume-claude
+SESSION-ID` and `--resume-codex SESSION-ID` import a session that isn't listed.
 
 Importing copies the conversation into Pax's saved sessions. The originals are
 only read, never changed. Pax keeps what the model saw: prompts, answers,
@@ -3220,7 +3310,9 @@ history, not the in-flight turn's progress. Every Pax on the machine shares
 for the lock, so it can delay a tool result or a cancel by up to 30 seconds; one
 still locked out then is skipped instead of failing the turn. Resume then uses an
 earlier checkpoint, and a tool whose completion was skipped is listed under
-unknown effects.
+unknown effects. Saving the conversation waits up to 30 seconds too. If it is
+still locked out when a turn ends, the turn still finishes, and Pax saves it with
+your next prompt, before switching conversations, or when the session closes.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
 newest available step checkpoint and warns you to inspect external effects. A
@@ -3747,7 +3839,9 @@ before the first prompt, listing the ones there are. A plugin the project's
 
 Nothing saved changes: `/plugins list` shows a disabled plugin as `disabled,
 loaded for this launch`, and the next `pax` without `-x` leaves it off, even if
-the plugin saved its settings meanwhile. `/plugins disable NAME` or
+the plugin saved its settings meanwhile. If it fails to load, `/plugins` and the
+web UI show it as `failed` with the error, and `/plugins list` reads `disabled,
+failed for this launch: ERROR`. `/plugins disable NAME` or
 `/plugins remove NAME` turns it off for the rest of the launch, also through
 `/reload` and `/update`, and is saved as usual. `-x` can't be combined with
 `--agent`, which loads no plugins.

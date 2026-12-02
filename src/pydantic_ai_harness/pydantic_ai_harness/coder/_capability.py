@@ -29,7 +29,7 @@ from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
-from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, delegation_depth
+from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
 from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
 
 if TYPE_CHECKING:
@@ -211,6 +211,23 @@ def _file_system(*, unrestricted: bool, max_image_side: int | None) -> FileSyste
     return file_system
 
 
+def _delegation(
+    *,
+    sub_agents: bool | SubAgents[AgentDepsT],
+    agent_folders: str | Sequence[str | Path] | None,
+    task_control: TaskControl | None,
+) -> SubAgents[AgentDepsT] | None:
+    if isinstance(sub_agents, SubAgents):
+        if agent_folders is not None or task_control is not None:
+            raise ValueError('Pass `agent_folders` and `task_control` on the `SubAgents` instance instead of `Coder`.')
+        return sub_agents
+    if task_control is not None and not sub_agents:
+        raise ValueError('`task_control` requires `sub_agents=True`.')
+    if not sub_agents:
+        return None
+    return SubAgents[AgentDepsT](include_self=True, agent_folders=agent_folders, task_control=task_control)
+
+
 @dataclass(init=False)
 class Coder(CombinedCapability[AgentDepsT]):
     """Autonomous coding with six tools, delegation, and context management, in the run's workspace.
@@ -243,12 +260,16 @@ class Coder(CombinedCapability[AgentDepsT]):
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
-            `Agent(capabilities=[...])` rather than passing it to `run()`.
+            `Agent(capabilities=[...])` rather than passing it to `run()`. Pass a
+            `SubAgents` instance to use it in place of the bundled one while keeping
+            `Coder`'s delegation guidance and tool settings.
         agent_folders: Also load disk-defined delegates, from `SubAgents` folder
-            names or explicit workspace paths. `None` skips disk discovery.
+            names or explicit workspace paths. `None` skips disk discovery. Pass on
+            the `SubAgents` instance instead when supplying `sub_agents=SubAgents(...)`.
         task_control: Passed to `SubAgents(task_control=...)`, so the agent can run
             delegations in the background, steer, answer, and cancel them.
-            Requires `sub_agents=True`.
+            Requires `sub_agents=True`; pass on the `SubAgents` instance instead when
+            supplying `sub_agents=SubAgents(...)`.
         caching: Turn on prompt caching through the unified `cache` model setting,
             unless the model, the agent, or a capability listed before `Coder`
             already sets `cache`. A capability listed after it and the run's own
@@ -271,7 +292,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
         repo_context: bool | RepoContext[AgentDepsT] = True,
-        sub_agents: bool = True,
+        sub_agents: bool | SubAgents[AgentDepsT] = True,
         agent_folders: str | Sequence[str | Path] | None = None,
         task_control: TaskControl | None = None,
         caching: bool = True,
@@ -280,8 +301,7 @@ class Coder(CombinedCapability[AgentDepsT]):
     ) -> None:
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
-        if task_control is not None and not sub_agents:
-            raise ValueError('`task_control` requires `sub_agents=True`.')
+        delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
         if workspace is not None:
             warn_argument_ignored(
                 'Coder',
@@ -295,11 +315,6 @@ class Coder(CombinedCapability[AgentDepsT]):
             if isinstance(repo_context, RepoContext)
             else RepoContext[AgentDepsT](walk_up='repo_root')
             if repo_context
-            else None
-        )
-        delegation = (
-            SubAgents[AgentDepsT](include_self=True, agent_folders=agent_folders, task_control=task_control)
-            if sub_agents
             else None
         )
         guidance, delegated_guidance = coder_instructions(
@@ -338,9 +353,11 @@ class Coder(CombinedCapability[AgentDepsT]):
         if delegation is not None:
             capabilities.append(delegation)
             tool_names.add(delegation.tool_name)
-            if task_control is not None:
+            if delegation.task_control is not None:
                 # The task-control tools, and the `ask_parent` tool each delegated run gets.
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
+            if delegation.dynamic_agents is not None:
+                tool_names.add(CREATE_AGENT_TOOL_NAME)
         capabilities += [
             ClearToolResults[AgentDepsT](max_fraction=0.7),
             _BoundToolOutputs[AgentDepsT](

@@ -25,6 +25,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-threshold-tokens',
         'mcp-defer-loading',
         'aoe-titles',
+        'repo-context-global-files',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""
