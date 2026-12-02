@@ -1,0 +1,91 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6.1-terra/converse
+    headers:
+      amz-sdk-invocation-id:
+      - aa5f9277-84c5-47ce-a4bf-81a2361c477b
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "450"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: What time is it in Paris?
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_weather
+              inputSchema:
+                json:
+                  type: object
+                  properties:
+                    city:
+                      type: string
+          - toolSpec:
+              name: get_time
+              inputSchema:
+                json:
+                  type: object
+                  properties:
+                    city:
+                      type: string
+          toolChoice:
+            tool:
+              name: get_weather
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.000146USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0001USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 972
+        output:
+          message:
+            content:
+            - toolUse:
+                input:
+                  city: Paris
+                name: get_weather
+                toolUseId: call_40cdd46e838355428e9c65205816978e
+            role: assistant
+        stopReason: tool_use
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 56
+          outputTokens: 18
+          serverToolUsage: {}
+          totalTokens: 74
+          logfire_ai_gateway:
+            cost: "0.000146"
+          pydantic_ai_gateway:
+            cost_estimate: "0.000146"
+  recorded_at: 2026-12-02T02:54:52.089867+00:00
