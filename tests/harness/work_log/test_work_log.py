@@ -715,6 +715,22 @@ class TestWorkLog:
         ]
         assert len(await store.read(_CONVERSATION)) == 2
 
+    async def test_append_input_is_the_same_when_the_run_runs_again(self) -> None:
+        """An engine that keys a unit by its input, as Prefect does, finds the first run's `append` on a retry."""
+        store = InMemoryWorkLogStore()
+        model = _scripted([ToolCallPart('lookup', {'city': 'Paris'}, tool_call_id='c1')])
+        inputs: list[list[object]] = []
+        for _ in range(2):
+            durability = RecordingDurability()
+            agent = Agent(model, name='agent', capabilities=[WorkLog(store), durability], tools=[lookup])
+            await agent.run('Go', conversation_id=_CONVERSATION, run_id='run-1')
+            inputs.append([key[1] for name, key in durability.calls if name == 'agent__capability__work_log.append'])
+
+        assert len(inputs[0]) == 2
+        assert inputs[0] == inputs[1]
+        entries = await store.read(_CONVERSATION)
+        assert [entry['timestamp'] for entry in entries] == [IsStr(), IsStr()]
+
 
 class TestWorkLogCodeMode:
     async def test_nested_calls_are_logged_under_run_code(self) -> None:
