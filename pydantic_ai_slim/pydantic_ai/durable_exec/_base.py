@@ -95,6 +95,7 @@ from ._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
     CapabilityOperationResult,
+    HookHistoryWatch,
     ModelRequestContextProjection,
     _ResolvedModelRequestContext,  # pyright: ignore[reportPrivateUsage]
     bind_arguments,
@@ -712,6 +713,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             durable_ctx,
                         ):
                             request_context = projection.build_context(model)
+                            history_watch = (
+                                HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
+                            )
                             usage_before = copy.copy(durable_ctx.usage)
                             result = await call_declaration(
                                 declaration,
@@ -719,7 +723,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 params=replace(semantic_params, run_context=durable_ctx),
                                 model_request_context=request_context,
                             )
-                            operation_result = self._model_request_hook_result(declaration, result, model)
+                            operation_result = self._model_request_hook_result(result, model, history_watch)
                         return CapabilityOperationResult(
                             value=operation_result, usage_delta=durable_ctx.usage - usage_before
                         )
@@ -839,15 +843,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return value
 
-    def _model_request_hook_result(self, declaration: CapabilityMethodDeclaration, result: Any, model: Model) -> Any:
+    def _model_request_hook_result(self, result: Any, model: Model, history_watch: HookHistoryWatch | None) -> Any:
         """What a durable model request hook sends back across the boundary.
 
-        The request context it returned, projected, or any other value, such as the response `after_model_request`
-        returns, as it is.
+        The request context it returned, projected with what it did to the history's objects, which `history_watch`
+        watched, or any other value, such as the response `after_model_request` returns, as it is.
         """
-        if not declaration.returns_model_request_context:
+        if history_watch is None:
             return result
-        projection = ModelRequestContextProjection.from_context(result)
+        projection = history_watch.result(result)
         if result.model is not model:
             projection.model_id = self._find_registered_model_id_for_hook(result.model)
         return projection

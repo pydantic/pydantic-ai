@@ -3,9 +3,20 @@ from __future__ import annotations
 import copy
 import gc
 import inspect
+import pickle
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping
+import warnings
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -16,6 +27,7 @@ from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
@@ -45,7 +57,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     collect_capability_operations,
     recover_capability,
 )
-from pydantic_ai.durable_exec._codec import JSON_CODEC
+from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
 from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, OperationConfigRole
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
@@ -54,10 +66,12 @@ from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityEvent,
     DocumentUrl,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import (
@@ -2171,6 +2185,312 @@ async def test_registered_model_replacement_is_stable_on_journal_replay() -> Non
     results = [await agent.run('test'), await agent.run('test')]
 
     assert [result.output for result in results] == ['restricted', 'restricted']
+
+
+class _JournalBackend(_RecordingBackend):
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: object,
+    ) -> object:
+        durability = cast(JournalReplayingDurability, self._durability)
+        if '__capability__' not in name:
+            return await body()
+        if durability.replaying:
+            return durability.replayed(durability.journal.pop(0))
+        result = await body()
+        durability.journal.append(durability.journaled(result))
+        return result
+
+
+class JournalReplayingDurability(RecordingDurability):
+    """Records each capability operation's result in order, then replays them by position, as Temporal and DBOS do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.journal: list[Any] = []
+        self.replaying = False
+
+    def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
+        return _JournalBackend(self)
+
+    def journaled(self, result: object) -> Any:
+        """What the journal keeps of a result: the JSON-able payload the codec dumped."""
+        return result
+
+    def replayed(self, entry: Any) -> object:
+        return entry
+
+
+class IdentityCodecJournalDurability(JournalReplayingDurability):
+    """Passes results through the codec as objects and pickles them into the journal, as DBOS does.
+
+    The first run gets the operation's own result back, and a replay a copy unpickled from the journal.
+    """
+
+    engine_spec = replace(JournalReplayingDurability.engine_spec, codec=IDENTITY_CODEC)
+
+    def journaled(self, result: object) -> Any:
+        return pickle.dumps(result)
+
+    def replayed(self, entry: Any) -> object:
+        return pickle.loads(entry)
+
+
+def _change_last_request_in_place(request_context: ModelRequestContext) -> None:
+    last = request_context.messages[-1]
+    assert isinstance(last, ModelRequest)
+    last.parts = [*last.parts, UserPromptPart('INJECTED')]
+
+
+def _edit_a_part_in_place(request_context: ModelRequestContext) -> None:
+    part = request_context.messages[-1].parts[0]
+    assert type(part) is UserPromptPart or type(part) is ToolReturnPart
+    part.content = f'{part.content} (edited)'
+
+
+def _drop_a_part_in_place(request_context: ModelRequestContext) -> None:
+    # Shortens a message's parts in place, as a filter dropping a part does, which moves where later parts start.
+    for message in request_context.messages:
+        if isinstance(message, ModelResponse):
+            message.parts = message.parts[:-1]
+
+
+def _add_a_new_part_twice(request_context: ModelRequestContext) -> None:
+    last = request_context.messages[-1]
+    assert isinstance(last, ModelRequest)
+    part = UserPromptPart('TWICE')
+    last.parts = [*last.parts, part, part]
+
+
+def _append_to_messages(request_context: ModelRequestContext) -> None:
+    request_context.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
+    request_context.messages += [ModelRequest(parts=[UserPromptPart('ADDED')])]
+
+
+def _assign_request_only_copy(request_context: ModelRequestContext) -> None:
+    *earlier, last = request_context.messages
+    request_context.messages = [*earlier, replace(last, parts=[*last.parts, UserPromptPart('REQUEST ONLY')])]
+
+
+_HISTORY_CHANGES: dict[str, Callable[[ModelRequestContext], None]] = {
+    'change_last_request_in_place': _change_last_request_in_place,
+    'edit_a_part_in_place': _edit_a_part_in_place,
+    'drop_a_part_in_place': _drop_a_part_in_place,
+    'add_a_new_part_twice': _add_a_new_part_twice,
+    'append_to_messages': _append_to_messages,
+    'assign_request_only_copy': _assign_request_only_copy,
+}
+
+
+class _ChangeHistory(AbstractCapability[Any]):
+    id = 'change_history'
+
+    def __init__(self, change: str) -> None:
+        self.change = change
+
+
+class ChangeHistoryBeforeModelRequest(_ChangeHistory):
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+
+class ChangeHistoryPrepareModelRequest(_ChangeHistory):
+    @durable_operation('prepare_model_request')
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+
+class PlainChangeHistory(AbstractCapability[Any]):
+    def __init__(self, change: str, hook: str) -> None:
+        self.change = change
+        self.hook = hook
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'before_model_request':
+            _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'prepare_model_request':
+            _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+
+class ObserveHistoryIdentity(AbstractCapability[Any]):
+    """Records which of the history's own messages and parts each request holds, by position, as compaction tells them."""
+
+    def __init__(self) -> None:
+        self.requests: list[list[tuple[int | None, list[int | None]]]] = []
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        history_parts = [part for message in ctx.messages for part in message.parts]
+
+        def position(value: object, values: Sequence[object]) -> int | None:
+            return next((index for index, candidate in enumerate(values) if candidate is value), None)
+
+        self.requests.append(
+            [
+                (position(message, ctx.messages), [position(part, history_parts) for part in message.parts])
+                for message in request_context.messages
+            ]
+        )
+        return request_context
+
+
+def _without_run_values(value: Any) -> Any:
+    """`value` without what differs between two runs of the same conversation: timestamps, durations and run IDs."""
+    if isinstance(value, dict):
+        return {
+            key: _without_run_values(item)
+            for key, item in cast(dict[str, Any], value).items()
+            if key not in ('timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id')
+        }
+    if isinstance(value, list):
+        return [_without_run_values(item) for item in cast(list[Any], value)]
+    return value
+
+
+@dataclass
+class _HistoryChangeRun:
+    model_inputs: list[Any]
+    all_messages: Any
+    identity: list[list[tuple[int | None, list[int | None]]]]
+    deprecation_warning: bool
+
+
+async def _run_history_change(
+    change: str, hook: str, durability: JournalReplayingDurability | None, *, replay: bool = False
+) -> _HistoryChangeRun:
+    model_inputs: list[Any] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_inputs.append(_without_run_values(ModelMessagesTypeAdapter.dump_python(messages, mode='json')))
+        if len(model_inputs) == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='call')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    changer: AbstractCapability[Any]
+    if durability is None:
+        changer = PlainChangeHistory(change, hook)
+    elif hook == 'before_model_request':
+        changer = ChangeHistoryBeforeModelRequest(change)
+    else:
+        changer = ChangeHistoryPrepareModelRequest(change)
+    observer = ObserveHistoryIdentity()
+    capabilities = [changer, observer] if durability is None else [changer, observer, durability]
+    agent = Agent(FunctionModel(respond), name='history_change', capabilities=capabilities)
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    bound = JournalReplayingDurability.from_agent(agent)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always', PydanticAIDeprecationWarning)
+        if replay:
+            assert bound is not None
+            await agent.run('hello')
+            assert bound.journal
+            bound.replaying = True
+            model_inputs.clear()
+            observer.requests.clear()
+            caught.clear()
+        result = await agent.run('hello')
+    # A replay returns every recorded result, so the hooks ran on the first run only.
+    assert bound is None or not bound.replaying or bound.journal == []
+    return _HistoryChangeRun(
+        model_inputs=model_inputs,
+        all_messages=_without_run_values(ModelMessagesTypeAdapter.dump_python(result.all_messages(), mode='json')),
+        identity=observer.requests,
+        deprecation_warning=any(issubclass(warning.category, PydanticAIDeprecationWarning) for warning in caught),
+    )
+
+
+@pytest.mark.parametrize(
+    ('hook', 'change'),
+    [
+        ('before_model_request', 'change_last_request_in_place'),
+        ('before_model_request', 'edit_a_part_in_place'),
+        ('before_model_request', 'drop_a_part_in_place'),
+        ('before_model_request', 'add_a_new_part_twice'),
+        ('before_model_request', 'append_to_messages'),
+        ('before_model_request', 'assign_request_only_copy'),
+        ('prepare_model_request', 'change_last_request_in_place'),
+    ],
+)
+@pytest.mark.parametrize('durability_type', [JournalReplayingDurability, IdentityCodecJournalDurability])
+@pytest.mark.parametrize('replay', [False, True], ids=['first_run', 'replay'])
+async def test_durable_model_request_hook_changes_history_as_a_plain_run_does(
+    hook: str, change: str, durability_type: type[JournalReplayingDurability], replay: bool
+) -> None:
+    """A durable hook works on copies, but history keeps its changes, and the history's own objects, as in a plain run.
+
+    The model is sent the same messages, the run's history ends the same, and each request holds the history's own
+    messages and parts where a plain run's does, which is how compaction tells a request-only change from history.
+    """
+    plain = await _run_history_change(change, hook, None)
+    durable = await _run_history_change(change, hook, durability_type(), replay=replay)
+
+    assert durable.model_inputs == plain.model_inputs
+    assert durable.all_messages == plain.all_messages
+    assert durable.identity == plain.identity
+    assert durable.deprecation_warning == plain.deprecation_warning
+
+
+@pytest.mark.parametrize('durability_type', [JournalReplayingDurability, IdentityCodecJournalDurability])
+async def test_durable_model_request_hook_result_recorded_before_history_changes_replays_as_recorded(
+    durability_type: type[JournalReplayingDurability],
+) -> None:
+    """A `before_model_request` result journaled before it carried history changes replays as it was recorded then.
+
+    The JSON journal loads it without the new fields; an engine that pickles results gets back the old class.
+    """
+    durability = durability_type()
+    hook = ChangeHistoryBeforeModelRequest('change_last_request_in_place')
+    agent = Agent(TestModel(call_tools=[]), name='history_change', capabilities=[hook, durability])
+    await agent.run('hello')
+    bound = JournalReplayingDurability.from_agent(agent)
+    assert bound is not None
+    old_fields = ['messages', 'model_settings', 'model_request_parameters', 'model_id', 'streaming', 'attempt']
+    if durability_type is IdentityCodecJournalDurability:
+        bound.journal = [
+            pickle.dumps(
+                replace(
+                    result,
+                    value=ModelRequestContextProjection(**{name: getattr(result.value, name) for name in old_fields}),
+                )
+            )
+            for result in map(pickle.loads, bound.journal)
+        ]
+    else:
+        bound.journal = [
+            {**payload, 'value': {name: payload['value'][name] for name in old_fields}} for payload in bound.journal
+        ]
+    bound.replaying = True
+
+    result = await agent.run('hello')
+
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == ['hello']
 
 
 def test_durable_operation_requires_explicit_name() -> None:
