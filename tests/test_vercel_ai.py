@@ -15,7 +15,7 @@ import pytest
 from opentelemetry.trace import get_current_span
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolOutput, capture_run_messages
+from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolKind, ToolOutput, capture_run_messages
 from pydantic_ai._deferred_capabilities import (
     parse_loaded_capabilities,
 )
@@ -132,6 +132,7 @@ from .conftest import (
     message,
     message_part,
     server_history_agent,
+    tool_return_identities,
     try_import,
 )
 from .rejected_response_utils import (
@@ -15076,6 +15077,66 @@ async def test_server_message_history_frontend_tool_output():
     )
 
 
+_PLACE_KIND = ToolKind('vercel_ai_test', 'place', content=dict[str, str])
+
+
+class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
+    """A successful result of `_PLACE_KIND` loads as this class."""
+
+
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+@pytest.mark.parametrize(
+    ('tool_name', 'tool_kind', 'stored_kind'),
+    [
+        pytest.param('get_location', None, None, id='same-call'),
+        pytest.param('other_tool', None, None, id='other-tool-name'),
+        pytest.param('get_location', _PLACE_KIND.id, None, id='other-tool-kind'),
+        pytest.param('get_location', _PLACE_KIND.id, _PLACE_KIND.id, id='same-typed-call'),
+        pytest.param('get_location', None, _PLACE_KIND.id, id='typed-call-without-kind'),
+    ],
+)
+async def test_server_message_history_frontend_tool_output_is_rebuilt_from_the_stored_call(
+    held: str, tool_name: str, tool_kind: str | None, stored_kind: str | None
+):
+    """A frontend tool's output is rebuilt from the stored call it answers, whatever call the client's message names.
+
+    The model and the stored history get the stored call's tool name. `stored_kind` is the stored call's own, from
+    its tool definition. Not VCR-backed: no provider response changes which parts the adapter keeps.
+    """
+    location = ToolDefinition(name='get_location', tool_kind=stored_kind)
+    agent, requests, _ = server_history_agent([ExternalToolset([location, ToolDefinition(name='other_tool')])])
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(
+                tool_name=tool_name,
+                tool_call_id='loc-1',
+                input={},
+                output={'city': 'Paris'},
+                call_provider_metadata=None if tool_kind is None else {'pydantic_ai': {'tool_kind': tool_kind}},
+            )
+        ],
+    )
+
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        for messages in ([where], [where, answered]):
+            adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), conversation_store=store)
+            async for _ in adapter.run_stream():
+                pass
+        entries = await store.load_entries('chat')
+        assert entries is not None
+        persisted = [entry.message for entry in entries]
+    else:
+        stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+        persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+
+    expected = (PlaceReturnPart if stored_kind else ToolReturnPart, 'get_location', stored_kind)
+    assert tool_return_identities(requests[-1]) == tool_return_identities(persisted) == [expected]
+
+
 @pytest.mark.parametrize('approved', [True, False])
 async def test_server_message_history_tool_approval(approved: bool):
     """An approval resume has no new turn: the stored history ends with the call, and the approval comes from the request."""
@@ -15518,6 +15579,161 @@ async def test_conversation_store_tool_approval():
     assert conversation_view(conversation.messages) == snapshot(
         ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'text: ok']
     )
+
+
+async def _answer_pending_delete(held: str, *approved: bool) -> tuple[list[Any], list[str]]:
+    """Answer the pending `delete_file` call with one `approval-responded` part per `approved` value.
+
+    The history stays on the server, in a `conversation_store` or passed as `message_history`, as `held` says.
+    Returns the answering request's encoded events and the paths the tool deleted.
+    """
+    agent, _, deleted = server_history_agent()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolApprovalRespondedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id=f'approval-{i}', approved=answer),
+            )
+            for i, answer in enumerate(approved)
+        ],
+    )
+    run_input = SubmitMessage(id='chat', messages=[delete, answered])
+    message_history: list[ModelMessage] | None = None
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete]))
+        adapter = VercelAIAdapter(agent, run_input, sdk_version=6, conversation_store=store)
+    else:
+        message_history = await _server_history_turn(
+            agent, SubmitMessage(id='chat', messages=[delete]), None, sdk_version=6
+        )
+        adapter = VercelAIAdapter(agent, run_input, sdk_version=6, manage_message_history='server')
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream(message_history=message_history))
+    ]
+    return events, deleted
+
+
+@pytest.mark.parametrize('held', ['conversation_store', 'server message_history'])
+@pytest.mark.parametrize(
+    'approved',
+    [
+        pytest.param((False, True), id='denied-then-approved'),
+        pytest.param((True, False), id='approved-then-denied'),
+    ],
+)
+async def test_server_history_conflicting_answers_for_one_tool_call_fail_the_request(
+    held: str, approved: tuple[bool, bool]
+):
+    """A tool call answered twice with different answers fails the request, in either order, and the tool doesn't run.
+
+    Neither answer can stand for the user's: keeping the last would run the tool after a denial, keeping the first
+    would drop an approval.
+    """
+    events, deleted = await _answer_pending_delete(held, *approved)
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {
+                'type': 'error',
+                'errorText': "Tool call 'del-1' has more than one `approval-responded` part with different answers; "
+                'each tool call takes one answer.',
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish', 'finishReason': 'error'},
+            '[DONE]',
+        ]
+    )
+    assert deleted == []
+
+
+@pytest.mark.parametrize(
+    'held,expected',
+    [
+        pytest.param(
+            'conversation_store',
+            snapshot(
+                [
+                    {'type': 'start'},
+                    {
+                        'type': 'tool-input-available',
+                        'toolCallId': 'del-1',
+                        'toolName': 'delete_file',
+                        'input': {'path': 'a.txt'},
+                    },
+                    {'type': 'tool-output-available', 'toolCallId': 'del-1', 'output': 'Deleted a.txt'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': IsStr()},
+                    {'type': 'text-delta', 'delta': 'ok', 'id': IsStr()},
+                    {'type': 'text-end', 'id': IsStr()},
+                    {
+                        'type': 'data-conversation-saved',
+                        'data': {
+                            'conversation_id': 'chat',
+                            'entry_ids': [
+                                IsStr(),
+                                IsStr(),
+                            ],
+                        },
+                        'transient': True,
+                    },
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                    '[DONE]',
+                ]
+            ),
+            id='conversation_store',
+        ),
+        pytest.param(
+            'server message_history',
+            snapshot(
+                [
+                    {'type': 'start'},
+                    {
+                        'type': 'tool-input-available',
+                        'toolCallId': 'del-1',
+                        'toolName': 'delete_file',
+                        'input': {'path': 'a.txt'},
+                    },
+                    {'type': 'tool-output-available', 'toolCallId': 'del-1', 'output': 'Deleted a.txt'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': IsStr()},
+                    {'type': 'text-delta', 'delta': 'ok', 'id': IsStr()},
+                    {'type': 'text-end', 'id': IsStr()},
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                    '[DONE]',
+                ]
+            ),
+            id='server message_history',
+        ),
+    ],
+)
+async def test_server_history_repeated_identical_answer_runs_the_tool_once(held: str, expected: list[Any]):
+    """A tool call answered twice with the same answer resumes the run, and the tool runs once.
+
+    This stays offline, without a recorded provider: what it checks is the answer the adapter takes from the
+    request before the run resumes, and no provider response can change that.
+    """
+    events, deleted = await _answer_pending_delete(held, True, True)
+
+    assert events == expected
+    assert deleted == ['a.txt']
 
 
 async def test_conversation_store_conflict_asks_the_client_to_reload():

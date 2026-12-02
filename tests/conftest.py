@@ -2223,6 +2223,16 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
     return view
 
 
+def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
 def server_history_agent(
     toolsets: Sequence[AbstractToolset[None]] = (), *, system_prompt: str | Sequence[str] = ()
 ) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:

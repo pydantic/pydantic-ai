@@ -160,7 +160,8 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
 5. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
-   sub-task to a fresh run of itself (see below). Pass `sub_agents=False` to leave it out.
+   sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
+   one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
 
 Then capabilities that shape the run without adding tools:
@@ -223,8 +224,8 @@ calls and cost. To have the agent delegate, ask for it in the prompt, in `AGENTS
 Only what is bound to the `Agent` carries over to a delegate; capabilities, toolsets, instructions, and model
 settings passed to `run()` do not. So bind `Coder` with `Agent(capabilities=[...])`: passing it to `run()`
 raises a `UserError` unless you also pass `sub_agents=False`. Disk agent definitions load only with `agent_folders=`. Pass
-`sub_agents=False` to drop `delegate_task`, or compose [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) yourself for a different roster,
-per-delegate budgets, or a model menu.
+`sub_agents=False` to drop `delegate_task`, or pass your own [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) as `sub_agents=` for a different roster,
+per-delegate budgets, or a model menu while keeping `Coder`'s delegation guidance.
 
 Pass `task_control=TaskControl()` to let the agent run delegations as tasks it manages: in the background, steered with
 `message_task`, answered when they ask with `ask_parent`, cancelled, and resumed. See
@@ -360,8 +361,9 @@ Provider-specific cache settings, such as `anthropic_cache`, take precedence ove
 
 ## Upgrading
 
-Recent releases changed these `Coder` defaults. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are in the release notes.
+Recent releases changed these `Coder` defaults and harness-wide conventions. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are in the release notes.
 
+- **Keyword-only constructors.** Harness capability constructors take only their subject positionally; pass every other argument by keyword. Until 1.0, a call that passes the others positionally still works and emits a `HarnessDeprecationWarning`. A `@dataclass` subclass that adds non-`KW_ONLY` fields places those fields positionally ahead of the parent's keyword-only fields immediately; add `_: KW_ONLY` before subclass fields to keep them keyword-only too.
 - **Extras.** `json-repair` and Pillow moved into the `coder` extra. Without `json-repair`, importing `Coder` raises an `ImportError`; without Pillow, constructing `Coder` raises one. Install `pydantic-ai-harness[coder]`, or pass `Coder(max_image_side=None)` to skip Pillow and keep full-size images.
 - **Workspace.** `Coder` fails at run start without a workspace: add `LocalWorkspace('.')`, or `WindowsWorkspace('.')` on Windows, as in [Usage](#usage). `Coder('dir')` is ignored; use `LocalWorkspace('./dir')`.
 - **Command environment.** Commands get only your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, plus the workspace's `env`. Pass what they need with `LocalWorkspace('.', env={...})` (see [The command environment](#the-command-environment)). `denied_env_patterns` doesn't filter `LocalWorkspace(env=)`, so don't pass all of `os.environ` to the workspace.
