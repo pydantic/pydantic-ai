@@ -64,6 +64,7 @@ from .._capability_parts import (
     LookalikeNaming,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
+    lowered_text_in_system_voice,
     render_capability_part,
     render_capability_parts,
 )
@@ -127,7 +128,7 @@ from .._unsupported_settings import (
 )
 from .._warnings import PydanticAIDeprecationWarning as PydanticAIDeprecationWarning
 from ..computer_use import COMPUTER_KIND
-from ..exceptions import DeprecatedModelWarning, ModelAPIError, UserError
+from ..exceptions import DeprecatedModelWarning, ModelAPIError, ModelFeatureUnsupportedError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     STANDING_PROMPT_PLANTED_KEY,
@@ -685,8 +686,9 @@ class ModelRequestContext:
 
     Durable-execution capabilities carry this across the activity/step/task boundary in preference
     to the resolved model's own `model_id`, so an aliased model round-trips as the original string
-    the worker-side resolution chain can re-resolve. Only meaningful while `model` is still the run's
-    resolved model — a model swapped in by a hook invalidates it.
+    the worker-side resolution chain can re-resolve. Only meaningful while `model` is still the model
+    it was resolved to — the run's, or the one a `RetryModelRequest` named by a string — a model swapped
+    in by a hook invalidates it.
     """
 
     streaming: bool = False
@@ -721,6 +723,10 @@ class ModelRequestContext:
     _usage_response_ledger: _ModelRequestUsageLedger = field(
         default_factory=_ModelRequestUsageLedger, repr=False, compare=False
     )
+    _model_id_resolved_to: Model | None = field(default=None, repr=False, compare=False)
+    """The model `model_id` was resolved to for an attempt on another model than the run's: one a
+    [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] named by a string. While `model` is
+    still that model, `model_id` is its selection token as it is for the run's model."""
     _serving_wrapper: tuple[Model, Model] | None = field(default=None, repr=False, compare=False)
     """The model a capability's `get_wrapper_model` returned to serve the request, which is entered around it, and
     the model it wraps, whose lifecycle its owner manages."""
@@ -777,10 +783,9 @@ class ModelRequestContext:
     def _usage_attempts(self) -> tuple[ModelRequestAttempt, ...]:
         """The attempts of a request that failed with no response to carry them.
 
-        Filled from a `FallbackExceptionGroup` when every model of a `FallbackModel` failed on a non-streaming
-        request, before any `on_model_request_error` hook runs and before `wrap_model_request` unwinds. A
-        streamed request has none: `FallbackModel` only rejects responses outside streaming, so its failed
-        stream attempts were never billed. Attempts that preceded a
+        Filled from a `FallbackExceptionGroup` when every model of a `FallbackModel` failed, or from the error a
+        `FallbackModel` carries its attempts on when it raised another one, before any `on_model_request_error` hook
+        runs and before `wrap_model_request` unwinds. Attempts that preceded a
         response are on that response's `failed_attempts` instead, and a nested `FallbackModel`'s attempts
         are already flattened into its outer group, so each attempt appears once. An attempt with `usage`
         was billed. Request contexts copied with `dataclasses.replace()` see the same attempts.
@@ -902,6 +907,49 @@ class _SettingsLayer(NamedTuple):
     """Whether the user can set a provider-specific setting here, so the warning can suggest it."""
 
 
+_check_system_voice = False
+"""Whether `Model.prepare_messages` checks that no text below `'operator'` reaches the model as a system message.
+
+Off by default, since the check looks for each such text in every system message, on every request. The test suite
+turns it on (`tests/conftest.py`), so every request a test prepares is checked: see "Voice and authority" in
+`agent_docs/capability-conformance.md`.
+"""
+
+
+class _SystemVoiceLeak(AssertionError):
+    """Raised by `_check_lowered_text_out_of_system_voice`, so a test can tell it from any other failed assertion."""
+
+
+def _check_lowered_text_out_of_system_voice(authored: list[ModelMessage], rendered: list[ModelMessage]) -> None:
+    """Raise if text below `'operator'` in `authored` is in a system message in `rendered`, when the check is on."""
+    if not _check_system_voice:
+        return
+    if found := lowered_text_in_system_voice(authored, rendered):
+        raise _SystemVoiceLeak('\n'.join(found))
+
+
+def _warn_unified_setting_overridden(
+    layers: Sequence[_SettingsLayer], unified_key: str, value: object, overriding: Sequence[str]
+) -> None:
+    """Warn for each setting in `overriding` that comes from a broader layer than the unified `unified_key` it beats."""
+    unified_layer = max(i for i, layer in enumerate(layers) if layer.settings and unified_key in layer.settings)
+    target = layers[unified_layer]
+    for key in overriding:
+        key_layer = max(i for i, layer in enumerate(layers) if layer.settings and key in layer.settings)
+        if key_layer < unified_layer:
+            source = layers[key_layer].name
+            fix = (
+                f'Set `{key}` in {target.name} instead of `{unified_key}`, or remove it from {source}.'
+                if target.settable
+                else f'Remove `{key}` from {source} to apply `{unified_key}`.'
+            )
+            warnings.warn(
+                f'`{key}` from {source} takes precedence over `{unified_key}={value!r}` from {target.name}. {fix}',
+                UserWarning,
+                stacklevel=3,
+            )
+
+
 class Model(AbstractModel, Generic[InterfaceClient]):
     """Abstract class for a model."""
 
@@ -994,8 +1042,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     like `temperature`, are ignored silently. Empty by default, so a model class that declares nothing never warns.
 
     This covers the fields a model class sends to its provider. `request_timeout` and `first_event_timeout` are
-    enforced by Pydantic AI for every model, `framing_announcement` is applied by it, and `thinking`, `cache` and
-    `tool_choice` are resolved through the model profile, so they're not listed here.
+    enforced by Pydantic AI for every model, `framing_announcement` is applied by it, `thinking`, `cache` and
+    `tool_choice` are resolved through the model profile, and `thinking_summary` is translated per adapter only where
+    the API has a switch for it, so they're not listed here.
 
     It's declared on the model class because whether a setting reaches the provider is mostly decided by the API and
     SDK the class speaks. The OpenAI model classes add the ignored settings their profile lists in
@@ -1278,6 +1327,53 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
             cls.request_stream = budgeted_request_stream
 
+    @classmethod
+    def _time_requests_at_the_model_boundary(cls) -> None:
+        """Have each method of `cls` that sends a request record when it was sent and how long the model took on it.
+
+        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a
+        response is timed where its request is sent, by the model that answers it rather than one that passes it on (see
+        `_answers_requests_itself`): a `FallbackModel` response carries the time of the model that produced it, and a
+        durable model's response the time recorded where its request ran, which a replay returns as is. A response that
+        already has them keeps them, so the innermost model's win.
+        """
+        request = cls.__dict__.get('request')
+        if inspect.iscoroutinefunction(request):
+
+            @wraps(request)
+            async def timed_request(self: Model, *args: Any, **kwargs: Any) -> ModelResponse:
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                response = await request(self, *args, **kwargs)
+                if self._answers_requests_itself:
+                    # In place, as the agent fills in `run_id`, so the response stays the object the model returned.
+                    if response.duration is None:
+                        response.duration = _ns_to_timedelta(time.perf_counter_ns() - start_ns)
+                    if response.request_timestamp is None:
+                        response.request_timestamp = requested_at
+                return response
+
+            cls.request = timed_request
+
+        request_stream = cls.__dict__.get('request_stream')
+        if inspect.isfunction(request_stream):
+
+            @wraps(request_stream)
+            @asynccontextmanager
+            async def timed_request_stream(
+                self: Model, *args: Any, **kwargs: Any
+            ) -> AsyncGenerator[StreamedResponse, None]:
+                # Taken before the stream is opened, which is when the request is sent.
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                async with request_stream(self, *args, **kwargs) as stream:
+                    if stream._request_start_ns is None and self._answers_requests_itself:
+                        stream._request_start_ns = start_ns
+                        stream._request_timestamp = requested_at
+                    yield stream
+
+            cls.request_stream = timed_request_stream
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # `@dataclass` generates `__eq__` and `__repr__` from the subclass's own fields, which leaves out the
@@ -1301,6 +1397,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             cls.resolve_cache_retention = legacy
         cls._restore_special_tokens_at_the_model_boundary()
         cls._budget_downloads_at_the_model_boundary()
+        cls._time_requests_at_the_model_boundary()
 
     def resolve_cache_retention(self, model_settings: ModelSettings | None) -> timedelta | None:
         """Resolve prompt cache retention requested by model settings.
@@ -1817,37 +1914,36 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         thinking = merged.get('thinking')
         return thinking if isinstance(thinking, str) and not self._overrides_unified_effort(merged) else None
 
-    def _warn_if_thinking_overridden(self, layers: Sequence[_SettingsLayer]) -> None:
-        """Warn when a provider-specific setting from a broader layer takes precedence over a narrower `thinking`.
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        """The provider-specific settings in `model_settings` that take precedence over its unified `thinking_summary`.
 
-        `layers` run from broadest to narrowest. A provider-specific setting in the same layer as `thinking`, or a
-        narrower one, keeps its documented precedence without a warning.
+        Adapters override this to mirror their own translation, like `_settings_overriding_thinking`.
+        """
+        return ()
+
+    def _warn_if_thinking_overridden(
+        self, layers: Sequence[_SettingsLayer], *, suppressed: Collection[str] = frozenset()
+    ) -> None:
+        """Warn when a provider-specific setting from a broader layer beats a narrower `thinking` or `thinking_summary`.
+
+        `layers` run from broadest to narrowest. A provider-specific setting in the same layer as the unified one, or
+        a narrower one, keeps its documented precedence without a warning. A unified setting named in `suppressed`
+        isn't checked.
         """
         merged: ModelSettings | None = None
         for layer in layers:
             merged = merge_model_settings(merged, layer.settings)
-        if not merged or (thinking := merged.get('thinking')) is None:
+        if not merged:
             return
-        # Ask the adapter first: a model without a profile of its own (`FallbackModel`) names no setting.
-        overriding = self._settings_overriding_thinking(merged)
-        if not overriding or not self._thinking_applies(thinking):
-            return
-        thinking_layer = max(i for i, layer in enumerate(layers) if layer.settings and 'thinking' in layer.settings)
-        target = layers[thinking_layer]
-        for key in overriding:
-            key_layer = max(i for i, layer in enumerate(layers) if layer.settings and key in layer.settings)
-            if key_layer < thinking_layer:
-                source = layers[key_layer].name
-                fix = (
-                    f'Set `{key}` in {target.name} instead of `thinking`, or remove it from {source}.'
-                    if target.settable
-                    else f'Remove `{key}` from {source} to apply `thinking`.'
-                )
-                warnings.warn(
-                    f'`{key}` from {source} takes precedence over `thinking={thinking!r}` from {target.name}. {fix}',
-                    UserWarning,
-                    stacklevel=2,
-                )
+        if 'thinking' not in suppressed and (thinking := merged.get('thinking')) is not None:
+            # Ask the adapter first: a model without a profile of its own (`FallbackModel`) names no setting.
+            overriding = self._settings_overriding_thinking(merged)
+            if overriding and self._thinking_applies(thinking):
+                _warn_unified_setting_overridden(layers, 'thinking', thinking, overriding)
+        if 'thinking_summary' not in suppressed and (thinking_summary := merged.get('thinking_summary')) is not None:
+            overriding = self._settings_overriding_thinking_summary(merged)
+            if overriding:
+                _warn_unified_setting_overridden(layers, 'thinking_summary', thinking_summary, overriding)
 
     def prepare_request(
         self,
@@ -1864,13 +1960,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         # An agent run passes settings that already include this model's own, so this warns only where they arrive
         # separately: a direct request, or a `FallbackModel` child with settings of its own.
-        if 'thinking' not in SUPPRESSED_WARNINGS.get():
-            self._warn_if_thinking_overridden(
-                [
-                    _SettingsLayer("the model's `settings`", self.settings),
-                    _SettingsLayer("the request's `model_settings`", model_settings),
-                ]
-            )
+        self._warn_if_thinking_overridden(
+            [
+                _SettingsLayer("the model's `settings`", self.settings),
+                _SettingsLayer("the request's `model_settings`", model_settings),
+            ],
+            suppressed=SUPPRESSED_WARNINGS.get(),
+        )
         model_settings = merge_model_settings(self.settings, model_settings)
         self._warn_if_deprecated()
         self._warn_unsupported_settings(model_settings, model_request_parameters)
@@ -1957,16 +2053,24 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         # Check if output mode is supported
         if params.output_mode == 'native' and not self.profile.get('supports_json_schema_output', False):
-            raise UserError('Native structured output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'native_output', 'Native structured output is not supported by this model.'
+            )
         if params.output_mode == 'tool' and not self.profile.get('supports_tools', True):
-            raise UserError('Tool output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'tool_output', 'Tool output is not supported by this model.'
+            )
         if params.allow_text_output and not self.profile.get('supports_text_output', True):
-            raise UserError(
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'text_output',
                 'Text output is not supported by this model. Give the agent one structured `output_type`, '
-                'such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.'
+                'such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.',
             )
         if params.allow_image_output and not self.profile.get('supports_image_output', False):
-            raise UserError('Image output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'image_output', 'Image output is not supported by this model.'
+            )
 
         # Check native tools, handle fallback swap, and resolve deferred-tool visibility. A deferred
         # tool has to get here on its own account: one gated by an on-demand capability belongs to no
@@ -2120,6 +2224,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
@@ -2258,6 +2363,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
 
         messages = _move_request_scoped_prompts_to_tail(messages, self._goes_in_request_scoped_tail)
+
+        # Every system message is still a `SystemPromptPart` here: the wrap below only moves them to `<system>` blocks,
+        # and what's added after is the framework's own announcement.
+        _check_lowered_text_out_of_system_voice(authored_history, messages)
 
         if not inline_system:
             unwrapped = messages
@@ -2885,6 +2994,14 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return {}
         return provider._configured_model_profile(self.model_name) or {}  # pyright: ignore[reportPrivateUsage]
 
+    def _classifies_schema_too_complex(self) -> bool:
+        """Whether this model raises `ModelSchemaTooComplexError` when the provider can't compile a request's strict schemas.
+
+        Only for such a model does a run attempt a request again in Tool Output when the provider rejects the Native
+        Output schema the model inferred, and open a stream that sends one before handing it over, to see the rejection.
+        """
+        return False
+
     def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
         """Adjust the provider's profile defaults for this model instance, before the user's `profile=` is applied.
 
@@ -3124,6 +3241,10 @@ def _first_request_has_standing_prompt(messages: Sequence[ModelMessage]) -> bool
     return first_request is not None and _standing_system_prompt_count(first_request) > 0
 
 
+def _ns_to_timedelta(ns: int) -> timedelta:
+    return timedelta(microseconds=ns / 1_000)
+
+
 @dataclass
 class StreamedResponse(ABC):
     """Streamed response from an LLM when calling a tool."""
@@ -3154,6 +3275,15 @@ class StreamedResponse(ABC):
     request."""
     _cancelled: bool = field(default=False, init=False)
     _finished: bool = field(default=False, init=False)
+    _request_start_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the model that answers the request started sending it, set where it opened this stream."""
+    _request_timestamp: datetime | None = field(default=None, init=False, repr=False)
+    """When the model that answers the request started sending it, as `ModelResponse.request_timestamp`."""
+    _provider_end_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the provider sent its last event so far, or ended the stream.
+
+    The time the consumer took over the last event before asking for the next is left out, so a slow consumer doesn't
+    add to the response's `duration`."""
     _first_chunk_monotonic: float | None = field(default=None, init=False)
     """`time.perf_counter()` stamped on the first event surfaced to the consumer, or `None` if nothing
     was yielded; surfaced as a duration by the `time_to_first_chunk` method."""
@@ -3208,7 +3338,7 @@ class StreamedResponse(ABC):
                         return None
 
                     index = last_start_event.index
-                    part = self._parts_manager.get_parts()[index]
+                    part = self._parts_manager.get_part(index)
                     if not isinstance(part, TextPart | ThinkingPart | BaseToolCallPart):
                         # Parts other than these 3 don't have deltas, so don't need an end part.
                         return None
@@ -3273,12 +3403,28 @@ class StreamedResponse(ABC):
                         self._finished = True
 
             events = restore_special_tokens_in_stream(
-                self._get_event_iterator(), self._parts_manager.special_token_restorer
+                self._timed_provider_events(self._get_event_iterator()), self._parts_manager.special_token_restorer
             )
             if self._request_deadline is not None:
                 events = self._request_deadline.iterate(events)
             self._event_iterator = iterator_with_cancel_guard(iterator_with_part_end(iterator_with_final_event(events)))
         return self._event_iterator
+
+    async def _timed_provider_events(
+        self, iterator: AsyncIterator[ModelResponseStreamEvent]
+    ) -> AsyncIterator[ModelResponseStreamEvent]:
+        """`iterator`, the provider's events, stamping `_provider_end_ns` as each arrives and when the stream ends."""
+        # How long the consumer held the last event before asking for the next one.
+        held_ns = 0
+        while True:
+            try:
+                event = await anext(iterator)
+            except StopAsyncIteration:
+                self._provider_end_ns = time.perf_counter_ns() - held_ns
+                return
+            self._provider_end_ns = received_ns = time.perf_counter_ns()
+            yield event
+            held_ns = time.perf_counter_ns() - received_ns
 
     def _part_canonical_system(self, part: ModelResponsePart) -> str | None:
         """The `canonical_system` that applies to `part`: this response's, if `part` is from this response's provider."""
@@ -3373,6 +3519,8 @@ class StreamedResponse(ABC):
             parts=self._parts_manager.get_parts(),
             model_name=self.model_name,
             timestamp=self.timestamp,
+            request_timestamp=self._request_timestamp,
+            duration=self._duration(),
             usage=self.usage,
             provider_name=self.provider_name,
             provider_url=self.provider_url,
@@ -3384,6 +3532,15 @@ class StreamedResponse(ABC):
             metadata=self.metadata,
             failed_attempts=self.failed_attempts,
         )
+
+    def _duration(self) -> timedelta | None:
+        """How long the model has taken on the response so far: until the provider's last event, or the stream's end.
+
+        `None` until the stream yields an event or ends, or when it wasn't opened by the model that answers the request.
+        """
+        if self._request_start_ns is None or self._provider_end_ns is None:
+            return None
+        return _ns_to_timedelta(self._provider_end_ns - self._request_start_ns)
 
     @property
     def usage(self) -> RequestUsage:
@@ -3720,8 +3877,8 @@ def _suggest_known_model_id_from_provider_error(  # pyright: ignore[reportUnused
     """The closest known model ID for a name the provider itself rejected, or `None`.
 
     The result rides on `ModelHTTPError.suggested_model_id` rather than a dedicated exception type.
-    Only some model classes carry a not-found signal at all — `MistralModel`, `CohereModel`,
-    `HuggingFaceModel` and `XaiModel` map their errors without one — so a distinct type would assert
+    Only some model classes carry a not-found signal at all — `CohereModel`, `HuggingFaceModel` and
+    `XaiModel` map their errors without one — so a distinct type would assert
     a taxonomy that holds for part of the matrix only. A hint that is sometimes absent degrades
     harmlessly; an exception type that is sometimes absent misclassifies.
     """
@@ -4606,6 +4763,21 @@ def _standing_system_prompt_count(request: ModelRequest) -> int:
     return count
 
 
+def _leading_standing_system_prompt(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:  # pyright: ignore[reportUnusedFunction]
+    """The parts of the standing system prompt of `messages`, as the request to a model counts them.
+
+    The requests a history starts with are merged into one before they're sent, so their parts are counted together,
+    with `_standing_system_prompt_count`'s rule.
+    """
+    parts: list[ModelRequestPart] = []
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            break
+        parts.extend(message.parts)
+    count = _standing_system_prompt_count(ModelRequest(parts=parts))
+    return [part for part in parts[:count] if isinstance(part, SystemPromptPart)]
+
+
 def _trim_messages_before_compaction(
     messages: list[ModelMessage],
     accepts: _StatelessArtifactPredicate,
@@ -5254,7 +5426,12 @@ def _tool_returns_as_json_strings(messages: list[ModelMessage], profile: ModelPr
 
 
 def _as_json_string_tool_return(part: ModelRequestPart) -> ModelRequestPart:
-    """`part` with its content as `{"tool_output": ...}` JSON when it's a successful string return of a tool's text."""
+    """`part` with its content as `{"tool_output": ...}` JSON when it's a successful string return of a tool's text.
+
+    Status text is recognised by its content, because history from an earlier run can hold it for an output tool that
+    isn't in this request and `ToolReturnPart` carries no marker for it. So a tool that returns exactly one of
+    `TOOL_STATUS_TEXTS` is sent as it is, without the JSON field.
+    """
     if (
         not isinstance(part, ToolReturnPart)
         or part.outcome != 'success'

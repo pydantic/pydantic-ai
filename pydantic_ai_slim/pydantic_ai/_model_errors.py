@@ -81,10 +81,13 @@ _QUOTA_CODES = (
     'organization_spend_limit_exceeded',
     'project_spend_limit_exceeded',
     'organization_usage_limit_exceeded',
+    'usage_limit_reached',
 )
 """OpenAI error codes that say the account's quota, credits or spend limit is exhausted, rather than a rate limit.
 
 OpenAI sends them with a 429, like a rate limit; see https://developers.openai.com/api/docs/guides/error-codes.
+`usage_limit_reached` is the error `type` a ChatGPT subscription's backend sends when the plan's usage window is used
+up, with a `resets_at` in the body.
 """
 
 _OPENAI_COMPATIBLE_STATUSES: dict[str, int] = {
@@ -370,6 +373,7 @@ def google_status_error(
     body: object,
     headers: Mapping[str, str] | None,
     suggested_model_id: str | None = None,
+    hint: str | None = None,
     in_stream: bool = False,
 ) -> ModelHTTPError:
     """The error for a Google API error response, in the category its `status` and `body`'s details name.
@@ -383,6 +387,7 @@ def google_status_error(
         body=body,
         headers=headers,
         suggested_model_id=suggested_model_id,
+        hint=hint,
         provider_error_code=status,
         in_stream=in_stream,
     )

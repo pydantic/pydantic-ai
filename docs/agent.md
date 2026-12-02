@@ -297,6 +297,98 @@ if __name__ == '__main__':
 
 _(This example is complete, it can be run "as is")_
 
+#### Telling rejected responses apart {#rejected-responses}
+
+A streamed response can turn out not to be the answer after you've received its events: an [output validator](output.md#output-validator-functions) rejects its text or an `after_model_request` [hook](hooks.md) rejects it by raising [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], the response has no usable output, or a capability replaces it mid-stream, like a parallel [input guardrail](harness/guardrails.md) that blocks the prompt. The response that takes its place then streams as usual, so a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] comes between the two, right after the rejected response's own events. Use it to set the rejected output apart, for example by striking it through or replacing it in your UI.
+
+The event carries the rejected `response` as far as it was streamed, the `run_step` and `attempt` that produced it, which are those of the [`origin`](#replaced-responses) its own events carry, and the `reason`: the [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] the model is asked again with, or a [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] when a capability answered instead. It's also sent when the rejection uses up the [output retry budget](#how-output-retries-are-enforced), before the run fails with [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior]. When a `wrap_model_request` hook rejected the response after its handler returned, the step's stream has closed by then, so the event is reported to `@on_event` listeners and the run's event stream. If you stream nodes yourself with [`iter()`][pydantic_ai.agent.AbstractAgent.iter], you don't get it. Runs whose responses are all accepted see no such event. A retry that answers a tool call, including an [output tool](output.md#tool-output) whose output a validator rejected, isn't reported this way: its tool result event already carries the retry.
+
+```python {title="rejected_response_events.py"}
+import asyncio
+from collections.abc import AsyncIterator
+
+from pydantic_ai import (
+    Agent,
+    AgentRunResultEvent,
+    ModelResponseRejectedEvent,
+    ModelRetry,
+    PartEndEvent,
+    RunContext,
+    TextPart,
+)
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # Announces a lookup at first, and answers once it's asked again.
+    yield 'The store opens at 9 am.' if len(messages) > 1 else "I'll look that up."
+
+
+agent = Agent(FunctionModel(stream_function=stream_function))
+
+
+@agent.output_validator
+def reject_announcements(ctx: RunContext, output: str) -> str:
+    if output.startswith("I'll look"):
+        raise ModelRetry('Answer the question instead of announcing a lookup.')
+    return output
+
+
+seen: list[str] = []
+
+
+async def main():
+    async with agent.run_stream_events('When does the store open?') as events:
+        async for event in events:
+            if isinstance(event, PartEndEvent) and isinstance(event.part, TextPart):
+                seen.append(f'Text: {event.part.content}')
+            elif isinstance(event, ModelResponseRejectedEvent):
+                seen.append(f'Rejected: {event.response.text}')
+            elif isinstance(event, AgentRunResultEvent):
+                seen.append(f'Output: {event.result.output}')
+
+
+if __name__ == '__main__':
+    asyncio.run(main())
+
+    print(seen)
+    """
+    [
+        "Text: I'll look that up.",
+        "Rejected: I'll look that up.",
+        'Text: The store opens at 9 am.',
+        'Output: The store opens at 9 am.',
+    ]
+    """
+```
+
+_(This example is complete, it can be run "as is")_
+
+The event reaches every consumer of the run's events: an `event_stream_handler`, `run_stream_events()`, [`agent.iter()`](#iterating-over-an-agents-graph) streaming, and the [Vercel AI](ui/vercel-ai.md#rejected-responses) and [AG-UI](ui/ag-ui.md#rejected-responses) adapters. When an `after_model_request` hook rejects a response, the request step's stream reports it before it ends, so a consumer that reads the stream to the end sees the rejection in the same stream as the response. One that stops reading early gets it at the start of the next request's stream, as does a consumer of a response that a `wrap_model_request` hook rejects after its handler returned. [`stream_text()`][pydantic_ai.result.StreamedRunResult.stream_text] and the other [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] accessors carry text only, not this event.
+
+#### Replaced responses {#replaced-responses}
+
+One request step can stream more than one response. A capability like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] attempts the model again when the first attempt fails before streaming anything, a `wrap_model_request` hook can stop the model's stream and stream a response of its own instead, and under [durable execution](durable_execution/overview.md) the engine can run a model request again after it already streamed part of a response.
+
+Each model-stream event ([`PartStartEvent`][pydantic_ai.messages.PartStartEvent], [`PartDeltaEvent`][pydantic_ai.messages.PartDeltaEvent], [`PartEndEvent`][pydantic_ai.messages.PartEndEvent] and [`FinalResultEvent`][pydantic_ai.messages.FinalResultEvent]) carries the [`ModelResponseOrigin`][pydantic_ai.messages.ModelResponseOrigin] it came from as `origin`: the run and request step, the attempt at that step, and the engine's execution of that attempt. Its [`response_id`][pydantic_ai.messages.ModelResponseOrigin.response_id] is the same for every execution of one attempt. A consumer that renders the stream keeps the latest origin it has seen for each request step and drops the events of any origin a later one [`supersedes`][pydantic_ai.messages.ModelResponseOrigin.supersedes]:
+
+```python {title="replaced_responses.py"}
+from pydantic_ai import ModelResponseOrigin
+
+latest: dict[tuple[str, int], ModelResponseOrigin] = {}
+
+
+def is_current(origin: ModelResponseOrigin) -> bool:
+    key = (origin.run_id, origin.run_step)
+    if (previous := latest.get(key)) is not None and previous.supersedes(origin):
+        return False  # a later attempt or execution replaced this response
+    latest[key] = origin
+    return True
+```
+
+Check every event, not only the first of each origin: a superseded execution's events can still arrive after its successor's. `origin` is left out of event equality and `repr()`, so read it from the event.
+
 ### Custom Events
 
 Alongside the framework's own events, a tool or code driving [`agent.iter()`](#iterating-over-an-agents-graph) can emit its own [`CustomEvent`][pydantic_ai.messages.CustomEvent]s into the same stream. This is useful for surfacing progress updates, intermediate results, or status information from long-running work to whoever is consuming the stream, without adding anything to the model's context.
@@ -1235,7 +1327,7 @@ async def main():
 
 If the model's last output fails validation, no request is left for the retry and the run still raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded].
 
-Pydantic AI Harness ships this as [Wrap Up At Limits](harness/wrap-up-at-limits.md), which also wraps up at the tool-call and token limits.
+Pydantic AI Harness ships this as [Wrap Up At Limits](harness/wrap-up-at-limits.md), which also wraps up at the tool-call, token and cost limits, and before the run's `timeout=`.
 
 ##### Limiting per-request input size
 
@@ -1322,7 +1414,7 @@ from pydantic_ai.models.google import GoogleModel
 
 # 1. Model-level defaults
 model = GoogleModel(
-    '{{ google:medium.name }}',
+    '{{ google:small.name }}',
     settings=ModelSettings(temperature=0.8, max_tokens=500)  # Base defaults
 )
 
@@ -1465,7 +1557,7 @@ from google.genai.types import HarmBlockThreshold, HarmCategory
 from pydantic_ai import Agent, UnexpectedModelBehavior
 from pydantic_ai.models.google import GoogleModelSettings
 
-agent = Agent('{{ google:medium }}')
+agent = Agent('{{ google:small }}')
 
 try:
     result = agent.run_sync(
@@ -1978,6 +2070,13 @@ Instructions that Pydantic AI and [Pydantic AI Harness](harness/index.md) comput
     [UI adapters](ui/overview.md) keep instruction baselines and changes in trusted server-side history. Client-submitted instruction delta and baseline parts are stripped with system prompts. Browser-only history therefore starts a new baseline; matching an old value to current text does not authenticate its origin. A loaded capability's instructions are stated again on the request holding its load, where server-held history states them, with the capability's current text: the client's history decides only which loads it holds.
 
     Append delivery does not make instruction callbacks durable. In [durable execution](durable_execution/overview.md), callbacks must be deterministic or obtain changing external values through a [durable capability operation](capabilities/custom.md#durable-capability-operations) or the engine's durable units. Registering a bound async capability method decorated with `@durable_operation` through `capability.instructions(name='state', on_change='append')(capability.read_state)` records its result before history changes are computed. Replay then uses recorded values rather than fresh external reads.
+
+#### Keeping a rule in force over a long conversation {#keeping-a-rule-in-force}
+
+Instructions are sent with every request, but in a long conversation a rule competes with everything the model reads after it: the user's later requests, tool output, and the model's own earlier turns. Smaller and faster models tend to lose track of it first; frontier models hold it longer. Two mechanisms help, both in the application's voice:
+
+- **When the rule changes**, models differ in which version they follow. Some follow the latest update in the conversation: for those, give the instruction a `name` and `on_change='append'`, so the new text is sent after the latest message, as described [above](#appending-instruction-changes). Others follow the instructions at the front of the request and drift back from an appended change a turn or two later: for those, keep the default `on_change='rewrite'`, which changes the cached prefix on every change. To check which your model does, change the rule partway through a test conversation and see whether the next few replies keep following the new version.
+- **When the rule stays the same but has to keep holding**, keep it in the instructions and restate it with the Harness's [`SystemReminders`](harness/system-reminders.md). A request-scoped `Reminder` on a cadence (`interval=`) adds recency: the model sees it only on the requests it fires on. With `scope='conversation'`, the restatement stays in front of the model for the rest of the conversation, and each firing adds another copy that later requests send again: set `skip_unchanged=True` to keep a single copy (see [lasting reminders](harness/system-reminders.md#lasting-reminders)). A [dynamic reminder](harness/system-reminders.md#dynamic-reminders) returns the rule only when the run calls for it, such as after compaction or once the conversation has grown past a length you choose. Each firing is a system prompt at the tail of that request: a native system message where the model supports one, and a `<system>` block otherwise.
 
 #### Instructions for specific models {#model-specific-instructions}
 

@@ -36,8 +36,8 @@ Set the light model's effort from the PR's complexity.
 
 | Size label | Needs |
 |---|---|
-| S | CI green, `PR Review Checks` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green and `PR Review Checks` passed only. |
-| M, L, XL | CI green, `PR Review Checks` passed, and a clean douwebot approval. |
+| S | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green, `PR Review Checks` passed and `Gate: review findings dispositioned` passed only. |
+| M, L, XL | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. |
 
 Judge an S PR trivial only for string fixes or a clearly positive one-file docs update.
 State that judgment in the PR body.
@@ -58,8 +58,9 @@ Associate inline comments with the `head=` in their parent review's receipt, or 
 A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.
 A human approval does not substitute for douwebot.
 
-`PR Review Gates` enforces M/L/XL against the recomputed size and exactly one matching label.
-Size S remains a manual judgment; review enforcement skips merge groups after admission.
+`PR Review Gates` enforces the douwebot approval on M/L/XL against the recomputed size and exactly one matching label.
+On size S the douwebot approval remains a manual judgment. `Gate: review findings dispositioned` applies at every size.
+Review enforcement skips merge groups after admission.
 On M, L and XL, the `Gate: clean douwebot approval` status reads `failure` until the head has a clean douwebot approval.
 Its description `Requires a marked, successful douwebot approval on the current head.` means douwebot has not approved this head.
 If douwebot already reviewed the head, triage its findings in step 4; otherwise trigger douwebot as step 3 of the loop says. Do not debug that failure as a CI failure.
@@ -67,6 +68,7 @@ If douwebot already reviewed the head, triage its findings in step 4; otherwise 
 `PR Review Checks` passed means its commit status reads `success` on the current head.
 [`.github/workflows/AGENTS.md`](../../../.github/workflows/AGENTS.md#pr-review-checks-reviews-every-same-repository-pull-request-head) and [`publish_pr_review_checks.py`](../../../.github/scripts/publish_pr_review_checks.py) define the workflow and its verdict.
 A maintainer can pass a head despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
+The label passes only the `PR Review Checks` status: each finding still needs its reply for `Gate: review findings dispositioned`.
 Never apply `pr-review-checks:accepted` yourself.
 `PR Review Checks` posts as `github-actions[bot]` with its own `<!-- pr-review-checks run=… head=… -->` receipt. Its comments are not douwebot comments.
 
@@ -96,6 +98,7 @@ For a removed PR, comment that it is ready to re-enqueue once its current head m
 
 A merge-queue removal posts no comment and leaves the PR open. Detect it as a new `removed_from_merge_queue` event in `gh api --paginate repos/pydantic/pydantic-ai/issues/<number>/timeline` while the PR is still open; a merge logs the same event.
 Diagnose the failed jobs of the PR's newest `merge_group` run (`head_branch` `gh-readonly-queue/main/pr-<number>-<sha>`) as step 2 of "After you push — the loop" requires.
+A merge group cancels its run once a job fails or times out, so most of its cancelled jobs neither passed nor failed. The `cancel-after-<job>` job that ran names the cause; a timed-out job also ends `cancelled`, and its log says it exceeded the maximum execution time.
 After diagnosing, post a PR comment that names each failed job and its cause, with evidence: your fix commit, a known flake, or a failure already on `main`.
 [Who merges](#who-merges) says whether you re-enqueue it.
 
@@ -150,6 +153,13 @@ Follow the title and template rules in the root `AGENTS.md`.
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+
+A delta that states or implies a security rule gets a human's eye before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
+non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
+that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
+every PR, the prose-only documentation path included, which is where such sentences are usually
+written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
@@ -417,10 +427,16 @@ session reads the budget off the log; without it the cap silently resets.
 
    ```bash
    POLICY_BASE_DIR="$(mktemp -d)/policy-base"
-   git worktree add --detach "$POLICY_BASE_DIR" "$POLICY_BASE_SHA"
+   slimtree new --detach "$POLICY_BASE_SHA" --path "$POLICY_BASE_DIR"
    # ... run the gate ...
-   git worktree remove --force "$POLICY_BASE_DIR"
+   slimtree rm --force --no-archive "$POLICY_BASE_DIR"
    ```
+
+   Use [slimtree](https://pypi.org/project/slimtree/) 0.4.0 or later when it is installed: it checks
+   out the commit without a second copy of the files. slimtree is optional. Without it, or when
+   `slimtree new` fails, run `git worktree add --detach "$POLICY_BASE_DIR" "$POLICY_BASE_SHA"`, and
+   remove the policy base with `git worktree remove --force "$POLICY_BASE_DIR"`. Remove the policy
+   base with the tool that made it.
 
    Put it outside the candidate worktree. A path inside it dirties the tree the clean check below
    is about to inspect. Materialize it for every review, including one that only needs to read
@@ -534,6 +550,9 @@ if the head changes, capture the new SHA and restart the loop.
      A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once, then escalate.
      A rerun keeps the original run's `pr-review-checks.yml`, including the secrets its steps receive, but checks out its scripts from current `main`. When a fix to that workflow file has merged since, push a new head instead.
      When the run posted findings, its `target_url` links that review. Triage the findings in step 4.
+   - **`Gate: review findings dispositioned`:** required for every PR. Read it like `PR Review Checks`: it is a commit status on the PR head.
+     It reads `failure` until every inline thread a review bot started has a reply that counts. Step 4 posts those replies.
+     Its `target_url` links the `PR Review Gates` run, whose summary lists each unanswered thread and why each reply does not count.
    - **`CI Review`:** do not wait for it unless explicitly requested. On same-repository PRs, it runs
      when a user with write access approves the current head, when someone adds the `final-review`
      label, or on dispatch
@@ -571,10 +590,20 @@ if the head changes, capture the new SHA and restart the loop.
    An inline finding that an earlier run posted is not posted again, but it still counts toward the status. Find it in the earlier `PR Review Checks` threads.
    After you refute a `critical` or `high` finding, the status still fails. Ask a maintainer to apply `pr-review-checks:accepted` to the current head.
    For each comment:
-   - **Valid** → fix it, run targeted verification, commit, apply the pre-push gate and its scope/exemptions, push, and
-     complete the current-HEAD gates in steps 2 and 3. Then reply with what changed, react 👍,
-     and resolve the thread.
-   - **Invalid** → verify the claim, reply with concrete evidence, react 👎, and resolve the thread.
+   - **Valid** → fix it, run targeted verification, commit, apply the pre-push gate and its scope/exemptions, and
+     push. Then reply with what changed. On an inline finding from a review bot, open the reply, after any required
+     attribution line, with `Fixed in <sha>`, naming the fixing commit.
+     Complete the current-HEAD gates in steps 2 and 3, then react 👍 and resolve the thread.
+   - **Valid but out of scope** → file the follow-up issue the root `AGENTS.md` scope rule calls for, or find an
+     existing one. Reply with its link, react 👍, and resolve the thread.
+     On an inline finding from a review bot, open the reply, after any required attribution line, with `Tracked in #<n>`.
+     Without write access, cite an issue opened at or after the finding.
+     When the only matching issue predates the finding and you lack write access, ask a maintainer to post the `Tracked in`, and leave the thread open until they do.
+   - **Invalid** → verify the claim, reply with concrete evidence, and react 👎.
+     On an inline finding from a review bot, open the reply, after any required attribution line, with `Declined: <reason>`.
+     `Declined:` counts only from a user with write access, or from the PR author on a douwebot `Optional:` finding.
+     When your `Declined:` cannot count, ask a maintainer to post one, and leave the thread open until they do.
+     Otherwise resolve the thread.
      A repro you could not run — no credentials, no worker, no cassette — is not a refutation. Say
      what you tried and ask the user driving you; do not react 👎 on an untested claim.
    - **Close the bot verdict after its findings.** Verify every blocking finding against the current head.
@@ -694,11 +723,25 @@ maintainers run them, not something this repo can show you.
   to the earlier review instead. Read the run conclusion and the captured-head reviews, as step 3 requires.
 - **Wait for a pydanty run.** It adds `pydanty:is-working` when it starts. Poll every 15 minutes for
   up to 2 hours 30 minutes. Never push to the branch and never touch a thread while
-  `pydanty:is-working` is set. `pydanty:review-branch` reports either a review, `pydanty:reviewed`
-  on a clean pass, or `pydanty:rb-pending` — which means it deferred on red or conflicted CI and
-  will retry on its own, so fix CI rather than re-applying. `pydanty:review-lite` posts a review and
-  sets neither label. If nothing has landed at 2 hours 30 minutes, stop and hand the PR back saying
-  the run has not reported.
+  `pydanty:is-working` is set. The run has ended when `pydanty:is-working` clears. Read its verdict
+  from the first line of the newest pydanty status comment, not from labels or reviews: an earlier
+  run's `pydanty:reviewed` or change request can stay on the PR.
+  - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
+  - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
+    passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
+    the run once. If the re-run also ends with no verdict, stop and hand the PR back with both runs.
+  - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
+    failed or was withheld, and posts no review. Stop and hand the PR back with the run.
+  - `This review attempt failed:`: pydanty retried the run on its own and kept `pydanty:is-working`
+    set until the retry ended. Read the verdict from the newest status comment, the retry's, and act
+    on that.
+  - Any other verdict: pydanty requests changes in a review, except on a PR pydanty opened.
+
+  `pydanty:review-branch` can also defer without reviewing: it adds `pydanty:rb-pending` on red or
+  conflicted CI and retries on its own, so fix CI rather than re-applying. If the run has neither
+  ended nor deferred at 2 hours 30 minutes, check for a newer pydanty status comment. A retry's
+  comment restarts the 2 hours 30 minutes. Otherwise stop and hand the PR back saying the run has
+  not reported.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
