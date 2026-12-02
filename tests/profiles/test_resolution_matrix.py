@@ -1278,7 +1278,13 @@ def test_gateway_gpt_oss_inline_defs():
         {'json_schema_transformer': _GptOssJsonSchemaTransformer, 'supports_json_schema_output': True}
     )
     assert _normalize(SambaNovaProvider.model_profile('gpt-oss-120b')) == snapshot(
-        {'json_schema_transformer': _GptOssJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'openai_supports_strict_tool_definition': False,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
     assert _normalize(HuggingFaceProvider.model_profile('openai/gpt-oss-120b')) == snapshot(
         {
@@ -4093,7 +4099,13 @@ def test_together_vendor_family(model_name: str, expected: dict[str, Any]):
 def test_sambanova_llama():
     profile = SambaNovaProvider.model_profile('Meta-Llama-3.3-70B-Instruct')
     assert _normalize(profile) == snapshot(
-        {'json_schema_transformer': InlineDefsJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'openai_supports_strict_tool_definition': False,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
 
 
@@ -4228,6 +4240,9 @@ def test_openai_compatible_qwen3_next():
                 'json_schema_transformer': InlineDefsJsonSchemaTransformer,
                 'ignore_streamed_leading_whitespace': True,
                 'needs_json_string_tool_returns': True,
+                'openai_supports_strict_tool_definition': False,
+                'supports_json_schema_output': True,
+                'supports_json_object_output': True,
                 'may_tokenize_special_tokens_in_content': True,
             },
         }

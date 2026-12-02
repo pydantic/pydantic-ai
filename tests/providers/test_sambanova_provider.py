@@ -172,6 +172,29 @@ async def test_native_output_omits_strict(allow_model_requests: None):
     assert 'strict' not in response_format['json_schema']
 
 
+async def test_strict_tool_definition_omits_strict(allow_model_requests: None):
+    """A tool registered with `strict=True` is sent without `strict`, which SambaNova doesn't enforce.
+
+    A unit test, not VCR: like the `NativeOutput` test, it asserts on the request body Pydantic AI builds.
+    """
+    mock_client = MockOpenAI.create_mock(
+        completion_message(openai_chat.ChatCompletionMessage(content='Paris', role='assistant'))
+    )
+    model = OpenAIChatModel('Meta-Llama-3.3-70B-Instruct', provider=SambaNovaProvider(openai_client=mock_client))
+    agent = Agent(model)
+
+    @agent.tool_plain(strict=True)
+    def capital(country: str) -> str:
+        return 'Paris'  # pragma: no cover
+
+    result = await agent.run('Capital of France?')
+
+    assert result.output == 'Paris'
+    function = get_mock_chat_completion_kwargs(mock_client)[0]['tools'][0]['function']
+    assert function['name'] == 'capital'
+    assert 'strict' not in function
+
+
 async def test_prompted_output_uses_json_object(allow_model_requests: None):
     """`PromptedOutput` asks SambaNova for JSON with a `json_object` `response_format`.
 
