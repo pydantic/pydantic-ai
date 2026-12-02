@@ -20,6 +20,24 @@ happens. Use the model you like: sign in with your ChatGPT or GitHub Copilot
 subscription, or bring an API key for OpenAI, Anthropic, or another provider Pydantic AI
 supports.
 
+Pax is batteries included. The coding agent it ships with is the Harness's
+[`Coder`](coder.md), already composed, so you do not assemble it yourself:
+
+- [`FileSystem`](filesystem.md) for reading, writing and editing files, with
+  [`Shell`](shell.md) for running commands
+- [`Permissions`](permissions.md) to approve or refuse an action before it happens
+- [`SubAgents`](subagents.md) so the agent can delegate a task and keep its own context clear
+- [`RepoContext`](repo-context.md) and [`AnnounceWorkingDirectory`](announce-working-directory.md) so it knows
+  the repository it is working in
+- [`ClearToolResults`](compaction.md) to keep a long session inside the context window
+- [`ToolOutputLimits`](tool-output-limits.md) and [`RepairToolArguments`](repair-tool-arguments.md) for the
+  rough edges of real tool use
+- a [sandbox](../capabilities/overview.md) when you want the agent's commands off your machine, from
+  [Docker](docker-container.md) to [Modal](modal-sandbox.md)
+
+The same pieces are available one at a time if you are building your own agent instead, which is what the
+[Harness](index.md) is for.
+
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
