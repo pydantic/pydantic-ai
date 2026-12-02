@@ -662,7 +662,7 @@ forked = agent.run_sync(
 assert forked.conversation_id != result1.conversation_id
 ```
 
-The [UI adapters](ui/overview.md) auto-populate `conversation_id` from the protocol's own thread/chat ID, so frontends using these protocols get conversation correlation for free. Protocol-level run IDs (for example AG-UI's `runId`) are **not** mapped into the agent's `run_id` — pass `run_id=` explicitly on [`AGUIAdapter.run_stream`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream] / [`dispatch_request`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request] (or a plain `Agent.run`) if you need them to match.
+The [UI adapters](ui/overview.md) auto-populate `conversation_id` from the protocol's own thread/chat ID, so frontends using these protocols get conversation correlation for free. Protocol-level run IDs (for example AG-UI's `runId`) are **not** mapped into the agent's `run_id`, which stays server-minted. For the stored messages to carry the run ID the frontend saw on `RUN_STARTED`, build the adapter with [`AGUIAdapter.from_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.from_request] and pass `run_id=adapter.run_input.run_id` to [`run_stream()`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream]. The client chooses that ID, so it's neither authenticated nor unique across conversations. A new turn that reuses a `runId` from the [server-held history](ui/overview.md#keeping-the-history-on-the-server) fails with the `UserError` above, but client-held history, the default, carries no run IDs, so a reused one isn't caught. Anything keyed on `run_id` beyond the conversation, such as [`SpendLimits`](harness/spend.md) run windows, [`StepPersistence`](harness/step-persistence.md) and [`SubAgents`](harness/subagents.md), then trusts the client. A client that reuses or guesses another conversation's `runId` can make that conversation's runs fail or share their per-run state, so do this only when you trust the client.
 
 When one agent run starts another, for example a sub-agent called from a tool, the inner run usually gets its own `conversation_id`. Its spans then have a different `gen_ai.conversation.id` from the top-level run (the run that isn't inside any other run), so adding up cost by `gen_ai.conversation.id` leaves the inner run's cost out of the conversation.
 
@@ -675,6 +675,10 @@ The attribute only ever holds a `conversation_id` your application passed to a r
 ### Which model answered
 
 Each `ModelResponse` the agent gets from a model request records the model it sent the request to as [`model_id`][pydantic_ai.messages.ModelResponse.model_id]: the string the model was selected by, like `'{{ openai:medium }}'` or an alias a capability resolved, or otherwise the model's own [`model_id`][pydantic_ai.models.Model.model_id]. That's the model as you configured it, while [`model_name`][pydantic_ai.messages.ModelResponse.model_name] is what the provider reported, often a dated version, and the same for two configurations of one model. When a capability moves a request to another model, such as a [`ModelFallback`](capabilities/model-fallback.md) candidate, the response records that model, so a later run continuing the history can tell which of your models answered and send a request back to it.
+
+### How long the model took
+
+A `ModelResponse` from a model request also records when that request was sent, as [`request_timestamp`][pydantic_ai.messages.ModelResponse.request_timestamp], and how long the model took to produce the response, as [`duration`][pydantic_ai.messages.ModelResponse.duration], next to the [`timestamp`][pydantic_ai.messages.ModelResponse.timestamp] it was received at. A streamed response's `duration` stops at the last event the provider sent, so a consumer that's slow to finish reading doesn't add to it. Both are measured where the request is sent, so a durable engine's replay keeps the recorded values. Equality, `repr()` and snapshots leave them out, as they differ between otherwise identical responses, so read them from the response.
 
 ## Storing and loading messages (to JSON)
 
@@ -1048,7 +1052,7 @@ print(result2.all_messages())
                 content='This is an excellent joke invented by Samuel Colvin, it needs no explanation.'
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.000372'), input_tokens=56, output_tokens=26),
+        usage=RequestUsage(cost=Decimal('0.000744'), input_tokens=56, output_tokens=26),
         model_name='{{ google:large.name }}',
         model_id='{{ google:large }}',
         timestamp=datetime.datetime(...),
