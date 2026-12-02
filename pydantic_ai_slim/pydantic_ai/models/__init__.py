@@ -3877,8 +3877,8 @@ def _suggest_known_model_id_from_provider_error(  # pyright: ignore[reportUnused
     """The closest known model ID for a name the provider itself rejected, or `None`.
 
     The result rides on `ModelHTTPError.suggested_model_id` rather than a dedicated exception type.
-    Only some model classes carry a not-found signal at all — `MistralModel`, `CohereModel`,
-    `HuggingFaceModel` and `XaiModel` map their errors without one — so a distinct type would assert
+    Only some model classes carry a not-found signal at all — `CohereModel`, `HuggingFaceModel` and
+    `XaiModel` map their errors without one — so a distinct type would assert
     a taxonomy that holds for part of the matrix only. A hint that is sometimes absent degrades
     harmlessly; an exception type that is sometimes absent misclassifies.
     """
