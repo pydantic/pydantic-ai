@@ -98,7 +98,7 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
         case = CASES.get(name)
         if case is None or case.calls is None:
             return None
-        return getattr(case.durable_steps, self.durable_steps)
+        return case.durable_steps.for_engine(self.durable_steps)
 
     def expected_requests(self, name: str) -> Mapping[str, int] | None:
         case = CASES.get(name)

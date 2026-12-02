@@ -200,8 +200,7 @@ class DurableSteps:
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
     prefect: tuple[str, ...] = ()
     """Prefect task names, without the suffix that names a run of one: `Call Tool: <tool name>` for a function tool,
-    `<agent name>__capability__<id>__<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an
-    MCP server."""
+    `Capability: <id>.<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an MCP server."""
     aws_lambda: tuple[str, ...] = ()
     """AWS Lambda step names, without the `<agent name>__` prefix: `function_toolset__<toolset id>.call_tool:<tool
     name>` for a function tool, `capability__<id>.<operation>` for a `durable_operation` or a workspace call, and
@@ -213,6 +212,18 @@ class DurableSteps:
     requests: tuple[str, ...] = ()
     """The requests the calls make once each, as the built-in engines' suites count them in `REQUESTS`: a case's
     stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+
+    def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda']) -> tuple[str, ...]:
+        """The units the calls record under `engine`."""
+        match engine:
+            case 'dbos':
+                return self.dbos
+            case 'temporal':
+                return self.temporal
+            case 'prefect':
+                return self.prefect
+            case 'aws_lambda':
+                return self.aws_lambda
 
 
 @dataclass(frozen=True)
