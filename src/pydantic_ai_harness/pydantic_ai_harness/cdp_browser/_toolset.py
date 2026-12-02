@@ -414,7 +414,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         """
         if self._client is None or session_id is None:
             return
-        if self._active_driver is not None:
+        if self._active_driver is not None and session_id == self._active_driver.tab.session_id:
             await self._active_driver.handle_dialog(session_id, params)
             return
         accept = params.get('type') == 'beforeunload'

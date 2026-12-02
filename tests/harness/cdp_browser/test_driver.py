@@ -872,20 +872,23 @@ class TestCDPDriver:
             nonlocal step
             step += 1
             tool = info.output_tools[0]
-            props = tool.parameters_json_schema.get('properties', {})
-            if 'text' in props:
-                return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'text': 'shoes', 'submit': True})])
-            if 'prompt dialog:' in str(messages[0].parts[0].content):  # type: ignore[union-attr]
-                return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'hello'})])
             if step == 1:
                 return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'click_1'})])
-            if step == 3:
+            if step == 2:
                 return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'type_2'})])
             return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'done'})])
 
         res2 = await Agent(
             _outer_agent_model('Ask and search'),
-            capabilities=[CDPBrowser(driver=FunctionModel(prompt_and_submit))],
+            capabilities=[
+                CDPBrowser(
+                    driver=CDPDriver(
+                        FunctionModel(prompt_and_submit), text_model=_text_entry_model('shoes', press_enter=True)
+                    )
+                )
+            ],
         ).run('go')
-        assert 'status: done' in _drive_report(res2)
+        report = _drive_report(res2)
+        assert 'status: done' in report
+        assert 'Typed \'shoes\' into "Search" + Enter' in report
         assert any(m == 'Page.handleJavaScriptDialog' and p == {'accept': False} for _, m, p in chrome.received)
