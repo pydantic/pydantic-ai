@@ -164,8 +164,8 @@ to a browser dedicated to the agent, not your everyday one. In this mode every t
 egress guard for the length of the run, and the browser's own download setting applies.
 
 The launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override` and `allow_keep_open`)
-raise a `UserError` when combined with `cdp_url`. `headless` and `chrome_sandbox` do not apply, since the browser is
-already running under its own.
+raise a `UserError` when combined with `cdp_url`. `chrome_sandbox` does not apply, since the browser is already
+running under its own, and `headless` only sets the `overlay` default.
 
 The egress guard is weaker on an attached browser than on a launched one:
 
@@ -231,9 +231,9 @@ async def main():
                 await http.patch(f'{BROWSERS_URL}/{browser_id}', headers=HEADERS, json={'action': 'stop'})
 ```
 
-The browser is created for the run and nothing else uses it, so the example opens its tab in the default context
-with `cdp_context='default'`. That is also where a
-[profile](https://docs.browser-use.com/cloud/guides/authentication) passed as `profileId` loads its sign-ins. A cloud browser is billed until it is stopped or its `timeout` (in minutes) passes, whether or not
+The example uses `cdp_context='default'` because Browser Use's own examples drive the browser's default context,
+which is where a [profile](https://docs.browser-use.com/cloud/guides/authentication) passed as `profileId` loads its
+sign-ins. The browser is created for the run, so no one else's sign-ins are in it. A cloud browser is billed until it is stopped or its `timeout` (in minutes) passes, whether or not
 anything is connected to it.
 
 ## Two of them

@@ -705,8 +705,18 @@ class TestCDPBrowserAttach:
                     'targetInfo': {'targetId': 'FOREIGN', 'type': 'page', 'browserContextId': 'someone-elses'},
                     'waitingForDebugger': True,
                 },
-            }
+            },
+            # A target that names no browser context is guarded rather than let go.
+            {
+                'method': 'Target.attachedToTarget',
+                'params': {
+                    'sessionId': 'unnamed-session',
+                    'targetInfo': {'targetId': 'UNNAMED', 'type': 'page'},
+                    'waitingForDebugger': True,
+                },
+            },
         ]
+        chrome.child_targets = [{'sessionId': 'unnamed-session', 'targetId': 'UNNAMED', 'type': 'page'}]
         agent = Agent(
             calls_then_reply(NAVIGATE, evaluate('document.title')),
             capabilities=[CDPBrowser(cdp_url=f'ws://127.0.0.1:{chrome.port}/devtools/browser/fake')],
@@ -734,6 +744,7 @@ class TestCDPBrowserAttach:
         for session in ('foreign-session', PAGE_SESSION):
             assert commands(chrome, session)[0] == 'Runtime.runIfWaitingForDebugger'
             assert 'Fetch.enable' not in commands(chrome, session)
+        assert commands(chrome, 'unnamed-session')[0] == 'Fetch.enable'
 
     async def test_default_context_over_an_http_endpoint(self, chrome: FakeChrome):
         agent = Agent(

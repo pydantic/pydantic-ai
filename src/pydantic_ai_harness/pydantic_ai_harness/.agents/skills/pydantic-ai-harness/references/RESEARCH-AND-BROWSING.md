@@ -437,7 +437,8 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   Use Cloud's). The run opens its own tab and only disconnects at the end: the app stops what the function created
   (record it on `ctx.deps`). `cdp_context='new'` gives the run its own browser context and guards only that;
   `'default'` uses the browser's sign-ins. WebSockets are outside the egress guard on an attached browser, and the
-  launch options (`chrome_path`, `user_data_dir`, `extra_args`) cannot be combined with it.
+  launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override`, `allow_keep_open`)
+  cannot be combined with it.
 
 - Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
   its own. A missing Chrome fails the run with `FileNotFoundError`.

@@ -429,14 +429,16 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         started it. Any other target whose requests cannot be paused is never resumed, so it makes none: the guard
         fails closed.
 
-        A top-level target outside the run's own browser context belongs to someone else: it is resumed and
-        detached from, untouched. A child target is in its parent's context, so it is never one of those.
+        A top-level target that names a browser context other than the run's own belongs to someone else: it is
+        resumed and detached from, untouched. One that names none is guarded. A child target is in its parent's
+        context, so it is never one of those.
         """
         session_id = params.get('sessionId')
         info = params.get('targetInfo')
         if self._client is None or not isinstance(session_id, str) or not is_str_keyed_dict(info):
             return
-        foreign = self._context_id is not None and info.get('browserContextId') != self._context_id
+        context_id = info.get('browserContextId')
+        foreign = self._context_id is not None and isinstance(context_id, str) and context_id != self._context_id
         if parent_session_id is None and foreign:
             await self._client.send('Runtime.runIfWaitingForDebugger', session_id=session_id)
             await self._client.send('Target.detachFromTarget', {'sessionId': session_id})

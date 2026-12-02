@@ -124,7 +124,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     messages.
 
     The launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override`,
-    `allow_keep_open`) cannot be combined with it, and `headless` and `chrome_sandbox` do not apply. WebSockets
+    `allow_keep_open`) cannot be combined with it. `chrome_sandbox` does not apply, and `headless` only sets the
+    `overlay` default. WebSockets
     the pages open are not covered by the egress policy, since the local proxy that guards them is a launch flag.
     """
 

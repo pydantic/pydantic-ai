@@ -236,7 +236,15 @@ class FakeChrome:
                 for event in self.browser_events:
                     await self.send_raw(event)
                 if self.attach_page:
-                    await self._attach({'sessionId': PAGE_SESSION, 'targetId': PAGE_TARGET_ID, 'type': 'page'}, None)
+                    await self._attach(
+                        {
+                            'sessionId': PAGE_SESSION,
+                            'targetId': PAGE_TARGET_ID,
+                            'type': 'page',
+                            'browserContextId': 'default-context',
+                        },
+                        None,
+                    )
             elif session_id == PAGE_SESSION:
                 for child in self.child_targets:
                     await self._attach(child, PAGE_SESSION)
