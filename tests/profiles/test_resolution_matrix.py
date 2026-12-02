@@ -128,6 +128,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.nebius import NebiusProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
     from pydantic_ai.providers.openrouter import (
@@ -716,10 +717,12 @@ def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
         'openai pro': OpenAIProvider.model_profile('gpt-6.1-sol-pro'),
         'azure': AzureProvider.model_profile('gpt-6.1-sol'),
         'openai-codex': OpenAICodexProvider.model_profile('gpt-6.1-sol'),
+        'chatgpt': OpenAIChatGPTProvider.model_profile('gpt-6.1-sol'),
         'openrouter': OpenRouterProvider.model_profile('openai/gpt-6.1-sol'),
         'vercel': VercelProvider.model_profile('openai/gpt-6.1-sol'),
         'litellm': LiteLLMProvider.model_profile('openai/gpt-6.1-sol'),
         'github-copilot': GitHubCopilotProvider.model_profile('gpt-6.1-sol'),
+        'bedrock-mantle': BedrockMantleProvider.model_profile('openai.gpt-6.1-sol'),
         'bedrock converse': BedrockProvider.model_profile('openai.gpt-6.1-sol'),
     }
     assert {
@@ -734,10 +737,12 @@ def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
             'openai pro': (False, True),
             'azure': (False, True),
             'openai-codex': (False, True),
+            'chatgpt': (False, True),
             'openrouter': (False, True),
             'vercel': (False, True),
             'litellm': (False, True),
             'github-copilot': (False, True),
+            'bedrock-mantle': (False, True),
             'bedrock converse': (False, True),
         }
     )
