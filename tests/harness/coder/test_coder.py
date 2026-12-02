@@ -327,7 +327,7 @@ _SCRIPT: list[tuple[str, dict[str, str]]] = [
 ]
 """Three different tool calls and then a final answer: no loop, and well inside every limit."""
 
-_VOLATILE_FIELDS = re.compile(r'"(timestamp|run_id|conversation_id)":"[^"]*"')
+_VOLATILE_FIELDS = re.compile(r'"(timestamp|request_timestamp|duration|run_id|conversation_id)":"[^"]*"')
 """What differs between two runs whatever their capabilities do."""
 
 
@@ -388,7 +388,7 @@ async def test_coder_safety_capabilities_leave_a_run_that_does_not_trigger_them_
     assert with_them == without
 
 
-def _repeat_list_files(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _repeat_read_file(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     # The model sees the nudge as the application's text; history keeps it as a `LoopNudgePart`.
     if any(
         isinstance(part, UserPromptPart) and 'Change your approach' in str(part.content)
@@ -402,7 +402,7 @@ def _repeat_list_files(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
 async def test_coder_nudges_a_looping_model_by_default(tmp_path: Path) -> None:
     (tmp_path / 'a.txt').write_text('hello\n')
     agent = Agent[object](
-        FunctionModel(_repeat_list_files), capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)]
+        FunctionModel(_repeat_read_file), capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)]
     )
 
     result = await agent.run('go')
@@ -415,7 +415,7 @@ async def test_coder_nudges_a_looping_model_by_default(tmp_path: Path) -> None:
 async def test_coder_without_detect_loops_runs_into_the_request_limit(tmp_path: Path) -> None:
     (tmp_path / 'a.txt').write_text('hello\n')
     coder = Coder[object](repo_context=False, detect_loops=False, wrap_up_at_limits=False)
-    agent = Agent[object](FunctionModel(_repeat_list_files), capabilities=[LocalWorkspace(tmp_path), coder])
+    agent = Agent[object](FunctionModel(_repeat_read_file), capabilities=[LocalWorkspace(tmp_path), coder])
 
     with pytest.raises(UsageLimitExceeded):
         await agent.run('go', usage_limits=UsageLimits(request_limit=6))
