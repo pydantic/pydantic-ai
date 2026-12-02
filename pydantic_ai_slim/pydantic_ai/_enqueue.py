@@ -441,7 +441,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._spliced_request: tuple[ModelRequest, ModelRequest] | None = None
         self._last_delivered_for_call: dict[str, ModelRequestPart] = {}
         self._last_delivered_before_prompt: ModelRequestPart | None = None
-        # The `(run step, call position)` of content a durable unit carried for a tool call, by `enqueue_id`.
+        # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
         self._call_order: dict[str, tuple[int, int]] = {}
 
     def __reduce_ex__(
@@ -456,12 +456,15 @@ class PendingMessageQueue(list[PendingMessage]):
             super().append(pending)
 
     def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
-        """Queue content a durable unit carried for a tool call, in call order among the step's other carried content.
+        """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.
 
-        Parallel tool calls' units complete in an order a replay doesn't reproduce, so the content goes before
-        the first content already queued for a later call of the same step, which `call_order` (the run step and
-        the call's position in its model response) identifies, and so before anything queued after that content,
-        such as what a hook enqueued once that later call's unit completed. Other queued content keeps its place.
+        The content is what the call's durable unit carried, or what was enqueued for the call from the run's own
+        context, such as by an `after_tool_execute` hook. Parallel tool calls' units complete in an order a replay
+        doesn't reproduce, so the content goes before the first content already queued for a later call of the same
+        step, which `call_order` (the run step and the call's position in its model response) identifies, and so
+        before anything queued after that content. Content for the same call keeps the order it was queued in, which
+        doesn't depend on timing: the unit's carried content, then what a hook enqueued once the unit completed.
+        Other queued content keeps its place.
         """
         with self._lock:
             if self._closed:

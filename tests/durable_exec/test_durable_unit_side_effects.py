@@ -542,8 +542,11 @@ async def test_parallel_tool_calls_queue_carried_messages_in_call_order_on_first
     assert queued(replayed.all_messages()) == queued(first_run.all_messages())
 
 
-class _AfterSecondCall(AbstractCapability[Any]):
-    """Enqueues from the run's own context once the `second` tool call has completed."""
+@dataclass
+class _AfterCall(AbstractCapability[Any]):
+    """Enqueues from the run's own context once the `tool_name` tool call has completed."""
+
+    tool_name: str
 
     async def after_tool_execute(
         self,
@@ -554,16 +557,36 @@ class _AfterSecondCall(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        if call.tool_name == 'second':
-            ctx.enqueue('after second', priority='when_idle')
+        if call.tool_name == self.tool_name:
+            ctx.enqueue(f'after {self.tool_name}', priority='when_idle')
         return result
 
 
-async def test_carried_message_goes_before_what_was_queued_after_a_later_call():
-    """A message queued after a later call's unit completed doesn't keep an earlier call's carried message behind it.
+@pytest.mark.parametrize(
+    ('hook_after', 'plain_order', 'durable_order'),
+    [
+        pytest.param(
+            'second',
+            ['from second', 'after second', 'from first'],
+            ['from first', 'from second', 'after second'],
+            id='hook-after-the-call-that-completes-first',
+        ),
+        pytest.param(
+            'first',
+            ['from second', 'from first', 'after first'],
+            ['from first', 'after first', 'from second'],
+            id='hook-after-the-call-that-completes-last',
+        ),
+    ],
+)
+async def test_carried_and_hook_messages_queue_in_call_order_on_first_run_and_replay(
+    hook_after: str, plain_order: list[str], durable_order: list[str]
+):
+    """What a hook enqueues after a tool call queues with that call's carried messages, in call order.
 
-    On the first run `second` completes first and the hook enqueues after it, before `first` completes; a replay
-    completes the units in call order. Both runs queue `first`'s message ahead of `second`'s, and the hook's after it.
+    On the first run `second` completes before `first`; a replay completes the units in call order. Both durable
+    runs queue each call's messages, the unit's and then the hook's, in the order of the calls in the model
+    response. A run without durable execution keeps queueing in the order the calls complete.
     """
     journal: dict[tuple[str, int], object] = {}
     second_done = asyncio.Event()
@@ -578,12 +601,13 @@ async def test_carried_message_goes_before_what_was_queued_after_a_later_call():
             )
         return ModelResponse(parts=[TextPart('done')])
 
-    def build() -> Agent[None, str]:
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        second_done.clear()
         agent = Agent(
             FunctionModel(model),
             name='parallel_hook',
             deps_type=type(None),
-            capabilities=[_AfterSecondCall(), JournalDurability(journal)],
+            capabilities=[_AfterCall(hook_after), *durability],
         )
 
         @agent.tool
@@ -610,11 +634,13 @@ async def test_carried_message_goes_before_what_was_queued_after_a_later_call():
             if isinstance(part, UserPromptPart) and part.content != 'Go'
         ]
 
-    first_run = await build().run('Go')
-    replayed = await build().run('Go')
+    plain = await build().run('Go')
+    first_run = await build(JournalDurability(journal)).run('Go')
+    replayed = await build(JournalDurability(journal)).run('Go')
 
-    assert queued(first_run.all_messages()) == ['from first', 'from second', 'after second']
-    assert queued(replayed.all_messages()) == queued(first_run.all_messages())
+    assert queued(plain.all_messages()) == plain_order
+    assert queued(first_run.all_messages()) == durable_order
+    assert queued(replayed.all_messages()) == durable_order
 
 
 def test_closed_queue_refuses_carried_content():

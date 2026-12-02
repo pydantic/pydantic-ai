@@ -43,7 +43,6 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
     InstructionPart,
-    ModelResponse,
     ToolReturn,
     ToolReturnContent,
     UserContent,
@@ -646,7 +645,7 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     """
     if effects is None:
         return
-    call_order = _tool_call_order(ctx)
+    call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
     if effects.execution_id in run_here:
@@ -656,18 +655,6 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
             await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
         else:
             await ctx.emit(event)
-
-
-def _tool_call_order(ctx: RunContext[Any]) -> tuple[int, int] | None:
-    """The run step and the position in its model response of the tool call `ctx` is for, or `None` outside one."""
-    if (tool_call_id := ctx.tool_call_id) is None:
-        return None
-    for message in reversed(ctx.messages):
-        if isinstance(message, ModelResponse):
-            call_ids = [call.tool_call_id for call in message.tool_calls]
-            if tool_call_id in call_ids:
-                return ctx.run_step, call_ids.index(tool_call_id)
-    return None
 
 
 def unwrap_tool_call_result(result: CallToolResult) -> Any:

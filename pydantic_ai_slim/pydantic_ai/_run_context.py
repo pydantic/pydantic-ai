@@ -1293,16 +1293,35 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
             self.pending_messages.append(pending)
             return pending.enqueue_id
-        self._queue_pending(pending, stacklevel=3)
+        # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
+        # enqueued for a tool call, such as from an `after_tool_execute` hook, queues in call order with what the
+        # call's durable unit carried, as `apply_unit_side_effects` queues that.
+        call_order = self._tool_call_order() if self.in_durable_context else None
+        self._queue_pending(pending, stacklevel=3, call_order=call_order)
         return pending.enqueue_id
+
+    def _tool_call_order(self) -> tuple[int, int] | None:
+        """The run step and the position in its model response of the tool call this context is for, or `None`.
+
+        `None` outside a tool call, or for one the history doesn't hold, such as a nested call `CodeMode` makes.
+        """
+        if (tool_call_id := self.tool_call_id) is None:
+            return None
+        for message in reversed(self.messages):
+            if isinstance(message, _messages.ModelResponse):
+                call_ids = [call.tool_call_id for call in message.tool_calls]
+                if tool_call_id in call_ids:
+                    return self.run_step, call_ids.index(tool_call_id)
+        return None
 
     def _queue_pending(
         self, pending: PendingMessage, *, stacklevel: int = 2, call_order: tuple[int, int] | None = None
     ) -> None:
         """Queue a built message as the caller of this context, held to its capability's authority.
 
-        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued,
-        which passes the `call_order` of the tool call the unit ran (see `PendingMessageQueue.append_in_call_order`).
+        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued. In a
+        durable run both pass the `call_order` of the tool call the content is for (see
+        `PendingMessageQueue.append_in_call_order`).
         """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
