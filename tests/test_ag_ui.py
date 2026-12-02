@@ -72,6 +72,7 @@ from pydantic_ai import (
     UploadedFile,
     UserPromptPart,
     VideoUrl,
+    _utils,
     capture_run_messages,
 )
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
@@ -152,10 +153,12 @@ with try_import() as imports_successful:
         Message,
         RunAgentInput,
         RunErrorEvent,
+        RunStartedEvent,
         StateSnapshotEvent,
         SystemMessage,
         TextInputContent,
         TextMessageContentEvent,
+        TextMessageEndEvent,
         TextMessageStartEvent,
         Tool,
         ToolCall,
@@ -829,6 +832,111 @@ async def test_run_stream_error_closes_open_tool_call() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+async def _run_with_on_error_override(error_events: list[BaseEvent]) -> list[EventType]:
+    """Event types of a run whose `on_complete` raises, with an `on_error` override that yields only `error_events`."""
+
+    class CustomErrorEventStream(AGUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
+            for event in error_events:
+                yield event
+
+    class CustomErrorAdapter(AGUIAdapter[None, str]):
+        def build_event_stream(self) -> AGUIEventStream[None, str]:
+            return CustomErrorEventStream(self.run_input, accept=self.accept)
+
+    def fail_to_save(result: AgentRunResult[Any]) -> None:
+        raise ValueError('database is down')
+
+    agent = Agent(TestModel(custom_output_text='hello'))
+    adapter = CustomErrorAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Hello')))
+    return [event.type async for event in adapter.run_stream(on_complete=fail_to_save)]
+
+
+async def test_on_error_override_run_error_ends_stream() -> None:
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_error` override yields without calling `super()`.
+
+    The AG-UI client rejects any event after `RUN_ERROR`. See #15354.
+    """
+    expected = snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_ERROR,
+        ]
+    )
+    assert await _run_with_on_error_override([RunErrorEvent(message='Something went wrong')]) == expected
+    assert await _run_with_on_error_override([BaseEvent(type=EventType.RUN_ERROR)]) == expected
+
+
+async def test_on_error_override_without_run_error_keeps_run_finished() -> None:
+    """An `on_error` override that turns the error into a text message still ends with `RUN_FINISHED`."""
+    assert await _run_with_on_error_override(
+        [
+            TextMessageStartEvent(message_id='error', role='assistant'),
+            TextMessageContentEvent(message_id='error', delta='Something went wrong'),
+            TextMessageEndEvent(message_id='error'),
+        ]
+    ) == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_FINISHED,
+        ]
+    )
+
+
+async def test_on_cancel_run_error_ends_stream() -> None:
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_cancel` callback yields."""
+
+    async def on_cancel(cancelled: RunCancelled) -> AsyncIterator[BaseEvent]:
+        yield RunErrorEvent(message='Cancelled')
+
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    adapter = AGUIAdapter(agent=_cancelling_agent(), run_input=run_input, ag_ui_version='0.1.10')
+    assert [event.type async for event in adapter.run_stream(on_cancel=on_cancel)] == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TOOL_CALL_START,
+            EventType.TOOL_CALL_ARGS,
+            EventType.TOOL_CALL_END,
+            EventType.TOOL_CALL_RESULT,
+            EventType.RUN_ERROR,
+        ]
+    )
+
+
+async def test_aclose_finalizes_native_stream_in_the_closing_task() -> None:
+    """Closing the AG-UI stream early finalizes the native stream before `aclose()` returns, in the task that closes it."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    async def native_stream() -> AsyncIterator[NativeEvent]:
+        try:
+            yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        finally:
+            finalized_in.append(asyncio.current_task())
+
+    event_stream = AGUIEventStream[None, str](create_input(UserMessage(id='msg_1', content='Hello')))
+    stream = event_stream.transform_stream(native_stream())
+    assert [(await anext(stream)).type for _ in range(2)] == snapshot(
+        [EventType.RUN_STARTED, EventType.TEXT_MESSAGE_START]
+    )
+
+    await _utils.aclose_if_supported(stream)
+
+    assert finalized_in == [asyncio.current_task()]
 
 
 async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
@@ -7992,6 +8100,29 @@ def test_load_messages_file_part_ignores_non_dict_vendor_metadata() -> None:
     assert file_parts[0].content.vendor_metadata is None
 
 
+@requires_ag_ui('0.1.11')
+def test_load_messages_ignores_non_dict_provider_details() -> None:
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    data_uri = BinaryImage(data=b'generated file content', media_type='image/png').data_uri
+    forged: dict[str, Any] = {'provider_name': 'openai', 'provider_details': 'not-a-dict'}
+
+    reloaded = AGUIAdapter.load_messages(
+        [
+            ReasoningMessage(id='r-1', content='Thinking...', encrypted_value=json.dumps(forged)),
+            ActivityMessage(id='activity-1', activity_type='pydantic_ai_file', content={'url': data_uri, **forged}),
+        ],
+        preserve_file_data=True,
+    )
+    response = reloaded[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [('ThinkingPart', None), ('FilePart', None)]
+    )
+
+
 # endregion
 
 
@@ -13449,3 +13580,53 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
     tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
     assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
+
+
+async def _client_run_id_turn(
+    agent: Agent, store: InMemoryConversationStore, run_input: RunAgentInput
+) -> list[BaseEvent]:
+    """One stored turn that runs the agent with the request's `runId` as its `run_id`, as documented."""
+    body = run_input.model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    adapter = await AGUIAdapter.from_request(request, agent=agent, conversation_store=store)
+    return [event async for event in adapter.run_stream(run_id=adapter.run_input.run_id)]
+
+
+async def test_run_id_from_run_input_lines_up_stored_messages():
+    """Passing `run_id=adapter.run_input.run_id` makes the stored messages carry the `runId` the client saw on `RUN_STARTED`."""
+    agent = Agent(model=FunctionModel(stream_function=simple_stream))
+    store = InMemoryConversationStore()
+    first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
+    events = await _client_run_id_turn(agent, store, first)
+    second = create_input(
+        UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
+    ).model_copy(update={'run_id': 'run-2'})
+    await _client_run_id_turn(agent, store, second)
+
+    assert [event.run_id for event in events if isinstance(event, RunStartedEvent)] == ['run-1']
+    conversation = await store.load('thread')
+    assert conversation is not None
+    assert [message.run_id for message in conversation.messages] == ['run-1', 'run-1', 'run-2', 'run-2']
+
+
+async def test_resent_run_input_run_id_fails_the_run():
+    """A `runId` the stored history already has fails the run, as any repeated `run_id` does."""
+    agent = Agent(model=FunctionModel(stream_function=simple_stream))
+    store = InMemoryConversationStore()
+    first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
+    await _client_run_id_turn(agent, store, first)
+    resent = create_input(
+        UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
+    ).model_copy(update={'run_id': 'run-1'})
+
+    events = await _client_run_id_turn(agent, store, resent)
+
+    errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
+    assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
