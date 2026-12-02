@@ -1106,13 +1106,6 @@ Fixture = Callable[[Path], 'AbstractCapability[Any] | Sequence[AbstractCapabilit
 """Builds a configured capability, plus any it depends on (a workspace, say), in the test's `tmp_path`."""
 
 
-def as_capabilities(
-    built: AbstractCapability[Any] | Sequence[AbstractCapability[Any]],
-) -> list[AbstractCapability[Any]]:
-    """What a `Fixture` built, as a list."""
-    return [built] if isinstance(built, AbstractCapability) else list(built)
-
-
 async def build_calls(build: CapabilityBuilder, directory: Path) -> list[AbstractCapability[None]]:
     """What a case's `calls` run against, built in a new `directory`.
 
