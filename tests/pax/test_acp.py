@@ -22,6 +22,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
@@ -650,3 +651,39 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     assert 'Global ACP rule.' not in off_instructions
     assert 'Custom ACP rule.' not in off_instructions
     assert 'Untrusted repo rule.' not in off_instructions
+
+    # Saving `global_files: false` or disabling `repo_context` in saved plugin settings also turns them off in ACP,
+    # while unrelated saved `repo_context` settings keep loading configured global files.
+    store.reset('repo_context.global_file_paths')
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            settings={'global_files': False},
+        )
+    )
+    plugin_off_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in plugin_off_instructions
+    assert 'Untrusted repo rule.' not in plugin_off_instructions
+
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            enabled=False,
+        )
+    )
+    disabled_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in disabled_instructions
+    assert 'Untrusted repo rule.' not in disabled_instructions
+
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            settings={'walk_up': False},
+        )
+    )
+    re_enabled_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' in re_enabled_instructions
+    assert 'Untrusted repo rule.' not in re_enabled_instructions

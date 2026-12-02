@@ -123,6 +123,14 @@ async def _advertised_models(model: Model | str | None, *, store: SettingsStore)
     return advertised or None
 
 
+def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
+    """Saved user-global instruction paths for `pax acp`, honoring both `/set` and saved `repo_context` opt-outs."""
+    for plugin in store.plugins():
+        if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
+            return ()
+    return tuple(store.load().repo_context_global_file_paths)
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
@@ -136,13 +144,13 @@ async def open_acp_agent(
     (https://github.com/pydantic/pydantic-ai/issues/4302).
     """
     models = await _advertised_models(model, store=store)
-    global_file_paths = tuple((await to_thread.run_sync(store.load)).repo_context_global_file_paths)
+    global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
     async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
         capabilities=[Permissions[None]('read-only')],
-        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': True}},
+        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
         yield PaxACPAgent(
