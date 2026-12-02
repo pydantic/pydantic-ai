@@ -786,7 +786,7 @@ jobs:
           PAI_OTEL_EXPORT_PATH: /tmp/gh-aw/pydantic-ai-private-otel.jsonl
           PYDANTIC_AI_OVERLOAD_FALLBACK_MODEL: glm-5.3-flash
           PAI_MODEL: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
-          ANTHROPIC_API_KEY: ${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
           XDG_CONFIG_HOME: /tmp/gh-aw/clai2-config
           PYTHONPATH: /tmp/gh-aw/workflow-python
           PYDANTIC_AI_TASK_ID: stable-task
@@ -876,25 +876,21 @@ def test_compiled_runner_contract_allows_compatible_runtime_upgrades(tmp_path: P
 @pytest.mark.parametrize(
     'credential',
     [
-        pytest.param('${{ secrets.ZAI_API_KEY }}', id='primary-only'),
         pytest.param(
-            "${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_API_KEY || secrets.ZAI_BACKUP_API_KEY }}",
-            id='swapped-accounts',
+            "${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}",
+            id='account-selected-key',
         ),
-        pytest.param(
-            "${{ needs.provider_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}",
-            id='stale-gate-account',
-        ),
+        pytest.param('${{ secrets.OPENCODE_API_KEY }}', id='another-secret'),
     ],
 )
-def test_compiled_runner_contract_requires_the_account_selected_key(tmp_path: Path, credential: str):
-    """The proxy gets the backup key exactly when the agent-start recheck selected the backup account."""
+def test_compiled_runner_contract_requires_the_zai_key(tmp_path: Path, credential: str):
+    """The proxy gets the Coding Plan key, never a key an earlier lock selected by account or another secret."""
     workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
     workflow['jobs']['agent']['steps'][0]['env']['ANTHROPIC_API_KEY'] = credential
     lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
     violations = check_compiled_runner_contract(lock)
     assert [violation.check for violation in violations] == ['compiled-runner-contract']
-    assert 'account-selected Z.ai key' in violations[0].message
+    assert 'injection of the Z.ai key at the provider proxy' in violations[0].message
 
 
 @pytest.mark.parametrize('variable', ['GH_AW_PROTECTED_SESSION_CAPTURE', 'GH_AW_PROTECTED_CAPTURE_ID'])
@@ -978,7 +974,6 @@ def test_each_workflow_exports_primary_and_detector_telemetry(lock: Path):
     assert 'gh_aw_opencode_detect.py' in detector['run']
     assert detector['env']['OPENCODE_API_KEY'] == '${{ secrets.OPENCODE_API_KEY }}'
     assert detector['env']['ZAI_API_KEY'] == '${{ secrets.ZAI_API_KEY }}'
-    assert detector['env']['ZAI_BACKUP_API_KEY'] == '${{ secrets.ZAI_BACKUP_API_KEY }}'
     assert 'DEEPINFRA_API_KEY' not in detector['env']
     assert detector['continue-on-error'] is True
     reporter = next(
@@ -1993,7 +1988,6 @@ Prompt
 _GATE_ENV: dict[str, str] = {
     'GITHUB_TOKEN': '${{ github.token }}',
     'ZAI_API_KEY': '${{ secrets.ZAI_API_KEY }}',
-    'ZAI_BACKUP_API_KEY': '${{ secrets.ZAI_BACKUP_API_KEY }}',
     'GITHUB_WORKFLOW': '${{ github.workflow }}',
     'PYDANTIC_AI_RUN_ATTEMPT': '${{ github.run_attempt }}',
     'PYDANTIC_AI_TASK_KEY': '${{ github.workflow }}:${{ github.event_name }}',
@@ -2037,12 +2031,6 @@ def _agent_start_steps(
             'continue-on-error': True,
         },
         stop,
-        {
-            'name': AGENT_START_HEALTH_STEPS[3],
-            'if': f"steps.agent_start_health_artifact.outcome == 'failure' && steps.{recheck_id}.outputs.account "
-            '!= needs.provider_health.outputs.account',
-            'run': 'echo "::error::hidden account"\nexit 1\n',
-        },
     ]
 
 
@@ -2054,7 +2042,6 @@ def _write_agent_start_workflow(
     )
     jobs: dict[str, object] = {
         'provider_health': {
-            'outputs': {'account': '${{ steps.health.outputs.account }}'},
             'steps': [{'id': 'health', 'env': gate_env, 'run': 'python3 controller check'}],
         },
         'agent': {'needs': ['activation', 'provider_health'], 'steps': agent_steps},
@@ -2127,12 +2114,7 @@ def test_provider_health_agent_start_catches_the_queued_ci_review_defect(tmp_pat
         ),
         pytest.param(
             [*_agent_start_steps(recheck_id='provider_recheck'), *_SHIPPED_AGENT_STEPS],
-            id='recheck-id-the-engine-key-does-not-read',
-        ),
-        pytest.param([*_agent_start_steps()[:3], *_SHIPPED_AGENT_STEPS], id='hidden-account-runs'),
-        pytest.param(
-            [*_agent_start_steps()[:3], {**_agent_start_steps()[3], 'continue-on-error': True}, *_SHIPPED_AGENT_STEPS],
-            id='hidden-account-stop-continues',
+            id='renamed-recheck-id',
         ),
     ],
 )
@@ -2147,25 +2129,11 @@ def test_provider_health_agent_start_rejects_a_recheck_that_cannot_stop_inferenc
     ]
 
 
-@pytest.mark.parametrize('key', ['ZAI_API_KEY', 'ZAI_BACKUP_API_KEY'])
-def test_provider_health_agent_start_requires_both_keys_in_the_gate(tmp_path: Path, key: str):
-    """A gate and recheck without a key cannot select that account, even when their environments agree."""
+def test_provider_health_agent_start_requires_the_key_in_the_gate(tmp_path: Path):
+    """A gate and recheck without the Z.AI key cannot check its quota, even when their environments agree."""
     workflows = tmp_path / '.github' / 'workflows'
-    env = {name: value for name, value in _GATE_ENV.items() if name != key}
+    env = {name: value for name, value in _GATE_ENV.items() if name != 'ZAI_API_KEY'}
     _write_agent_start_workflow(workflows, [*_agent_start_steps(env=env), *_SHIPPED_AGENT_STEPS], gate_env=env)
-
-    assert [violation.check for violation in check_provider_health_agent_start(workflows)] == [
-        'provider-health-agent-start'
-    ]
-
-
-def test_provider_health_agent_start_requires_the_gate_account_output(tmp_path: Path):
-    """Without the gate's account, the job cannot tell that a failed replacement hides the recheck's account."""
-    workflows = tmp_path / '.github' / 'workflows'
-    lock = _write_agent_start_workflow(workflows, [*_agent_start_steps(), *_SHIPPED_AGENT_STEPS])
-    workflow = yaml.safe_load(lock.read_text(encoding='utf-8'))
-    del workflow['jobs']['provider_health']['outputs']
-    _write(lock, yaml.safe_dump(workflow, sort_keys=False))
 
     assert [violation.check for violation in check_provider_health_agent_start(workflows)] == [
         'provider-health-agent-start'
@@ -2176,7 +2144,6 @@ _RECORD_ENV: dict[str, str] = {key: value for key, value in _GATE_ENV.items() if
 _RECORD_RUN = (
     'python3 -I .github/scripts/agent_provider_health.py record \\\n'
     '  --agent-session agent/agent-session.jsonl \\\n'
-    '  --health-artifact provider-health/provider-health.json \\\n'
     '  --output provider-health/run-result.json\n'
 )
 # The authored condition inside gh-aw's clean-detection guard, as the compiled lock carries it.
@@ -2337,16 +2304,6 @@ def test_provider_health_host_result_accepts_the_shipped_record_job(tmp_path: Pa
         pytest.param(
             _host_result_job(env={key: value for key, value in _RECORD_ENV.items() if key != 'ZAI_API_KEY'}),
             id='no-zai-key',
-        ),
-        pytest.param(
-            _host_result_job(env={key: value for key, value in _RECORD_ENV.items() if key != 'ZAI_BACKUP_API_KEY'}),
-            id='no-backup-key',
-        ),
-        pytest.param(
-            _host_result_job(
-                run=_RECORD_RUN.replace('  --health-artifact provider-health/provider-health.json \\\n', '')
-            ),
-            id='record-without-the-engine-account',
         ),
         pytest.param(
             _host_result_job(env={**_RECORD_ENV, 'PYDANTIC_AI_TASK_KEY': '${{ github.workflow }}'}),
@@ -2679,13 +2636,11 @@ jobs:
       - if: github.event_name == 'schedule'
         env:
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
         run: python3 .github/scripts/agent_provider_health.py monitor
       - if: github.event_name == 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
           ISSUE_NUMBER: ${{ inputs.recover_issue }}
         run: |
           python3 .github/scripts/agent_provider_health.py monitor \

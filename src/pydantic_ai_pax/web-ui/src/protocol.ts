@@ -92,6 +92,8 @@ export interface ApprovalInfo {
   reason: string
   /** The change a file write would make. */
   diff: Diff | null
+  /** Only a person may approve it, one call at a time: no approval for the session. */
+  person_only: boolean
 }
 
 export interface Questions {

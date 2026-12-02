@@ -18,11 +18,11 @@ export function ApprovalCard({ request, approval, asker, answer, onError }: Prop
   const [busy, setBusy] = useState(false)
   const question = request.questions[0]
   const header = question?.header ?? ''
-  // The server's question offers approve, approve for this session (left out for a change to Pax's own
-  // settings), and deny, in that order.
+  // The server's question offers approve, approve for this session (left out when only a person may approve
+  // the call, as `approval.person_only` says), and deny, in that order.
   const labels = (question?.options ?? []).map((option) => option.label)
   const approve = labels[0] ?? ''
-  const approveSession = labels.length > 2 ? (labels[1] ?? null) : null
+  const approveSession = approval.person_only ? null : (labels[1] ?? null)
   const deny = labels[labels.length - 1] ?? ''
 
   const decide = async (label: string) => {

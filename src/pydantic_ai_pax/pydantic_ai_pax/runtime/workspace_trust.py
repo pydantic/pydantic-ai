@@ -43,7 +43,7 @@ _APPROVED_SEPARATELY = (
     (PROJECT_DIR / 'mcp_servers.json', '/mcp trust'),
     (Path('.mcp.json'), '/mcp trust'),
 )
-"""Repository files that wait for their own approval, trusted or not; `project_file_in` also finds the `.pax/` ones."""
+"""Repository files that wait for their own approval, trusted or not; `project_file_in` also finds a `.pax/` one under `.clai/`."""
 
 
 @dataclass(frozen=True, kw_only=True)

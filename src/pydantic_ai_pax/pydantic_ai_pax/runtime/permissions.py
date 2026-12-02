@@ -115,12 +115,11 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     patterns: list[str] = []
     for directory in directories:
         for form in _spellings(directory):
-            patterns += [form, f'{form}/*']
+            patterns.append(form)
     if store is not None:
         # The database's `-wal`, `-shm`, and `-journal` files too.
         patterns += [f'{form}*' for form in _spellings(store.path)]
-    for name in (PROJECT_DIR.name, LEGACY_PROJECT_DIR.name, '.git/hooks'):
-        patterns += [name, f'{name}/*']
+    patterns += [PROJECT_DIR.name, LEGACY_PROJECT_DIR.name, '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`.
     patterns.append('.git/config')
     return tuple(dict.fromkeys(patterns))

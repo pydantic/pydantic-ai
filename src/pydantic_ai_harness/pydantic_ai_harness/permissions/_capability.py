@@ -30,7 +30,7 @@ from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import CREATE_DIRECTORY_KIND, EDIT_FILE_KIND, WRITE_FILE_KIND
-from pydantic_ai_harness.permissions._protected import command_locations, matches, write_locations
+from pydantic_ai_harness.permissions._protected import command_locations, matches_any, write_locations
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -273,12 +273,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
     allow does not let either run, a rule's deny still refuses it, and an `ApprovalReviewer` leaves it to the
     person, who approves each such call on its own: `PermissionDecision(remember=True)` is ignored for it. A glob
     is matched against the path resolved against the working directory, and a relative glob also
-    against its end, so `'.git/hooks/*'` covers every repository's hooks. A folder's glob covers only the folder,
-    so list `'dir/*'` too for what is in it. Case is ignored. Commands are checked best effort, by their words,
+    against its end, so `'.git/hooks'` covers every repository's hooks. A glob that matches a folder also covers
+    everything in it, as in `.gitignore`. Case is ignored. Commands are checked best effort, by their words,
     split as the shell would: a path a command builds at run time, such as with `cd` first, is not seen.
 
     A command that can't be checked asks: one over 64 KiB, one nesting `-c` or `eval` scripts more than three deep,
-    or one with a word holding more than 16 short options or whose braces expand to more than 64 words.
+    or one with a word holding more than 16 short options or 64 wildcards, or whose braces expand to more than 64
+    words.
     """
 
     protected_commands: Sequence[str] = ()
@@ -523,7 +524,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 return True
             locations = found
         pattern = action == 'command'
-        return any(matches(location, self.protected_paths, posix=posix, pattern=pattern) for location in locations)
+        return matches_any(locations, self.protected_paths, posix=posix, pattern=pattern)
 
     def _mode_asks(
         self,
