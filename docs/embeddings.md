@@ -627,7 +627,7 @@ embedder = Embedder(
 
 #### Concurrency Settings
 
-Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. By default, these requests run concurrently with a maximum of 5 parallel requests.
+Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. By default, these requests run concurrently with a maximum of 5 parallel requests. Each request runs in an AnyIO worker thread, from the pool that [Bedrock chat requests share](models/bedrock.md#concurrent-requests), which allows 40 at a time per event loop by default.
 
 You can adjust this with the `bedrock_max_concurrency` setting:
 
