@@ -1566,6 +1566,7 @@ def test_run_stream_sync_keyboard_interrupt_while_streaming_output_carries_run_s
                 timestamp=IsNow(tz=UTC),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
                 state='interrupted',
             ),
         ]

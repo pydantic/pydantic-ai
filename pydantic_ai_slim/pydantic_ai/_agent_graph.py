@@ -360,6 +360,32 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
         var.set(value)
 
 
+_AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
+"""Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
+
+`_interrupted_stream_response` sets it on a streamed response the consumer stopped, which the run keeps for its
+history and billing. A run resumed from that history doesn't act on it (see `UserPromptNode._continue_from_response`),
+since the hooks never passed a verdict on it.
+"""
+
+
+def _mark_after_model_request_skipped(response: _messages.ModelResponse) -> None:
+    """Record that `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    metadata = dict(response.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if is_str_dict(namespace) else {}),
+        _AFTER_MODEL_REQUEST_SKIPPED_KEY: True,
+    }
+    response.metadata = metadata
+
+
+def _after_model_request_skipped(response: _messages.ModelResponse) -> bool:
+    """Whether `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return is_str_dict(namespace) and namespace.get(_AFTER_MODEL_REQUEST_SKIPPED_KEY) is True
+
+
 def _interrupted_stream_response(
     stream_error: BaseException, partial: _messages.ModelResponse
 ) -> _messages.ModelResponse:
@@ -376,6 +402,9 @@ def _interrupted_stream_response(
     """
     detached = isinstance(stream_error, GeneratorExit) and partial.state == 'suspended'
     response = replace(partial, state='suspended' if detached else 'interrupted')
+    if not detached:
+        # The run stopped before `after_model_request` saw it, so a run resumed from it must not act on it.
+        _mark_after_model_request_skipped(response)
     fill_response_cost(response)
     return response
 
@@ -1851,6 +1880,12 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 request=_messages.ModelRequest(parts=[]), _resume_suspended=response
             )
         response, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
+        if _after_model_request_skipped(response):
+            # The run stopped before the response reached `after_model_request` (`_interrupted_stream_response`), so
+            # the hooks never passed a verdict on it. Keep it for its history and billing only: close out its tool
+            # calls and send a request after it, as a new prompt does, instead of acting on it unchecked.
+            messages[:] = _repair_dangling_tool_calls(messages, repair_last_response=True)
+            return await self._new_request_node(ctx, messages, run_context)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
