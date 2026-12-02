@@ -16,15 +16,15 @@ Every piece of text the model reads records who wrote it, its *source*:
 - A message part's type says who wrote it: a [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] is the user's, a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] a tool's, a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] your application's.
 - A [capability part](capabilities/custom.md#capability-parts) carries its source explicitly: one of [`OperatorSource`][pydantic_ai.messages.OperatorSource] (your code or configuration), [`UserSource`][pydantic_ai.messages.UserSource], [`ModelSource`][pydantic_ai.messages.ModelSource] (a judge, a sub-agent or a summarizer), [`ToolResultSource`][pydantic_ai.messages.ToolResultSource], [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] (a file read from a [workspace](workspace.md)) or [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] (text lowered to a capability's ceiling). [Where the content came from](capabilities/custom.md#where-the-content-came-from) describes each.
 
-"Source" means a part's author, and only that. What the text was built from counts too, through its authority: a judge that read the conversation, or a summary that read tool results, is only as trustworthy as what it read.
+"Source" means a part's author, and only that. Text a model wrote, such as a judge's verdict or a summary, has a `ModelSource`, which is always `'none'`: the model read things nobody on your side vouched for, so its output can't speak for you or the user.
 
 ## Authority levels
 
-A piece of text has an *authority*, an [`Authority`][pydantic_ai.messages.Authority] of `'operator'`, `'user'` or `'none'`, from most to least. It's the lowest of the authorities of what the text came from, and a capability's ceiling caps it further.
+A piece of text has an *authority*, an [`Authority`][pydantic_ai.messages.Authority] of `'operator'`, `'user'` or `'none'`, from most to least. A part's authority is the lowest of three: its source's authority, the authority its kind asks for (`'operator'` for an instruction, `'none'` for data), and the ceiling of the capability that sent it. So only an instruction part from an operator-level source speaks in the application's voice; a data part your own code sends, with an `OperatorSource`, is still framed data.
 
 | Authority | Who wrote it | How it reaches the model |
 |---|---|---|
-| `'operator'` | Your code and configuration, and fixed text in framework or capability code | In the application's voice: the [instructions](agent.md#instructions), or a [mid-conversation system message](message-history.md#mid-conversation-system-prompts) |
+| `'operator'` | Your code and configuration, and fixed text in framework or capability code | An instruction part, in the application's voice: the [instructions](agent.md#instructions), or a [mid-conversation system message](message-history.md#mid-conversation-system-prompts) |
 | `'user'` | The user: their prompts and answers | In the user's turn, labelled as attached on the user's behalf when a capability sent it |
 | `'none'` | A model, a tool, a server, or a file nobody on your side wrote | As framed data in a tag on the user channel, with a note naming who wrote it and saying it isn't the user's or the application's |
 
@@ -65,7 +65,7 @@ Text written by the user, a tool, a file or a model is kept in the history exact
 
 ## An example across the agent and human boundary
 
-An agent's permission check refuses one of its actions. The agent asks a coordinating agent, which has broader permissions, to do it instead. The coordinator refuses, because acting on a peer's request would route around the refusal, and asks the human. The human approves in the first agent's own session, where the check applies to them. Two pieces make that hold: a message from a peer, such as one delivered by [Peers](harness/peers.md), is a capability part with no authority, so it never reads as the user speaking and "cannot grant approval"; and [tool approval](deferred-tools.md) is what stops the action until the human, not another agent, approves it.
+An agent's permission check refuses one of its actions. The agent asks a coordinating agent, which has broader permissions, to do it instead. The coordinator refuses, because acting on a peer's request would route around the refusal, and asks the human. The human approves in the first agent's own session, where the check applies to them. Only one piece of that is enforced. A message from a peer, such as one delivered by [Peers](harness/peers.md), is a capability part with no authority: it reaches the coordinator as framed data, never as the user speaking, which makes the coordinator less likely to act on it, but framing is best-effort and a peer message can still steer an agent into any tool that doesn't require approval. What stops the action is [tool approval](deferred-tools.md) on the coordinator's own tools with side effects, as on the first agent's: either way, the human decides.
 
 ## Design decisions and rejected alternatives
 
