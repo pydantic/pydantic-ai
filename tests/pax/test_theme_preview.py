@@ -308,6 +308,24 @@ async def test_default_preview_over_a_dark_palette_paints_the_light_background()
     }
 
 
+def test_default_preview_over_a_light_palette_paints_the_reported_dark_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browsing `/theme` on a reported dark terminal with a light palette previews `default` on its own background."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'github_light', background='#000000', reported=True):
+        preview = theme_preview('default', width=60)
+    painted = _hex_colours(preview)
+    assert {bg for _, bg in painted} == {'#000000', '#1F1F1F'}
+    text, console = Text.from_ansi(preview), Console()
+    prompt = text.get_style_at_offset(console, text.plain.index('Summarize'))
+    assert prompt.color == Color.parse('#FFFFFF')
+    assert prompt.bgcolor == Color.parse('#1F1F1F')
+    body = text.get_style_at_offset(console, text.plain.index('Adds'))
+    assert body.color == Color.parse('#FFFFFF')
+    assert body.bgcolor == Color.parse('#000000')
+
+
 @pytest.mark.parametrize(
     ('background', 'tint'),
     [('#000000', '#1F1F1F'), ('#1E1E2E', '#393947'), ('#FFFFFF', '#F5F5F5'), ('#FDF6E3', '#F3ECDA')],
