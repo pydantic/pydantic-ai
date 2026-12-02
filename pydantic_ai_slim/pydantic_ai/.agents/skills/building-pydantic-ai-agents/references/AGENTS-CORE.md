@@ -264,7 +264,7 @@ A request to a model its provider has deprecated or retired emits a `DeprecatedM
 
 On Bedrock, pass a system-defined (cross-region) inference profile ID or ARN, or a foundation model ARN, directly as the model name (`bedrock:us.anthropic.claude-sonnet-4-6`); Pydantic AI detects the capabilities of the model it names. Don't hard-code an ARN to get cross-region routing that the profile ID already gives you.
 
-An application inference profile ARN (for cost tracking) doesn't name its model, so keep the base model name as the model and route through the ARN with `bedrock_inference_profile`. Models named by an application inference profile ARN also get Bedrock's default `max_tokens`, so set it yourself if you pass the ARN as the model name:
+An application inference profile ARN (for cost tracking) doesn't name its model, so keep the base model name as the model and route through the ARN with `bedrock_inference_profile`:
 
 ```python
 from pydantic_ai import Agent
@@ -278,6 +278,8 @@ model = BedrockConverseModel(
 )
 agent = Agent(model)
 ```
+
+If you pass an application inference profile ARN as the model name instead, it gets Bedrock's default `max_tokens`, so set `max_tokens` yourself.
 
 See [Application inference profiles](https://pydantic.dev/docs/ai/models/bedrock/#using-aws-application-inference-profiles).
 
