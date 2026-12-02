@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai.ui import NativeEvent
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -435,7 +436,7 @@ async def test_the_wait_is_published_while_the_workflow_waits(
         monkeypatch.setattr(workflow, 'patched', before_the_patch)
     client = temporal_env.client
     task_queue = f'streaming-approvals-{uuid.uuid4()}'
-    received: list[Any] = []
+    received: list[NativeEvent] = []
     async with Worker(
         client,
         task_queue=task_queue,

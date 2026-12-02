@@ -317,8 +317,7 @@ async def main():
                 approvals = event.requests.approvals
                 decision = {'approvals': {call.tool_call_id: True for call in approvals}}
                 resolve_external_event(tokens[approvals[0].tool_call_id], decision)
-    for kind in kinds:
-        print(kind)
+    print(*kinds, sep='\n')
     #> deferred_tool_requests
     #> deferred_tool_calls_wait_start
     #> deferred_tool_calls_wait_end

@@ -946,7 +946,11 @@ async def test_a_waiter_that_announces_shows_the_wait() -> None:
 
 
 async def test_a_buffer_that_cannot_signal_delivers_events_once_the_handlers_finish() -> None:
-    """A plain list, as a buffer revived from graph-state persistence is, can't wake the stream, so nothing is yielded early."""
+    """A plain list, as a buffer revived from graph-state persistence is, can't wake the stream, so nothing is yielded early.
+
+    This calls the private helper directly, and isn't a VCR test: a run started through the public entry points always
+    gets an `EventStreamBuffer`, so no model request reaches the plain-list branch.
+    """
     buffer: list[AgentStreamEvent] = []
 
     async def finish() -> str:
