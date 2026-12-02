@@ -325,6 +325,10 @@ async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
     monkeypatch.chdir(tmp_path)
     saved = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'))
     await saved.prompt('earlier work')
+    store = saved.conversations
+    assert store is not None
+    # A title can carry the words a warning uses.
+    await store.save(summary=replace(saved.summary, title='Use SQLite instead of JSON'), messages=saved.messages)
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
     result = await headless.run_headless(
         text='go',
@@ -336,8 +340,7 @@ async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
     assert result == 0
     captured = capsys.readouterr()
     assert 'success' in captured.out
-    assert 'Interrupted session' not in captured.err
-    assert 'instead' not in captured.err
+    assert 'Resumed' not in captured.err
 
 
 async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(

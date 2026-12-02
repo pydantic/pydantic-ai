@@ -39,8 +39,11 @@ def _report_pending(project: ProjectSettings) -> None:
 
 
 def _resume_warning(notice: str) -> str | None:
-    """The warning a resume notice carries: interrupted restore or automatic fork, or `None`."""
-    if 'Interrupted session' in notice or 'instead' in notice:
+    """The warning a resume notice carries: interrupted restore or automatic fork, or `None`.
+
+    Match the notice's ending, never its middle: the session title sits there, and any text can appear in it.
+    """
+    if notice.endswith(('No tools were replayed.', 'may still change files.')):
         return notice
     return None
 
