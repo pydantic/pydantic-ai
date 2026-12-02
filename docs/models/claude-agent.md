@@ -139,8 +139,6 @@ Compared with the same agent on the [`anthropic` provider](anthropic.md), a requ
 +   system: the environment (working directory, platform, shell, model name, date)
 ```
 
-Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai` logger, each line prefixed with `Claude Code:`, which helps when it fails to start.
-
 ## Structured output
 
 Both [tool output](../output.md#tool-output) and [native output](../output.md#native-output) work. Tool output is the default. With [`NativeOutput`][pydantic_ai.output.NativeOutput], Claude Code is started with your schema and gives the model a `StructuredOutput` tool to answer with. Its call comes back as the model's text response, which Pydantic AI validates as it does any native output, and Claude Code ends the turn there.
@@ -156,4 +154,4 @@ The schema is fixed when Claude Code starts, so a run with a different output ty
 - Anthropic's server-side tools other than [web search](#web-search), such as code execution, aren't available, and neither are uploaded files, batches, on-demand compaction, fast mode or [token counting](../agent.md#usage-limits) ahead of a request.
 - Documents and images in a user prompt reach the model, and so does [`citations`][pydantic_ai.settings.ModelSettings.citations] for documents. A tool's result reaches Claude Code over MCP, which carries text and images only, as data: an image a tool gives by URL is downloaded first, as with [`force_download`][pydantic_ai.messages.FileUrl.force_download], and a document a tool returns is replaced by a note.
 - Claude Code runs a conversation's tool calls one at a time, after the model's response ends.
-- Errors Claude Code reports before it responds come as the [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] the Anthropic API would have raised: a [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] when Claude Code isn't signed in, and a status of 429 with a `Retry-After` header when you've reached your plan's limit. When Claude Code fails to start, or exits before it responds, the error has a status of 500. A failure after the response has started raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], as a broken API stream would.
+- Errors Claude Code reports before it responds come as the [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] the Anthropic API would have raised: a [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] when Claude Code isn't signed in, and a status of 429 with a `Retry-After` header when you've reached your plan's limit. When Claude Code fails to start, or exits before it responds, the error has a status of 500. A failure after the response has started raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], as a broken API stream would. Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai` logger, each line prefixed with `Claude Code:`, which helps when it fails to start.
