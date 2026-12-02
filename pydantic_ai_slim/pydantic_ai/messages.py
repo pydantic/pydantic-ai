@@ -1100,8 +1100,8 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile`, a Google Files API file URL or a non-HTTP URL stays a
-    mapping.
+    URL with `force_download` reset. An `UploadedFile`, a Google Files API file URL
+    (`https://generativelanguage.googleapis.com/v1beta/files/...`) or a non-HTTP URL stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):

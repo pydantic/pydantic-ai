@@ -1405,8 +1405,9 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
     """History saved before records existed can't tell its files from mappings shaped like them.
 
     A mapping is rebuilt only into what `sanitize_messages` would let a client submit: an HTTP(S) URL with
-    `force_download` reset. A non-HTTP URL, a Google Files API file URL or an uploaded file stays a mapping,
-    even one a tool returned.
+    `force_download` reset. A non-HTTP URL, a Google Files API file URL
+    (`https://generativelanguage.googleapis.com/v1beta/files/...`) or an uploaded file stays a mapping, even one
+    a tool returned.
     """
     items: list[FileUrl | UploadedFile] = [
         DocumentUrl('https://example.com/report.txt', force_download='allow-local'),
