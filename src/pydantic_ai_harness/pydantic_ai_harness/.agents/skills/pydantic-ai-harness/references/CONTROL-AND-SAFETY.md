@@ -444,8 +444,13 @@ text.
 organization's managed settings. `mode_for()` is the stricter of `mode` and `max_mode`. Managed rules are checked
 before `rules`, and every deny (managed or not) before any ask, so a managed deny refuses even an approved call and a
 managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
-never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`. A
-sub-agent is held to them only when the `Permissions` reaches it through `SubAgents(shared_capabilities=[...])`.
+never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`.
+`SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`,
+and refuses a delegation it can't carry the layer into: to a remote sub-agent; from a Temporal or DBOS child
+workflow of an agent whose own `Permissions` sets the layer; or to a delegate bound to any durable execution
+engine that has its own `SubAgents` or `SubAgentToolset`, or a `DynamicCapability` or `DynamicToolset` that could
+build one, but no `Permissions` with the same `max_mode` and `managed_rules` (#14944). An `include_self` delegate
+holds the layer itself. The person's `mode` and `rules` reach a delegate only through `shared_capabilities`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
