@@ -13,6 +13,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from types import NoneType
 from typing import Any, Literal, cast
 
@@ -20,7 +21,7 @@ import anyio
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import RetryFeedbackPart, UsageLimitUnavailableWarning
+from pydantic_ai import ModelResponseOrigin, RetryFeedbackPart, UsageLimitUnavailableWarning
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
@@ -48,7 +49,9 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
+    ModelResponseRejectedEvent,
     PartEndEvent,
     PartStartEvent,
     RetryInfo,
@@ -87,7 +90,7 @@ from .capability_models import (
     tool_calling_model,
     tool_calling_stream_function,
 )
-from .conftest import IsDatetime, IsStr
+from .conftest import IsDatetime, IsInstance, IsStr
 from .continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
@@ -415,6 +418,69 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
 
+    async def test_after_model_request_sees_the_settings_before_model_request_set(self):
+        """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class SetTemperature(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model_settings={'temperature': 0.5})
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        agent = Agent(
+            FunctionModel(model_function),
+            deps_type=type(None),
+            model_settings={'temperature': 0.1},
+            capabilities=[SetTemperature()],
+        )
+        await agent.run('hello')
+        assert seen == [('model', {'temperature': 0.5}), ('after_model_request', {'temperature': 0.5})]
+
+    async def test_request_hooks_after_the_before_chain_see_no_settings_when_none_are_configured(self):
+        """With no settings configured, `prepare_model_request` and `after_model_request` get `None`, as the model does."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class RecordSettings(AbstractCapability[None]):
+            async def prepare_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                seen.append(('prepare_model_request', request_context.model_settings))
+                return request_context
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        await Agent(FunctionModel(model_function), deps_type=type(None), capabilities=[RecordSettings()]).run('hello')
+        assert seen == [('prepare_model_request', None), ('model', None), ('after_model_request', None)]
+
     async def test_wrapper_recovery_keeps_provider_usage(self):
         class RecoverAfterRejection(AbstractCapability[Any]):
             async def wrap_model_request(self, ctx: RunContext[Any], *, request_context: Any, handler: Any) -> Any:
@@ -732,6 +798,34 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'from swap model'
         assert call_log == ['swap_model']
+
+    async def test_before_model_request_returning_a_copy_with_another_model(self):
+        """A hook returning a copy with another model and its `model_id` sends the request to that model.
+
+        The response is recorded under that `model_id`, the string the hook selected the model by.
+        """
+        call_log: list[str] = []
+
+        def swap_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            call_log.append('swap_model')
+            return make_text_response('from swap model')
+
+        swap_target = FunctionModel(swap_model_fn)
+
+        @dataclass
+        class SwapModelCap(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model=swap_target, model_id='swap-alias')
+
+        agent = Agent(FunctionModel(simple_model_function), deps_type=type(None), capabilities=[SwapModelCap()])
+        result = await agent.run('hello')
+        assert result.output == 'from swap model'
+        assert call_log == ['swap_model']
+        assert [message.model_id for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+            'swap-alias'
+        ]
 
     async def test_wrap_model_request_swaps_model(self):
         call_log: list[str] = []
@@ -1893,6 +1987,26 @@ class TestSkipModelRequestInteraction:
             [
                 PartStartEvent(index=0, part=TextPart(content='model ')),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
+                ModelResponseRejectedEvent(
+                    response=ModelResponse(
+                        parts=[TextPart(content='model ')],
+                        usage=RequestUsage(input_tokens=50, output_tokens=1),
+                        model_name='function::stream_function',
+                        model_id='function:function::stream_function',
+                        timestamp=IsDatetime(),
+                        state='incomplete',
+                    ),
+                    reason=ModelRequestAttempt(
+                        model_name='function::stream_function',
+                        provider_name='function',
+                        outcome='rejected',
+                        timestamp=IsDatetime(),
+                        duration=IsInstance(timedelta),
+                        usage=RequestUsage(input_tokens=50, output_tokens=1),
+                    ),
+                    run_step=1,
+                    attempt=1,
+                ),
                 PartStartEvent(index=0, part=TextPart(content='replaced')),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
                 PartEndEvent(index=0, part=TextPart(content='replaced')),
@@ -1901,6 +2015,14 @@ class TestSkipModelRequestInteraction:
         assert isinstance(events[-1], AgentRunResultEvent)
         assert events[-1].result.output == 'replaced'
         assert model_stream_closed.is_set()
+
+        # The replacement is the request step's next attempt, so a consumer can drop the stopped stream's events.
+        stopped = ModelResponseOrigin(run_id=events[-1].result.run_id, run_step=1)
+        replacement = ModelResponseOrigin(run_id=events[-1].result.run_id, run_step=1, attempt=2)
+        assert [
+            event.origin for event in events if isinstance(event, PartStartEvent | FinalResultEvent | PartEndEvent)
+        ] == [stopped, stopped, replacement, replacement, replacement]
+        assert replacement.supersedes(stopped)
 
     async def test_wrap_model_request_retrying_after_stopping_its_handler_mid_stream(self):
         """`ModelRetry` after stopping the handler mid-stream ends the stream and retries the request."""
@@ -1941,6 +2063,12 @@ class TestSkipModelRequestInteraction:
         )
         assert isinstance(events[-1], AgentRunResultEvent)
         assert events[-1].result.output == 'retried'
+        # The retry is a new request step, rather than another attempt at the same one.
+        run_id = events[-1].result.run_id
+        assert [event.origin for event in events if isinstance(event, PartStartEvent)] == [
+            ModelResponseOrigin(run_id=run_id, run_step=1),
+            ModelResponseOrigin(run_id=run_id, run_step=2),
+        ]
 
 
 class TestPrepareToolsHook:
