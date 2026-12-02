@@ -137,7 +137,7 @@ def list_orders(ctx: RunContext[SupportDeps], status: str) -> list[str]:
     return fetch_orders(ctx.deps.partner_id, status)
 ```
 
-When the model must choose among ids it may legitimately use, validate its choice against deps in the tool and raise `ModelRetry` listing the allowed ones, the same way an output validator does (see [Agents Core](./AGENTS-CORE.md)). The same rule applies to instructions: build them from operator-controlled state, not tool arguments.
+When the model must choose among ids it may legitimately use, validate its choice against deps in the tool and raise `ModelRetry` listing the allowed ones, the same way an output validator does (see [Validate Output Against Your Domain](./AGENTS-CORE.md#validate-output-against-your-domain)). The same rule applies to dynamic instructions: a function passed to `@agent.instructions` should read the tenant or role from `ctx.deps`, not from anything the model wrote earlier in the run, such as a tool's arguments or result.
 
 ## Use MCP Servers
 
