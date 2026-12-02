@@ -15,6 +15,7 @@ import base64
 import itertools
 import json
 import signal
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeGuard
@@ -97,6 +98,10 @@ class FakeChrome:
     exit_on_start: bool = False
     ignore_close: bool = False
     screenshot: bytes = b'\x89PNG fake image'
+    driver_op_handler: Callable[[str, int | None, str | None], dict[str, object]] | None = None
+    """Optional handler for `Runtime.callFunctionOn` driver JS ops: `(op, id, value) -> result dict`."""
+    mouse_dialog: str | None = None
+    """Dialog type `FakeChrome` opens on the first `mousePressed`, or `None` to open none."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
@@ -239,16 +244,52 @@ class FakeChrome:
             else:
                 await self._reply(message, {'frameId': PAGE_TARGET_ID})
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
+        elif method == 'Page.getFrameTree':
+            await self._reply(message, {'frameTree': {'frame': {'id': PAGE_TARGET_ID}}})
+        elif method == 'Page.createIsolatedWorld':
+            await self._reply(message, {'executionContextId': 42})
+        elif method == 'Target.createTarget':
+            target_id = f'extra-target-{len(self.received)}'
+            await self._reply(message, {'targetId': target_id})
+        elif method == 'Target.attachToTarget':
+            target_id = str(params['targetId'])
+            extra_session = f'session-{target_id}'
+            child: dict[str, object] = {
+                'targetId': target_id,
+                'type': 'page',
+                'title': '',
+                'url': 'about:blank',
+                'sessionId': extra_session,
+            }
+            self.child_targets.append(child)
+            await self._attach(child, None)
+            await self._reply(message, {'sessionId': extra_session})
+        elif method == 'Target.closeTarget':
+            await self._reply(message, {'success': True})
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
+        elif method == 'Runtime.callFunctionOn':
+            await self._call_function_on(message, params)
         elif method == 'Page.handleJavaScriptDialog':
             assert self._dialog_answer is not None
             answered, accepted = self._dialog_answer
             accepted.append(bool(params['accept']))
             answered.set()
             await self._reply(message, {})
+        elif method == 'DOM.getContentQuads':
+            await self._reply(message, {'quads': [[0, 0, 20, 0, 20, 10, 0, 10]]})
         elif method == 'Page.captureScreenshot':
             await self._reply(message, {'data': base64.b64encode(self.screenshot).decode()})
+        elif method == 'Input.dispatchMouseEvent' and params.get('type') == 'mousePressed' and self.mouse_dialog:
+            dialog_type, self.mouse_dialog = self.mouse_dialog, None
+            answered, _accepted = self._dialog_answer = (anyio.Event(), [])
+            await self._event(
+                'Page.javascriptDialogOpening',
+                {'type': dialog_type, 'message': 'Continue?'},
+                session_id,
+            )
+            await answered.wait()
+            await self._reply(message, {})
         elif method == 'Browser.close':
             if not self.ignore_close:
                 self.process.exit(0)
@@ -257,7 +298,41 @@ class FakeChrome:
         else:
             await self._reply(message, {})
 
+    async def _call_function_on(self, message: dict[str, object], params: dict[str, object]) -> None:
+        raw_args = params.get('arguments')
+        args: list[object] = []
+        if isinstance(raw_args, list):
+            items: list[object] = list(raw_args)  # pyright: ignore[reportUnknownArgumentType]
+            for item in items:
+                if is_object_dict(item):
+                    args.append(item.get('value'))
+        op = str(args[0]) if len(args) > 0 and args[0] is not None else ''
+        raw_id = args[1] if len(args) > 1 else None
+        element_id = raw_id if isinstance(raw_id, int) else None
+        raw_val = args[2] if len(args) > 2 else None
+        val = raw_val if isinstance(raw_val, str) else None
+        if self.driver_op_handler is not None:
+            result = self.driver_op_handler(op, element_id, val)
+        else:
+            result = {}
+        await self._reply(message, {'result': {'type': 'object', 'value': result}})
+
     async def _evaluate(self, message: dict[str, object], expression: str, session_id: str | None) -> None:
+        if expression == 'window':
+            await self._reply(message, {'result': {'type': 'object', 'objectId': 'window-1'}})
+            return
+        if '__agentOverlay' in expression:
+            if 'disarm' in expression:
+                await self._reply(message, {'result': {'type': 'object', 'value': [12.0, 34.0]}})
+                return
+            if 'arm' in expression or 'place' in expression:
+                await self._event(
+                    'Runtime.bindingCalled',
+                    {'name': '__agentOverlayShown', 'payload': json.dumps({'cursor': [12.0, 34.0], 'eta': 0})},
+                    session_id,
+                )
+            await self._reply(message, {'result': {'type': 'undefined'}})
+            return
         if expression == 'hang':
             self.hanging.set()
             return

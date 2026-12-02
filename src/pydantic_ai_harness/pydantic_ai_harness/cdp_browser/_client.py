@@ -33,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -76,24 +76,48 @@ class CDPError(RuntimeError):
 
 @asynccontextmanager
 async def launch_chrome(
-    *, extra_args: Sequence[str] = (), headless: bool = True, chrome_path: str | None = None, sandbox: bool = True
+    *,
+    extra_args: Sequence[str] = (),
+    headless: bool = True,
+    chrome_path: str | None = None,
+    sandbox: bool = True,
+    user_data_dir: str | Path | None = None,
+    keep_open: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[CDPClient]:
-    """Start Chrome with a throwaway profile and yield a `CDPClient` connected to it.
+    """Start Chrome and yield a `CDPClient` connected to it.
 
-    Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
-    whole process group is killed, and only then is the profile removed: removing it while a child process is still
-    writing fails with "Directory not empty".
+    When `user_data_dir` is `None`, Chrome starts with a throwaway profile that is deleted on exit. When a
+    `user_data_dir` is provided, Chrome reuses that directory across launches (preserving cookies, logins, and storage)
+    and it is kept on exit; any stale `DevToolsActivePort` file is cleared before launch.
+
+    When `keep_open` returns `True` on exit, the CDP websocket is closed cleanly and Chrome is left running in the
+    background so the user can interact with it (e.g. sign in) and a subsequent run can attach via `DevToolsActivePort`.
+
+    Downloads are denied, since they would write to the host filesystem. On exit (when not kept open), Chrome is asked
+    to close, then its whole process group is killed, and only then is a throwaway profile removed: removing it while a
+    child process is still writing fails with "Directory not empty".
     """
     # The search stats candidate paths, so it runs off the event loop.
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
-    profile = await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-'))
+    ephemeral = user_data_dir is None
+    if user_data_dir is None:
+        profile_path = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-')))
+    else:
+        profile_path = Path(user_data_dir).expanduser()
+        await anyio.to_thread.run_sync(partial(profile_path.mkdir, parents=True, exist_ok=True))
+        # Clear any stale port file left by a prior crash so `read_devtools_url` waits for this launch.
+        with suppress(FileNotFoundError):
+            await anyio.Path(profile_path / 'DevToolsActivePort').unlink()
+    kept_open = False
     try:
         args = [
             executable,
-            f'--user-data-dir={profile}',
+            f'--user-data-dir={profile_path}',
             '--remote-debugging-port=0',
             '--no-first-run',
             '--no-default-browser-check',
+            '--disable-blink-features=AutomationControlled',
+            '--window-size=1280,900',
             *extra_args,
             'about:blank',
         ]
@@ -103,7 +127,7 @@ async def launch_chrome(
             args.insert(1, '--no-sandbox')
         process = await start_process(args)
         try:
-            ws_url = await read_devtools_url(Path(profile), process)
+            ws_url = await read_devtools_url(profile_path, process)
             async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
                 client = CDPClient(ws)
                 async with client.run():
@@ -111,11 +135,80 @@ async def launch_chrome(
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
-                        await close_browser(client, process)
+                        kept_open = keep_open is not None and keep_open()
+                        if not kept_open:
+                            await close_browser(client, process)
         finally:
-            await kill_process_group(process)
+            if not kept_open:
+                await kill_process_group(process)
     finally:
-        await remove_profile(Path(profile))
+        if ephemeral and not kept_open:
+            await remove_profile(profile_path)
+
+
+async def _try_existing_devtools_url(profile: Path) -> str | None:
+    """Return the browser websocket URL from an existing `DevToolsActivePort`, or `None` if absent/invalid."""
+    port_file = anyio.Path(profile / 'DevToolsActivePort')
+    if not await port_file.exists():
+        return None
+    try:
+        lines = (await port_file.read_text()).splitlines()
+    except OSError:
+        return None
+    if len(lines) < 2 or not lines[0].isdigit():
+        return None
+    return f'ws://127.0.0.1:{lines[0]}{lines[1]}'
+
+
+@asynccontextmanager
+async def _attach_existing(ws_url: str) -> AsyncGenerator[CDPClient]:
+    """Connect to an already-running Chrome without closing it on exit."""
+    async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
+        client = CDPClient(ws)
+        async with client.run():
+            await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
+            yield client
+
+
+@asynccontextmanager
+async def connect_or_launch_chrome(
+    *,
+    extra_args: Sequence[str] = (),
+    headless: bool = True,
+    chrome_path: str | None = None,
+    sandbox: bool = True,
+    user_data_dir: str | Path | None = None,
+    keep_open: Callable[[], bool] | None = None,
+) -> AsyncGenerator[tuple[CDPClient, bool]]:
+    """Attach to an already-running Chrome on `user_data_dir`, or launch a new one.
+
+    Yields `(client, attached)`. When `attached` is `True`, Chrome was already running for `user_data_dir` and is left
+    running on exit; the caller should open its own tab (`Target.createTarget`) and close only that tab on exit.
+    """
+    if user_data_dir is not None:
+        profile_path = Path(user_data_dir).expanduser()
+        ws_url = await _try_existing_devtools_url(profile_path)
+        if ws_url is not None:
+            stack = AsyncExitStack()
+            attached_client: CDPClient | None = None
+            try:
+                attached_client = await stack.enter_async_context(_attach_existing(ws_url))
+            except (OSError, *CLOSED_ERRORS):
+                await stack.aclose()
+                # Stale DevToolsActivePort from a dead Chrome; fall through to a fresh launch.
+            if attached_client is not None:
+                async with stack:
+                    yield attached_client, True
+                return
+    async with launch_chrome(
+        extra_args=extra_args,
+        headless=headless,
+        chrome_path=chrome_path,
+        sandbox=sandbox,
+        user_data_dir=user_data_dir,
+        keep_open=keep_open,
+    ) as client:
+        yield client, False
 
 
 def find_chrome() -> str:

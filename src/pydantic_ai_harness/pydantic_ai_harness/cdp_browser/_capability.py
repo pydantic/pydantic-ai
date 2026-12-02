@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -16,6 +17,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness.cdp_browser._driver import CDPDriver, DriverModel
 from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
 
 if TYPE_CHECKING:
@@ -67,6 +69,12 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     chrome_path: str | None = None
     """The Chrome or Chromium binary. Defaults to `CHROME_PATH`, then the usual install locations."""
 
+    allow_headless_override: bool = False
+    """Allow the model to override `headless` per tool call via the `headless` argument."""
+
+    allow_keep_open: bool = False
+    """Allow the model to leave Chrome open after a run via `keep_open=True` (requires `user_data_dir`)."""
+
     chrome_sandbox: bool = True
     """Run Chrome with its renderer sandbox, as `PlaywrightBrowser.chromium_sandbox` does.
 
@@ -74,6 +82,23 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     page compromises from reaching the host. Set `False` where the sandbox cannot start, such as a container without
     the kernel privileges it needs, or a Linux host that restricts unprivileged user namespaces for a Chromium build
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
+    """
+
+    user_data_dir: str | Path | None = None
+    """Persistent Chrome profile directory reused across launches (`--user-data-dir`).
+
+    When `None` (default), each run uses a throwaway profile that is deleted on exit. Set to a directory path to
+    preserve cookies, logins, and local storage across runs.
+    """
+
+    extra_args: Sequence[str] = ()
+    """Additional command-line flags passed to Chrome on launch (e.g. CloakBrowser fingerprint flags)."""
+
+    overlay: bool | None = None
+    """Show a visual cursor and labelled bounding box around elements the agent interacts with.
+
+    Defaults to `None`, which enables the overlay automatically when running headed (`headless=False`) and disables it
+    when headless. Set `True` or `False` to force it on or off.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
@@ -103,6 +128,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     policy subclass can carry arbitrary code.
     """
 
+    driver: CDPDriver | DriverModel | None = None
+    """Optional decision-model browser driver, enabling the `drive` tool alongside `browser_cdp`.
+
+    Pass a model name or `Model` (e.g. `'system-one:nimble'`) for defaults, or a `CDPDriver(...)`
+    to customize `text_model`, `tiebreak_model`, `max_steps`, or `max_page_chars`. When `None` (default),
+    only `browser_cdp` is registered.
+    """
+
     id: str | None = 'cdp_browser'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -112,6 +145,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
+    _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -119,11 +153,18 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
-        # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
+        # Tuples, so list and tuple inputs compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
+        self.extra_args = tuple(self.extra_args)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )
+        if self.driver is None:
+            self._driver = None
+        elif isinstance(self.driver, CDPDriver):
+            self._driver = self.driver
+        else:
+            self._driver = CDPDriver(self.driver)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -150,26 +191,40 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return self
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
-        """Provide the `browser_cdp` tool."""
-        return CDPBrowserToolset(
+        """Provide the `browser_cdp` tool (and `drive` when `driver` is configured)."""
+        toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
+            allow_headless_override=self.allow_headless_override,
+            allow_keep_open=self.allow_keep_open,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=self.user_data_dir,
+            extra_args=self.extra_args,
+            overlay=self.overlay,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
+            driver=self._driver,
             id=self.id,
         )
+        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        return toolset
 
     @classmethod
     def from_spec(
         cls,
         *,
         headless: bool = True,
+        allow_headless_override: bool = False,
+        allow_keep_open: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
+        user_data_dir: str | None = None,
+        extra_args: list[str] | None = None,
+        overlay: bool | None = None,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
+        driver: str | None = None,
         id: str | None = 'cdp_browser',
         description: str | None = None,
         defer_loading: bool = False,
@@ -177,11 +232,17 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
         return cls(
             headless=headless,
+            allow_headless_override=allow_headless_override,
+            allow_keep_open=allow_keep_open,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
+            user_data_dir=user_data_dir,
+            extra_args=() if extra_args is None else extra_args,
+            overlay=overlay,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
+            driver=driver,
             id=id,
             description=description,
             defer_loading=defer_loading,

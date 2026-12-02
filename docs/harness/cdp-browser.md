@@ -99,10 +99,36 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
+| `user_data_dir` | `None` | Persistent Chrome profile directory reused across launches (`--user-data-dir`). When `None`, each run uses a throwaway profile deleted on exit. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `driver` | `None` | Optional decision model (e.g. `'system-one:nimble'`) or `CDPDriver(...)` config enabling the `drive` tool alongside `browser_cdp`. |
+
+## Decision-model driver
+
+Pass `driver` with a decision model (or `CDPDriver(...)`) to register a `drive(goal, url, max_steps)` tool alongside
+`browser_cdp`:
+
+```python {test="skip"}
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser, CDPDriver
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[CDPBrowser(driver=CDPDriver('system-one:nimble', max_steps=15))],
+)
+```
+
+At each step, `drive` snapshots the page's visible text and interactive controls, asks the decision model to choose the
+next action (`click`, `type`, `select`, `scroll`, `press_enter`, `done`, or `stuck`), and executes it over CDP. A
+language model (`text_model`, defaulting to the outer run's model) is called only to compose text for input fields and
+to break close ties when the decision model is uncertain. While `drive` is running, JS `alert` dialogs are accepted and
+`confirm`/`beforeunload` dialogs are answered by the decision model.
+
+The `drive` tool shares the same Chrome tab and egress policy as `browser_cdp`, so the agent can use `drive` for
+multi-step navigation and forms and switch to `browser_cdp` for screenshots or exact JavaScript extraction.
 
 ## Two of them
 
@@ -157,9 +183,12 @@ not used.
 
 ## Lifecycle
 
-Chrome launches when the run starts, before the first model request, and the run fails if it cannot start. Unlike
-Playwright Browser, a run that never calls the tool still launches one. When the run ends, Chrome is asked to close,
-its process group is killed, and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+When eager (the default, `defer_loading=False`), Chrome launches when the run starts, before the first model request,
+and the run fails if it cannot start; unlike Playwright Browser, an eager run that never calls the tool still launches
+one. When deferred (`defer_loading=True`), Chrome launches lazily on the first `browser_cdp` call instead, so runs that
+never load or use the capability start no browser, and a launch failure is returned to the model as a retry rather than
+failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and its
+profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
 An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
@@ -221,5 +250,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 ## API reference
 
 ::: pydantic_ai_harness.cdp_browser.CDPBrowser
+
+::: pydantic_ai_harness.cdp_browser.CDPDriver
 
 ::: pydantic_ai_harness.cdp_browser.CDPBrowserToolset

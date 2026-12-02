@@ -12,18 +12,20 @@ import difflib
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
+    DeferredToolApprovalResult,
     DeferredToolRequests,
     DeferredToolResults,
     RunContext,
+    ToolApproved,
     ToolDefinition,
     ToolDenied,
 )
@@ -97,7 +99,7 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
     ) -> DeferredToolResults | None:
         results = await super().handle_deferred_tool_calls(ctx, requests=requests)
         if results is not None:
-            for held in permission_requests(requests):
+            for held in (*permission_requests(requests), *_tool_call_requests(requests)):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
         return results
 
@@ -140,9 +142,74 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
+_TOOL_APPROVAL_KEY = 'pax_tool_approval'
+
+
+class _ToolApprovalMetadata(BaseModel):
+    reason: str
+
+
+class _ToolCallRequest(PermissionRequest):
+    """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
+
+
+def require_tool_approval(reason: str) -> ApprovalRequired:
+    """Hold a non-shell/non-write tool call for Pax's approval handler. Internal to built-ins, not plugin API."""
+    return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
+    """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
+
+    Internal to built-ins, not part of the `pydantic_ai_pax.plugins` contract.
+    """
+    return 'tool' if isinstance(request, _ToolCallRequest) else request.action
+
+
+def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:
+    found: list[_ToolCallRequest] = []
+    for call in requests.approvals:
+        meta = requests.metadata.get(call.tool_call_id)
+        if not isinstance(meta, dict) or _TOOL_APPROVAL_KEY not in meta:
+            continue
+        try:
+            parsed = _ToolApprovalMetadata.model_validate(meta[_TOOL_APPROVAL_KEY])
+        except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
+            continue
+        found.append(
+            _ToolCallRequest(
+                call=call,
+                action='command',
+                subject=f'{call.tool_name}({call.args_as_json_str()})',
+                reason=parsed.reason,
+            )
+        )
+    return found
+
+
+def _tool_call_denial(reason: str | None) -> str:
+    message = 'The user denied this tool call, so it did not run.'
+    return f'{message} Their reason: {reason}' if reason else message
+
+
 def approval_handler(approve: Approver) -> ApprovalHandler[AgentDepsT]:
-    """Answer the calls `Permissions` holds with `approve`, leaving other deferred calls to later handlers."""
-    return ApprovalHandler[AgentDepsT](approval_ask(approve))
+    """Answer calls `Permissions` holds and Pax tool calls held with `require_tool_approval` using `approve`."""
+    ask_harness = approval_ask(approve)
+
+    async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        results = await ask_harness(ctx, requests, token)
+        held = _tool_call_requests(requests)
+        if not held:
+            return results
+        approvals: dict[str, bool | DeferredToolApprovalResult] = dict(results.approvals)
+        for request in held:
+            chosen = await approve(request)
+            approvals[request.call.tool_call_id] = (
+                ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
+            )
+        return DeferredToolResults(approvals=approvals, metadata=results.metadata)
+
+    return ApprovalHandler[AgentDepsT](ask)
 
 
 def unattended_only(
@@ -174,19 +241,21 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
+    options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
+    if not isinstance(request, _ToolCallRequest):
+        options.append(
+            QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
+        )
+    options.append(
+        QuestionOption(label=DENY, description='Do not run it. Type a reason instead to send it to the model.')
+    )
     return AskUserRequest(
         id=request.call.tool_call_id,
         questions=(
             Question(
                 header=HEADER,
                 question=text,
-                options=(
-                    QuestionOption(label=APPROVE, description='Run it this once.'),
-                    QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.'),
-                    QuestionOption(
-                        label=DENY, description='Do not run it. Type a reason instead to send it to the model.'
-                    ),
-                ),
+                options=tuple(options),
             ),
         ),
     )
@@ -198,6 +267,8 @@ def shown_in_full(request: PermissionRequest) -> bool:
 
 
 def _question_text(request: PermissionRequest) -> str:
+    if isinstance(request, _ToolCallRequest):
+        return _printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     if request.action == 'command':
         return _printable(f'{request.reason} Run this command?\n{request.subject}')
     return _printable(f'{request.reason} Write {request.subject}?')

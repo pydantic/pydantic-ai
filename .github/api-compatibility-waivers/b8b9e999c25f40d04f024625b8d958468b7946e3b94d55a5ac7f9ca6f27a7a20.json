@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15921",
+  "reason": "DEFAULT_PLUGINS adds the built-in cdp_browser plugin (default on with deferred loading)."
+}

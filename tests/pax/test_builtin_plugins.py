@@ -24,6 +24,7 @@ from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu
 
 CURATED = {
     'coder',
+    'cdp_browser',
     'ask_user',
     'repo_context',
     'compaction',

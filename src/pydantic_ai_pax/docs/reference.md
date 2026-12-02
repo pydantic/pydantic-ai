@@ -2462,7 +2462,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands only; other tools, such as MCP servers', run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
+for approval outside `full` mode; other tools, such as MCP servers', run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -3774,6 +3775,12 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
+`cdp_browser` plugin is on by default with deferred loading: it exposes harness
+[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
+the model loads `cdp_browser`, starts no browser until it is used, requires a
+local Chrome or Chromium binary (returning an error on load if unavailable), and
+can be configured with `/plugins configure cdp_browser` or turned off with
+`/plugins disable cdp_browser`. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable

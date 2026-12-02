@@ -179,11 +179,11 @@ class Settings(BaseModel):
     )
     decision_model: str | None = Field(
         default=None,
-        pattern=r'^system-one(@[^:]+)?:.+',
+        pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
         description=(
-            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
-            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
-            'base_url and api_key. Applies at next start or /reload.'
+            'Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and '
+            'relevance compaction, drives cdp_browser, and answers the system_one tool; null turns them off. '
+            'Its /model settings set its base_url and api_key. Applies at next start or /reload.'
         ),
     )
     theme: str = Field(
