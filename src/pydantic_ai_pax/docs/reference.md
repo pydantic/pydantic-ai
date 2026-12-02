@@ -3777,7 +3777,9 @@ before the first prompt, listing the ones there are. A plugin the project's
 
 Nothing saved changes: `/plugins list` shows a disabled plugin as `disabled,
 loaded for this launch`, and the next `pax` without `-x` leaves it off, even if
-the plugin saved its settings meanwhile. `/plugins disable NAME` or
+the plugin saved its settings meanwhile. If it fails to load, `/plugins` and the
+web UI show it as `failed` with the error, and `/plugins list` reads `disabled,
+failed for this launch: ERROR`. `/plugins disable NAME` or
 `/plugins remove NAME` turns it off for the rest of the launch, also through
 `/reload` and `/update`, and is saved as usual. `-x` can't be combined with
 `--agent`, which loads no plugins.
