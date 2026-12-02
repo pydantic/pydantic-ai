@@ -474,12 +474,14 @@ class InFlightRegistry:
 
         Raises:
             UserError: If `work` was started with `start()`, which settles it when its coroutine finishes, or this
-                isn't called from the event loop running the agent while the run is going. From another thread,
-                schedule the call on that loop: capture it with `asyncio.get_running_loop()` where you registered
-                the work, and call `loop.call_soon_threadsafe(ctx.in_flight.settle, work)`.
+                isn't called from the event loop running the agent, unless the run has ended and `work` is `'detach'`
+                work. From another thread, schedule the call on that loop: capture it with
+                `asyncio.get_running_loop()` where you registered the work, and call
+                `loop.call_soon_threadsafe(ctx.in_flight.settle, work)`.
         """
-        if not self._closed:
-            # Once the run has ended, its loop may be gone, and nothing else touches the registry.
+        if not (self._closed and work.on_end == 'detach'):
+            # Once the run has ended, its loop may be gone, and nothing else touches its detached work. The run's
+            # other work is still being stopped on that loop as it ends.
             _check_on_loop('settle', self._loop)
         if work in self._started:
             raise UserError(

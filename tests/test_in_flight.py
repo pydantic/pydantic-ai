@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -719,6 +720,53 @@ async def test_registered_work_handles_and_waiting_for_idle():
     # Detached work outlives the run, so once the run has ended it can settle from wherever its resource finishes.
     await anyio.to_thread.run_sync(asyncio.run, settle_on_another_loop())
     assert handles['server'].state == 'succeeded'
+
+
+async def test_settling_work_the_ending_run_still_stops_off_the_loop_raises():
+    """As the run ends, it stops its `'cancel'` and `'drain'` work on its loop, so only `'detach'` work settles from anywhere."""
+    handles: dict[str, InFlightWork[None]] = {}
+    registries: list[InFlightRegistry] = []
+    errors: list[UserError] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='use_registry', args={})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    async def settle_on_another_loop() -> None:
+        registries[0].settle(handles['job'])
+
+    def report_job_done() -> None:
+        try:
+            asyncio.run(settle_on_another_loop())
+        except UserError as error:
+            errors.append(error)
+
+    def stop_server() -> None:
+        # Stopping the server finishes the job it ran, which reports that from its own thread.
+        thread = threading.Thread(target=report_job_done)
+        thread.start()
+        thread.join()
+
+    @agent.tool
+    async def use_registry(ctx: RunContext) -> str:
+        registries.append(ctx.in_flight)
+        handles['server'] = ctx.in_flight.register(
+            kind='job', name='server', id='server', on_end='cancel', cancel=stop_server
+        )
+        handles['job'] = ctx.in_flight.register(kind='job', name='job', id='job', on_end='cancel')
+        return 'registered'
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert [str(error) for error in errors] == [
+        '`ctx.in_flight.settle()` must be called from the event loop running the agent, such as from an async tool '
+        'or a capability hook.'
+    ]
+    assert handles['job'].state == 'cancelled'
 
 
 @pytest.mark.parametrize('method', ['start', 'register'])
