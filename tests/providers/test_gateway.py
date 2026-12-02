@@ -14,6 +14,7 @@ import pytest
 from pydantic_ai import Agent, UserError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.models import infer_model
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 
 from .._inline_snapshot import raises, snapshot
 from ..conftest import TestEnv, try_import
@@ -464,7 +465,9 @@ def test_infer_model_gateway_route_without_own_provider():
 _DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'chat_template_kwargs', 'extra_body')
 
 
-async def _doubleword_request_body(model_name: str, thinking: Any) -> dict[str, Any]:
+async def _doubleword_request_body(
+    model_name: str, thinking: ThinkingLevel | None, upstream_provider: str = 'doubleword'
+) -> dict[str, Any]:
     """The thinking-related fields of the request body `gateway/doubleword:<model_name>` sends for `thinking`."""
     bodies: list[dict[str, Any]] = []
 
@@ -482,9 +485,11 @@ async def _doubleword_request_body(model_name: str, thinking: Any) -> dict[str, 
         )
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+        provider = gateway_provider(
+            upstream_provider, http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL
+        )
         model = OpenAIChatModel(model_name, provider=provider)
-        settings: Any = {} if thinking is None else {'thinking': thinking}
+        settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
         await Agent(model, model_settings=settings).run('hi')
     return {key: bodies[0][key] for key in _DOUBLEWORD_BODY_KEYS if key in bodies[0]}
 
@@ -506,7 +511,7 @@ async def _doubleword_request_body(model_name: str, thinking: Any) -> dict[str, 
     ],
 )
 async def test_gateway_doubleword_thinking(
-    allow_model_requests: None, model_name: str, thinking: Any, expected: dict[str, Any]
+    allow_model_requests: None, model_name: str, thinking: ThinkingLevel | None, expected: dict[str, Any]
 ):
     """Unit (not VCR): the claim is the request body we build, and there is no Doubleword cassette.
 
@@ -514,6 +519,25 @@ async def test_gateway_doubleword_thinking(
     provider-specific fields Doubleword rejects; a model the family profile doesn't mark as thinking gets nothing.
     """
     assert await _doubleword_request_body(model_name, thinking) == expected
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+async def test_gateway_doubleword_thinking_with_gateway_prefix(allow_model_requests: None):
+    """Unit (not VCR): `gateway_provider` also takes the route as `gateway/doubleword`, and it gets the same profiles."""
+    body = await _doubleword_request_body('deepseek-ai/DeepSeek-V4.1-Flash', False, 'gateway/doubleword')
+    assert body == {'reasoning_effort': 'none'}
+
+
+@pytest.mark.parametrize(
+    'model_name, may_tokenize',
+    [('deepseek-ai/DeepSeek-V4.1-Flash', True), ('Qwen/Qwen3-30B-A3B', True), ('gpt-5', False)],
+)
+def test_gateway_doubleword_keeps_special_token_escaping(model_name: str, may_tokenize: bool):
+    """The `doubleword` route escapes chat-template tokens in content for open-weight models, as `OpenAIProvider` does."""
+    provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    profile = provider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('may_tokenize_special_tokens_in_content') is may_tokenize
 
 
 @patch.dict(

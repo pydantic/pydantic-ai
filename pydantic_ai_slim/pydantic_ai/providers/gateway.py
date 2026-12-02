@@ -286,7 +286,7 @@ def _build_gateway_provider(
 
 def _openai_provider_cls(upstream_provider: str) -> type[OpenAIProvider]:
     """The `OpenAIProvider` class for an OpenAI-API Gateway route: `doubleword` has its own model profiles."""
-    if upstream_provider == 'doubleword':
+    if upstream_provider.removeprefix('gateway/') == 'doubleword':
         from ._gateway_doubleword import DoublewordGatewayProvider
 
         return DoublewordGatewayProvider
