@@ -66,7 +66,7 @@ def append_deferred_tools_placeholder(
     The first deferred declaration of a request adds a one-time preamble to the prompt on some models, which moves
     the cached prefix on the request where it appears. A run that may reveal deferred tools later declares the
     placeholder from its first request instead. The model never sees a deferred entry's name or schema, so it
-    can't name or call it. It is wire-only: it is in no tool list or history, and `count_tokens` sends it too.
+    can't name or call it. It is wire-only: it is in no tool list or history, and `count_tokens` sends it too. It leads the deferred entries.
 
     It is left out where a native tool-search tool is declared (the tool-search corpus already declares deferred
     entries), where the model doesn't take standalone `defer_loading`, and where every other entry is deferred,
@@ -85,4 +85,7 @@ def append_deferred_tools_placeholder(
         'input_schema': {'type': 'object', 'properties': {}},
         'defer_loading': True,
     }
-    tools.append(placeholder)
+    # Ahead of any other deferred entry, so one declared later (a revealed tool, a newcomer) follows it and the
+    # deferred entries of an earlier request stay a prefix of a later one's.
+    first_deferred = next((i for i, tool in enumerate(tools) if tool.get('defer_loading') is True), len(tools))
+    tools.insert(first_deferred, placeholder)

@@ -14677,7 +14677,7 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     requests = get_mock_chat_completion_kwargs(mock_client)
     for request in requests:
         assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy', 'pydantic_ai_deferred_tools']
+            ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
         )
     # The gated tool is declared from the first turn with its schema withheld, so `tools` is
     # byte-identical across the reveal and the cached prefix survives it.
@@ -15294,12 +15294,12 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
             (
                 'pydantic_ai_deferred_tools',
                 True,
                 'Placeholder that lets deferred tools be added later; never callable.',
             ),
+            ('lookup_refund_policy', True, ''),
         ]
     )
     assert request_capture.body()['system'] == snapshot(
@@ -15381,12 +15381,12 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
             (
                 'pydantic_ai_deferred_tools',
                 True,
                 'Placeholder that lets deferred tools be added later; never callable.',
             ),
+            ('lookup_refund_policy', True, ''),
         ]
     )
     expected_system: list[dict[str, Any]] = [
@@ -15423,7 +15423,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     assert called_revealed_tool
 
 
-_DEFERRED_TOOLS_PLACEHOLDER = {
+_DEFERRED_TOOLS_PLACEHOLDER: dict[str, Any] = {
     'name': 'pydantic_ai_deferred_tools',
     'description': 'Placeholder that lets deferred tools be added later; never callable.',
     'input_schema': {'type': 'object', 'properties': {}},
@@ -15472,10 +15472,10 @@ async def test_anthropic_deferred_capability_run_declares_a_placeholder_deferred
     for request in requests:
         assert [tool['name'] for tool in request['tools']] == [
             'load_capability',
-            'lookup_refund_policy',
             'pydantic_ai_deferred_tools',
+            'lookup_refund_policy',
         ]
-        assert request['tools'][-1] == _DEFERRED_TOOLS_PLACEHOLDER
+        assert request['tools'][1] == _DEFERRED_TOOLS_PLACEHOLDER
     assert 'pydantic_ai_deferred_tools' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
 
 
@@ -15693,8 +15693,8 @@ async def test_anthropic_loading_a_deferred_capability_keeps_the_cached_prefix(
     for body in request_capture.bodies('/v1/messages'):
         assert [tool['name'] for tool in json_objects(body['tools'])] == [
             'load_capability',
-            'lookup_refund_policy',
             'pydantic_ai_deferred_tools',
+            'lookup_refund_policy',
         ]
     usages = [
         (r.usage.cache_write_tokens, r.usage.cache_read_tokens)
