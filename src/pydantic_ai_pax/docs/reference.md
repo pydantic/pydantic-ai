@@ -99,7 +99,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | Setting | Default | What it does |
 |---|---|---|
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
-| `run.request_limit` | `10000` | Most model requests one prompt may make before the turn stops. |
+| `run.request_limit` | `10000` | Most model requests one prompt may make; with the `coder` plugin on, the main run uses its last allowed request for a final answer instead of raising (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
@@ -2674,7 +2674,8 @@ In code mode (`run.code_mode`, on by default) the model calls tools from inside 
 Pax compares the `run_code` calls themselves: running the same code again counts, but calling one
 tool the same way from code that differs each time does not.
 
-A note does not stop a model that ignores it; `run.request_limit` does. A tool polled on purpose
+A note does not stop a model that ignores it; `run.request_limit` does (ending the main run with a
+final answer when the `coder` plugin is on). A tool polled on purpose
 until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
 `/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
 your own declaration of the harness capability under the same id, with the settings from its
