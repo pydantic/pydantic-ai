@@ -365,7 +365,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] enables it for `gemini*` model names, including
     through a custom `base_url`. A server that serves these names and reports per-chunk deltas instead would have its
-    usage under-reported, so turn this off in the model's profile."""
+    usage under-reported, so turn this off in the model's profile.
+
+    [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] enables it because Workers AI ends a
+    stream with the totals of the per-chunk counts before them. A stream that stops early reports only its last count."""
 
     openai_chat_completion_tokens_omit_reasoning: bool
     """Whether Chat Completions `usage` leaves reasoning tokens out of `completion_tokens` and counts them only in `total_tokens`. Default: `False`.

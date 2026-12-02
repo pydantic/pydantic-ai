@@ -40,6 +40,8 @@ pip/uv-add "pydantic-ai-slim[bedrock]"
 
 To use [AWS Bedrock](https://aws.amazon.com/bedrock/), you'll need an AWS account with Bedrock enabled and appropriate credentials. You can use either AWS credentials directly or a pre-configured boto3 client.
 
+If the ECS container or EC2 instance metadata endpoint doesn't answer, or a `credential_process` command exits with an error, when botocore refreshes expired temporary credentials for a request, the request raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], so a configured [fallback model](overview.md#fallback-model) takes over by default. Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the botocore error instead.
+
 [`BedrockModelName`][pydantic_ai.models.bedrock.BedrockModelName] lists the latest Bedrock models for autocomplete, one id per model, including models from Anthropic, Amazon, Meta, Mistral and OpenAI. Any other model id Bedrock accepts works too.
 
 ### Data retention
@@ -149,6 +151,10 @@ For Claude, Bedrock compiles strict schemas with Anthropic's
 structured `output_type` whose schema is over them keeps tool output, and explicitly strict schemas over them raise a
 [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before the request is sent.
 
+[Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html)
+supports [`NativeOutput`][pydantic_ai.output.NativeOutput] on Converse. The global and US cross-region inference
+profiles are `bedrock:global.amazon.ergo-1.0` and `bedrock:us.amazon.ergo-1.0`.
+
 Native Output is sent as Converse's `outputConfig`, which a `botocore` released before Bedrock added it rejects before
 sending. That can happen on AWS Lambda, where the runtime's bundled `botocore` can shadow a newer one. With such a
 `botocore`, Pydantic AI treats Native Output as unsupported: a bare structured `output_type` uses the output mode it
@@ -159,16 +165,30 @@ The output mode is chosen on the run's first request and kept for the rest of th
 [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], where each model chooses on every request), so a thinking
 setting that changes from step to step doesn't add or remove the output tool between requests and
 [invalidate the prompt cache](../capabilities/caching.md#what-invalidates-a-cache). A Claude run that starts with tool
-output keeps it once thinking turns on, with the output tool offered under `toolChoice={'auto': {}}`. OpenAI GPT-5.6
-and GPT-6 accept output tools while they think, so they keep tool output (offered without a forced `toolChoice`, as
-for these models without thinking). Models other than Claude, xAI Grok, and OpenAI GPT-5.6 and GPT-6 don't accept
-output tools alongside thinking, so there a request that thinks switches to
-[`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
+output keeps it once thinking turns on, with the output tool offered under `toolChoice={'auto': {}}`. OpenAI GPT-5.6,
+GPT-6 and GPT-6.1 accept output tools while they think, so they keep tool output, with the same `toolChoice` as
+without thinking (see [OpenAI GPT tool choice](#openai-gpt-tool-choice)). Models other than Claude, xAI Grok, and
+OpenAI GPT-5.6, GPT-6 and GPT-6.1 don't accept output tools alongside thinking, so there a request that thinks switches
+to [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
 
 xAI Grok 4.6 and 4.7 (`us.xai.grok-4.6`, `global.xai.grok-4.6`, `us.xai.grok-4.7`, `global.xai.grok-4.7`) always
 reason, and Pydantic AI keeps forcing tool choice with them, since Converse accepts a forced tool choice with Grok 4.6
 while it reasons. A `thinking` setting does not change this: `tool_choice='required'`, a single forced tool, and
 [`ToolOutput`][pydantic_ai.output.ToolOutput] keep working.
+
+### OpenAI GPT tool choice
+
+On Converse, Pydantic AI sends a `toolChoice` to GPT-5.6 Sol, GPT-6 Sol and Astra, and GPT-6.1 Sol and Terra, with or
+without thinking: `tool_choice='required'`, a single forced tool, and an output tool send a forced `toolChoice`, and
+function tools in a run that can end with text are offered under `toolChoice={'auto': {}}`.
+
+GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna accept a forced `toolChoice` too, but Pydantic AI doesn't send one to them:
+in live runs, forcing made GPT-5.6 Terra (at `thinking='low'` and `'high'`) and GPT-6 Luna (at `thinking='low'`)
+answer wrong more often, and GPT-5.6 Luna take extra requests to finish runs with both function tools and an output
+tool. Their output tool is offered without a forced `toolChoice`, and `tool_choice='required'` or a single forced tool
+raises a [`UserError`][pydantic_ai.exceptions.UserError] unless you set the profile opt-in, which forces tool use with
+them as with the other five:
+`BedrockConverseModel('global.openai.gpt-6-luna', profile={'bedrock_supports_tool_choice': True})`.
 
 ### Claude thinking from other platforms
 
