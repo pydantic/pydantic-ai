@@ -6,12 +6,14 @@ Like `test_claude_agent.py`, these run the real Claude Agent SDK against `claude
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, NativeToolCallPart, TextPart, ToolCallPart, WebFetchTool, WebSearchTool
-from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.capabilities import NativeTool, WebFetch
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
 
@@ -22,7 +24,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
-    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, text, web_search_use
+    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, text, tool_use, web_search_use
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
@@ -272,6 +274,41 @@ async def test_web_fetch_is_refused():
 
     with pytest.raises(UserError, match='WebFetchTool'):
         await Agent(model, capabilities=[NativeTool(WebFetchTool())]).run('Fetch.')
+
+    assert fake.sessions == []
+
+
+async def test_web_fetch_with_local_falls_back_to_the_local_fetch_tool():
+    """Claude Code's own `WebFetch` isn't bridged, so `WebFetch(local=True)` runs Pydantic AI's tool as a function tool."""
+    page = httpx.Response(
+        200,
+        text='<html><head><title>Docs</title></head><body><p>Hello</p></body></html>',
+        headers={'content-type': 'text/html'},
+        request=httpx.Request('GET', 'https://example.com'),
+    )
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'web_fetch', {'url': 'https://example.com'})], stop_reason='tool_use'),
+        FakeResponse([text('It says hello.')]),
+    )
+
+    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=page):
+        result = await Agent(model, capabilities=[WebFetch(local=True)]).run('What does example.com say?')
+
+    assert result.output == 'It says hello.'
+    [session] = fake.sessions
+    assert (session.options.tools, session.options.allowed_tools) == ([], [])
+    [fetched] = session.tool_results
+    assert 'Hello' in fetched['content'][0]['text']
+    call = result.all_messages()[1]
+    assert isinstance(call, ModelResponse)
+    assert [(type(part), part.tool_name) for part in call.parts] == [(ToolCallPart, 'web_fetch')]
+
+
+async def test_web_fetch_without_local_is_refused_as_on_a_model_without_native_fetch():
+    model, fake = claude_agent()
+
+    with pytest.raises(UserError, match='not supported'):
+        await Agent(model, capabilities=[WebFetch()]).run('Fetch.')
 
     assert fake.sessions == []
 
