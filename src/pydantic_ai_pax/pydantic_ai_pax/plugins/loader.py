@@ -115,6 +115,8 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
     error: str | None = None
     ignored: str | None = None
     """The notice for saved settings this build ignored at the last load, if any."""
+    launched: bool = False
+    """Disabled but named by `pax -x` for this launch, which loads it anyway."""
     included_in: str | None = None
     """The loaded plugin that already includes this one, which keeps it off; see `compatibility.INCLUDED`."""
 
@@ -134,11 +136,11 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
 
     @property
     def own_status(self) -> Literal['on', 'off', 'idle', 'failed']:
-        """Loaded, turned off, on but not loaded, or on but failed to load, whether or not another plugin includes it."""
+        """Loaded, turned off, on but not loaded, or on (or named by `pax -x` for this launch) but failed to load, whether or not another plugin includes it."""
         if self.loaded is not None:
             return 'on'
         if not self.declaration.enabled:
-            return 'off'
+            return 'failed' if self.launched and self.error else 'off'
         return 'failed' if self.error else 'idle'
 
     @property
@@ -155,7 +157,7 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
             # Disabled but loaded only for this launch, as `pax -x NAME` loads it: off again next time.
             return 'enabled, loaded' if self.declaration.enabled else 'disabled, loaded for this launch'
         if not self.declaration.enabled:
-            return 'disabled'
+            return f'disabled, failed for this launch: {self.error}' if self.launched and self.error else 'disabled'
         return f'enabled, failed: {self.error}' if self.error else 'enabled, not loaded'
 
 
@@ -316,6 +318,7 @@ class SessionPlugins(Generic[DepsT]):
         includes = self._loaded_includes()
         for entry in refreshed.values():
             entry.included_in = included_by(entry.declaration.factory, includes)
+            entry.launched = not entry.declaration.enabled and self.wanted(entry)
         return list(refreshed.values())
 
     def _loaded_includes(self) -> dict[str, frozenset[str]]:

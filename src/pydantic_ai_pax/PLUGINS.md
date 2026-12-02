@@ -1097,7 +1097,9 @@ startup files. Use a separate OS identity or sandbox for untrusted agent work.
 `pax -x NAME` loads a plugin for one launch even when its declaration says
 `enabled: false`. Such a plugin sees itself in `host.plugins` as `on`, listed as
 `disabled, loaded for this launch`, and `host.save_settings` keeps its saved
-enabled flag as it was, so the next `pax` without `-x` leaves it off.
+enabled flag as it was, so the next `pax` without `-x` leaves it off. If it
+fails to load, `host.plugins` reports it as `failed` with its error, and it is
+listed as `disabled, failed for this launch: ERROR`.
 
 Three ways to install one:
 
@@ -2581,14 +2583,15 @@ for `/agent` and `/mcp`:
 ```
 
 The left side lists every plugin with `●` for on and `○` for off, a coloured
-status (`on`, `off`, `failed`, or `idle` when enabled but not loaded yet), and
-where it came from (`built-in`, `project`, `drop-in`, or `installed`). The
-colours follow your `/theme`. The right side shows details for the highlighted
-one: a description, its source, what it registered, whether it has a settings
-menu, and the last error if loading failed. The description is the first
-paragraph of the plugin's docstring: the class's for `module:Class`, otherwise
-the module's. Pax reads it from the source file without importing it, so a
-plugin that is off runs no code to describe itself.
+status (`on`, `off`, `failed` when an enabled or `pax -x` plugin failed to load,
+or `idle` when enabled but not loaded yet), and where it came from (`built-in`,
+`project`, `drop-in`, or `installed`). The colours follow your `/theme`. The
+right side shows details for the highlighted one: a description, its source,
+what it registered, whether it has a settings menu, and the last error if
+loading failed. The description is the first paragraph of the plugin's
+docstring: the class's for `module:Class`, otherwise the module's. Pax reads it
+from the source file without importing it, so a plugin that is off runs no code
+to describe itself.
 
 Enter or Space turns the highlighted plugin on or off; `c` configures it, `r`
 reloads it, and `d` removes it. Press `/` to search: while searching, every key you type
