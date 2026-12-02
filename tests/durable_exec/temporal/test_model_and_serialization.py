@@ -4277,18 +4277,29 @@ def _rate_limited(retry_after: float | None) -> ModelHTTPError:
     return ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='m', retry_after=retry_after)
 
 
-def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors():
+@pytest.mark.parametrize(
+    ('retry_afters', 'next_retry_delay'),
+    [
+        pytest.param((7.0, 3.0), timedelta(seconds=3), id='shortest'),
+        # Outside an activity, the default retry policy's `maximum_interval` of 100 seconds caps the delay.
+        pytest.param((3600.0, 7200.0), timedelta(seconds=100), id='capped'),
+    ],
+)
+def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors(
+    retry_afters: tuple[float, float], next_retry_delay: timedelta
+):
     """A chain whose retryable models all asked for a wait is retried once the soonest of them accepts a request.
 
     The authentication error, which the model activity's `non_retryable_model_errors` lists, doesn't count, as no
     retry is waiting on it.
     """
+    first, second = retry_afters
     group = FallbackExceptionGroup(
         'All models from FallbackModel failed',
         [
-            _rate_limited(7.0),
+            _rate_limited(first),
             ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m'),
-            _rate_limited(3.0),
+            _rate_limited(second),
         ],
     )
     with pytest.raises(ApplicationError) as raised:
@@ -4297,7 +4308,7 @@ def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors
     assert (raised.value.type, raised.value.non_retryable, raised.value.next_retry_delay) == (
         'FallbackExceptionGroup',
         False,
-        timedelta(seconds=3),
+        next_retry_delay,
     )
     assert raised.value.__cause__ is group
 
