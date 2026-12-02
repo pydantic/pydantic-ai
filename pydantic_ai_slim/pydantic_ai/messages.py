@@ -8714,7 +8714,10 @@ class ModelResponseRejectedEvent:
     """Why the response was rejected.
 
     - A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] when the model is asked again with
-      feedback: it's the part the next request sends.
+      feedback: it carries the retry's message and cause. The next request sends that feedback, except that
+      when a capability below `'operator'` authority raised the retry from a
+      [model request hook](../capabilities/custom.md#model-request-hooks), it's sent within the capability's
+      ceiling, as the capability's own text, not as this part in the application's voice.
     - A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] with `outcome='rejected'` when a
       capability replaced the response with one of its own.
     """
