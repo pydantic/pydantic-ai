@@ -1621,7 +1621,8 @@ async def test_event_stream_idle_hang_up_without_a_message_is_not_backed_off(mon
     sleeps = _record_sleeps(monkeypatch)
     monkeypatch.setattr(_event_stream, '_IDLE_HANGUP_SECONDS', 0.0)
     subscriptions: list[str | None] = []
-    script = [[]] * 30 + [['error']]
+    script: list[list[str]] = [[] for _ in range(30)]
+    script.append(['error'])
     events = HatchetAgentRunEvents(_scripted_subscriptions(script, subscriptions), topic='topic', output_type=str)
     assert [event async for event in events] == []
     assert events.error == 'Boom'
