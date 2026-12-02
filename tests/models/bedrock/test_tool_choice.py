@@ -15,6 +15,7 @@ from pydantic_ai import ModelRequest, ToolCallPart
 from pydantic_ai.agent import Agent
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -24,6 +25,8 @@ from ...conftest import try_import
 from ..conftest import capture_bedrock_request_bodies
 
 with try_import() as imports_successful:
+    from botocore.client import BaseClient
+
     from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
 
 pytestmark = [
@@ -32,20 +35,24 @@ pytestmark = [
 ]
 
 
+@pytest.fixture
+def bedrock_gateway_provider(gateway_api_key: str | None) -> Provider[BaseClient]:
+    return gateway_provider(
+        'bedrock',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+
+
 async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
-    allow_model_requests: None, gateway_api_key: str | None
+    allow_model_requests: None, bedrock_gateway_provider: Provider[BaseClient]
 ) -> None:
     """GPT-6 Sol's profile enables forced tool choice, so the output tool is forced while the model reasons."""
 
     class DigitCount(BaseModel):
         count: int
 
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel('global.openai.gpt-6-sol', provider=provider)
+    model = BedrockConverseModel('global.openai.gpt-6-sol', provider=bedrock_gateway_provider)
     agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
     with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
@@ -62,15 +69,10 @@ async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
 
 
 async def test_gateway_bedrock_openai_tool_choice_required(
-    allow_model_requests: None, gateway_api_key: str | None
+    allow_model_requests: None, bedrock_gateway_provider: Provider[BaseClient]
 ) -> None:
     """GPT-6.1 Terra's profile enables forced tool choice, so `tool_choice='required'` is sent."""
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=provider)
+    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=bedrock_gateway_provider)
     weather = ToolDefinition(
         name='get_weather', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
     )
@@ -96,7 +98,7 @@ async def test_gateway_bedrock_openai_tool_choice_required(
 )
 async def test_gateway_bedrock_openai_function_tools_tool_choice(
     allow_model_requests: None,
-    gateway_api_key: str | None,
+    bedrock_gateway_provider: Provider[BaseClient],
     model_name: str,
     tool_choice: dict[str, dict[str, str]] | None,
 ) -> None:
@@ -104,12 +106,7 @@ async def test_gateway_bedrock_openai_function_tools_tool_choice(
 
     GPT-6 Luna's profile leaves forcing off, so its requests carry no `toolChoice`.
     """
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel(model_name, provider=provider)
+    model = BedrockConverseModel(model_name, provider=bedrock_gateway_provider)
     agent = Agent(model)
 
     @agent.tool_plain
@@ -124,15 +121,10 @@ async def test_gateway_bedrock_openai_function_tools_tool_choice(
 
 
 async def test_gateway_bedrock_openai_single_forced_tool(
-    allow_model_requests: None, gateway_api_key: str | None
+    allow_model_requests: None, bedrock_gateway_provider: Provider[BaseClient]
 ) -> None:
     """GPT-6.1 Terra's profile enables forced tool choice, so a single forced tool is sent as Converse's `tool` choice."""
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=provider)
+    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=bedrock_gateway_provider)
     weather = ToolDefinition(
         name='get_weather', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
     )
