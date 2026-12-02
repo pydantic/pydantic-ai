@@ -144,6 +144,10 @@ class Deps:
     city_prefix: str
 
 
+class StrictDeps(BaseModel, strict=True):
+    day: date
+
+
 @dataclass
 class Calls:
     """What the models and tools saw, in the worker that ran them."""
@@ -976,6 +980,34 @@ def _build_unencodable_model_error(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+def _build_strict_deps(hatchet: Hatchet, name: str, *, deps_type_on_capability: bool) -> Scenario:
+    """A tool reading a strict `deps` field JSON holds as a string, with `deps_type` given to the agent or capability."""
+    calls: list[str] = []
+
+    async def which_day(ctx: RunContext[StrictDeps]) -> str:
+        calls.append(type(ctx.deps.day).__name__)
+        return ctx.deps.day.isoformat()
+
+    if deps_type_on_capability:
+        durability = HatchetDurability[StrictDeps](hatchet, deps_type=StrictDeps)
+        agent = Agent(
+            _call_then_answer({'which_day': {}}),
+            name=name,
+            toolsets=[FunctionToolset([which_day], id='tools')],
+            capabilities=[durability],
+        )
+    else:
+        durability = HatchetDurability[StrictDeps](hatchet)
+        agent = Agent(
+            _call_then_answer({'which_day': {}}),
+            name=name,
+            deps_type=StrictDeps,
+            toolsets=[FunctionToolset([which_day], id='tools')],
+            capabilities=[durability],
+        )
+    return _scenario(hatchet, agent, durability, calls, deps=StrictDeps(day=date(2026, 1, 1)))
+
+
 def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenario]:
     continuation, continuation_model = _build_continuation(hatchet)
     CONTINUATION_MODELS.append(continuation_model)
@@ -997,6 +1029,8 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'anonymous_capability': _build_anonymous_capability(hatchet),
         'json_argument': _build_json_argument(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
+        'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
+        'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
         **{
             name: _build_tool_metadata(hatchet, name, metadata, **flags)
             for name, (metadata, flags) in TOOL_METADATA_CASES.items()
@@ -1282,22 +1316,17 @@ async def test_parallel_tool_results_are_published_in_call_order(app: App):
     assert results == ['first', 'second']
 
 
-def test_strict_deps_cross_the_task_boundary(app: App):
+async def test_strict_deps_cross_the_task_boundary(app: App):
     """`deps` cross as JSON, so a strict model's fields that JSON holds as strings, like a date, are read back."""
-
-    class StrictDeps(BaseModel, strict=True):
-        day: date
-
-    agent = Agent(
-        TestModel(), name='strict_deps', deps_type=StrictDeps, capabilities=[HatchetDurability[StrictDeps](app.hatchet)]
-    )
-    durability = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
-    deps = StrictDeps(day=date(2026, 1, 1))
-    assert durability.load_deps(durability.dump_deps(deps)) == deps
+    assert await _run(app, 'strict_deps') == {'output': 'which_day=2026-01-01'}
+    assert app.scenarios['strict_deps'].calls == ['date']
 
 
 def test_request_sets_cross_sorted():
-    """A set crosses as a sorted list, as its iteration order changes with the hash seed of the worker replaying it."""
+    """A set crosses as a sorted list, as its iteration order changes with the hash seed of the worker replaying it.
+
+    A unit test: a run has one hash seed, so it can't show a replaying worker dumping the set in another order.
+    """
     parameters = ModelRequestParameters(revealed_tool_names={'charlie', 'alpha', 'bravo'})
     payload = _sort_sets(
         _RequestWire, {'model_request_parameters': {'revealed_tool_names': list(parameters.revealed_tool_names)}}
@@ -1736,16 +1765,10 @@ def test_stream_agent_events_of_named_capability(app: App):
     assert HatchetDurability(app.hatchet, event_stream=True, name='named').stream_agent_events('run-id').cursor is None
 
 
-def test_deps_type_given_to_the_capability(app: App):
-    """A `deps_type` given to the capability is what `deps` cross a task boundary as."""
-    agent = Agent(
-        TestModel(),
-        name='deps_type',
-        deps_type=Deps,
-        capabilities=[HatchetDurability[Deps](app.hatchet, deps_type=Deps)],
-    )
-    durability = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
-    assert durability.load_deps(durability.dump_deps(Deps(city_prefix='x'))) == Deps(city_prefix='x')
+async def test_deps_type_given_to_the_capability(app: App):
+    """A `deps_type` given to the capability of an agent without one is what `deps` cross a task boundary as."""
+    assert await _run(app, 'deps_type') == {'output': 'which_day=2026-01-01'}
+    assert app.scenarios['deps_type'].calls == ['date']
 
 
 def test_non_retryable_model_errors_are_ignored_with_retry_on_model_errors(app: App):
