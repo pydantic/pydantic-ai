@@ -752,6 +752,7 @@ async def _hand_approval_on(ctx: RunContext[None], requests: DeferredToolRequest
 approval_code_mode_agent = Agent(
     FunctionModel(_snippet_model),
     name='code_mode_temporal_approval_agent',
+    deps_type=type(None),
     toolsets=[FunctionToolset(tools=[Tool(remove_file, requires_approval=True)], id='files')],
     capabilities=[
         CodeMode(tools=['remove_file']),
