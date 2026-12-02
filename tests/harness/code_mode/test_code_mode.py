@@ -3422,9 +3422,61 @@ class TestCodeMode:
         assert 'gen_ai.tool.call.id' in add_span['attributes']
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-    @pytest.mark.parametrize('include_binary_content', [False, True])
+    @pytest.mark.parametrize(
+        ('include_binary_content', 'expected'),
+        [
+            pytest.param(
+                False,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                        {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-excluded',
+            ),
+            pytest.param(
+                True,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
+                        {
+                            'data': 'iVBORyBuZXN0ZWQ=',
+                            'media_type': 'image/png',
+                            'vendor_metadata': None,
+                            'kind': 'binary',
+                            'identifier': 'b9e1dd',
+                        },
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-included',
+            ),
+        ],
+    )
     async def test_run_code_span_records_nested_tool_return_binary_content(
-        self, include_binary_content: bool, capfire: CaptureLogfire
+        self, include_binary_content: bool, expected: object, capfire: CaptureLogfire
     ) -> None:
         """Without binary content, the return part `CodeMode` keeps for a nested call drops its binary data.
 
@@ -3471,49 +3523,7 @@ class TestCodeMode:
         spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
         result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
         [nested] = result['metadata']['tool_returns'].values()
-        assert (result['return_value'], nested['content'], nested['metadata']) == (
-            snapshot(
-                (
-                    {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
-                    {
-                        'data': 'iVBORyBuZXN0ZWQ=',
-                        'media_type': 'image/png',
-                        'vendor_metadata': None,
-                        'kind': 'binary',
-                        'identifier': 'b9e1dd',
-                    },
-                    {
-                        'mcp_app': {
-                            'resource_uri': 'ui://charts/view',
-                            'tool_input': {},
-                            'result': {
-                                'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
-                                'isError': False,
-                            },
-                            'toolset_id': 'charts',
-                        }
-                    },
-                )
-            )
-            if include_binary_content
-            else snapshot(
-                (
-                    {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
-                    {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
-                    {
-                        'mcp_app': {
-                            'resource_uri': 'ui://charts/view',
-                            'tool_input': {},
-                            'result': {
-                                'content': [{'type': 'image', 'mimeType': 'image/png'}],
-                                'isError': False,
-                            },
-                            'toolset_id': 'charts',
-                        }
-                    },
-                )
-            )
-        )
+        assert (result['return_value'], nested['content'], nested['metadata']) == expected
 
     # ---------------------------------------------------------------------------
     # Error handling improvements
