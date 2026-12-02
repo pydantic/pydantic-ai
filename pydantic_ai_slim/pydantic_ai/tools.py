@@ -496,7 +496,7 @@ class Tool(Generic[ToolAgentDepsT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -782,9 +782,9 @@ class ToolDefinition:
     `strict=False` keeps the whole request on `AUTO` (Gemini's mode is request-wide, not per-tool).
     When `None` (the default), the value is inferred per provider: OpenAI enables strict mode when the
     `parameters_json_schema` is strict-compatible; Google defaults to `VALIDATED` on supported models
-    (Gemini 2.5+); Anthropic and Bedrock leave it off unless you explicitly set `strict=True`.
+    (Gemini 2.5+); Anthropic, Bedrock and Mistral leave it off unless you explicitly set `strict=True`.
 
-    Note: this is currently supported by OpenAI, Anthropic, Google, and Bedrock models. See
+    Note: this is currently supported by OpenAI, Anthropic, Google, Mistral, and Bedrock models. See
     [Strict Mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode) for the full per-provider table.
     """
 
