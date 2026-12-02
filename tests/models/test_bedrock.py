@@ -125,6 +125,7 @@ with try_import() as imports_successful:
     from cassetter import Cassette
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
     from mypy_boto3_bedrock_runtime.type_defs import MessageUnionTypeDef, SystemContentBlockTypeDef, ToolTypeDef
+    from openai import OpenAIError
     from urllib3 import HTTPConnectionPool, HTTPResponse
     from urllib3.exceptions import ProtocolError as Urllib3ProtocolError, ReadTimeoutError as Urllib3ReadTimeoutError
 
@@ -968,10 +969,9 @@ async def test_bedrock_sso_token_refresh_error_not_wrapped(
     error = TokenRetrievalError(provider='sso', error_msg='Token has expired and refresh failed')
     _expire_aws_credentials(env, mocker, error)
 
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises((TokenRetrievalError, OpenAIError)) as exc_info:
         await make_model().request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
 
-    assert not isinstance(exc_info.value, ModelAPIError)
     assert error in (exc_info.value, exc_info.value.__cause__)
 
 
