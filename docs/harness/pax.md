@@ -116,10 +116,27 @@ A few keys to know:
 | <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays, and queued messages run next, in order. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
+| <kbd>Ctrl</kbd>+<kbd>J</kbd> | Insert a newline, including when Shift+Enter arrives as plain Enter. On Windows it steers. |
+| <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft. |
+| <kbd>F4</kbd> | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode. |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
 | <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit. |
+
+Run `/input` to configure send, steer, and newline keys and choose Mac, PC, or neutral
+labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
+closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
+stay unchanged unless you remap them. Mac hints use Return and Option.
+
+F4 then `m` switches new busy prompts between **after turn** (the default) and
+**next checkpoint**, after current tool work and before the next feasible model
+request. With older queued entries or a saved edit, choose **Steer/promote** at the
+next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
+falls back; commands keep their own routing. Held edits say
+**Editing - won't send while you edit it** and do not count as pending.
+See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
+for queue ordering, Save/requeue, and Stop editing.
 
 Type `/` to see every command, or `/help` for the full list.
 
@@ -151,8 +168,9 @@ These are on from the start:
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
-- `compaction`: summarises older messages, and `/compact`
+- `compaction`: summarises older messages, `/compact`, and `/auto-compact`
 - `refinement`: `/refine`, which has the model review and revise its last answer
+- `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
 - `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
@@ -194,15 +212,21 @@ with its exit code and line count, such as `⎿ exit 0 · 23 lines`, in red when
 command fails. A failed or refused call of any tool gets a red row with the reason.
 The rest of the shell output stays out of the way: press <kbd>Ctrl</kbd>+<kbd>O</kbd> to
 show it under the row, or `/set display.tool_output true` to always print a preview; the
-model always gets the full output. To list fewer lines, `/set display.tool_calls grouped`
-counts calls in a row instead, such as `● shell 4, grep 2`. That style prints no result
-rows.
+model always gets the full output. Consecutive file reads, searches, and listings share one
+line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
+call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
+instead, such as `● shell 4, grep 2`. That style prints no result rows.
 
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick
 an answer with the arrow keys and <kbd>Enter</kbd>, or press its number. **Other** lets you type
 your own answer. <kbd>Esc</kbd> declines; the model is told, and carries on with a choice it states.
+
+To keep typing while questions and approvals wait, set `input.questions` to `composer` in `/input`.
+Press <kbd>F2</kbd> to review a waiting question's choices; <kbd>F2</kbd> returns to your draft. Sending
+your draft while a question waits offers **Answer this question** or **Queue follow-up**, with a
+remember-my-choice option. It never approves tools: approvals require explicitly focusing their choices.
 
 ![The model asking which CI service to use, with three numbered choices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/ask-user.png)
 
@@ -246,7 +270,8 @@ and the status row prefixes a known cost with `>=`.
 
 When the conversation nears the model's context limit, Pax summarises older messages
 for you. Run `/compact` to do it now, and add a note to say what the summary must keep,
-such as `/compact keep the API decisions`.
+such as `/compact keep the API decisions`. To choose when it happens, run `/auto-compact` and
+press Space to step through the levels, or type it: `/auto-compact 70%` or `/auto-compact 150k`.
 
 ![/usage table, /cost line, and /compact reporting the tokens it saved](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/usage.png)
 
@@ -275,7 +300,8 @@ keeps the titles taken from each session's first prompt. Press <kbd>/</kbd> to s
 
 From your shell, `pax --resume` opens the same browser, and `pax --continue` (`-c`)
 restores the most recent session in the current directory. `/resume claude` and
-`/resume codex` continue a session you started in Claude Code or Codex.
+`/resume codex` continue a session you started in Claude Code or Codex, in the folder
+it ran in.
 
 With `/web` running, the browser can open other sessions while this one runs. `/resume`
 of one of them shows it here, even mid-turn, instead of copying it; the session you
@@ -416,8 +442,9 @@ closes; it stays saved, so click it to pick it up again. See
 
 ## Pax in your own code
 
-- `pax -p "Explain this repository"` runs one prompt and prints only the answer.
+- `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
 - `pax --agent my_module:agent` chats with your own Pydantic AI agent.
+- `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
 
@@ -523,8 +550,9 @@ In the web UI, **Update…** in Settings › About installs from any session's p
 restart reopens the session the terminal shows, or under `pax --web`, the one Pax started with.
 While other live sessions run turns, as ones the browser opened can, `/update now`
 and `/reload` ask you to try again when they finish; bare `/update` still shows the
-menu. Installs and reloads restart Pax in the folder it started in, so a session
-from another folder shown in the terminal cannot run them. While another `pax` process
+menu. Installs and reloads restart Pax in the folder it started in, or the one a resumed
+Claude Code or Codex session moved it to, so a session from another folder shown in the
+terminal cannot run them. While another `pax` process
 runs from the same install, updating would break it, so Pax asks you to quit it first.
 
 When a newer build is out, the status row tells you, for example
@@ -544,8 +572,8 @@ There are two channels. Pick one with `/set updates.channel`:
 
 `/update now` works when Pax was installed with `uv tool install`. On Windows, Pax closes
 first and installs in a new PowerShell window; start `pax` again when it is done.
-`/update now` reinstalls `pydantic-ai-pax` without extras or `--with` packages, so add those
-again afterwards. See
+`/update now` reinstalls `pydantic-ai-pax` with the extras you installed it with, but without
+`--with` packages, so add those again afterwards. See
 [Updating](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#updating)
 in the reference for the details.
 

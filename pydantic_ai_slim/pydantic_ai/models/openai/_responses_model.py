@@ -58,7 +58,6 @@ from typing_extensions import TypedDict
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
@@ -124,7 +123,7 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...native_tools._tool_search import ToolSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole
 from ...providers import Provider, infer_provider
@@ -407,8 +406,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        await self._websocket.exit()
-        return await super().__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self._websocket.exit()
+        finally:
+            # A cancellation can cut closing a socket on another loop, and the provider is released all the same.
+            suppress = await super().__aexit__(exc_type, exc_val, exc_tb)
+        return suppress
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         return self._websocket.lease()
@@ -1269,7 +1272,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             parts=items
             if response.status in (None, 'completed')
             else block_computer_calls(items, model_request_parameters),
-            usage=map_usage(response, self._provider.name, self._provider.base_url, self.model_name),
+            usage=self._map_usage(response),
             model_name=response.model,
             provider_response_id=response.id,
             timestamp=timestamp,
@@ -1280,6 +1283,22 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             state=state,
             provider_details=provider_details or None,
         )
+
+    def _map_usage(self, response: responses.Response) -> usage.RequestUsage:
+        """Map a response's usage.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` to provide their own usage mapping.
+        """
+        return map_usage(response, self._provider.name, self._provider.base_url, self.model_name)
+
+    def _map_web_search_call(
+        self, item: responses.ResponseFunctionWebSearch
+    ) -> tuple[NativeToolCallPart, NativeToolReturnPart]:
+        """Map a `web_search_call` output item to its call and return parts.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` whose API extends the item.
+        """
+        return map_web_search_tool_call(item, self.system)
 
     def _map_output_items(  # noqa: C901
         self,
@@ -1310,7 +1329,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 case responses.ResponseCodeInterpreterToolCall():
                     items.extend(self._map_code_interpreter_call(item))
                 case responses.ResponseFunctionWebSearch():
-                    items.extend(map_web_search_tool_call(item, self.system))
+                    items.extend(self._map_web_search_call(item))
                 case responses.ResponseToolSearchCall():
                     items.extend(self._map_tool_search_call(item, tool_search_outputs))
                 case responses.ResponseToolSearchOutputItem():
@@ -1356,7 +1375,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # follows a generated image, or `text=null` from gateways like Bifrost) doesn't make a part.
             if not isinstance(content, responses.ResponseOutputText) or not content.text:
                 continue
-            citations = map_responses_citations(content.annotations, content.text)
+            citations = map_responses_citations(
+                content.annotations,
+                content.text,
+                content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
+            )
             part_provider_details: dict[str, Any] = {}
             if citations:
                 part_provider_details.update(responses_citations_provider_details(content.annotations))
@@ -1432,6 +1455,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if output_item := tool_search_outputs.get(call_part.tool_call_id):
                 yield build_tool_search_return_part(call_part.tool_call_id, output_item, self.system)
 
+    @property
+    def _streamed_response_cls(self) -> type[OpenAIResponsesStreamedResponse]:
+        """Returns the `StreamedResponse` type that will be used for streamed responses.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` to provide their own `StreamedResponse` type.
+        """
+        return OpenAIResponsesStreamedResponse
+
     async def _process_streamed_response(
         self,
         response: AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream,
@@ -1481,7 +1512,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
             # A retry can overflow to HTTP after this request copy reserved a socket lane.
             is_websocket = isinstance(response, ResponsesWebSocketStream)
-        streamed_response = OpenAIResponsesStreamedResponse(
+        streamed_response = self._streamed_response_cls(
             model_request_parameters=model_request_parameters,
             _model_name=model_name,
             _model_settings=model_settings,
@@ -1494,6 +1525,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             _is_websocket=is_websocket,
             _tool_call_ids_are_response_scoped=tool_call_ids_are_response_scoped,
             _process_provider_details=self._process_provider_details,
+            _citation_content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
         )
         streamed_response.canonical_system = self._canonical_system_stamp
         if tool_call_ids_are_response_scoped:
@@ -2349,6 +2381,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         set_reasoning_context(reasoning, reasoning_context, self.profile)
         if reasoning_summary:
             reasoning['summary'] = reasoning_summary
+        elif model_settings.get('thinking_summary') and self._request_thinks(model_settings, model_request_parameters):
+            # Every reasoning model accepts `auto`, unlike `concise`. Summaries aren't requested by default because
+            # they may require organization verification.
+            reasoning['summary'] = 'auto'
         return reasoning or OMIT
 
     def _request_thinks(
@@ -2361,6 +2397,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
         # `_translate_thinking` sends an explicit effort instead of the one unified `thinking` maps to.
         return ('openai_reasoning_effort',) if model_settings.get('openai_reasoning_effort') is not None else ()
+
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_translate_thinking` sends an explicit summary instead of the one `thinking_summary` asks for.
+        return ('openai_reasoning_summary',) if model_settings.get('openai_reasoning_summary') else ()
 
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
         return model_settings.get('openai_reasoning_effort') is not None
@@ -2861,15 +2901,23 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Whether the OpenAI conversation holds `response`.
 
         OpenAI adds a response's input and output items to its conversation only once the response completes.
-        A response whose stream dropped or was cancelled before it finished may have completed anyway, or not,
-        so its output items are looked up among the conversation's newest items. One with no item IDs to look
-        up is taken as missing.
+        A response whose stream dropped, was cancelled, or ended before its terminal event may have completed
+        anyway, or not, so its output items are looked up among the conversation's newest items. With no item IDs
+        to look up, a dropped or cancelled response is taken as missing, and one whose stream ended before its
+        terminal event as held.
 
         Only the newest page, of up to 100 items, is read. The caller stops at the first response the
         conversation holds, so a held response is on that page unless something else added 100 or more items to
-        the conversation since.
+        the conversation since. When the page is full and lacks the response's items, a dropped or cancelled
+        response is taken as missing and sent again, and one whose stream ended before its terminal event as held.
+        Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
+        again, and a tool result whose call the conversation lacks.
         """
-        if response.state != 'interrupted' or response.finish_reason is not None:
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        cut_off = response.state == 'interrupted' or ended_early
+        if not cut_off or response.finish_reason is not None:
             return True
         item_ids = {
             part.id
@@ -2877,13 +2925,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
         }
         if not item_ids:
-            return False
+            return ended_early
         extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(
                 conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
             )
-        return not item_ids.isdisjoint(item.id for item in items.data)
+        return not item_ids.isdisjoint(item.id for item in items.data) or (ended_early and items.has_more is True)
 
     async def _map_messages(
         self,
@@ -3296,6 +3344,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             param['namespace'] = synthesized_ns
         return param
 
+    def _map_native_tool_call_replay(
+        self, item: NativeToolCallPart, message: ModelResponse
+    ) -> list[responses.ResponseInputItemParam] | None:
+        """The input items that send `item` back in place of the default mapping, or `None` to map it as usual.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` whose API extends a native tool's items.
+        An empty list sends nothing for the call.
+        """
+        return None
+
     def _map_response_native_tool_call_part(
         self,
         item: NativeToolCallPart,
@@ -3305,6 +3363,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         from_same_provider: bool,
         should_send_item_id: bool,
     ) -> None:
+        if (replay := self._map_native_tool_call_replay(item, response_context.message)) is not None:
+            context.openai_messages.extend(replay)
+            # Text after the call starts a new message item.
+            response_context.message_item = None
+            return
         # Hosted tool-search items carry their state inline, so they replay to any provider
         # that accepts this one's stateless data; their IDs stay with the same provider.
         if (

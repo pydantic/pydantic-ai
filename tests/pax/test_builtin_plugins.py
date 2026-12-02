@@ -28,6 +28,7 @@ CURATED = {
     'repo_context',
     'compaction',
     'refinement',
+    'system_one',
     'detect_loops',
     'persistence',
     'observability',
