@@ -3,8 +3,9 @@
 Each case's `calls` run with every capability it builds lowered to `with_authority('none')`, once as plain tool calls
 (the native route) and once through each other route in `ROUTES`. What a call returns travels in a carrier of the
 route's own, such as the `run_code` result or a background result, so the check compares everything else the calls
-put in the history: each part's type, source, capability id, authority and frame must be the native route's. The
-same tools must run, too, so a call a route never makes can't pass.
+put in the history: each part's type, source, capability id, authority, frame and scope must be the native route's,
+and for `PROBES`, whose calls put fixed content there, its content too. The same tools must run, so a call a route
+never makes can't pass.
 
 A route that breaks this for a case is a known finding, marked `xfail(strict=True)` in `KNOWN` with what fixes it, so
 the fix fails the suite until its entry is removed. A route that doesn't apply to a case is skipped with its reason.
@@ -145,10 +146,11 @@ async def _rebuild_definitions(ctx: RunContext[None], tool_defs: list[ToolDefini
     ]
 
 
-async def _through(route: Route, calls: Calls, directory: Path, kernel: IPythonKernel | None = None) -> RouteRun:
-    """What the calls do on `route`."""
+async def _through(
+    route: Route, calls: Calls, native: RouteRun, directory: Path, kernel: IPythonKernel | None = None
+) -> RouteRun:
+    """What the calls do on `route`, given what they did natively."""
     if route == 'type_adapter':
-        native = await run_native(calls, directory)
         loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
         return RouteRun(loaded, native.ran)
     capabilities, observer = await build_lowered(calls, directory)
@@ -206,7 +208,7 @@ async def _assert_same(name: str, route: Route, directory: Path, kernel: IPython
     calls = case_calls(name)
     native = await run_native(calls, directory / 'native')
     assert native.ran, 'the calls ran no tool'
-    routed = await _through(route, calls, directory / route, kernel)
+    routed = await _through(route, calls, native, directory / route, kernel)
     with_content = name in PROBES
     expected = typed_history(native.messages, with_content=with_content)
     actual = typed_history(routed.messages, with_content=with_content)

@@ -95,7 +95,7 @@ from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._inline_snapshot import snapshot
 from tests.conftest import RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 from tests.harness._rendering import sent_messages
 from tests.harness.conftest import IsPartialDict
 from tests.models.conftest import json_objects
@@ -107,12 +107,6 @@ with try_import() as provider_imports:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
-
-
-class FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
 class _SubclassedMemory(Memory[object]):
@@ -2403,14 +2397,14 @@ class TestInjection:
                     'id': 'chatcmpl-1',
                     'object': 'chat.completion',
                     'created': 0,
-                    'model': 'gpt-5.6-sol',
+                    'model': 'gpt-5.2',
                     'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
                     'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
                 },
             )
 
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-        model = OpenAIChatModel('gpt-5.6-sol', provider=OpenAIProvider(api_key='x', http_client=client))
+        model = OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(api_key='x', http_client=client))
         await Agent(model, capabilities=[Memory(store=store)]).run('next', message_history=history)
 
         # Chat doesn't honor Anthropic's compaction, so it still sends the old snapshot: the empty one must follow it.
