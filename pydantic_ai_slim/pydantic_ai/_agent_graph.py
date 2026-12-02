@@ -4603,13 +4603,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             retry=ctx.state.output_retries_used,
             max_retries=ctx.deps.tool_manager.default_max_retries,
         )
+        # Only the tools the load revealed are added: a tool the chain dropped from the request stays dropped.
+        before_load = {tool_def.name for tool_def in ctx.deps.tool_manager.tool_defs}
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
         parameters = request_context.model_request_parameters
-        known = {tool_def.name for tool_def in parameters.function_tools}
         admitted = [
             tool_def
             for tool_def in ctx.deps.tool_manager.tool_defs
-            if tool_def.kind != 'output' and tool_def.name not in known
+            if tool_def.kind != 'output' and tool_def.name not in before_load
         ]
         request_context.model_request_parameters = replace(
             parameters, function_tools=[*parameters.function_tools, *admitted]

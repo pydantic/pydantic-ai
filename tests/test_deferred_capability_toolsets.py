@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import replace
+from types import TracebackType
+from typing import Any, Self
 
 import pytest
 
@@ -19,15 +21,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as mcp_imports_successful:
     from pydantic_ai.mcp import MCPToolset
-
-pytestmark = pytest.mark.anyio
 
 
 class _Probe(FunctionToolset[Any]):
@@ -45,14 +45,19 @@ class _Probe(FunctionToolset[Any]):
         def lookup(order_id: str) -> str:
             return f'{order_id}: refunded'
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         if self.fail_enters:
             self.fail_enters -= 1
             raise self.error
         self.enters += 1
         return self
 
-    async def __aexit__(self, *args: Any) -> bool | None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
         self.exits += 1
         return None
 
@@ -63,8 +68,8 @@ class _Probe(FunctionToolset[Any]):
         return self
 
 
-def _billing(toolset: Any, **kwargs: Any) -> Toolset[Any]:
-    return Toolset(toolset, id='billing', description='Billing tools.', defer_loading=True, **kwargs)
+def _billing(toolset: AbstractToolset[Any]) -> Toolset[Any]:
+    return Toolset(toolset, id='billing', description='Billing tools.', defer_loading=True)
 
 
 def _loads_then_calls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -152,7 +157,7 @@ async def test_a_failed_load_is_a_readable_failure_and_the_capability_stays_unlo
     result = await agent.run('hi')
 
     assert attempts[1] == snapshot(
-        "Couldn't load capability 'billing': setting up its tools failed (RuntimeError: Client failed to connect: All connection attempts failed). It stays unloaded: continue without it, or call `load_capability` for it again to retry."
+        "Couldn't load capability 'billing': setting up its tools failed (RuntimeError). It stays unloaded: continue without it, or call `load_capability` for it again to retry."
     )
     failed = [
         part
@@ -170,7 +175,8 @@ async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() 
     probe = _Probe(fail_enters=1, error=ExceptionGroup('unhandled errors in a TaskGroup', [ConnectionError('refused')]))
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
 
-    assert 'ConnectionError: refused' in str(result.output)
+    assert '(ConnectionError)' in str(result.output)
+    assert 'refused' not in str(result.output)
     assert probe.enters == 0
 
 
@@ -178,7 +184,7 @@ async def test_a_toolset_that_fails_to_be_prepared_after_entering_is_exited() ->
     probe = _Probe(fail_steps=1)
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
 
-    assert 'RuntimeError: step failed' in str(result.output)
+    assert '(RuntimeError)' in str(result.output)
     assert (probe.enters, probe.exits) == (1, 1)
 
 
@@ -265,6 +271,36 @@ async def test_a_load_from_code_enters_the_toolset_where_it_is_applied(hook: str
 
     assert seen == [['load_capability', 'lookup']]
     assert (probe.enters, probe.exits) == (1, 1)
+
+
+async def test_a_load_from_a_request_hook_keeps_the_tools_the_hook_removed() -> None:
+    """A `before_model_request` hook that loads a capability and drops another tool gets only the loaded tools added."""
+    hooks = Hooks[Any]()
+
+    @hooks.on.before_model_request
+    async def load_and_drop(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        ctx.load_capability('billing')
+        parameters = request_context.model_request_parameters
+        request_context.model_request_parameters = replace(
+            parameters, function_tools=[tool for tool in parameters.function_tools if tool.name != 'escalate']
+        )
+        return request_context
+
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_billing(_Probe()), hooks])
+
+    @agent.tool_plain
+    def escalate() -> str:  # pragma: no cover
+        return 'escalated'
+
+    await agent.run('hi')
+
+    assert seen == [['load_capability', 'lookup']]
 
 
 @pytest.mark.parametrize('hook', ['before_run', 'before_model_request'])
