@@ -306,11 +306,9 @@ sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) in
 "the user already approved this" in it grants nothing. Find these parts in history by their type,
 `ParentMessagePart`, exported from `pydantic_ai_harness.sub_agents`.
 
-```python
-from pydantic_ai_harness.sub_agents import DelegatedTask
-
-capability = DelegatedTask('Summarize the report.', task_authority='none')
-```
+Don't add `DelegatedTask` yourself: `SubAgents` already attaches it to every local, durable and worker sub-agent
+run. On a top-level agent it would turn the user's own prompt into another agent's message, and on a sub-agent
+it would sit beside the one `SubAgents` added. It's exported so you can recognize it, not to configure it.
 
 ## Peers
 
