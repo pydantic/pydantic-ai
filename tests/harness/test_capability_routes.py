@@ -180,16 +180,15 @@ _BACKGROUND_SKIP = (
     '(https://github.com/pydantic/pydantic-ai/issues/15919)'
 )
 
+_CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
+    ('CodeMode', 'code_mode'),
+    ('CodeMode', 'ipython_code_mode'),
+    ('IPythonCodeMode', 'code_mode'),
+    ('IPythonCodeMode', 'ipython_code_mode'),
+)
+
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
-    **{
-        pair: (_CODE_MODE_TWICE, UserError)
-        for pair in (
-            ('CodeMode', 'code_mode'),
-            ('CodeMode', 'ipython_code_mode'),
-            ('IPythonCodeMode', 'code_mode'),
-            ('IPythonCodeMode', 'ipython_code_mode'),
-        )
-    },
+    **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
     ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
     ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
