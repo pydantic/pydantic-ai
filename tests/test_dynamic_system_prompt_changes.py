@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 from inline_snapshot import snapshot
@@ -23,6 +23,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 
 from .conftest import try_import
+from .function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
 with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
@@ -376,6 +377,44 @@ The user's name is Bob.
 """,
                 ),
                 ('user-prompt', 'Hi!'),
+            ]
+        ]
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+async def test_change_to_a_request_scoped_statement_is_request_scoped():
+    """A change to a prompt whose latest statement is request-scoped is request-scoped too.
+
+    So it's sent with the request it opens only, as the statement before it was.
+    https://github.com/pydantic/pydantic-ai/issues/15625
+    """
+    recorder = Recorder()
+    agent = _user_name_agent(recorder)
+    (statement,) = await agent.system_prompt_parts(deps='Frank')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[replace(statement, scope='request'), UserPromptPart('Hi!')]),
+        ModelResponse(parts=[TextPart('Noted.')]),
+    ]
+
+    result = await agent.run('Hi!', deps='Bob', message_history=history)
+
+    assert [[(part.content, part.scope) for part in parts] for parts in _system_prompts(result.all_messages())] == (
+        snapshot([[("The user's name is Frank.", 'request')], [("The user's name is Bob.", 'request')]])
+    )
+    assert recorder.requests == snapshot(
+        [
+            [
+                ('user-prompt', 'Hi!'),
+                ('user-prompt', 'Hi!'),
+                (
+                    'system-prompt',
+                    """\
+<pyai:context id="system_prompt:user_name">
+The user's name is Bob.
+</pyai:context>\
+""",
+                ),
             ]
         ]
     )
