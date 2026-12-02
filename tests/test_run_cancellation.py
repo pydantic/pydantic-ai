@@ -41,6 +41,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     ApprovalRequired,
     CancellationToken,
+    EndStrategy,
     RunCancelled,
     UserError,
     capture_run_messages,
@@ -258,8 +259,46 @@ async def test_exhaustive_sibling_exception_keeps_tool_result_finished_in_same_i
     assert interrupted.parts == interrupted_parts
 
 
+async def test_exhaustive_sibling_cancellation_keeps_tool_result_finished_in_same_iteration() -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised `CancelledError` survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError('stop tools')
+
+    @agent.tool_plain
+    async def fast_tool() -> str:
+        await sibling_may_finish.wait()
+        return 'fast result'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run('go')
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
 @pytest.mark.parametrize('message', [None, '', 'stop tools'])
-async def test_tool_cancellation_preserves_sibling_cancellation_message(message: str | None) -> None:
+async def test_tool_cancellation_preserves_sibling_cancellation_message(
+    message: str | None, end_strategy: EndStrategy
+) -> None:
     tool_started = asyncio.Event()
     cancellation_args: list[tuple[object, ...]] = []
     error = asyncio.CancelledError() if message is None else asyncio.CancelledError(message)
@@ -267,7 +306,7 @@ async def test_tool_cancellation_preserves_sibling_cancellation_message(message:
     def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('cancel_tool', {}), ToolCallPart('tool', {})])
 
-    agent = Agent(FunctionModel(call_tools))
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
 
     @agent.tool_plain
     async def cancel_tool() -> None:
