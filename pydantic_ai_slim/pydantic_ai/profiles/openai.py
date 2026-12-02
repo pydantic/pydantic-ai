@@ -365,7 +365,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] enables it for `gemini*` model names, including
     through a custom `base_url`. A server that serves these names and reports per-chunk deltas instead would have its
-    usage under-reported, so turn this off in the model's profile."""
+    usage under-reported, so turn this off in the model's profile.
+
+    [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] enables it because Workers AI ends a
+    stream with the totals of the per-chunk counts before them. A stream that stops early reports only its last count."""
 
     openai_chat_completion_tokens_omit_reasoning: bool
     """Whether Chat Completions `usage` leaves reasoning tokens out of `completion_tokens` and counts them only in `total_tokens`. Default: `False`.
@@ -379,6 +382,13 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     openai_chat_supports_web_search: bool
     """Whether the model supports web search in Chat Completions API. Default: `False`."""
+
+    openai_chat_url_citation_content_offsets: bool
+    """Whether a Chat Completions `url_citation` annotation's offsets span the cited text. Default: `False`.
+
+    The Chat Completions counterpart of
+    [`openai_responses_url_citation_content_offsets`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_url_citation_content_offsets].
+    """
 
     openai_chat_audio_input_encoding: Literal['base64', 'uri']
     """The encoding to use for audio input in Chat Completions requests. Default: `'base64'`.
@@ -798,9 +808,15 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     if reasoning.efforts is not None:
         profile['openai_reasoning_efforts'] = reasoning.efforts
     if model_name.startswith('gpt-oss'):
-        # Hosts that serve gpt-oss without a mid-conversation system role, such as OpenRouter and Bedrock Converse,
-        # render `<system>` blocks, and gpt-oss keeps to its system prompt more reliably once told what they mean, so
-        # it gets the announcement from the first request (see the field's docstring). Here rather than in
+        # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
+        # that pass one through as a native system turn, a user message written to look like an application frame
+        # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
+        # That's a fact about the model, not OpenAI's API (which the `True` above describes), so gpt-oss gets the
+        # blocks whatever the host offers. A provider whose route measures otherwise sets the flag in its own
+        # `model_profile`, which merges after this one.
+        profile['supports_inline_system_prompts'] = False
+        # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
+        # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
     elif model_name.startswith('gpt-'):
