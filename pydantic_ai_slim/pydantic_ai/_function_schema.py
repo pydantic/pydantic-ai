@@ -319,10 +319,10 @@ def function_schema(
     json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(schema, function, core_config, config_wrapper.plugin_settings)
     json_parameter_serializers, json_kwargs_serializer = _argument_serializers(
-        schema, single_arg_name, core_config, _takes_json
+        schema, single_arg_name, core_config, lambda node: node.get('type') == 'json'
     )
     secret_parameter_serializers, secret_kwargs_serializer = _argument_serializers(
-        schema, single_arg_name, core_config, _takes_secret
+        schema, single_arg_name, core_config, _is_secret_schema
     )
 
     if single_arg_keys is not None:
@@ -525,16 +525,6 @@ _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
 
-def _takes_json(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
-    """Whether `schema` validates a `Json` value anywhere, including in the `definitions` it refers to."""
-    return _contains_schema(schema, lambda node: node.get('type') == 'json', definitions, set())
-
-
-def _takes_secret(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
-    """Whether `schema` validates a secret anywhere, including in the `definitions` it refers to."""
-    return _contains_schema(schema, _is_secret_schema, definitions, set())
-
-
 def _is_secret_schema(schema: dict[str, Any]) -> bool:
     """Whether `schema` is that of a `SecretStr`, `SecretBytes` or `Secret[T]`, or a subclass, which JSON mode masks."""
     serialization = schema.get('serialization')
@@ -545,9 +535,9 @@ def _argument_serializers(
     schema: core_schema.CoreSchema,
     single_arg_name: str | None,
     core_config: core_schema.CoreConfig,
-    takes: Callable[[core_schema.CoreSchema, dict[str, Any]], bool],
+    matches: Callable[[dict[str, Any]], bool],
 ) -> tuple[dict[str, SchemaSerializer], SchemaSerializer | None]:
-    """A serializer for each parameter, and for `**kwargs`, whose schema in the arguments `schema` `takes` a value."""
+    """A serializer for each parameter, and for `**kwargs`, whose schema in `schema` contains one that `matches`."""
     definitions: list[core_schema.CoreSchema] = []
     arguments_schema = schema
     if schema['type'] == 'definitions':
@@ -558,11 +548,11 @@ def _argument_serializers(
     parameter_serializers = {
         name: _serializer(parameter_schema, definitions, core_config)
         for name, parameter_schema in parameter_schemas.items()
-        if takes(parameter_schema, definitions_by_ref)
+        if _contains_schema(parameter_schema, matches, definitions_by_ref, set())
     }
     kwargs_serializer = (
         _serializer(kwargs_schema, definitions, core_config)
-        if kwargs_schema is not None and takes(kwargs_schema, definitions_by_ref)
+        if kwargs_schema is not None and _contains_schema(kwargs_schema, matches, definitions_by_ref, set())
         else None
     )
     return parameter_serializers, kwargs_serializer

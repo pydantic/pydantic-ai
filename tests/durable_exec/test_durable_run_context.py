@@ -615,7 +615,9 @@ MASKED_CASES = [
             {'mixed': {'token': 'hunter2', 'sealed': '{"token": "s3aled"}'}, 'label': 'x'},
             snapshot({'mixed': {'token': 'hunter2', 'sealed': '{"token":"**********"}'}, 'label': 'x'}),
             snapshot(
-                "Tool 'unseal' will receive `'**********'` in place of the secret at `mixed.sealed` in its arguments, as its value can't be sent to the durable unit. See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments"
+                "Tool 'unseal' will receive `'**********'` in place of the secret at `mixed.sealed` in its arguments, "
+                "as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
             ),
         ),
         id='json-value',
@@ -626,7 +628,9 @@ MASKED_CASES = [
             {'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'},
             snapshot({'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}),
             snapshot(
-                "Tool 'save' will receive `'**********'` in place of the secret at `renamed` in its arguments, as its value can't be sent to the durable unit. See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments"
+                "Tool 'save' will receive `'**********'` in place of the secret at `renamed` in its arguments, "
+                "as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
             ),
         ),
         id='renamed-keys',
