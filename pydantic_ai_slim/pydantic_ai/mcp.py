@@ -1431,11 +1431,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             transport = transport.transport
         # A kept-alive stdio transport starts a connection task that outlives this run, and
         # `asyncio.create_task` snapshots the current context into it: the run's
-        # `RunContext` would pin the agent, toolset and transport until the server stops.
-        # Connect it without the ambient run context; every other transport keeps it.
+        # `RunContext` would pin the agent, toolset and transport until the server stops,
+        # and the run's span would be credited with sampling served for later runs.
+        # Connect it without the ambient run context or usage accumulator; every other transport keeps them.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
         session_run_context = get_current_run_context() if keeps_connection else None
-        with set_current_run_context(None) if keeps_connection else nullcontext():
+        with (
+            set_current_run_context(None) if keeps_connection else nullcontext(),
+            _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
+        ):
             await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context
 
@@ -2244,9 +2248,17 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
 
 
 def _record_sampling_request(run_context: RunContext[object], response: messages.ModelResponse) -> None:
-    """Count a sampling request in the usage of the run it was served in, then check the run's token and cost limits."""
+    """Count a sampling request in the usage of the run it was served in, then check the run's token and cost limits.
+
+    A kept-alive stdio connection serves it outside any run's span (see `MCPToolset._enter_client`), so the run's
+    usage counts it and the run's span leaves it out.
+    """
     _usage_attribution.record_request(run_context.usage)
     fill_response_cost(response)
+    # Attempts a `FallbackModel` moved on from were billed too.
+    for attempt in response.failed_attempts or ():
+        if attempt.usage is not None:
+            _usage_attribution.record_usage(run_context.usage, attempt.usage)
     _usage_attribution.record_usage(run_context.usage, response.usage)
     if (usage_limits := run_context.usage_limits) is not None:
         usage_limits.check_tokens(run_context.usage)
