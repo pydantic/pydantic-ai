@@ -4117,7 +4117,8 @@ A string output prints as it is; any other output, such as an agent's
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
-session ID; the browser cannot open. `--continue`, `--session-id`, and `--fork-session` work as
+session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
+the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 
 `-m` is the short form of `--model`. It overrides the saved, project, and

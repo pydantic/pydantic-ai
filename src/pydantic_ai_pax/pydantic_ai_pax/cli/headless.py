@@ -39,7 +39,7 @@ def _report_pending(project: ProjectSettings) -> None:
 
 
 def _resume_warning(notice: str) -> str | None:
-    """The warning a resume notice carries: interrupted restore or automatic fork, or `None`.
+    """The resume notice when it carries a warning (an interrupted restore or an automatic fork), else `None`.
 
     Match the notice's ending, never its middle: the session title sits there, and any text can appear in it.
     """

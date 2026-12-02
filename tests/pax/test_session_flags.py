@@ -368,6 +368,36 @@ async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
     assert 'success' in captured.out
 
 
+async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warning_on_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / 'sessions.db'
+    saved = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=database))
+    await saved.prompt('first')
+    store = saved.conversations
+    assert store is not None
+    head = await store.save(
+        summary=replace(saved.summary, outcome='running', run_id='live', owner_pid=os.getpid()), messages=saved.messages
+    )
+    # An earlier resume of the busy session saved a fork, which this resume continues, as in test_sessions.py.
+    forked = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=database))
+    await forked.resume(head.id)
+    await forked.prompt('continue in the fork')
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
+    result = await headless.run_headless(
+        text='continue',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        resume=head.id,
+    )
+    assert result == 0
+    captured = capsys.readouterr()
+    assert 'Resumed its existing fork instead' in captured.err
+    assert 'success' in captured.out
+
+
 @pytest.mark.parametrize(
     'args',
     [
