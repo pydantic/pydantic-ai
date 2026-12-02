@@ -353,6 +353,43 @@ async def test_postgres_on_a_caller_connection_commits_and_rolls_back_with_its_t
     pool.close()
 
 
+async def test_postgres_a_save_on_a_caller_connection_commits_and_rolls_back_with_the_callers_own_writes() -> None:
+    """The docs' `save_with_usage`: the save and a usage row pointing at its last entry commit or roll back together."""
+    pool = SqlitePool()
+    async with pool.acquire() as connection:
+        await connection.execute(
+            'CREATE TABLE usage '
+            '(conversation_id TEXT NOT NULL, entry_id TEXT NOT NULL, tokens INTEGER CHECK (tokens >= 0))'
+        )
+
+    async def save_with_usage(conversation: Conversation, tokens: int) -> None:
+        async with pool.acquire() as connection, connection.transaction():
+            store = PostgresConversationStore(connection=connection)
+            entries = await store.save(conversation)
+            await connection.execute(
+                'INSERT INTO usage (conversation_id, entry_id, tokens) VALUES ($1, $2, $3)',
+                conversation.conversation_id,
+                entries[-1].id,
+                tokens,
+            )
+
+    committed = Conversation(messages=[_prompt('committed')])
+    await save_with_usage(committed, 10)
+    rolled_back = Conversation(messages=[_prompt('rolled back')])
+    with pytest.raises(sqlite3.IntegrityError):
+        await save_with_usage(rolled_back, -1)
+
+    on_the_pool = PostgresConversationStore(pool)
+    record = await on_the_pool.read_record(committed.conversation_id)
+    assert record is not None
+    async with pool.acquire() as connection:
+        assert await connection.fetch('SELECT conversation_id, entry_id, tokens FROM usage') == [
+            (committed.conversation_id, record.head_id, 10)
+        ]
+    assert await on_the_pool.load(rolled_back.conversation_id) is None
+    pool.close()
+
+
 async def test_postgres_a_conflicting_save_leaves_the_caller_transaction_usable() -> None:
     """A save runs in a savepoint, so a conflict undoes only its own writes."""
     pool = SqlitePool()
