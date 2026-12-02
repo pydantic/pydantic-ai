@@ -59,7 +59,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
-from pydantic_ai_pax.ui.terminal_background import terminal_background
+from pydantic_ai_pax.ui.terminal_background import TerminalBackground, terminal_background
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -250,7 +250,10 @@ async def chat(
         background=background,
         launch_plugins=launch_plugins,
     )
-    with theme.use(lambda: shell.context.settings.theme, background=background), transcript.capture(console):
+    with (
+        theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
+        transcript.capture(console),
+    ):
         await _decide_trust(shell, console=console)
     fresh = False
     warming: Thread | None = None
@@ -287,7 +290,8 @@ async def chat(
                 with theme.use(
                     lambda terminal=terminal: (terminal.shown or shell).context.settings.theme,
                     output=console.file if console.is_terminal else None,
-                    background=background,
+                    background=background.colour,
+                    reported=background.reported,
                 ):
                     try:
                         # Sessions the web UI opens run beside this one, from the start: plugins may open some.
@@ -353,9 +357,9 @@ async def chat(
                 raise relaunch
 
 
-def _terminal_background(console: Console) -> str | None:
+def _terminal_background(console: Console) -> TerminalBackground:
     """The terminal's background, asked only when `console` is that terminal, as `theme.use(output=...)` is gated."""
-    return terminal_background() if console.is_terminal else None
+    return terminal_background() if console.is_terminal else TerminalBackground(colour=None, reported=False)
 
 
 def _create_home_shell(
@@ -373,12 +377,16 @@ def _create_home_shell(
     load_plugins: bool,
     settings_for: Callable[[ProjectSettings], Settings] | None,
     worktree: Worktree | None,
-    background: str | None,
+    background: TerminalBackground,
     launch_plugins: Sequence[str],
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
     with (
-        theme.use(lambda: settings.theme if settings is not None else 'default', background=background),
+        theme.use(
+            lambda: settings.theme if settings is not None else 'default',
+            background=background.colour,
+            reported=background.reported,
+        ),
         transcript.capture(console),
     ):
         project = project or ProjectSettings()
