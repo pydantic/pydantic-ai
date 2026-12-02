@@ -161,7 +161,8 @@ guard and denied downloads. The browser's other tabs are left as they are.
 Set `cdp_context='default'` to open the tab in the browser's default context instead. The agent then acts with the
 sign-ins of the profile the browser runs on, so one prompt injection reaches every account signed in there: attach
 to a browser dedicated to the agent, not your everyday one. In this mode every tab of the browser is under the
-egress guard for the length of the run, and the browser's own download setting applies.
+egress guard for the length of the run, and the browser's own download setting applies. Only the run's own tab is
+closed at the end: a popup a page opened stays open in the browser.
 
 The launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override` and `allow_keep_open`)
 raise a `UserError` when combined with `cdp_url`. `chrome_sandbox` does not apply, since the browser is already

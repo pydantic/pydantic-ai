@@ -404,9 +404,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     new_target: dict[str, object] = {'url': 'about:blank'}
                     if new_context:
                         context = await client.send('Target.createBrowserContext', {'disposeOnDetach': True})
-                        self._context_id = new_target['browserContextId'] = str(context.get('browserContextId'))
+                        context_id = context.get('browserContextId')
+                        if not isinstance(context_id, str):  # pragma: no cover
+                            raise RuntimeError(f'Chrome did not return a browserContextId: {context!r}')
+                        self._context_id = new_target['browserContextId'] = context_id
                         await client.send(
-                            'Browser.setDownloadBehavior', {'behavior': 'deny', 'browserContextId': self._context_id}
+                            'Browser.setDownloadBehavior', {'behavior': 'deny', 'browserContextId': context_id}
                         )
                     created = await client.send('Target.createTarget', new_target)
                     target_id = created.get('targetId')
