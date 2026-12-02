@@ -17,16 +17,20 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias, TypeVar
 
+from pydantic_ai._run_context import get_current_request_attempt
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._utils import disable_threads
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import Instrumentation
-from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.retry_on_model_errors import RetryOnModelErrors
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models._request_timeout import RequestDeadline
+from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
@@ -50,15 +54,20 @@ __all__ = [
 ]
 
 
-def agent_instrumentation_settings(agent: AbstractAgent[Any, Any]) -> InstrumentationSettings | None:
+def agent_instrumentation_settings(
+    agent: AbstractAgent[Any, Any], *, model_instrumentation: InstrumentationSettings | None = None
+) -> InstrumentationSettings | None:
     """The instrumentation the agent's runs resolve, for a durable unit that has the agent but not the run.
 
-    An `Instrumentation` capability on the agent wins, as it does in the run, over `Agent.instrument_all()` and
-    `agent.instrument`. What a single run adds, such as an `Instrumentation` passed to `run()`, isn't visible here.
+    In the run's order: an `Instrumentation` capability on the agent wins, then `model_instrumentation` (those of the
+    `InstrumentedModel` the unit runs, when it knows it), then `Agent.instrument_all()` and `agent.instrument`.
+    What a single run adds, such as an `Instrumentation` passed to `run()`, isn't visible here.
     """
     explicit = [leaf for leaf in leaf_capabilities(agent.root_capability) if isinstance(leaf, Instrumentation)]
     if explicit:
         return explicit[-1].settings
+    if model_instrumentation is not None:
+        return model_instrumentation
     return agent._resolve_instrumentation_settings() if isinstance(agent, Agent) else None  # pyright: ignore[reportPrivateUsage]
 
 
@@ -93,25 +102,6 @@ def reject_serving_wrapper(
         f'`{agent_class}` does not support capabilities that wrap the model, such as `BatchModelRequests`. '
         f'Use `{durability_class}` instead.'
     )
-
-
-def unwrap_model(model: Model) -> Model:
-    """Strip [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel] layers to the underlying model.
-
-    Durability capabilities close over the agent's construction-time model and need to
-    detect when a *different* model is supplied at run time (via `run(model=...)` /
-    `override(model=...)`). Comparing `model_id` strings is too coarse — two distinct
-    instances (e.g. the same model name on different providers, base URLs, or API keys)
-    share a `model_id` — while comparing the wrapped instances directly is too strict,
-    because an [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability
-    wraps the model in an [`InstrumentedModel`][pydantic_ai.models.instrumented.InstrumentedModel]
-    before the request runs. Unwrapping both sides and comparing by identity gets it
-    right: a normal run's instrumented model unwraps to the same underlying instance,
-    while a genuine runtime override unwraps to a different one.
-    """
-    while isinstance(model, WrapperModel):
-        model = model.wrapped
-    return model
 
 
 @dataclass(kw_only=True)
@@ -255,6 +245,7 @@ class DurableModel(WrapperModel):
             messages=messages,
             model_settings=model_settings,
             model_request_parameters=model_request_parameters,
+            attempt=get_current_request_attempt(),
         )
         return await self._request_segment(segment_context)
 
@@ -271,6 +262,7 @@ class DurableModel(WrapperModel):
             messages=messages,
             model_settings=model_settings,
             model_request_parameters=model_request_parameters,
+            attempt=get_current_request_attempt(),
         )
 
         def replay_request_parameters() -> ModelRequestParameters:
@@ -365,3 +357,21 @@ async def consume_event_stream(
 
     async for _ in events:
         pass
+
+
+def has_retry_on_model_errors(capability: AbstractCapability[Any]) -> bool:
+    """Whether the agent's capabilities include `RetryOnModelErrors`, including one a wrapper capability wraps.
+
+    `apply` doesn't visit what a wrapper wraps, like the capability a `DynamicCapability` returned for the run, whose
+    hooks still run, so wrappers are unwrapped here.
+    """
+    found = False
+
+    def visit(cap: AbstractCapability[Any]) -> None:
+        nonlocal found
+        if isinstance(cap, WrapperCapability):
+            found = found or has_retry_on_model_errors(cap.wrapped)
+        found = found or isinstance(cap, RetryOnModelErrors)
+
+    capability.apply(visit)
+    return found

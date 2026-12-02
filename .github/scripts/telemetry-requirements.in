@@ -1,0 +1,6 @@
+# `requirements.in` plus `logfire`, for the jobs that send telemetry. `telemetry-requirements.txt` pins
+# and hashes the whole closure, with the versions `requirements.txt` pins; regenerate it with the
+# command in its header.
+-r requirements.in
+-c requirements.txt
+logfire==5.6.0
