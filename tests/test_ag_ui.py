@@ -921,11 +921,14 @@ async def test_on_cancel_run_error_ends_stream() -> None:
 async def test_on_complete_run_error_ends_stream() -> None:
     """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_complete` callback yields on a run that succeeded. See #15801.
 
+    What the callback yields after it is still forwarded, as #15399 forwards an `on_error` override's events.
+
     `TestModel`, not a recording: the callback's event, not the provider's response, decides how the stream ends.
     """
 
     async def on_complete(result: AgentRunResult[Any]) -> AsyncIterator[BaseEvent]:
         yield RunErrorEvent(message='Could not save the conversation')
+        yield CustomEvent(name='saved', value=False)
 
     agent = Agent(TestModel(custom_output_text='hello'))
     adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Hello')))
@@ -937,6 +940,7 @@ async def test_on_complete_run_error_ends_stream() -> None:
             EventType.TEXT_MESSAGE_CONTENT,
             EventType.TEXT_MESSAGE_END,
             EventType.RUN_ERROR,
+            EventType.CUSTOM,
         ]
     )
 
