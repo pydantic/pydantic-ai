@@ -64,7 +64,7 @@ async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
 async def test_gateway_bedrock_openai_tool_choice_required(
     allow_model_requests: None, gateway_api_key: str | None
 ) -> None:
-    """GPT-6.1 Terra's profile enables forced tool choice, so `tool_choice='required'` is sent instead of raising."""
+    """GPT-6.1 Terra's profile enables forced tool choice, so `tool_choice='required'` is sent."""
     provider = gateway_provider(
         'bedrock',
         api_key=gateway_api_key or 'test-api-key',
