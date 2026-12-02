@@ -225,3 +225,26 @@ def test_subclass_hooks_and_plain_value_error() -> None:
     name_row = FieldRow(key='name', label='Name', description='Name', default='default-name')
     assert source.problem(name_row, 'forbidden') == 'That name is reserved.'
     assert source.problem(name_row, 'allowed') is None
+
+
+def test_aliased_fields_apply_and_reset() -> None:
+    class _AliasedStrict(BaseModel):
+        model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+        api_url: str = Field(default='https://default.example', alias='apiUrl')
+
+    class _AliasedDefault(BaseModel):
+        api_url: str = Field(default='https://default.example', alias='apiUrl')
+
+    row = FieldRow(key='api_url', label='URL', description='API URL.', default='https://default.example')
+
+    for model in (_AliasedStrict, _AliasedDefault):
+        host, saved = _host({'apiUrl': 'https://initial.example'})
+        source = ModelFieldSource(host, model, title='Aliased', rows=(row,))
+        assert source.current(row) == 'https://initial.example'
+        assert source.problem(row, 'https://next.example') is None
+        assert source.apply(row, 'https://next.example') == 'Saved URL.'
+        assert source.settings.api_url == 'https://next.example'
+        assert saved[-1] == {'apiUrl': 'https://next.example'}
+        assert source.reset(row) == 'Reset URL.'
+        assert source.settings.api_url == 'https://default.example'
+        assert saved[-1] == {'apiUrl': 'https://default.example'}

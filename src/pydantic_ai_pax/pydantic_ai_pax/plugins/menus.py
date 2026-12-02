@@ -174,9 +174,9 @@ class ModelFieldSource(Generic[_SettingsT]):
 
     def updated(self, row: FieldRow, raw: str) -> _SettingsT:
         """Validate the settings with `row` changed to `raw`, without saving."""
-        data = self.settings.model_dump(mode='json', by_alias=True)
+        data = self.settings.model_dump(mode='json')
         data[row.key] = self.parse(row, raw)
-        return self._model.model_validate(data)
+        return self._model.model_validate(data, by_name=True)
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Validate against the whole settings model, as saving would."""
@@ -193,9 +193,9 @@ class ModelFieldSource(Generic[_SettingsT]):
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default."""
-        data = self.settings.model_dump(mode='json', by_alias=True)
+        data = self.settings.model_dump(mode='json')
         data.pop(row.key, None)
-        self.save(self._model.model_validate(data))
+        self.save(self._model.model_validate(data, by_name=True))
         return f'Reset {row.label or row.key}.'
 
     def save(self, settings: _SettingsT) -> None:

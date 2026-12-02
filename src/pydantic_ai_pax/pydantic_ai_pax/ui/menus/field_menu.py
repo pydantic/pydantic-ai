@@ -5,14 +5,21 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 from termflow.tui import MenuBuilder, MenuItem, TextInputBuilder
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.terminal import terminal_size
 from termflow.tui.textinput import TextInput, TextInputResult
 
-from pydantic_ai_pax.plugins.menus import ChoicePreview, CloseMenu, FieldRow, FieldSource
+from pydantic_ai_pax.plugins.menus import (
+    _NOT_SET,  # pyright: ignore[reportPrivateUsage]
+    ChoicePreview,
+    CloseMenu,
+    FieldRow,
+    FieldSource,
+    _first_error,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -59,7 +66,7 @@ class _Reset:
     key: str
 
 
-NOT_SET = '(not set)'
+NOT_SET = _NOT_SET
 """What `shown` displays for a value that is not set; the editor starts empty instead."""
 
 
@@ -70,9 +77,7 @@ def shown(value: JsonValue) -> str:
     return value if isinstance(value, str) else json.dumps(value)
 
 
-def first_error(exc: ValueError) -> str:
-    """The first validation message, which is all a one-line hint has room for."""
-    return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
+first_error = _first_error
 
 
 class FieldMenu:
