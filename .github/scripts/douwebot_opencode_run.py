@@ -96,7 +96,7 @@ ZAI = Provider(
 # that title, compact and summarize the run.
 # DeepSeek V4.1 Flash on Mistral reasons only when a request sets `reasoning_effort` (`docs/capabilities/thinking.md`),
 # and OpenCode 2.2.5 sets none for it unless the model's settings do. Its entry sends `reasoning_effort: "high"`, the
-# only effort above `none` recorded as accepted for this model: the cassette of
+# lowest effort above `none` recorded as accepted for this model: the cassette of
 # `test_reasoning_wire_contract[mistral-deepseek-v4-1-flash-thinking-true]` in `tests/test_thinking_wire_contract.py`.
 MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
     'zai-coding-plan/glm-5.4': {
