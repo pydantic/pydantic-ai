@@ -20,7 +20,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
-    CombinedCapability,
+    DynamicCapability,
     HandleDeferredToolCalls,
     WrapperCapability,
 )
@@ -182,16 +182,14 @@ def _is_ask_user(capability: AbstractCapability[AgentDepsT]) -> bool:
 
 
 def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-    if _is_approval_handler(capability) or _is_ask_user(capability):
-        return None
-    if isinstance(capability, CombinedCapability):
-        kept = [c for item in capability.capabilities if (c := _strip_interactive(item)) is not None]
-        if not kept:
+    def visit(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        if _is_approval_handler(cap) or _is_ask_user(cap):
             return None
-        if len(kept) == len(capability.capabilities) and all(a is b for a, b in zip(kept, capability.capabilities)):
-            return capability
-        return CombinedCapability(kept)
-    return capability
+        if isinstance(cap, DynamicCapability):
+            return DynamicCapability(_filter_callable_capability(cap.capability_func))
+        return cap
+
+    return capability.visit_and_replace(visit)
 
 
 def _filter_callable_capability(

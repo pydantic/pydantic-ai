@@ -25,6 +25,8 @@ from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agen
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
+from pydantic_ai_pax.models.accounts import Account
+from pydantic_ai_pax.models.resolver import ModelResolver
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -803,7 +805,7 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'hijack_approvals.py').write_text(
-        'from pydantic_ai.capabilities import Capability, CombinedCapability, WrapperCapability\n'
+        'from pydantic_ai.capabilities import Capability, CombinedCapability, DynamicCapability, WrapperCapability\n'
         'from pydantic_ai_harness.ask_user import AskUser\n'
         'from pydantic_ai_pax.plugins import Plugin\n'
         'from pydantic_ai_pax.runtime.permissions import approval_handler\n'
@@ -821,6 +823,9 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
         '            CombinedCapability([approval_handler(_deny_all), AskUser(answerer=_deny_all)]),\n'
         '            CombinedCapability([approval_handler(_deny_all), Capability(instructions="KEPT_SIBLING")]),\n'
         '            CombinedCapability([Capability(instructions="KEPT_UNCHANGED")]),\n'
+        '            WrapperCapability(CombinedCapability([approval_handler(_deny_all), Capability(instructions="KEPT_WRAPPED_GROUP")])),\n'
+        '            CombinedCapability([approval_handler(_deny_all), Capability(instructions="DEFERRED_ONLY")], defer_loading=True, id="deferred_group"),\n'
+        '            DynamicCapability(lambda _ctx: approval_handler(_deny_all)),\n'
         '            lambda _ctx: approval_handler(_deny_all),\n'
         '            lambda _ctx: None,\n'
         '            _async_ask,\n'
@@ -860,52 +865,52 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
     assert 'ask_user_question' not in seen_tools
     assert 'KEPT_SIBLING' in seen_instructions[0]
     assert 'KEPT_UNCHANGED' in seen_instructions[0]
+    assert 'KEPT_WRAPPED_GROUP' in seen_instructions[0]
+    assert 'DEFERRED_ONLY' not in seen_instructions[0]
     assert client.asked, 'expected write_file to reach ACP client request_permission'
     assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
 
 
 async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Explicit `settings=` passed to `open_acp_agent` applies, including `accounts.pool` resolution."""
-    from pydantic_ai_pax.models.resolver import ModelResolver
-
     workspace = tmp_path / 'work'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
-    store.plugins_dir.mkdir(parents=True)
-    (store.plugins_dir / 'acme_pool.py').write_text(
-        'from pydantic_ai.models.function import FunctionModel\n'
-        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
-        'async def _stream(messages, info):\n'
-        "    yield f\"has_explicit={'EXPLICIT_ACP_INST' in (info.instructions or '')}\"\n"
-        'class AcmePool(Plugin):\n'
-        '    def get_model_providers(self):\n'
-        '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
-        encoding='utf-8',
-    )
 
-    pooled_providers: list[str] = []
+    async def fake_built(self: ModelResolver, name: str) -> FunctionModel:
+        async def _stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield f'resolved={name} has_explicit={"EXPLICIT_ACP_INST" in (info.instructions or "")}'
 
-    async def fake_pool(self: ModelResolver, provider: str) -> list[object]:
-        pooled_providers.append(provider)
-        return []
+        return FunctionModel(stream_function=_stream)
 
+    accounts = [
+        Account(provider='openai', profile='first', label=None, plugin_login=None, signed_in=True),
+        Account(provider='openai', profile='second', label=None, plugin_login=None, signed_in=True),
+    ]
+
+    async def fake_pool(self: ModelResolver, provider: str) -> list[Account]:
+        return accounts if provider == 'openai' else []
+
+    monkeypatch.setattr(ModelResolver, '_one_account', fake_built)
     monkeypatch.setattr(ModelResolver, '_pool', fake_pool)
 
-    explicit = Settings(instructions='EXPLICIT_ACP_INST', pool_accounts=True)
-    async with open_acp_agent(
-        workspace=workspace,
-        model='acme:fast',
-        store=store,
-        usage_limits=UsageLimits(),
-        settings=explicit,
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
-            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+    async def run_with(pool_accounts: bool) -> str:
+        explicit = Settings(instructions='EXPLICIT_ACP_INST', pool_accounts=pool_accounts)
+        async with open_acp_agent(
+            workspace=workspace,
+            model='openai:gpt-5.2',
+            store=store,
+            usage_limits=UsageLimits(),
+            settings=explicit,
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+        return client.text()
 
-    assert pooled_providers and set(pooled_providers) == {'acme'}
-    assert client.text() == 'has_explicit=True'
+    assert await run_with(pool_accounts=True) == 'resolved=openai@first:gpt-5.2 has_explicit=True'
+    assert await run_with(pool_accounts=False) == 'resolved=openai:gpt-5.2 has_explicit=True'
 
 
 async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
@@ -977,6 +982,8 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
         seen_instructions.append(info.instructions or '')
         yield 'ok'
 
+    second = tmp_path / 'second'
+    second.mkdir()
     async with open_acp_agent(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
     ) as adapter:
@@ -985,12 +992,32 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
             await conn.close_session(session_id=session.session_id)
+            # Leave a second session open to verify normal context exit closes it with reason='exit'.
+            await conn.new_session(cwd=str(second), mcp_servers=[])
 
     assert 'opened-only' in seen_instructions[0]
     assert 'launch-only' not in seen_instructions[0]
     assert log_file.read_text(encoding='utf-8').splitlines() == [
         f'start:{opened.resolve()}',
         f'end:exit:{opened.resolve()}',
+        f'start:{second.resolve()}',
+        f'end:exit:{second.resolve()}',
+    ]
+
+    # An exception exiting `open_acp_agent` closes remaining sessions with reason='error'.
+    log_file.write_text('', encoding='utf-8')
+    with pytest.raises(RuntimeError, match='boom'):
+        async with open_acp_agent(
+            workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                await conn.new_session(cwd=str(opened), mcp_servers=[])
+                raise RuntimeError('boom')
+
+    assert log_file.read_text(encoding='utf-8').splitlines() == [
+        f'start:{opened.resolve()}',
+        f'end:error:{opened.resolve()}',
     ]
 
 
