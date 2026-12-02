@@ -7,13 +7,14 @@ with the shared capability and run forms in `durable_unsupported_cases`.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
@@ -119,6 +120,17 @@ class PlainCapability(AbstractCapability[Any]):
     """A capability that doesn't override `durable_unsupported_reason`."""
 
 
+@dataclass
+class JoinsOnBind(DurableUnsupportedCapability):
+    """Has a side effect in `for_agent`, like joining a peer network, that a refused agent mustn't leave behind."""
+
+    joined: list[str] = field(default_factory=list[str])
+
+    def for_agent(self, agent: AbstractAgent[Any, Any]) -> AbstractCapability[Any]:
+        self.joined.append(agent.name or '')  # pragma: no cover
+        return self  # pragma: no cover
+
+
 MESSAGE = durable_unsupported_message(JournalDurability.engine_spec)
 
 
@@ -149,6 +161,17 @@ def test_binding_refuses_a_capability_anywhere_in_the_tree(capability: AbstractC
     with pytest.raises(UserError) as exc_info:
         Agent(TestModel(), name='refused', capabilities=[capability, JournalDurability()])
     assert str(exc_info.value) == MESSAGE
+
+
+async def test_a_refused_capability_is_never_bound() -> None:
+    capability = JoinsOnBind()
+    with pytest.raises(UserError):
+        Agent(TestModel(), name='refused', capabilities=[capability, JournalDurability()])
+
+    agent = Agent(TestModel(), name='per_run', capabilities=[JournalDurability()])
+    with pytest.raises(UserError):
+        await agent.run('hi', capabilities=[capability])
+    assert capability.joined == []
 
 
 def test_a_wrapper_answers_for_what_it_wraps() -> None:

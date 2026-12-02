@@ -747,8 +747,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpec], never from `spec.engine_name`,
         so a third-party engine gets the same answer as a bundled one with the same features.
 
-        The agent asks every capability in its tree, deferred ones included, when a durability capability binds
-        to it, and asks the capabilities a run adds when the run starts inside the durable container. A reason
+        An agent built with a durability capability asks every capability in its tree, deferred ones included,
+        before any of them binds, and asks the capabilities a run adds when the run starts inside the durable
+        container. A reason
         refuses the capability with a [`UserError`][pydantic_ai.exceptions.UserError] that names it and the
         engine. Return a short clause that completes "does not support durable execution with Temporal: ...",
         such as `'a live Chrome cannot survive activity replay or worker restart'`, without a trailing period.
@@ -1931,9 +1932,9 @@ def reject_durable_unsupported(
 
     The one check behind every durable refusal of a capability, which asks each leaf its
     [`durable_unsupported_reason`][pydantic_ai.capabilities.AbstractCapability.durable_unsupported_reason]. `where`
-    says when it's called: `'bind'` when a durability capability binds to an agent, or a deprecated wrapper agent,
-    named by `wrapper`, wraps one; `'run'` when a run starts inside a durable container, for the capabilities it
-    resolved. Both ask the same question for now: refusals that apply only at run start are tracked separately.
+    says when it's called: `'bind'` when an agent with a durability capability is built, before its capabilities
+    bind, or a deprecated wrapper agent, named by `wrapper`, wraps one; `'run'` when a run starts inside a durable
+    container, for the capabilities it adds, before they bind and again once they're resolved. Both ask the same question for now: refusals that apply only at run start are tracked separately.
     """
     from .wrapper import WrapperCapability
 

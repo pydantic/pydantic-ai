@@ -1420,7 +1420,7 @@ class LiveSession(AbstractCapability[None]):
 
 Decide from the capability's own options and the spec's fields, such as `wrapped_toolset_kinds` or `toolset_lifecycles`, never from `spec.engine_name`, so a third-party engine with the same features gets the same answer. Return a clause without a trailing period: Pydantic AI words the error around it.
 
-The agent asks every capability in its tree, deferred ones included, when a [durability capability](../durable_execution/overview.md) binds to it, so `Agent(..., capabilities=[LiveSession(), TemporalDurability()])` raises a [`UserError`][pydantic_ai.exceptions.UserError]:
+An agent built with a [durability capability](../durable_execution/overview.md) asks every capability in its tree, deferred ones included, before any of them binds, so `Agent(..., capabilities=[LiveSession(), TemporalDurability()])` raises a [`UserError`][pydantic_ai.exceptions.UserError]:
 
 ```text
 `LiveSession` does not support durable execution with Temporal: its live connection cannot survive activity replay or worker restart. Use it on an agent that runs outside the workflow.
@@ -1428,7 +1428,7 @@ The agent asks every capability in its tree, deferred ones included, when a [dur
 
 A run inside the durable workflow or flow asks the capabilities it adds too: those passed to `agent.run(capabilities=[...])` or added by [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override], and what a capability function or [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] returns. Outside one, the durability capability is transparent and nothing is refused. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] answers for the capability it wraps.
 
-Prefer this over raising from a hook such as `for_agent` or `before_run`: an [on-demand capability](on-demand.md) the model loads mid-run gets neither, but it was asked when the agent was built.
+Prefer this over raising from a hook. A `for_agent` that looks for a durability capability among its siblings can't see a deprecated wrapper agent such as `TemporalAgent`, and can't tell whether a run that adds the capability is inside the workflow. A `before_run` refusal never runs for an [on-demand capability](on-demand.md) the model loads mid-run, while `durable_unsupported_reason` was asked when the agent was built.
 
 ## Wrapping capabilities
 

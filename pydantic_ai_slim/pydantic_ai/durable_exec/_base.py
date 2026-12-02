@@ -46,7 +46,6 @@ from pydantic_ai.capabilities.abstract import (
     WrapModelRequestHandler,
     WrapRunHandler,
     leaf_capabilities,
-    reject_durable_unsupported,
     select_workspace,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
@@ -511,13 +510,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         return [WorkspaceEnsurer()]
 
     def _bind_for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> Self:
-        """Bind to the agent and register this engine's durable units on a new copy.
-
-        Refuses a capability of the agent's that can't run under this engine first, deferred ones included. This
-        binds after every other capability of the agent, as it's `innermost`, so it sees them all bound.
-        """
+        """Bind to the agent and register this engine's durable units on a new copy."""
         self._check_bindable()
-        reject_durable_unsupported([agent.root_capability], self.engine_spec)
         if not (self.name or agent.name):
             raise UserError(
                 f'An agent needs to have a unique `name` in order to be used with {self.engine_name} '

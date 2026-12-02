@@ -90,6 +90,7 @@ from .._run_context import (
     RealtimeEventBuffer,
     check_realtime_durability,
     dispatch_event_stream,
+    find_durability,
     set_current_run_context,
 )
 from .._run_conversation import failed_run_conversation
@@ -1280,6 +1281,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `self.toolsets`). The flip side is that `innermost` capabilities can't
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
+        # Before anything binds, so a capability with side effects in `for_agent`, such as joining a peer network,
+        # isn't bound to an agent that's then refused.
+        if (durability := find_durability(self._root_capability)) is not None:
+            reject_durable_unsupported([self._root_capability], durability.engine_spec)
         self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
         cap_toolset = self._root_capability.get_toolset()
         if cap_toolset is not None:
@@ -4002,7 +4007,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
-        _reject_second_of_a_kind([self._effective_root_capability(), *extra_capabilities])
+        root = self._effective_root_capability()
+        _reject_second_of_a_kind([root, *extra_capabilities])
+        # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
+        if (spec := durable_container_spec([root, *extra_capabilities])) is not None:
+            reject_durable_unsupported(extra_capabilities, spec, where='run')
         return [capability._keep_authority(capability.for_agent(self)) for capability in extra_capabilities]  # pyright: ignore[reportPrivateUsage]
 
     async def _resolve_model_selection(

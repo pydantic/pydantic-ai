@@ -55,6 +55,7 @@ from tests.harness._legacy_durable_wrappers import (
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
+from tests.harness._recording_durability import RecordingDurability
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -1077,6 +1078,13 @@ class TestPeers:
             ),
         ):
             wrap_in_legacy_durable_agent(wrapper, agent)
+
+    def test_a_refused_durable_agent_leaves_its_network_handle_free(self) -> None:
+        """The agent refuses `Peers` before it binds, so it never joins the network."""
+        network = InMemoryPeerNetwork()
+        with pytest.raises(UserError, match='`Peers` does not support durable execution'):
+            Agent(TestModel(), name='peers', capabilities=[Peers(network), RecordingDurability()])
+        Agent(TestModel(), name='peers', capabilities=[Peers(network)])
 
     async def test_accepting_flag_controls_new_messages_without_discarding_pending(self) -> None:
         inbox = LocalPeerInbox(accepting=False)
