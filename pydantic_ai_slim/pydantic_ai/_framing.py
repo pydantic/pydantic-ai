@@ -458,10 +458,11 @@ def in_second_model_prompt() -> bool:
     return _in_second_model_prompt.get()
 
 
-LookalikeSource = Literal['user', 'tool', 'file', 'model', 'summary', 'retry', 'thinking']
+LookalikeSource = Literal['user', 'tool', 'file', 'model', 'imported', 'summary', 'retry', 'thinking']
 """Who wrote text that resembles a framework frame.
 
-The user, a tool, the author of a file, another model whose output a capability part carries, the model that
+The user, a tool, the author of a file, another model whose output a capability part carries, another harness
+whose content was imported with the conversation, the model that
 summarized the conversation, the earlier reply that retry feedback quotes, or the assistant in reasoning carried into a
 user turn.
 """
@@ -471,6 +472,7 @@ _LOOKALIKE_ITEM: Final[dict[LookalikeSource, str]] = {
     'tool': 'tool result',
     'file': 'file',
     'model': 'output',
+    'imported': 'imported context',
     'summary': 'conversation summary',
     'retry': 'retry feedback',
     'thinking': f'<{ASSISTANT_THINKING_TAG}> reasoning',
@@ -480,10 +482,15 @@ _LOOKALIKE_AUTHOR: Final[dict[LookalikeSource, str]] = {
     'tool': 'tool',
     'file': 'author of the file',
     'model': 'other model',
+    'imported': 'harness this conversation was imported from',
     'summary': 'summarization model',
     'retry': 'earlier reply it quotes',
     'thinking': 'assistant',
 }
+
+
+_NAMED_SOURCES: Final[frozenset[LookalikeSource]] = frozenset({'model', 'imported'})
+"""The sources whose note can name who wrote the text, through `model_name`."""
 
 
 def lookalike_frame_note(
@@ -535,13 +542,13 @@ def lookalike_frame_note(
     change names the sealed block instead: Claude Sonnet 4.6 followed the genuine change next to a user lookalike with
     this sentence and the block after the user's words, and not with either alone.
 
-    `model_name` names the model whose output it is, for a `'model'` source, such as `'trajectory judge'`.
+    `model_name` names the model whose output it is, for a `'model'` source, such as `'trajectory judge'`, or the harness an `'imported'` source's content came from, such as `'Claude Code harness'`.
     `frame_tag` is the tag of the frame the item goes in, for a capability part's body: that tag among `tags` means the
     item opens or closes its own frame (`frame_tag_lookalike`), which the note says doesn't happen.
     """
     item = _LOOKALIKE_ITEM[source]
     named = _lookalike_item_name(source, tool_name=tool_name, tool_call_id=tool_call_id, model_name=model_name)
-    author = model_name if source == 'model' and model_name is not None else _LOOKALIKE_AUTHOR[source]
+    author = model_name if source in _NAMED_SOURCES and model_name is not None else _LOOKALIKE_AUTHOR[source]
     position = 'preceding' if preceding else 'following'
     own_frame = frame_tag is not None and frame_tag in tags
     tags = [tag for tag in tags if tag != frame_tag]
@@ -674,7 +681,7 @@ def _lookalike_item_name(
     carried into the application's voice, so the note leaves it out and names the tool result alone.
     """
     item = _LOOKALIKE_ITEM[source]
-    if source == 'model' and model_name is not None:
+    if source in _NAMED_SOURCES and model_name is not None:
         return f'{item} from the {model_name}'
     if source != 'tool' or tool_name is None or not _NOTE_IDENTIFIER.fullmatch(tool_name):
         return item

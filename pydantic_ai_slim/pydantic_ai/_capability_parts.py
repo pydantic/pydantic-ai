@@ -37,6 +37,7 @@ from .messages import (
     CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -376,6 +377,10 @@ def _author_phrase(source: CapabilityPartSource) -> str | None:
         return f'the `{source.tool_name}` tool' if _NOTE_IDENTIFIER.fullmatch(source.tool_name) else 'a tool'
     if isinstance(source, ModelSource):
         return f'the {source.author}' if _note_author(source.author) else 'another model'
+    if isinstance(source, ImportedSource):
+        if _note_author(source.harness):
+            return f'{source.harness}, the harness this conversation was imported from'
+        return 'another harness, from which this conversation was imported'
     if isinstance(source, CapabilitySource):
         if _NOTE_IDENTIFIER.fullmatch(source.capability_id):
             return f'the `{source.capability_id}` capability'
@@ -404,6 +409,9 @@ def _lookalike_naming(source: CapabilityPartSource, tag: str) -> LookalikeNaming
     elif isinstance(source, ModelSource):
         if _note_author(source.author):
             naming['model_name'] = source.author
+    elif isinstance(source, ImportedSource):
+        if _note_author(source.harness):
+            naming['model_name'] = f'{source.harness} harness'
     elif isinstance(source, CapabilitySource) and _NOTE_IDENTIFIER.fullmatch(source.capability_id):
         naming['model_name'] = f'`{source.capability_id}` capability'
     return naming
