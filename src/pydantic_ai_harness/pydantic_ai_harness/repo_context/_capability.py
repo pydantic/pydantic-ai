@@ -808,6 +808,7 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
     position: Literal['before', 'after']
     filenames: tuple[str, ...]
     autoload_symlink_roots: tuple[str | Path, ...]
+    slot: int = 0
 
     _context_files: list[ContextFile] | None = field(default=None, init=False, repr=False, compare=False)
     _data_parts: list[ContextFilePart] = field(
@@ -894,8 +895,9 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
         return instructions
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
+        suffix = '' if self.slot == 0 else f'_{self.slot}'
         return append_on_change_by_default(
-            super()._collect_instructions(), key=f'repo_context_inherited_{self.position}'
+            super()._collect_instructions(), key=f'repo_context_inherited_{self.position}{suffix}'
         )
 
     async def before_model_request(
@@ -951,30 +953,29 @@ def inherited_extra_sources(ctx: RunContext[AgentDepsT]) -> list[AbstractCapabil
     root = ctx.root_capability
     if root is None:
         return []
-    by_bucket: dict[tuple[Literal['before', 'after'], Authority], list[ContextSource]] = {}
-    filenames: list[str] = []
-    symlink_roots: list[str | Path] = []
+    by_bucket: dict[
+        tuple[Literal['before', 'after'], Authority, tuple[str, ...], tuple[str | Path, ...]], list[ContextSource]
+    ] = {}
     for capability, authority in _unwrapped_capabilities(root):
         if isinstance(capability, RepoContext) and capability.autoload_instructions and capability.extra_sources:
             sources, roots = _repo_context_inheritance(capability)
+            cap_filenames = tuple(capability.filenames)
             for source in sources:
-                by_bucket.setdefault((source.position, authority), []).append(source)
-            if sources:
-                filenames.extend(capability.filenames)
-                symlink_roots.extend(roots)
+                by_bucket.setdefault((source.position, authority, cap_filenames, roots), []).append(source)
         elif isinstance(capability, _InheritedExtraSources):
-            by_bucket.setdefault((capability.position, authority), []).extend(capability.sources)
-            filenames.extend(capability.filenames)
-            symlink_roots.extend(capability.autoload_symlink_roots)
-    unique_filenames = tuple(dict.fromkeys(filenames))
-    unique_symlink_roots = tuple(dict.fromkeys(symlink_roots))
+            key = (capability.position, authority, capability.filenames, capability.autoload_symlink_roots)
+            by_bucket.setdefault(key, []).extend(capability.sources)
     inherited: list[AbstractCapability[AgentDepsT]] = []
-    for (position, authority), sources in by_bucket.items():
+    slots: dict[Literal['before', 'after'], int] = {'before': 0, 'after': 0}
+    for (position, authority, filenames, symlink_roots), sources in by_bucket.items():
+        slot = slots[position]
+        slots[position] = slot + 1
         carrier = _InheritedExtraSources[AgentDepsT](
             sources=tuple(dict.fromkeys(sources)),
             position=position,
-            filenames=unique_filenames,
-            autoload_symlink_roots=unique_symlink_roots,
+            filenames=filenames,
+            autoload_symlink_roots=symlink_roots,
+            slot=slot,
         )
         inherited.append(carrier if authority == 'operator' else carrier.with_authority(authority))
     return inherited

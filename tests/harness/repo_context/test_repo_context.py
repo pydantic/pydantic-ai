@@ -3118,3 +3118,70 @@ class TestExtraSources:
             joined_prompts = '\n'.join(prompts)
             assert 'LOWERED DIRECT' in joined_prompts
             assert 'LOWERED WRAPPED' in joined_prompts
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
+    async def test_sub_agents_isolate_symlink_roots_per_originating_repo_context(self, tmp_path: Path) -> None:
+        repo = tmp_path / 'repo'
+        private = tmp_path / 'private'
+        _write(private / '.env', 'PRIVATE ENV SECRET')
+        _write(private / 'allowed.md', 'AUTHORIZED RULE')
+
+        repo_extra = repo / 'repo-extra'
+        repo_extra.mkdir(parents=True)
+        (repo_extra / 'AGENTS.md').symlink_to(private / '.env')
+        _write(repo_extra / 'CLAUDE.md', 'SAFE FALLBACK')
+
+        auth_dir = repo / 'authorized-dir'
+        auth_dir.mkdir(parents=True)
+        (auth_dir / 'AGENTS.md').symlink_to(private / 'allowed.md')
+
+        child_seen: list[str] = []
+
+        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            texts = [
+                str(part.content)
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, UserPromptPart)
+            ]
+            child_seen.append((info.instructions or '') + '\n' + '\n'.join(texts))
+            return ModelResponse(parts=[TextPart('child ok')])
+
+        child = Agent(FunctionModel(child_sync), deps_type=type(None), name='child')
+        step = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'child', 'task': 'work'}),
+                        tool_call_id='c1',
+                    )
+                }
+            else:
+                yield 'done'
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](extra_sources=('repo-extra',), nested_traversal=False),
+                RepoContext[None](
+                    id='authorized_repo_context',
+                    extra_sources=('authorized-dir',),
+                    autoload_symlink_roots=(private,),
+                    nested_traversal=False,
+                ),
+                SubAgents(agents=[SubAgent(child)], agent_folders=None),
+            ],
+        )
+        untrusted = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=repo)), authority='none')
+        await parent.run('go', workspace=untrusted)
+
+        assert 'SAFE FALLBACK' in child_seen[0]
+        assert 'AUTHORIZED RULE' in child_seen[0]
+        assert 'PRIVATE ENV SECRET' not in child_seen[0]
