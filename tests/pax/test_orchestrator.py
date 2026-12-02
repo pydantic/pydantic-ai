@@ -1249,6 +1249,47 @@ def older_channel() -> tuple[SessionChannel, OlderSession]:
     return SessionChannel(session=session, service=WebService(host=host)), session
 
 
+async def test_the_older_session_answers_everything_but_input_as_the_host_session_does() -> None:
+    host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
+    older, plain = OlderSession(host), HostSession(host)
+
+    def members(session: LiveSession) -> tuple[object, ...]:
+        release = session.wait_for_user('why')
+        waiting = session.waiting_for
+        release()
+        unwatch = session.watch()
+        unwatch()
+        return (
+            session.id,
+            session.session_id,
+            session.workspace,
+            session.conversation,
+            session.status,
+            session.sessions,
+            session.tasks,
+            session.forks,
+            session.running,
+            session.busy,
+            waiting,
+            session.command_menu('nope'),
+            session.queued,
+            session.queue,
+            session.steer('x'),
+            session.watchers,
+            session.interrupt(),
+        )
+
+    assert members(older) == members(plain)
+    for session in (older, plain):
+        with pytest.raises(LookupError):
+            session.edit_queued('id', 'text')
+        with pytest.raises(LookupError):
+            session.remove_queued('id')
+        with pytest.raises(KeyError):
+            session.setting('k')
+    assert await older.complete('/') == await plain.complete('/')
+
+
 def test_a_live_session_without_agent_messages_gets_the_text_as_input() -> None:
     """A `LiveSession` written before `send_agent_message` existed keeps working: the text arrives as `send_input`."""
     channel, session = older_channel()
