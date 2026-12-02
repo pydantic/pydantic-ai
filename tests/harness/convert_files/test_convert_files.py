@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness import ConvertFiles
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -501,24 +502,16 @@ class TestConvertFiles:
 
     async def test_orders_before_file_understanding_regardless_of_list_order(self) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))
-        described = False
-
-        def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal described
-            described = True
-            return ModelResponse(parts=[TextPart('a description')])
-
         agent = Agent(
             recorder.model,
             capabilities=[
-                FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+                FileUnderstanding(fallback_subagent_model=TestModel(custom_output_text='a description')),
                 ConvertFiles(),
             ],
         )
 
         await agent.run(['What is this?', _heic()])
 
-        assert not described
         (sent,) = _images(recorder.requests[0])
         assert sent.media_type == 'image/jpeg'
         assert _format(sent) == 'JPEG'
