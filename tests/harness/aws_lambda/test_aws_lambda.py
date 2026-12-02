@@ -1710,20 +1710,29 @@ class TestEnqueueGuard:
 
     def test_enqueue_via_the_ambient_run_context_inside_a_step_is_carried(self) -> None:
         """The ambient getter returns the same guarded context as the one handed to user code, so a
-        message enqueued through it is carried by the step's checkpoint too."""
+        message enqueued through it is carried by the step's checkpoint too, and a replay delivers it."""
+        calls: list[str] = []
 
         def act() -> None:
+            calls.append('tool')
             ambient = get_current_run_context()
             assert ambient is not None
             ambient.enqueue('later')
 
         agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
         agent.tool_plain(act)
-        ctx = FakeDurableContext()
+        first = FakeDurableContext()
 
-        result = run_durable(lambda: agent.run('go'), context=ctx)
+        result = run_durable(lambda: agent.run('go'), context=first)
 
         assert user_prompts(result.all_messages()) == ['go', 'later']
+
+        resumed = FakeDurableContext(journal=first.operations)
+        replayed = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert resumed.invoked == []
+        assert calls == ['tool']
+        assert user_prompts(replayed.all_messages()) == ['go', 'later']
 
     def test_enqueue_from_a_streaming_model_body_raises(self) -> None:
         """The model body runs inside the model step too, so a custom streaming model that enqueues

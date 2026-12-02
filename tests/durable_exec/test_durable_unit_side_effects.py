@@ -21,7 +21,6 @@ from pydantic_ai._enqueue import (
     EnqueueGuard,
     PendingMessage,
     PendingMessageQueue,
-    UnitSideEffects,
     recording_unit_side_effects,
 )
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -36,16 +35,18 @@ from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     ToolConfig,
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
-    apply_unit_side_effects,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityEvent,
+    CapabilityPart,
+    CapabilitySource,
     CustomEvent,
     FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -654,14 +655,156 @@ def test_closed_queue_refuses_carried_content():
 
 
 async def test_carried_message_for_a_call_not_in_history_is_queued_in_arrival_order():
-    """A tool call the history doesn't hold, such as a nested call `CodeMode` makes, has no position to order by."""
-    queue = PendingMessageQueue()
-    ctx = RunContext[None](
-        deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='nested-call', pending_messages=queue
-    )
-    first = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart('first')])])
-    second = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart('second')])])
+    """A tool call the history doesn't hold, such as a nested call `CodeMode` makes, has no position to order by.
 
-    await apply_unit_side_effects(ctx, UnitSideEffects(enqueued=[first, second]), run_here=set())
+    A tool that runs outside the durable unit calls another tool through the run's tool manager, as `CodeMode`
+    does. Each nested call's unit carries its message, and the run queues them in the order the calls returned.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    said: list[str] = []
 
-    assert list(queue) == [first, second]
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('dispatch', {}, tool_call_id='call-dispatch')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(model), name='nested', deps_type=type(None), capabilities=[JournalDurability(journal)]
+        )
+
+        @agent.tool(durable=False)
+        async def dispatch(ctx: RunContext[None]) -> str:
+            assert ctx.tool_manager is not None
+            for label in ('first', 'second'):
+                await ctx.tool_manager.handle_call(
+                    ToolCallPart('say', {'label': label}, tool_call_id=f'nested-{label}')
+                )
+            return 'dispatched'
+
+        @agent.tool
+        async def say(ctx: RunContext[None], label: str) -> str:
+            said.append(label)
+            ctx.enqueue(label)
+            return label
+
+        return agent
+
+    def queued(messages: list[ModelMessage]) -> list[object]:
+        return [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and part.content != 'Go'
+        ]
+
+    first_run = await build().run('Go')
+    replayed = await build().run('Go')
+
+    assert said == ['first', 'second']
+    assert queued(first_run.all_messages()) == ['first', 'second']
+    assert queued(replayed.all_messages()) == ['first', 'second']
+
+
+async def test_args_validator_enqueue_and_emit_are_recorded_and_replayed():
+    """A tool's `args_validator` runs in its own unit, whose recorded result carries what it enqueues and emits."""
+    journal: dict[tuple[str, int], object] = {}
+    validated: list[int] = []
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='sync_files', json_args='{"count": 2}', tool_call_id='call-1')}
+            return
+        yield 'summarized'
+
+    async def check_count(ctx: RunContext[None], count: int) -> None:
+        validated.append(count)
+        ctx.enqueue(f'Checked {count} files.')
+        await ctx.emit(SyncProgress(done=0, total=count))
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(stream_function=stream_model),
+            name='validated',
+            deps_type=type(None),
+            capabilities=[JournalDurability(journal)],
+        )
+
+        @agent.tool(args_validator=check_count)
+        async def sync_files(ctx: RunContext[None], count: int) -> str:
+            return 'synced'
+
+        return agent
+
+    first_messages, first_events = await _run(build())
+    replay_messages, replay_events = await _run(build())
+
+    # The validator ran once; the replay got its message and event from the recorded result.
+    assert validated == [2]
+    assert _shape(first_messages)[2] == [('tool-return', 'synced'), ('user-prompt', 'Checked 2 files.')]
+    assert _shape(replay_messages) == _shape(first_messages)
+    assert [event for event in first_events if isinstance(event, SyncProgress)] == [
+        SyncProgress(done=0, total=2, tool_call_id='call-1', tool_name='sync_files')
+    ]
+    assert _event_shape(replay_events) == _event_shape(first_events)
+
+
+class _SystemNote(AbstractCapability[Any]):
+    """A durable model-request hook that enqueues a bare `SystemPromptPart`."""
+
+    id = 'system_note'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if len(request_context.messages) == 1:
+            ctx.enqueue(SystemPromptPart('Follow the house style.'))
+        return request_context
+
+
+class _UserAuthorityNote(_SystemNote):
+    authority = 'user'
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(_UserAuthorityNote(), id='class-authority'),
+        pytest.param(_SystemNote().with_authority('user'), id='with-authority'),
+    ],
+)
+async def test_durable_model_request_hook_enqueue_keeps_the_hook_authority(capability: AbstractCapability[Any]):
+    """What a durable model-request hook enqueues carries the hook's authority, as in a run without durable execution.
+
+    The hook body runs on the unit's context and records the message unstamped; the container stamps it with
+    the hook's ceiling, so it never reaches the model with more authority than the plain run gives it.
+    """
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            name='authority',
+            capabilities=[capability, *durability],
+        )
+
+    def delivered(messages: list[ModelMessage]) -> list[tuple[str, object]]:
+        return [
+            (type(part).__name__, part.source)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, CapabilityPart)
+        ]
+
+    with pytest.warns(UserWarning, match='enqueued a bare `SystemPromptPart`'):
+        plain = await build().run('Write it')
+        first = await build(JournalDurability(journal)).run('Write it')
+        replayed = await build(JournalDurability(journal)).run('Write it')
+
+    [(_, source)] = delivered(plain.all_messages())
+    assert isinstance(source, CapabilitySource) and source.authority == 'user'
+    assert delivered(first.all_messages()) == delivered(plain.all_messages())
+    assert delivered(replayed.all_messages()) == delivered(plain.all_messages())

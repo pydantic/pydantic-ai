@@ -583,7 +583,12 @@ async def test_unregistered_model_instance_is_rejected_before_dispatch() -> None
 
 
 async def test_worker_context_keeps_availability_validation_and_queue_guards() -> None:
-    """A child task's tool result carries what the tool enqueues to the parent; changing a queued message still raises."""
+    """What a child task's tool enqueues reaches the parent only through the task's JSON result.
+
+    The child runs on a context rebuilt from JSON, with no live path to the parent's queue, so the parent's history
+    holding the message shows the result carried it. Replaying a recorded result isn't exercised here. Changing a
+    queued message inside the task still raises.
+    """
     runtime = RenderWorkflows[None](Workflows())
     agent = Agent[None, str](
         TestModel(call_tools=['inspect_context']),
