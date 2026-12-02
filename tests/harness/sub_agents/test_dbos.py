@@ -371,28 +371,41 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
 
 
 @pytest.mark.parametrize(
-    ('max_mode', 'ask_commands'),
-    [('full', None), (_full_mode, None), ('full', ['curl'])],
-    ids=['string', 'function', 'own_ask_commands'],
+    ('max_mode', 'ask_commands', 'child_ask_commands', 'refused'),
+    [
+        ('full', None, None, False),
+        (_full_mode, None, None, True),
+        ('full', ['curl'], None, False),
+        ('auto', ['curl'], ['curl'], False),
+        ('auto', ['curl'], ['wget'], True),
+    ],
+    ids=['string', 'function', 'own_ask_commands', 'same_ask_commands', 'other_ask_commands'],
 )
 async def test_a_durable_delegate_with_the_same_managed_layer_runs(
     dbos: DBOS,
     max_mode: PermissionMode | Callable[[RunContext[object]], PermissionMode],
     ask_commands: list[str] | None,
+    child_ask_commands: list[str] | None,
+    refused: bool,
 ) -> None:
     """A delegate whose own `Permissions` has the run's limits reads them in its child workflows.
 
     A `max_mode` function is refused: the delegate's child workflow would call it with the delegate's context. Under a
-    `'full'` `max_mode`, the parent's own `ask_commands`, for the person's mode, don't make the layers differ.
+    `'full'` `max_mode`, the parent's own `ask_commands`, for the person's mode, don't make the layers differ; under
+    any other, the delegate needs the same `ask_commands`.
     """
-    key = f'{callable(max_mode)}_{ask_commands is not None}'
+    key = ''.join(
+        char if char.isalnum() else '_' for char in f'{callable(max_mode)}_{ask_commands}_{child_ask_commands}'
+    )
     rules = [PermissionRule[object]('deny', command='rm')]
     grandchild = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('grandchild done')])))
     child_agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('child done')])),
         name=f'holding_child_{key}',
         capabilities=[
-            Permissions[object](max_mode=max_mode, managed_rules=rules),
+            Permissions[object](
+                max_mode=max_mode, managed_rules=rules, ask_commands=child_ask_commands or DEFAULT_ASK_COMMANDS
+            ),
             SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]),
             DBOSDurability[object](),
         ],
@@ -413,7 +426,7 @@ async def test_a_durable_delegate_with_the_same_managed_layer_runs(
     async def workflow() -> str:
         return (await parent.run('delegate')).output
 
-    if callable(max_mode):
+    if refused:
         with pytest.raises(UserError, match=r"Sub-agent 'child' is bound to a durable execution engine .*14944"):
             await workflow()
     else:
