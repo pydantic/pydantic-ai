@@ -636,7 +636,10 @@ print(agent.run_sync('Set up storage').output)
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
   `AskUserRequestedEvent` isn't emitted there; import the agent's module under
-  `workflow.unsafe.imports_passed_through()`, or the answerer is the sandbox's copy); on DBOS/Prefect the engine refuses it with `UserError`
+  `workflow.unsafe.imports_passed_through()`, or the answerer is the sandbox's copy); journaled on Prefect
+  (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
+  `pydantic_ai.durable_exec.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
+  its own process); on DBOS the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the
