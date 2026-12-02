@@ -147,6 +147,12 @@ env:
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: "30"
 engine:
   model: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
+# `shared/checkout.md`, plus `ref:`. The setup steps run on the default branch, whichever event started the run, and
+# `Check out the PR head` below is the only step that checks out the PR.
+checkout:
+  ref: ${{ github.event.repository.default_branch }}
+  fetch-depth: 0
+  pull-request: false
 # Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
 max-daily-ai-credits: -1
 imports:
@@ -164,7 +170,6 @@ imports:
   - shared/repo-context.md
   - shared/rigor.md
   - shared/review-context.md
-  - shared/checkout.md
   - shared/engine-zai.md
   - shared/provider-health.md
   - shared/pre-agent-steps.md
@@ -177,10 +182,7 @@ pre-agent-steps:
   # The new head's CI run queues its own review. Any failure here fails open and the
   # review goes ahead.
   #
-  # This runs before the checkout below, which skips a PR this step skipped. Under
-  # `pull_request*` triggers gh-aw restores the agent config folders from base after
-  # checking out the PR branch tip, so the tree is dirty, and `git checkout` refuses a
-  # head the branch has moved past.
+  # This runs before the checkout below, which skips a PR this step skipped.
   - name: Skip a PR that closed or moved on while queued
     id: stale-pr
     env:
@@ -208,17 +210,15 @@ pre-agent-steps:
       else
         echo "::warning::could not write the noop; reviewing ${HEAD_SHA} anyway"
       fi
-  # Check out the PR head. `workflow_run` starts the job on the default branch, and
-  # gh-aw's own "Checkout PR branch" step is gated on `github.event.pull_request` /
-  # `aw_context`, so under that trigger it no-ops — without this the agent would
-  # review `main`. Under the other triggers it checks out the PR branch, which can
-  # have moved past the head `eligibility` resolved.
+  # Check out the PR head. Every trigger starts the job on the default branch, and
+  # `checkout:` above turns off gh-aw's own "Checkout PR branch" step, so without this
+  # the agent would review `main`.
+  #
+  # Keep setup actions, package managers and version managers out of the steps after
+  # this one; the `agent-setup-checkout` check enforces it.
   #
   # The steps after this one work on contributor-authored code, which is safe only
-  # because of the collaborator + same-repo gates above. gh-aw does not backstop
-  # that under `workflow_run`: its "Restore agent config folders from base branch"
-  # step is gated on *its* checkout having succeeded, so it never runs there, and
-  # nothing restores `AGENTS.md` or `agent_docs/` from base.
+  # because of the collaborator + same-repo gates above.
   #
   # Fetched by commit, not by head branch: a PR merged in the minutes between
   # `eligibility` and this step has its branch deleted, and the branch fetch then
@@ -232,6 +232,21 @@ pre-agent-steps:
       set -euo pipefail
       git fetch --no-tags origin "$HEAD_SHA"
       git checkout --detach "$HEAD_SHA"
+  # Stands in for gh-aw's "Restore agent config folders from base branch" step, which
+  # compiles only with its own PR checkout. Runs on every event, after the PR-head
+  # checkout, and restores the same paths as gh-aw's.
+  #
+  # Only tracked files are removed, so inline sub-agents and skills that gh-aw restored
+  # from the activation artifact stay.
+  - name: Restore agent config folders from base branch
+    if: steps.stale-pr.outputs.skipped != 'true'
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}
+    run: |
+      set -euo pipefail
+      paths=(.agents .github .pydantic-ai AGENTS.md)
+      git ls-files -z -- "${paths[@]}" .mcp.json | xargs -0r rm -rf --
+      git ls-tree -z --name-only "$BASE" -- "${paths[@]}" | xargs -0r git restore --source="$BASE" --worktree --
   # Pre-fetch PR context into `$GITHUB_WORKSPACE/.review-context/`: pr-details, PR
   # comments, review threads (with annotated diff hunks + resolved/outdated
   # state), annotated per-file diffs, related issues, AGENTS.md excerpts for
@@ -304,6 +319,8 @@ jobs:
           LABEL_NAME: ${{ github.event.label.name }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           AW_CONTEXT: ${{ github.event.inputs.aw_context }}
           # Must match gh-aw's GH_AW_CALLER_WORKFLOW_ID for this workflow.
           REVIEW_CALL_ID: "${{ github.repository }}/pydantic-ai-pr-review"
@@ -432,6 +449,13 @@ jobs:
           # about the PR's current head — set only past the fork gate, so a request
           # on a fork PR skips as silently as the `workflow_run` path does.
           [ -n "$MARKER_SHA" ] || MARKER_SHA="$HEAD_SHA"
+
+          # --- Default-branch base ---------------------------------------------
+          # An approval or label requests a review only on a PR into the default branch.
+          if [ "$EVENT_NAME" = 'pull_request_review' ] || [ "$EVENT_NAME" = 'pull_request' ]; then
+            [ -n "$EVENT_BASE_REF" ] && [ "$EVENT_BASE_REF" = "$DEFAULT_BRANCH" ] \
+              || skip "PR #${PR_NUMBER} is based on ${EVENT_BASE_REF}, not ${DEFAULT_BRANCH}"
+          fi
 
           # --- Current-head authority ----------------------------------------
           # The PR moved on while CI was running: reviewing the CI run's head would
@@ -580,7 +604,9 @@ resolved before you started and are authoritative — do not re-derive them:
 - Head branch: `${{ needs.eligibility.outputs.head_ref }}`
 - Base branch: `${{ needs.eligibility.outputs.base_ref }}`
 
-The head commit above is checked out for you, so files you `Read` are the PR's versions.
+The head commit above is checked out for you, so files you `Read` are the PR's versions,
+except `.agents/`, `.github/`, `.pydantic-ai/` and the root `AGENTS.md`, which are the
+default branch's.
 
 Your review comments are pinned to that pull request for you; you do not pass a pull
 request number to `create_pull_request_review_comment` or `submit_pull_request_review`.

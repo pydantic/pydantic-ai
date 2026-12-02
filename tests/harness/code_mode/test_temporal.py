@@ -32,7 +32,7 @@ import re
 import subprocess
 import sys
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -43,7 +43,7 @@ from uuid import uuid4
 import pytest
 from anyio.from_thread import start_blocking_portal
 from pydantic import BaseModel
-from pydantic_monty import AsyncMontyRemote, MontyRefusedError, MountDir
+from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
 
 try:
     from temporalio import workflow
@@ -157,9 +157,13 @@ async def client(temporal_env: WorkflowEnvironment) -> Client:
 
 
 @pytest.fixture
-async def temporal_monty_relay() -> AsyncIterator[None]:  # pragma: lax no cover -- only the skipped test uses it
-    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with."""
-    async with serve_monty_relay(MONTY_RELAY_PORT):
+def temporal_monty_relay() -> Iterator[None]:
+    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with.
+
+    The relay runs on its own event loop: CI sets `TEMPORAL_DEBUG`, which runs workflows on the test loop,
+    and a workflow blocks on the portal while it waits for the relay, so a relay on the test loop never answers.
+    """
+    with start_blocking_portal() as portal, portal.wrap_async_context_manager(serve_monty_relay(MONTY_RELAY_PORT)):
         yield
 
 
@@ -247,10 +251,7 @@ code_mode_agent = Agent(
 _request_id: contextvars.ContextVar[str] = contextvars.ContextVar('request_id', default='unset')
 
 
-# Only the skipped relay test calls this `os_access` (#14674).
-def _workflow_os(
-    *, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object
-) -> object:  # pragma: lax no cover
+def _workflow_os(*, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object) -> object:
     if name == 'datetime.now':
         # Raises "Not in workflow event loop" anywhere but the workflow's own thread.
         return workflow.now()
@@ -700,6 +701,35 @@ snippet_agents = {
 }
 
 
+def lookup(key: str) -> str:
+    """Read `key` from a fixed table: a module function runs in the workflow, so it must return the same on replay."""
+    return {'region': 'eu', 'tier': 'gold'}[key]
+
+
+async def scaled(n: int) -> int:
+    """Scale `n`. It is async, so the sandbox can gather it with a tool call."""
+    return n * 100
+
+
+def _module_agent(name: str, monty_sandbox: Callable[[], AsyncMontyRemote] | None) -> Agent[object, str]:
+    """An agent whose sandbox imports the `catalog` host module, on the local pool or in remote turns."""
+    catalog = ExternalModule(
+        {'lookup': lookup, 'scaled': scaled},
+        stubs='def lookup(key: str) -> str: ...\nasync def scaled(n: int) -> int: ...',
+    )
+    return Agent(
+        FunctionModel(_snippet_model),
+        name=f'code_mode_temporal_modules_{name}_agent',
+        toolsets=[FunctionToolset(tools=[echo], id='echo')],
+        capabilities=[
+            CodeMode(id='code', monty_sandbox=monty_sandbox, external_modules={'catalog': catalog}),
+            TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+        ],
+    )
+
+
+module_agents = {'local': _module_agent('local', None), 'turns': _module_agent('turns', stored_session_pool)}
+
 AGENTS = {
     agent.name: agent
     for agent in [
@@ -710,6 +740,7 @@ AGENTS = {
         refusing_code_mode_agent,
         session_loss_code_mode_agent,
         *snippet_agents.values(),
+        *module_agents.values(),
     ]
 }
 """The agents `AgentWorkflow` runs, by name. Built at import, so the workflow sandbox's own import of this module
@@ -754,9 +785,9 @@ class RemoteCodeModeWorkflow:
 
     @workflow.run
     async def run(self, prompt: str) -> str:
-        _request_id.set('req-42')  # pragma: no cover
-        result = await remote_code_mode_agent.run(prompt)  # pragma: no cover
-        return str(result.output)  # pragma: no cover
+        _request_id.set('req-42')
+        result = await remote_code_mode_agent.run(prompt)
+        return str(result.output)
 
 
 class Total(BaseModel):
@@ -1030,7 +1061,6 @@ async def test_remote_checkout_backoff_replays_without_workflow_timer(client: Cl
     assert not any(event.HasField('timer_started_event_attributes') for event in history.events)
 
 
-@pytest.mark.skip(reason='Hangs in CI under xdist: https://github.com/pydantic/pydantic-ai/issues/14674')
 @pytest.mark.usefixtures('temporal_monty_relay')
 async def test_code_mode_runs_remotely_in_temporal_workflow(client: Client) -> None:
     """Remote workers run and replay in a workflow like local ones do.
@@ -1189,6 +1219,31 @@ async def test_remote_turns_run_as_activities(
     assert output == expected_output
     history = await _history(client, workflow_id)
     assert _activity_types(history) == expected_activities
+
+
+@pytest.mark.parametrize(
+    'sandbox,expected_activities',
+    [
+        pytest.param('local', ['model_request', 'call_tool', 'model_request'], id='local'),
+        # The turns answer the import, then pause at each call: the module calls run in the workflow
+        # between turns, and only the tool call is scheduled as an activity.
+        pytest.param(
+            'turns',
+            ['model_request', *['monty_turn'] * 4, 'call_tool', 'monty_turn', 'model_request'],
+            id='turns',
+        ),
+    ],
+)
+async def test_external_modules_run_in_the_workflow(
+    client: Client, workflow_id: str, sandbox: str, expected_activities: list[str]
+) -> None:
+    """Module functions run in the workflow and replay with it: only the tool call is an activity."""
+    code = (
+        'import asyncio, catalog\nfrom catalog import lookup\n'
+        '[lookup("region"), await asyncio.gather(catalog.scaled(n=2), echo(value="tool"))]'
+    )
+    assert await _run(client, workflow_id, module_agents[sandbox], code) == "['eu', [200, 'tool']]"
+    assert _activity_types(await _history(client, workflow_id)) == expected_activities
 
 
 async def test_remote_turns_fail_when_the_server_refuses_to_store(client: Client, workflow_id: str) -> None:
