@@ -39,7 +39,7 @@ from ._deferred import (
     ToolApproved as ToolApproved,
     ToolDenied as ToolDenied,
 )
-from ._json_schema import UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings
 from ._run_context import AgentDepsT, RunContext
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
@@ -313,6 +313,23 @@ def _warn_enum_source_unavailable(enum_cls: type[Enum]) -> None:
     )
 
 
+def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> None:
+    """Make the lowest and highest level of a `UseAsRubric` enum its `minimum` and `maximum`.
+
+    Plain JSON Schema bounds say the levels lie on one scale, where a custom keyword would be rejected by a
+    provider's strict mode. They are set before the docstrings are read, so a rubric whose docstrings cannot be
+    read is still a rubric, and a decision model says what is missing.
+    """
+    levels = json_schema.get('enum', ())
+    if not levels or not all(isinstance(level, int) and not isinstance(level, bool) for level in levels):
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, so its members have to be whole numbers, '
+            f'one per level, but its values are {list(levels)!r}.'
+        )
+    json_schema['minimum'] = min(levels)
+    json_schema['maximum'] = max(levels)
+
+
 class GenerateToolJsonSchema(GenerateJsonSchema):
     def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
         # A docstring under an enum member describes that option, as `anyOf` of `const`s with descriptions
@@ -329,6 +346,8 @@ class GenerateToolJsonSchema(GenerateJsonSchema):
         enum_cls: type[Enum] = schema['cls']
         if not issubclass(enum_cls, UseEnumMemberDocstrings):
             return json_schema
+        if issubclass(enum_cls, UseAsRubric):
+            _bound_rubric_levels(enum_cls, json_schema)
         # A docstring is read under the name it was declared under, but an alias (`urgent = 'high'` beside
         # `high = 'high'`) is the same member, so the schema only ever names the canonical one. Resolve the
         # declared names through `__members__` so an alias's docstring describes the option it was written

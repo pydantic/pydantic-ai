@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -10,7 +11,7 @@ from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, JsonValue, WithJsonSchema, field_validator
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter, WithJsonSchema, field_validator
 
 from pydantic_ai import (
     Agent,
@@ -20,9 +21,12 @@ from pydantic_ai import (
     DocumentUrl,
     ModelRetry,
     PartialRubricWarning,
+    PydanticAIDeprecationWarning,
+    Rubric,
     RunContext,
     Tool,
     ToolOutput,
+    UseAsRubric,
     UseEnumMemberDocstrings,
 )
 from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation
@@ -67,7 +71,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles.decision import DecisionModelProfile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import GenerateToolJsonSchema, ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsStr, legacy_retry_prompt_part, try_import
@@ -376,7 +380,12 @@ class SeverityReview(BaseModel):
     severity: Annotated[
         Literal[0, 1, 2],
         WithJsonSchema(
-            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)]}
+            {
+                'type': 'integer',
+                'minimum': 0,
+                'maximum': 2,
+                'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)],
+            }
         ),
     ] = Field(description='How severe is it?')
 
@@ -803,7 +812,12 @@ class TaggedReview(BaseModel):
     severity: Annotated[
         Literal[0, 1, 2],
         WithJsonSchema(
-            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)]}
+            {
+                'type': 'integer',
+                'minimum': 0,
+                'maximum': 2,
+                'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(3)],
+            }
         ),
     ] = Field(description='How severe is it?')
 
@@ -1062,16 +1076,21 @@ answer in one word
     )
 
 
-Rubric = Annotated[
+ElevenLevels = Annotated[
     Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+        {
+            'type': 'integer',
+            'minimum': 0,
+            'maximum': 10,
+            'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)],
+        }
     ),
 ]
 
 
 class ElevenLevelReview(BaseModel):
-    score: Rubric
+    score: ElevenLevels
 
 
 async def test_no_score_limit(allow_model_requests: None):
@@ -1101,14 +1120,33 @@ class TenLevelDecisionModel(InMemoryDecisionModel):
 
 
 class OptionalElevenLevelReview(BaseModel):
-    score: Rubric | None
+    score: ElevenLevels | None
 
 
-async def test_levels_over_score_limit_are_a_pick_one(allow_model_requests: None):
+async def test_a_rubric_over_the_score_limit_is_refused(allow_model_requests: None):
+    """A rubric was said to be ordered levels, so more of them than the model scores is an error, not a pick-one."""
     model = TenLevelDecisionModel()
-    result = await Agent(model, output_type=ElevenLevelReview).run('Score this.')
+    with pytest.raises(
+        UserError, match="Output field 'score' is a rubric of 11 levels, and this model scores at most 10"
+    ):
+        await Agent(model, output_type=ElevenLevelReview).run('Score this.')
+    assert not model.requests
 
-    assert result.output == ElevenLevelReview(score=0)
+
+class UnmarkedElevenLevelReview(BaseModel):
+    score: Annotated[
+        Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        WithJsonSchema(
+            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+        ),
+    ]
+
+
+async def test_unmarked_levels_over_score_limit_are_a_pick_one(allow_model_requests: None):
+    model = TenLevelDecisionModel()
+    result = await Agent(model, output_type=UnmarkedElevenLevelReview).run('Score this.')
+
+    assert result.output == UnmarkedElevenLevelReview(score=0)
     question = model.requests[0].questions['score']
     assert isinstance(question, ChoiceQuestion)
     assert question.criteria == {str(level): f'Level {level}' for level in range(11)}
@@ -1152,8 +1190,8 @@ async def test_a_rubric_with_a_level_left_undescribed_warns_that_it_is_a_pick_on
 async def test_profile_score_limit(allow_model_requests: None):
     """A limit in the profile is the model's own, so a class without one keeps to it."""
     model = InMemoryDecisionModel(profile=DecisionModelProfile(decision_max_score_levels=10))
-    await Agent(model, output_type=ElevenLevelReview).run('Score this.')
-    assert isinstance(model.requests[0].questions['score'], ChoiceQuestion)
+    with pytest.raises(UserError, match='this model scores at most 10'):
+        await Agent(model, output_type=ElevenLevelReview).run('Score this.')
 
 
 async def test_profile_score_limit_overrides_the_class(allow_model_requests: None):
@@ -1161,6 +1199,223 @@ async def test_profile_score_limit_overrides_the_class(allow_model_requests: Non
     model = TenLevelDecisionModel(profile=DecisionModelProfile(decision_max_score_levels=None))
     await Agent(model, output_type=ElevenLevelReview).run('Score this.')
     assert isinstance(model.requests[0].questions['score'], ScoreQuestion)
+
+
+class ScoringDecisionModel(InMemoryDecisionModel):
+    """Scores every rubric at 1.5, between its second and third level, with the levels numbered from 0 as asked."""
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        for name, question in request.questions.items():
+            if isinstance(question, ScoreQuestion):
+                count = len(question.criteria)
+                response.answers[name] = ScoreAnswer(
+                    score=1.5,
+                    confidence=0.8,
+                    probabilities={level: 0.1 if level != 1 else 1 - 0.1 * (count - 1) for level in range(count)},
+                )
+        return response
+
+
+class Level(UseAsRubric, IntEnum):
+    low = 0
+    """It can wait a few days."""
+    middle = 1
+    """It should be handled today."""
+    high = 2
+    """Money is at risk until someone acts."""
+
+
+class OneBasedLevel(UseAsRubric, IntEnum):
+    low = 1
+    """It can wait a few days."""
+    middle = 2
+    """It should be handled today."""
+    high = 3
+    """Money is at risk until someone acts."""
+
+
+class LevelReview(BaseModel):
+    level: Level = Field(description='How urgent is this?')
+
+
+class OneBasedLevelReview(BaseModel):
+    level: OneBasedLevel = Field(description='How urgent is this?')
+
+
+CRITERIA = ['It can wait a few days.', 'It should be handled today.', 'Money is at risk until someone acts.']
+
+
+async def test_a_use_as_rubric_enum_is_scored(allow_model_requests: None):
+    model = ScoringDecisionModel()
+    result = await Agent(model, output_type=LevelReview).run('Triage this.')
+
+    assert result.output == LevelReview(level=Level.high)
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == CRITERIA
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['scores'] == {'level': 1.5}
+    assert result.response.provider_details['probabilities'] == snapshot({'level': {'0': 0.1, '1': 0.8, '2': 0.1}})
+
+
+async def test_a_one_based_use_as_rubric_enum_is_scored_in_its_own_numbers(allow_model_requests: None):
+    """The model scores from 0, and the field gets the level nearest, numbered as the field numbers it."""
+    model = ScoringDecisionModel()
+    result = await Agent(model, output_type=OneBasedLevelReview).run('Triage this.')
+
+    assert result.output == OneBasedLevelReview(level=OneBasedLevel.high)
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == CRITERIA
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['scores'] == {'level': 2.5}
+    assert result.response.provider_details['probabilities'] == snapshot({'level': {'1': 0.1, '2': 0.8, '3': 0.1}})
+
+
+async def test_a_run_time_rubric_is_scored(allow_model_requests: None):
+    model = ScoringDecisionModel()
+    zero_based = await Agent(model, output_type=Rubric(CRITERIA)).run('Triage this.')
+    one_based = await Agent(model, output_type=Rubric(dict(enumerate(CRITERIA, 1)))).run('Triage this.')
+
+    assert (zero_based.output, one_based.output) == (2, 3)
+    assert [request.questions['response'] for request in model.requests] == [
+        ScoreQuestion(criteria=list(CRITERIA)),
+        ScoreQuestion(criteria=list(CRITERIA)),
+    ]
+
+
+async def test_an_unmarked_one_based_described_enum_is_a_pick_one(
+    allow_model_requests: None, recwarn: pytest.WarningsRecorder
+):
+    class Plain(UseEnumMemberDocstrings, IntEnum):
+        low = 1
+        """It can wait a few days."""
+        high = 2
+        """Money is at risk until someone acts."""
+
+    class Review(BaseModel):
+        level: Plain = Field(description='How urgent is this?')
+
+    model = InMemoryDecisionModel()
+    await Agent(model, output_type=Review).run('Triage this.')
+
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {'1': 'It can wait a few days.', '2': 'Money is at risk until someone acts.'}
+    assert not recwarn.list
+
+
+async def test_an_inferred_enum_rubric_is_scored_with_a_deprecation_warning(allow_model_requests: None):
+    class Inferred(UseEnumMemberDocstrings, IntEnum):
+        low = 0
+        """It can wait a few days."""
+        high = 1
+        """Money is at risk until someone acts."""
+
+    class Review(BaseModel):
+        level: Inferred = Field(description='How urgent is this?')
+
+    model = ScoringDecisionModel()
+    with pytest.warns(PydanticAIDeprecationWarning, match=r"'level' is scored as a rubric only because.*UseAsRubric"):
+        result = await Agent(model, output_type=Review).run('Triage this.')
+
+    assert result.output == Review(level=Inferred.high)
+    assert isinstance(model.requests[0].questions['level'], ScoreQuestion)
+
+
+async def test_an_inferred_choices_rubric_is_scored_with_a_deprecation_warning(allow_model_requests: None):
+    model = ScoringDecisionModel()
+    with pytest.warns(PydanticAIDeprecationWarning, match='Rubric'):
+        result = await Agent(model, output_type=Choices({0: 'It can wait.', 1: 'Handle it today.'})).run('x')
+
+    assert result.output == 1
+    assert isinstance(model.requests[0].questions['response'], ScoreQuestion)
+
+
+def _rubric_schema(*levels: tuple[int, str | None], minimum: int | None = None, maximum: int | None = None) -> Any:
+    options = [{'const': number, **({'description': text} if text else {})} for number, text in levels]
+    return Annotated[
+        int,
+        WithJsonSchema(
+            {
+                'type': 'integer',
+                'anyOf': options,
+                'minimum': levels[0][0] if minimum is None else minimum,
+                'maximum': levels[-1][0] if maximum is None else maximum,
+            }
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'message'),
+    [
+        pytest.param(_rubric_schema((0, 'Low.'), (2, 'High.')), 'its levels [0, 2] have a gap', id='gap'),
+        pytest.param(_rubric_schema((1, 'Low.'), (2, None)), 'level [2] has no description', id='undescribed'),
+        pytest.param(_rubric_schema((1, 'Only.')), 'it has one level: a rubric needs at least two', id='one-level'),
+    ],
+)
+async def test_a_marked_rubric_the_model_cannot_score_is_refused(
+    annotation: Any, message: str, allow_model_requests: None
+):
+    class Review(BaseModel):
+        level: annotation
+
+    model = InMemoryDecisionModel()
+    with pytest.raises(UserError, match=f"Output field 'level' is a rubric, but {re.escape(message)}"):
+        await Agent(model, output_type=Review).run('Triage this.')
+    assert not model.requests
+
+
+async def test_a_marked_enum_missing_a_docstring_is_refused(allow_model_requests: None):
+    class Unfinished(UseAsRubric, IntEnum):
+        low = 0
+        """It can wait a few days."""
+        high = 1
+
+    class Review(BaseModel):
+        level: Unfinished
+
+    with pytest.raises(UserError, match=r"Output field 'level' is a rubric, but level \[1\] has no description"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
+    class Review(BaseModel):
+        level: Level | None
+
+    with pytest.raises(UserError, match="Output field 'level' is a rubric, and a rubric cannot be optional"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+def test_use_as_rubric_schema():
+    """The levels are the enum's constants, described, with the lowest and highest as plain JSON Schema bounds."""
+    schema = TypeAdapter(OneBasedLevel).json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema == snapshot(
+        {
+            'anyOf': [
+                {'const': 1, 'description': 'It can wait a few days.'},
+                {'const': 2, 'description': 'It should be handled today.'},
+                {'const': 3, 'description': 'Money is at risk until someone acts.'},
+            ],
+            'maximum': 3,
+            'minimum': 1,
+            'title': 'OneBasedLevel',
+            'type': 'integer',
+        }
+    )
+
+
+def test_use_as_rubric_needs_whole_numbers():
+    class Words(UseAsRubric, Enum):
+        low = 'low'
+        """Low."""
+        high = 'high'
+        """High."""
+
+    with pytest.raises(UserError, match='mixes in `UseAsRubric`, so its members have to be whole numbers'):
+        TypeAdapter(Words).json_schema(schema_generator=GenerateToolJsonSchema)
 
 
 class InstructedDecisionModel(InMemoryDecisionModel):
@@ -1194,14 +1449,9 @@ async def test_requires_instructions(
     assert question.instructions == instructions
 
 
-async def test_levels_over_score_limit_can_be_optional(allow_model_requests: None):
-    model = TenLevelDecisionModel()
-    result = await Agent(model, output_type=OptionalElevenLevelReview).run('Score this.')
-
-    assert result.output == OptionalElevenLevelReview(score=0)
-    question = model.requests[0].questions['score']
-    assert isinstance(question, ChoiceQuestion)
-    assert len(question.criteria) == 12
+async def test_a_rubric_over_the_score_limit_cannot_be_optional_either(allow_model_requests: None):
+    with pytest.raises(UserError, match="Output field 'score' is a rubric, and a rubric cannot be optional"):
+        await Agent(TenLevelDecisionModel(), output_type=OptionalElevenLevelReview).run('Score this.')
 
 
 async def test_rubric_without_score_limit_cannot_be_optional(allow_model_requests: None):

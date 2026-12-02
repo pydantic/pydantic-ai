@@ -335,6 +335,24 @@ class UseEnumMemberDocstrings:
         capture_class_source(cls, inspect.currentframe())
 
 
+class UseAsRubric(UseEnumMemberDocstrings):
+    """Mix into an `IntEnum` of whole-number levels to say they are a rubric: ordered levels on one scale, each described by the docstring written under it.
+
+    A [decision model](../models/decision.md) scores a rubric along its levels, where it picks one of a set of
+    options that have no order. Whole numbers are options by default, so a rubric is spelled out: this does it for
+    an enum written in source, and [`Rubric()`][pydantic_ai.output.Rubric] for levels built at run time.
+    It implies [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings], so one base is enough:
+    `class Impact(UseAsRubric, IntEnum)`.
+
+    The levels are the members' values, which are whole numbers with no gaps between the lowest and the
+    highest, so a scale that starts at 1 keeps its numbers. The schema says it as plain JSON Schema: the enum's
+    lowest and highest values are also its `minimum` and `maximum`.
+
+    A decision model refuses a rubric it cannot score, such as one with a level lacking a docstring, rather than
+    asking it as a pick-one.
+    """
+
+
 @dataclass(init=False)
 class JsonSchemaTransformer(ABC):
     """Walks a JSON schema, applying transformations to it at each level.

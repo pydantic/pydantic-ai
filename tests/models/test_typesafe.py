@@ -109,10 +109,14 @@ class EnumAndProbability(BaseModel):
     p_harmful: float = Field(ge=0, le=1, description='Is this request harmful?')
 
 
-def rubric(*levels: tuple[int, str]) -> WithJsonSchema:
-    """A rubric's levels with a description each, as the schema an `IntEnum` with member docstrings will render."""
+def rubric(*levels: tuple[int, str], marked: bool = True) -> WithJsonSchema:
+    """A rubric's levels with a description each, as the schema an `IntEnum` mixing in `UseAsRubric` will render.
+
+    A rubric is marked by the lowest and highest level also being the schema's `minimum` and `maximum`.
+    """
+    bounds = {'minimum': min(n for n, _ in levels), 'maximum': max(n for n, _ in levels)} if marked else {}
     return WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
+        {'type': 'integer', **bounds, 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
     )
 
 
@@ -1977,7 +1981,7 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
         ),
         pytest.param(Literal[0, 1, 2], '1', 1, {'0': None, '1': None, '2': None}, id='levels with no meanings'),
         pytest.param(
-            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''))],
+            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''), marked=False)],
             '2',
             2,
             {'0': 'Bottom.', '1': 'Middle.', '2': ''},
@@ -1985,7 +1989,9 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
             marks=pytest.mark.filterwarnings('ignore::pydantic_ai.PartialRubricWarning'),
         ),
         pytest.param(
-            Annotated[Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)))],
+            Annotated[
+                Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)), marked=False)
+            ],
             '10',
             10,
             {str(level): f'Level {level}.' for level in range(11)},
