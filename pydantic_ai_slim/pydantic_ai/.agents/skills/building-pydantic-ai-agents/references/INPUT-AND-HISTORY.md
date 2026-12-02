@@ -152,6 +152,8 @@ The separation is only at the outer collection. `request_context.messages` is an
 
 `ProcessHistory` and compaction intentionally update both contexts. A processor transforms the current request view and makes its complete result persistent, so capability order still matters around processors.
 
+When `all_messages()`/`new_messages()` must keep the originals (e.g. older tool results sent to the model as placeholders), don't use `ProcessHistory`: write a capability whose `before_model_request` assigns the processor's result to `request_context.messages` only, building new messages and parts; the processor then runs over the full original history before every request.
+
 ```python
 from pydantic_ai import Agent, ModelMessage
 from pydantic_ai.capabilities import ProcessHistory

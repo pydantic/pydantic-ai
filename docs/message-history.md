@@ -1436,6 +1436,7 @@ the messages whose [`run_id`][pydantic_ai.messages.ModelRequest.run_id] equals
     [`conversation`][pydantic_ai.agent.AgentRunResult.conversation] keeps the original history and every message the run added,
     so you don't need to copy it yourself to store or continue the whole conversation.
     Later requests in the same run start from the processed messages, so a processor sees its own earlier output, not the original history.
+    To change only what the model is sent and keep the run's messages as they were, see [changing only the request](capabilities/process-history.md#request-only).
 
     When using deferred tools, preserve their
     [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] entries, or the
