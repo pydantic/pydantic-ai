@@ -8,7 +8,7 @@ import re
 import threading
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path
@@ -44,6 +44,7 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import IsDatetime, IsFloat, IsInt, IsList, IsStr, RequestCapture, TestEnv, try_import
 
 pytestmark = [
@@ -833,6 +834,49 @@ class TestVoyageAI:
         )
 
 
+@dataclass
+class BedrockCohereStub:
+    """Answers `invoke_model` like Bedrock does for a Cohere model, and records each request.
+
+    It rejects a request with more than 96 texts, as Bedrock does. Otherwise it embeds `'text <i>'` as `[float(i)]`
+    and reports one input token per text.
+    """
+
+    barrier: threading.Barrier | None = None
+    bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    in_flight: int = 0
+    max_in_flight: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def __call__(self, **kwargs: Any) -> dict[str, Any]:
+        body = json.loads(kwargs['body'])
+        texts: list[str] = body['texts']
+        with self.lock:
+            self.bodies.append(body)
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if len(texts) > 96:
+                error_response = {
+                    'Error': {
+                        'Code': 'ValidationException',
+                        'Message': 'Invalid parameter combination. Please check and try again.',
+                    },
+                    'ResponseMetadata': {'HTTPStatusCode': 400},
+                }
+                raise ClientError(error_response, 'InvokeModel')  # pyright: ignore[reportArgumentType]
+            if self.barrier is not None:
+                self.barrier.wait()
+            response_body = {'id': 'resp-id', 'embeddings': [[float(text.split()[-1])] for text in texts]}
+            return {
+                'body': io.BytesIO(json.dumps(response_body).encode()),
+                'ResponseMetadata': {'HTTPHeaders': {'x-amzn-bedrock-input-token-count': str(len(texts))}},
+            }
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
 @pytest.mark.skipif(not bedrock_imports_successful(), reason='Bedrock not installed')
 @pytest.mark.vcr
 class TestBedrock:
@@ -1195,6 +1239,49 @@ class TestBedrock:
                 provider_response_id=IsStr(),
             )
         )
+
+    @pytest.mark.parametrize(('count', 'response_id'), [(96, 'resp-id'), (97, None), (192, None)])
+    async def test_cohere_splits_inputs_above_96_texts(
+        self, bedrock_provider: BedrockProvider, count: int, response_id: str | None
+    ):
+        """Bedrock rejects a Cohere request with more than 96 texts, so a longer input goes out as requests of 96 texts.
+
+        The client is stubbed: no recording can hold a request above the limit that succeeds, and the claim is about
+        how the input is split across requests.
+        """
+        model = BedrockEmbeddingModel('cohere.embed-english-v3', provider=bedrock_provider)
+        texts = [f'text {i}' for i in range(count)]
+        stub = BedrockCohereStub()
+
+        with patch.object(model.client, 'invoke_model', side_effect=stub):
+            result = await Embedder(model).embed_documents(texts)
+
+        assert sorted(stub.bodies, key=lambda body: texts.index(body['texts'][0])) == [
+            {'texts': texts[start : start + 96], 'input_type': 'search_document', 'truncate': 'NONE'}
+            for start in range(0, count, 96)
+        ]
+        assert result.embeddings == [[float(i)] for i in range(count)]
+        assert result.inputs == texts
+        assert result.usage == RequestUsage(input_tokens=count)
+        assert result.provider_response_id == response_id
+
+    async def test_cohere_split_requests_respect_max_concurrency(self, bedrock_provider: BedrockProvider):
+        """The requests of a split Cohere input run concurrently under `bedrock_max_concurrency`.
+
+        The client is stubbed, since what the test measures is how many requests are in flight at once.
+        """
+        model = BedrockEmbeddingModel('cohere.embed-v4:0', provider=bedrock_provider)
+        # Each request waits for a second one, so two are in flight at once whenever the limit allows it.
+        stub = BedrockCohereStub(barrier=threading.Barrier(2, timeout=READINESS_WAIT_TIMEOUT))
+        texts = [f'text {i}' for i in range(4 * 96)]
+        embedder = Embedder(model, settings=BedrockEmbeddingSettings(bedrock_max_concurrency=2))
+
+        with patch.object(model.client, 'invoke_model', side_effect=stub):
+            result = await embedder.embed_documents(texts)
+
+        assert [len(body['texts']) for body in stub.bodies] == [96, 96, 96, 96]
+        assert stub.max_in_flight == 2
+        assert result.embeddings == [[float(i)] for i in range(len(texts))]
 
     async def test_nova_minimal(self, bedrock_provider: BedrockProvider):
         """Test Nova with default settings (3072 dimensions, truncate=NONE)."""
