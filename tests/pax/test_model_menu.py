@@ -1,10 +1,14 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
 import sys
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from genai_prices.data_snapshot import get_snapshot
+from genai_prices.types import Provider
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
@@ -61,6 +65,37 @@ def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     assert astra.provider == 'openai-codex' and astra.context_window is None and astra.prices is None
     sonnet = next(model for model in merged if model.name.startswith('anthropic:claude') and model.prices)
     assert sonnet.context_window and 'MTok' in (sonnet.prices or '')
+
+
+def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = get_snapshot()
+    cloudflare = next(provider for provider in snapshot.providers if provider.id == 'cloudflare')
+    openai = next(provider for provider in snapshot.providers if provider.id == 'openai')
+    cloudflare_ids = (
+        '@cf/cloudflare/clef',
+        '@cf/cloudflare/clef-flash',
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        '@cf/cloudflare/clef-omni',
+        '@cf/meta/llama-3.1-8b-instruct-fp8',
+        '@cf/baai/bge-base-en-v1.5',
+    )
+    providers: list[Provider] = [
+        replace(cloudflare, models=[replace(cloudflare.models[0], id=name) for name in cloudflare_ids]),
+        replace(openai, models=[replace(openai.models[0], id='catalog-only')]),
+    ]
+    monkeypatch.setattr(
+        'pydantic_ai_pax.models.model_catalog.get_snapshot', lambda: replace(snapshot, providers=providers)
+    )
+    decisions = {'cloudflare-decisions:@cf/cloudflare/clef', 'cloudflare-decisions:@cf/cloudflare/clef-flash'}
+    supported = {'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct'}
+    priced = genai_prices_models()
+    assert {model.name for model in priced if model.provider == 'cloudflare'} == supported
+    assert {model.name for model in priced if model.provider == 'cloudflare-decisions'} == decisions
+    assert 'openai:catalog-only' in {model.name for model in priced}
+    suggested = supported | {'cloudflare:@cf/openai/gpt-oss-20b'}
+    assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested
+    custom = 'cloudflare:custom-model'
+    assert {model.name for model in catalog(include=[custom]) if model.provider == 'cloudflare'} == suggested | {custom}
 
 
 def test_settings_form_validates_and_converts() -> None:
@@ -635,6 +670,33 @@ def test_missing_sdk_without_a_pax_extra_reports_core_error(monkeypatch: pytest.
     with pytest.raises(ValueError) as exc_info:
         model_catalog.check_installed('groq:llama')
     assert str(exc_info.value) == f'Cannot use groq:llama with the Python Pax runs on ({sys.executable}): {error}'
+
+
+def test_cloudflare_chat_checks_optional_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK, which chat still needs.
+
+    A unit test, not a VCR test: `check_installed` makes no request, and a missing SDK can only be produced by
+    raising its import error here.
+    """
+
+    def missing_sdk(module: str):
+        assert module == 'pydantic_ai.models.cloudflare'
+        raise ImportError('Please install the OpenAI SDK')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', missing_sdk)
+    with pytest.raises(ValueError, match='OpenAI SDK'):
+        model_catalog.check_installed('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
+
+
+def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK: Clef imports no chat module.
+
+    A unit test, not a VCR test: `check_installed` makes no request.
+    """
+    no_chat_import = Mock()
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', no_chat_import)
+    model_catalog.check_installed('cloudflare-decisions:@cf/cloudflare/clef-flash')
+    no_chat_import.assert_not_called()
 
 
 async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
