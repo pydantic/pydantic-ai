@@ -241,9 +241,9 @@ async def wait_for_external_event(
 
     Inside a durable run on an engine that supports it, currently Temporal through
     [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], and AWS Lambda durable
-    functions and Absurd through Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`, the engine records the token, the
-    answer `ask` returns and the payload, and suspends the run while it waits, so the wait survives
-    restarts and a replay doesn't ask again. The token is then resolved through the engine's API.
+    functions and Absurd through Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`,
+    the engine records the token, the answer `ask` returns and the payload, and suspends the run while
+    it waits, so the wait survives restarts and a replay doesn't ask again. The token is then resolved through the engine's API.
     Inside an agent run on a durable engine that doesn't support it, the engine refuses the wait with a
     `UserError`: a wait in process would not be recorded, so a replay would ask again and could get a
     different answer than the one the run already acted on, and a restart would lose the wait.

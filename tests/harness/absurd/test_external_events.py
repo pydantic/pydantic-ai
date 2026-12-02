@@ -86,12 +86,12 @@ async def _suspend_on_the_wait(absurd: AsyncAbsurd, agent: Agent[None, str]) -> 
     return ctx.task_id
 
 
-async def test_an_approval_resumes_the_task_without_asking_again(absurd: AsyncAbsurd) -> None:
+async def test_an_approval_resumes_the_task_without_asking_again(absurd: AsyncAbsurd, queue_name: str) -> None:
     records = _Records()
     agent = _agent(records)
     task_id = await _suspend_on_the_wait(absurd, agent)
     [token] = records.tokens
-    assert token.startswith(f'{absurd._queue_name}:')  # pyright: ignore[reportPrivateUsage]
+    assert token.startswith(f'{queue_name}:')
 
     await resolve_external_event(absurd, token, DeferredToolResults(approvals={'call-1': True}))
     async with wake_sleeping_task(absurd, task_id, datetime.now(UTC)):
