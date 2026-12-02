@@ -1051,6 +1051,7 @@ _NO_WAIT = (
 )
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
+_HATCHET_UNTESTED = Support('untested', 'no test runs the scenario under Hatchet yet', issue=UNTESTED_ENGINES_ISSUE)
 
 _IN_UNIT = 'is not supported inside a durable'
 _ENQUEUE_IN_UNIT = Support(
@@ -1093,6 +1094,7 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
         'pgtask': Support('limited', _SEQUENTIAL_DEFAULT),
         'azure_durable_task': Support('supported'),
         'render': Support('supported'),
+        'hatchet': _HATCHET_UNTESTED,
     },
     'BackgroundTools.survives_approval_wait': {
         'temporal': Support('supported'),
@@ -1103,6 +1105,7 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
         'pgtask': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'azure_durable_task': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'render': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'hatchet': _HATCHET_UNTESTED,
     },
     'RunContext.emit_from_tool': _d1_scenario(
         dbos=Support('supported'),
