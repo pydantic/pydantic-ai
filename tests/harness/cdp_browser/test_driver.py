@@ -600,3 +600,246 @@ class TestCDPDriver:
         report = _drive_report(result)
         assert 'status: stuck' in report
         assert 'no request budget left' in report
+
+    async def test_devtools_active_port_edge_cases(self, chrome: FakeChrome, tmp_path: Path) -> None:
+        # 1. DevToolsActivePort is unreadable -> OSError caught, launches fresh Chrome.
+        bad_dir = tmp_path / 'p1'
+        bad_dir.mkdir()
+        port_file = bad_dir / 'DevToolsActivePort'
+        port_file.write_text('9222\n/devtools/browser/1\n')
+        port_file.chmod(0o000)
+        try:
+            await Agent(
+                _outer_agent_model('Check'),
+                capabilities=[CDPBrowser(user_data_dir=bad_dir, driver=_choice_model(['done']))],
+            ).run('go')
+        finally:
+            if port_file.exists():
+                port_file.chmod(0o600)
+        assert len(chrome.launches) == 1
+
+        # 2. Malformed DevToolsActivePort (non-digit port / missing line) -> launches fresh Chrome.
+        bad_file = tmp_path / 'p2'
+        bad_file.mkdir()
+        (bad_file / 'DevToolsActivePort').write_text('not-a-port\n')
+        await Agent(
+            _outer_agent_model('Check'),
+            capabilities=[CDPBrowser(user_data_dir=bad_file, driver=_choice_model(['done']))],
+        ).run('go')
+        assert len(chrome.launches) == 2
+
+        # 3. Stale DevToolsActivePort (closed port) -> OSError caught, launches fresh Chrome.
+        stale = tmp_path / 'p3'
+        stale.mkdir()
+        (stale / 'DevToolsActivePort').write_text('1\n/devtools/browser/stale\n')
+        await Agent(
+            _outer_agent_model('Check'),
+            capabilities=[CDPBrowser(user_data_dir=stale, driver=_choice_model(['done']))],
+        ).run('go')
+        assert len(chrome.launches) == 3
+
+    async def test_drive_select_submit_scroll_stuck_and_describe(self, chrome: FakeChrome) -> None:
+        ops: list[tuple[str, int | None, str | None]] = []
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            ops.append((op, element_id, value))
+            if op == 'snapshot':
+                return _base_snapshot(
+                    elements=[
+                        {
+                            'id': 1,
+                            'role': 'combobox',
+                            'label': 'Country',
+                            'near': 'Address',
+                            'called': 'country',
+                            'placeholder': 'Pick',
+                            'value': 'US',
+                            'checked': 'false',
+                            'selected': 'true',
+                            'expanded': 'false',
+                            'offscreen': 'below',
+                            'options': [{'value': 'uk', 'label': 'UK'}],
+                        }
+                    ],
+                    typing=True,
+                    can_scroll_down=True,
+                    can_scroll_up=True,
+                )
+            if op == 'locate':
+                return {'x': 10.0, 'y': 20.0}
+            return {'url': 'https://example.com/', 'title': 'Example', 'text': 'Done'}
+
+        chrome.driver_op_handler = handle_op
+        agent = Agent(
+            _outer_agent_model('Select UK, scroll, press enter, then stuck'),
+            capabilities=[
+                CDPBrowser(
+                    headless=False,
+                    driver=_choice_model(['select_1_0', 'scroll_down', 'scroll_up', 'press_enter', 'stuck']),
+                )
+            ],
+        )
+        result = await agent.run('go')
+        assert 'status: stuck' in _drive_report(result)
+        assert ('select', 1, 'uk') in ops
+        assert any(op == 'scroll' for op, _, _ in ops)
+
+    async def test_overlay_and_browser_cdp_keep_open(self, chrome: FakeChrome, tmp_path: Path) -> None:
+        step = 0
+
+        def outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={
+                                'method': 'Page.navigate',
+                                'params': {'url': 'https://example.com/'},
+                                'keep_open': True,
+                            },
+                        )
+                    ]
+                )
+            if step == 2:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={'method': 'DOM.focus', 'params': {'nodeId': 1}},
+                        )
+                    ]
+                )
+            if step == 3:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={'method': 'Page.captureScreenshot', 'params': {}},
+                        )
+                    ]
+                )
+            if step == 4:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={
+                                'method': 'Input.dispatchMouseEvent',
+                                'params': {'type': 'mousePressed', 'x': 10, 'y': 10, 'button': 'left', 'clickCount': 1},
+                            },
+                        )
+                    ]
+                )
+            if step == 5:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={'method': 'Page.navigate', 'params': {'url': 'https://example.com/2'}},
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        profile_dir = tmp_path / 'profile'
+        agent = Agent(
+            FunctionModel(outer),
+            capabilities=[CDPBrowser(headless=False, allow_keep_open=True, user_data_dir=profile_dir)],
+        )
+        result = await agent.run('go')
+        assert result.output == 'ok'
+        methods = [m for _, m, _ in chrome.received]
+        assert 'DOM.getContentQuads' in methods
+        assert 'Page.captureScreenshot' in methods
+        assert methods[-1] != 'Browser.close'
+
+    async def test_tiebreak_error_falls_back_to_top_choice(self, chrome: FakeChrome) -> None:
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            return _base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Save'}]) if op == 'snapshot' else {}
+
+        chrome.driver_op_handler = handle_op
+        calls = 0
+
+        def flaky_tiebreak(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                tool = info.output_tools[0]
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name=tool.name, args={'response': 'click_1'})],
+                    provider_details={'probabilities': {'response': {'click_1': 0.4, 'done': 0.35}}},
+                )
+            raise RuntimeError('tiebreak unavailable')
+
+        result = await Agent(
+            _outer_agent_model('Finish'),
+            capabilities=[CDPBrowser(driver=CDPDriver(FunctionModel(flaky_tiebreak), max_steps=1))],
+        ).run('go')
+        assert 'status: max_steps' in _drive_report(result)
+
+    async def test_drive_refuses_invalid_url_and_covers_branches(self, chrome: FakeChrome) -> None:
+        # Bad URL scheme and malformed IPv6 URL hit `validate_driver_url`.
+        calls = 0
+
+        def bad_url_outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='drive', args={'goal': 'Open', 'url': 'http://['})])
+            return ModelResponse(parts=[TextPart(content='refused')])
+
+        res = await Agent(
+            FunctionModel(bad_url_outer),
+            capabilities=[CDPBrowser(driver=_choice_model(['done']))],
+        ).run('go')
+        assert res.output == 'refused'
+
+        # Prompt dialog + submit=True text entry + error handling
+        chrome.mouse_dialog = 'prompt'
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            if op == 'snapshot':
+                snap = _base_snapshot(
+                    elements=[
+                        {'id': 1, 'role': 'button', 'label': 'Ask'},
+                        {'id': 2, 'role': 'textbox', 'label': 'Search', 'editable': True},
+                    ],
+                )
+                snap['banner'] = {
+                    'id': 1,
+                    'role': 'dialog',
+                    'text': 'Cookies',
+                    'actions': [{'id': 1, 'label': 'Accept'}],
+                }
+                return snap
+            if op == 'locate':
+                return {'x': 10.0, 'y': 10.0}
+            return {'url': 'https://example.com/', 'title': 'Example', 'text': 'Done'}
+
+        chrome.driver_op_handler = handle_op
+        step = 0
+
+        def prompt_and_submit(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            tool = info.output_tools[0]
+            props = tool.parameters_json_schema.get('properties', {})
+            if 'text' in props:
+                return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'text': 'shoes', 'submit': True})])
+            if 'prompt dialog:' in str(messages[0].parts[0].content):  # type: ignore[union-attr]
+                return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'hello'})])
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'click_1'})])
+            if step == 3:
+                return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'type_2'})])
+            return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': 'done'})])
+
+        res2 = await Agent(
+            _outer_agent_model('Ask and search'),
+            capabilities=[CDPBrowser(driver=FunctionModel(prompt_and_submit))],
+        ).run('go')
+        assert 'status: done' in _drive_report(res2)
+        assert any(m == 'Page.handleJavaScriptDialog' and p == {'accept': False} for _, m, p in chrome.received)

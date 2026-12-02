@@ -276,6 +276,8 @@ class FakeChrome:
             accepted.append(bool(params['accept']))
             answered.set()
             await self._reply(message, {})
+        elif method == 'DOM.getContentQuads':
+            await self._reply(message, {'quads': [[0, 0, 20, 0, 20, 10, 0, 10]]})
         elif method == 'Page.captureScreenshot':
             await self._reply(message, {'data': base64.b64encode(self.screenshot).decode()})
         elif method == 'Input.dispatchMouseEvent' and params.get('type') == 'mousePressed' and self.mouse_dialog:
@@ -318,6 +320,18 @@ class FakeChrome:
     async def _evaluate(self, message: dict[str, object], expression: str, session_id: str | None) -> None:
         if expression == 'window':
             await self._reply(message, {'result': {'type': 'object', 'objectId': 'window-1'}})
+            return
+        if '__agentOverlay' in expression:
+            if 'disarm' in expression:
+                await self._reply(message, {'result': {'type': 'object', 'value': [12.0, 34.0]}})
+                return
+            if 'arm' in expression or 'place' in expression:
+                await self._event(
+                    'Runtime.bindingCalled',
+                    {'name': '__agentOverlayShown', 'payload': json.dumps({'cursor': [12.0, 34.0], 'eta': 0})},
+                    session_id,
+                )
+            await self._reply(message, {'result': {'type': 'undefined'}})
             return
         if expression == 'hang':
             self.hanging.set()

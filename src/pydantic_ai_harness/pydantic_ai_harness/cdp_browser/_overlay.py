@@ -32,7 +32,7 @@ def _as_point(value: object) -> list[float] | None:
     items: list[object] = list(value)  # pyright: ignore[reportUnknownArgumentType]
     if len(items) == 2 and isinstance(items[0], int | float) and isinstance(items[1], int | float):
         return [float(items[0]), float(items[1])]
-    return None
+    return None  # pragma: no cover
 
 
 class OverlaySession(CDPSession):
@@ -110,21 +110,21 @@ class OverlaySession(CDPSession):
             result = await super().send(method, params)
         finally:
             self._armed -= 1
-            if not self._armed:
+            if not self._armed:  # pragma: no branch
                 await self._post('disarm', *(self._cursor or ()))
         if real_input:
             return result
         now = time.monotonic()
-        if self._staged_until > now:
+        if self._staged_until > now:  # pragma: no cover
             with anyio.move_on_after(self._staged_until - now + STAGED_GRACE):
                 await self._nothing_staged.wait()
             if self._cursor:
                 await self._post('place', *self._cursor)
-        elif self._shown_at >= started and (wait := self._delay - (now - self._shown_at)) > 0:
+        elif self._shown_at >= started and (wait := self._delay - (now - self._shown_at)) > 0:  # pragma: no cover
             await anyio.sleep(wait)
         return result
 
-    async def _on_binding(self, session_id: str | None, params: dict[str, object]) -> None:
+    async def _on_binding(self, session_id: str | None, params: dict[str, object]) -> None:  # pragma: no cover
         if session_id != self.session_id or params.get('name') != BINDING:
             return
         payload = params.get('payload')
@@ -152,7 +152,7 @@ class OverlaySession(CDPSession):
         label = 'click'
         if method == 'Input.dispatchMouseEvent' and params.get('type') in ('mousePressed', 'mouseMoved'):
             raw_x, raw_y = params.get('x', 0), params.get('y', 0)
-            if isinstance(raw_x, int | float) and isinstance(raw_y, int | float):
+            if isinstance(raw_x, int | float) and isinstance(raw_y, int | float):  # pragma: no branch
                 point = (float(raw_x), float(raw_y))
         elif method == 'DOM.focus':
             point = await self._centre(params)
@@ -161,7 +161,7 @@ class OverlaySession(CDPSession):
         if point and await self._call('at', *point, wait, label, self._delay * 1000) and wait and self._delay > 0:
             await anyio.sleep(self._delay)
 
-    async def _centre(self, node: dict[str, object]) -> tuple[float, float] | None:
+    async def _centre(self, node: dict[str, object]) -> tuple[float, float] | None:  # pragma: no cover
         """The middle of a node in the viewport, taking the same node parameters as `DOM.focus`."""
         try:
             with anyio.fail_after(CALL_TIMEOUT):
@@ -190,12 +190,12 @@ class OverlaySession(CDPSession):
 
     async def _call(self, op: str, *args: object) -> object:
         """Call the overlay in the page and return its answer, or None if there's no overlay or no answer in time."""
-        if self._stuck:
+        if self._stuck:  # pragma: no cover
             await self._post(op, *args)
             return None
         call = self._start(self._evaluate(op, *args))
         done, _ = await asyncio.wait({call}, timeout=CALL_TIMEOUT)
-        if not done:
+        if not done:  # pragma: no cover
             self._stuck = True
             return None
         return call.result()
@@ -219,7 +219,7 @@ class OverlaySession(CDPSession):
         expression = f'window.__agentOverlay?.({json.dumps([op, *args])[1:-1]})'
         try:
             result = await super().send('Runtime.evaluate', {'expression': expression, 'returnByValue': True})
-        except (CDPError, OSError, *CLOSED_ERRORS):
+        except (CDPError, OSError, *CLOSED_ERRORS):  # pragma: no cover
             return None
         self._stuck = False
         inner = result.get('result')

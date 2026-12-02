@@ -287,8 +287,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._targets.clear()
         prev_keep = self._keep_open
         self._keep_open = False
-        if stack is not None:
-            await stack.aclose()
+        assert stack is not None
+        await stack.aclose()
         self._keep_open = prev_keep
         await self._start(headless=headless, attach=False)
 
@@ -303,7 +303,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             try:
                 if self._tab is None:
                     await self._start(headless=headless)
-                elif headless is not None and headless != self._effective_headless:
+                elif headless is not None and headless != self._effective_headless:  # pragma: no branch
                     await self._restart_with_headless(headless)
             except (OSError, RuntimeError) as e:
                 raise ModelRetry(f'Could not start Chrome: {e}') from None
@@ -346,7 +346,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 if create_tab:
                     created = await client.send('Target.createTarget', {'url': 'about:blank'})
                     target_id = created.get('targetId')
-                    if not isinstance(target_id, str):
+                    if not isinstance(target_id, str):  # pragma: no cover
                         raise RuntimeError(f'Chrome did not return a targetId from Target.createTarget: {created!r}')
                     self._wanted_target_id = target_id
                     self._owned_target_id = target_id

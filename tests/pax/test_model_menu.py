@@ -857,7 +857,27 @@ async def test_startup_decision_model_offer_guards(tmp_path: Path, monkeypatch: 
     console = Console(file=StringIO(), force_terminal=True)
     monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
 
+    # Non-TTY stdin -> no prompt
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+    store = SettingsStore(tmp_path / 'no_tty.db')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='test'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'sk-test')
+    await _offer_decision_model(shell, console=console, ask=ask)
+    assert not called
+
     # No TYPESAFE_API_KEY -> no prompt
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
     monkeypatch.delenv('TYPESAFE_API_KEY', raising=False)
     store = SettingsStore(tmp_path / 'no_key.db')
     shell = create_shell(
