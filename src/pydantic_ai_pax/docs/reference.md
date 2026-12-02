@@ -340,6 +340,14 @@ When a newer build exists, the status row shows `update <version or commit>: /up
 Pax checks once at startup and again when you change the channel, and only for
 `uv tool` installs. Offline, it shows nothing.
 
+Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
+environment still installed as `pydantic-clai2`, the status row shows
+`move to pax: /update` even when nothing is newer: `/update` installs `pydantic-ai-pax`
+as its own `uv tool`, at the running version if that is the latest, and restarts as
+`pax` with the same conversation. Your settings and sessions carry over. The old tool and
+its `clai2` command stay until you remove them: once no session uses `clai2`, run
+`uv tool uninstall pydantic-clai2`.
+
 `/update` opens the **About Pax** menu: the running version, a line saying whether
 it is the latest on the channel or which newer one is out, and the `updates.channel` row.
 Opening it checks too, even from a source checkout, and waits up to a second for the
@@ -2162,8 +2170,11 @@ Under a bundled palette, your prompts sit on a grey background: the palette's
 background moved a little towards its text colour, lighter on a dark palette and
 darker on a light one. This needs a terminal that advertises 24-bit colour
 (`COLORTERM=truecolor`), since the nearest of 256 colours is often not grey; without
-it, prompts keep the bold text alone. Under `default` they keep the bold text alone
-too, on a light terminal background as on a dark one.
+it, prompts keep the bold text alone. Under `default` they get the same tint from
+the background the terminal itself reported (OSC 11): that colour moved towards white on a dark
+terminal and a little towards black on a light one, again with `COLORTERM=truecolor`. A background
+guessed from `COLORFGBG` only says light or dark, so it does not tint, and a terminal that does not
+answer keeps the bold text alone. A palette you choose with `/theme` keeps its own tint.
 
 All other choices come from Termflow's bundled registry, including
 `catppuccin_mocha`, `catppuccin_latte`, `tokyo_night`, and `github_light`. Pax adds
@@ -3028,8 +3039,9 @@ The browser follows Code Puppy's project/session design:
   token counts. Recent sorting groups cards under headings that widen with age:
   **TODAY**, **YESTERDAY**, **LAST 7 DAYS**, **LAST 30 DAYS**, then one per month,
   each older card showing its date.
-- `f` cycles which sessions are listed: all of them, Pax's own, or those from
-  Claude Code or Codex. The header names the source while one is chosen.
+- `f` cycles which sessions are listed: all of them, Pax's (its own and the ones
+  you imported), or those from Claude Code or Codex. The header names the current
+  choice, such as **Source: all**.
 - Enter opens a project or resumes a session. Right opens a scrollable transcript,
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
@@ -3087,10 +3099,19 @@ Plain `/resume` lists them too, beside Pax's own sessions, in the project they
 were started in, each card saying which agent it comes from, such as **Claude
 Code · to import** for one not imported yet: Enter imports and resumes it, and
 Right previews it. Rename or delete it after importing it. The imported copy
-keeps saying where it came from, also once Pax renames it, and the web UI's
-sidebar shows the same label beside its title. Codex sessions a
-script ran with `codex exec` are not listed, but `--resume-codex SESSION-ID`
-imports one.
+takes the original's place in the list, saying **Claude Code · imported**, also
+once Pax renames it, and the web UI's sidebar shows the agent's name beside its
+title. When the original has changed since it was imported, as when you went on
+in Claude Code, the card says **imported, changed since**. A copy Pax has not
+continued is read again from the original when you resume it; once Pax adds a
+turn, the copy is Pax's own and resuming it doesn't bring in the newer turns.
+`/resume claude`, `/resume codex`, and their flags open the same browser with only
+that agent's sessions listed, and `f` lists the others.
+
+Sessions a script ran are not listed: Codex sessions run with `codex exec`, and
+Claude Code sessions run through the Agent SDK or `claude -p`. Sub-agents' transcripts
+are imported with their session, not listed on their own. `--resume-claude
+SESSION-ID` and `--resume-codex SESSION-ID` import a session that isn't listed.
 
 Importing copies the conversation into Pax's saved sessions. The originals are
 only read, never changed. Pax keeps what the model saw: prompts, answers,
