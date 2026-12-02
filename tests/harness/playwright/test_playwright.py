@@ -2925,6 +2925,14 @@ class TestPlaywrightBrowserLifecycle:
             result = await _toolset(page, session=session).wait_for(selector='.menu')
         assert result.startswith('Error: wait_for timed out')
 
+    async def test_default_context_wait_for_matches_inside_a_frame_on_the_web(self) -> None:
+        page = _FakePage(wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
+        page.frames.append(_FakeFrameContent(url='https://embed.example.org/'))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu')
+        assert result.startswith("Found '.menu'.")
+
     async def test_default_context_wait_for_gone_skips_a_frame_outside_the_web(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
