@@ -138,18 +138,16 @@ def test_every_scenario_has_a_cell_for_every_engine() -> None:
         assert set(cells) == set(ENGINES), scenario
 
 
-SCENARIO_OWNERS_BESIDES_CAPABILITIES = ('RunContext',)
-"""What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`."""
-
-
 def test_every_scenario_names_its_owner() -> None:
     """A scenario is `<owner>.<scenario>`, and it is no case: D1's exemptions and `calls` never see it.
 
     It reads test tables, with no provider exchange to record, so it isn't a VCR test.
     """
+    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`.
+    owners_besides_capabilities = ('RunContext',)
     for scenario in SCENARIOS:
         owner, _, name = scenario.partition('.')
-        assert (owner in PUBLIC or owner in SCENARIO_OWNERS_BESIDES_CAPABILITIES) and name, scenario
+        assert (owner in PUBLIC or owner in owners_besides_capabilities) and name, scenario
         assert scenario not in CASES and scenario not in ENGINE_SUPPORT, scenario
 
 

@@ -8,7 +8,6 @@ case's `durable_steps`.
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import re
 from collections import Counter
@@ -194,7 +193,7 @@ def streaming_one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel
                 yield part.content
             else:
                 assert isinstance(part, ToolCallPart)
-                yield {0: DeltaToolCall(part.tool_name, json.dumps(part.args), tool_call_id=part.tool_call_id)}
+                yield {0: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
 
     return FunctionModel(respond, stream_function=stream)
 
@@ -278,7 +277,8 @@ def scenario_breaks(scenario: Scenario, first: Sequence[str], recovered: Sequenc
 def assert_scenario_cell(engine: Engine, scenario: Scenario, breaks: Sequence[str]) -> None:
     """`breaks` must be what the scenario's `SCENARIO_SUPPORT` cell for `engine` says: none, a refusal or the bug."""
     cell = SCENARIO_SUPPORT[scenario][engine]
-    if cell.level in ('supported', 'limited'):
+    # A `limited` cell needs its limit checked, which no scenario does yet, so it fails below until one does.
+    if cell.level == 'supported':
         assert not breaks, '; '.join(breaks)
     elif cell.level == 'refused':
         assert cell.raises is not None
