@@ -201,6 +201,7 @@ class _Step(BaseModel):
     id: str = ''
     name: str = ''
     condition: str = Field(default='', alias='if')
+    continue_on_error: str = Field(default='', alias='continue-on-error')
     run: str = ''
     uses: str = ''
     settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
@@ -255,11 +256,22 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         'pull-requests': 'read',
         'statuses': 'write',
     }
-    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in publisher.steps[1:])
-    for step in (publisher.steps[0], publisher.steps[-1]):
+    *steps, queue_log = publisher.steps
+    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in steps[1:])
+    for step in (steps[0], steps[-1]):
         assert step.env['EXPECTED_HEAD_SHA'] == '${{ needs.review-target.outputs.head }}'
         assert step.env['EXPECTED_HEAD_REPOSITORY_ID'] == '${{ needs.review-target.outputs.repository }}'
-    assert all(context in publisher.steps[0].settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
+    assert all(context in steps[0].settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
+    # The merge queue log runs last, reads with the job's token, and cannot fail the job.
+    assert queue_log.name == "Log the merge queue's entries"
+    assert queue_log.condition == "github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''"
+    assert queue_log.continue_on_error == 'true'
+    assert not queue_log.env and set(queue_log.settings) == {'script'}
+    query = queue_log.settings['script']
+    assert 'mergeQueue(branch: "main")' in query
+    # It logs each entry whole, so the selection is all it logs.
+    assert 'nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }' in query
+    assert 'createCommitStatus' not in query
     checkout = next(step for step in publisher.steps if step.uses.startswith('actions/checkout@'))
     assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     for job in workflow.jobs.values():
@@ -538,6 +550,54 @@ console.log(JSON.stringify(results));
             ]
         else:
             assert output['writes'] == []
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node.js is required to execute the workflow JavaScript')
+def test_merge_queue_log_lists_each_entry():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    script = workflow.jobs['review-statuses'].steps[-1].settings['script']
+    harness = (
+        """
+const results = [];
+for (const queue of JSON.parse(process.argv[1])) {
+  const logs = [];
+  const calls = [];
+  const core = {info: line => logs.push(line)};
+  const context = {repo: {owner: 'pydantic', repo: 'pydantic-ai'}};
+  const github = {graphql: async (query, variables) => {
+    calls.push(variables);
+    return {repository: {mergeQueue: queue}};
+  }};
+  async function log() {
+"""
+        + script
+        + """
+  }
+  try {
+    await log();
+    results.push({logs, calls});
+  } catch (error) {
+    results.push({logs, calls, error: error.message});
+  }
+}
+console.log(JSON.stringify(results));
+"""
+    )
+    entries: list[dict[str, object]] = [
+        {'position': 1, 'headCommit': {'oid': HEAD}, 'baseCommit': {'oid': OLD_HEAD}, 'pullRequest': {'number': 8}},
+        {'position': 2, 'headCommit': None, 'baseCommit': None, 'pullRequest': None},
+    ]
+    queues: list[dict[str, object] | None] = [{'entries': {'nodes': entries}}, {'entries': {'nodes': []}}, None]
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', harness, json.dumps(queues)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [{'owner': 'pydantic', 'name': 'pydantic-ai'}]
+    assert json.loads(result.stdout) == [
+        {'logs': [json.dumps(entry, separators=(',', ':')) for entry in entries], 'calls': calls},
+        {'logs': [], 'calls': calls},
+        {'logs': [], 'calls': calls, 'error': 'No merge queue returned for main'},
+    ]
 
 
 HEAD = 'a' * 40

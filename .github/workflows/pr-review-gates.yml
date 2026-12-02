@@ -208,3 +208,22 @@ jobs:
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
         run: python3 .github/scripts/review_gates.py
+      - name: Log the merge queue's entries
+        if: github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {repository: {mergeQueue: queue}} = await github.graphql(`
+              query($owner: String!, $name: String!) {
+                repository(owner: $owner, name: $name) {
+                  mergeQueue(branch: "main") {
+                    entries(first: 100) {
+                      nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }
+                    }
+                  }
+                }
+              }`, {owner: context.repo.owner, name: context.repo.repo});
+            if (!queue) throw new Error('No merge queue returned for main');
+            for (const entry of queue.entries.nodes) core.info(JSON.stringify(entry));
