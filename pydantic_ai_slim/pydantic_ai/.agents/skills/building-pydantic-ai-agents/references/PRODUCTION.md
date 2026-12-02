@@ -114,7 +114,7 @@ ours runs anywhere else, which is usually the answer a platform team is looking 
 
 A task function that is plain `def` still has to start an event loop to run the agent. An HTTP client's connections belong to the loop that opened them, so how you start that loop decides whether clients leak or fail:
 
-- Keep one loop per worker thread where you can: repeated `agent.run_sync()` calls in the same thread share a loop, and so share the client.
+- Where every task runs on the same thread (Celery's prefork pool, a single-threaded RQ or Dramatiq worker), call `agent.run_sync()`: repeated calls in one thread share a loop, and so share the client. In a thread pool, a call on a different thread from the last one replaces the client without closing it, so use one of the recipes below.
 - When each task gets its own loop and a worker process runs one task at a time (Celery's default prefork pool, RQ's fork-per-job worker), enter the agent inside the loop, so the client closes before its loop does:
 
 ```python
@@ -122,7 +122,7 @@ import asyncio
 
 from pydantic_ai import Agent
 
-agent = Agent('openai:gpt-5.2')
+agent = Agent('openai:gpt-5.2', name='summarize_agent')
 
 
 async def _summarize(text: str) -> str:
@@ -157,7 +157,6 @@ def summarize_task_concurrent(text: str) -> str:
 ```
 
 - Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error, and it never closes one either. Let the model create its own client in the task's loop and close it there, as above.
-- `run_sync()` from a pool of threads replaces the agent's client on every thread change without closing the old one, so enter the agent in each task (one task at a time per process) or give each thread its own model.
 
 See [Models overview](https://pydantic.dev/docs/ai/models/overview/#http-client-lifecycle) for the client lifecycle.
 
