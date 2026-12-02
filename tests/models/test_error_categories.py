@@ -49,8 +49,10 @@ with try_import() as imports_successful:
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
@@ -3182,6 +3184,18 @@ def _bedrock_error(
             {ModelConnectionError},
             {'phase': 'connect'},
             id='connection',
+        ),
+        pytest.param(
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
+            id='credential-retrieval',
+        ),
+        pytest.param(
+            lambda: MetadataRetrievalError(error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`MetadataRetrievalError`)'},
+            id='metadata-retrieval',
         ),
     ],
 )
