@@ -69,6 +69,11 @@ def structured_output(tool_use_id: str, arguments: dict[str, Any]) -> dict[str, 
     return {'type': 'tool_use', 'id': tool_use_id, 'name': 'StructuredOutput', 'input': arguments}
 
 
+def web_search_use(tool_use_id: str, query: str) -> dict[str, Any]:
+    """A call to Claude Code's own `WebSearch` tool."""
+    return {'type': 'tool_use', 'id': tool_use_id, 'name': 'WebSearch', 'input': {'query': query}}
+
+
 NOTHING = '<nothing>'
 """An `external_results` value for a tool whose result has no content."""
 _NOTHING = NOTHING
@@ -96,6 +101,8 @@ class FakeClaudeCode:
         default_factory=dict[str, 'str | list[dict[str, Any]]']
     )
     """What each of the user's own MCP tools returns when Claude Code runs it, by tool name."""
+    external_errors: set[str] = field(default_factory=set[str])
+    """The tools Claude Code runs itself that fail, by tool name."""
     holding: asyncio.Event = field(default_factory=asyncio.Event)
     """Set once a response waits on its `hold`."""
     missing: bool = False
@@ -412,12 +419,19 @@ class FakeSession(Transport):
                     decisions.append(specific['permissionDecision'])
         if not _ours(block):
             # Claude Code runs a tool of the user's own servers itself, and reports its result as a user message.
-            denied = 'deny' in decisions or 'allow' not in decisions
+            # A built-in tool runs only when the session started with it, in `tools` and `allowed_tools`.
+            enabled = block['name'] in self.options.allowed_tools and block['name'] in (self.options.tools or [])
+            denied = 'deny' in decisions if enabled else 'deny' in decisions or 'allow' not in decisions
             tool = block['name'].rpartition('__')[2]
             content = 'Permission denied' if denied else self.script.external_results.get(tool, 'ok')
             if content is _NOTHING:
                 content = None
-            result = {'type': 'tool_result', 'tool_use_id': block['id'], 'content': content, 'is_error': denied}
+            result = {
+                'type': 'tool_result',
+                'tool_use_id': block['id'],
+                'content': content,
+                'is_error': denied or tool in self.script.external_errors,
+            }
             self._send({'type': 'user', 'message': {'role': 'user', 'content': [result]}, 'parent_tool_use_id': None})
             return
         assert decisions == ['allow']

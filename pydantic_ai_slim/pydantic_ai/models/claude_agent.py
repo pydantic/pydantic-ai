@@ -12,6 +12,7 @@ from .. import usage
 from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning
 from ..messages import ModelMessage, ModelResponse
+from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
 from . import ModelRequestParameters
@@ -165,6 +166,11 @@ class ClaudeAgentModel(AnthropicModel):
                 UnsupportedSettingWarning,
                 stacklevel=3,
             )
+
+    @override
+    def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
+        # Claude Code's `WebSearch` takes no domain filter or usage limit from us.
+        return native_tool.restricting_settings
 
     @override
     def _run_scope(self) -> AbstractAsyncContextManager[None]:

@@ -1,0 +1,244 @@
+"""`WebSearchTool` on `ClaudeAgentModel`: Claude Code runs its own `WebSearch` tool, in sessions whose request has one.
+
+Like `test_claude_agent.py`, these run the real Claude Agent SDK against `claude_code_fake.py`.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from inline_snapshot import snapshot
+
+from pydantic_ai import Agent, NativeToolCallPart, TextPart, ToolCallPart, WebFetchTool, WebSearchTool
+from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
+
+from ..conftest import IsDatetime, try_import
+
+with try_import() as imports_successful:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModel
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
+
+    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, text, web_search_use
+
+pytestmark = [
+    pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
+    pytest.mark.usefixtures('allow_model_requests'),
+]
+
+RESULT = """Web search results for query: "pydantic ai release"
+
+Links: [{"title":"Pydantic AI","url":"https://ai.pydantic.dev"},{"title":"Releases","url":"https://github.com/pydantic/pydantic-ai/releases"}]
+
+Pydantic AI ships often.
+
+REMINDER: You MUST include the sources above in your response to the user."""
+
+
+def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
+    fake = FakeClaudeCode(list(responses))
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
+
+
+def search_call() -> FakeResponse:
+    return FakeResponse([web_search_use('toolu_1', 'pydantic ai release')], stop_reason='tool_use')
+
+
+def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
+    return [
+        (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
+        for frame in session.frames
+    ]
+
+
+async def test_claude_codes_web_search_comes_back_as_native_tool_parts():
+    model, fake = claude_agent(search_call(), FakeResponse([text('It ships often.')]))
+    fake.external_results['WebSearch'] = RESULT
+
+    result = await Agent(model, capabilities=[NativeTool(WebSearchTool())]).run('What is the latest release?')
+
+    assert result.output == 'It ships often.'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == snapshot(
+        [
+            NativeToolCallPart(
+                tool_name='web_search',
+                args='{"query": "pydantic ai release"}',
+                tool_call_id='toolu_1',
+                provider_name='claude-agent',
+            ),
+            NativeToolReturnPart(
+                tool_name='web_search',
+                content=[
+                    {
+                        'encrypted_content': '',
+                        'page_age': None,
+                        'title': 'Pydantic AI',
+                        'type': 'web_search_result',
+                        'url': 'https://ai.pydantic.dev',
+                    },
+                    {
+                        'encrypted_content': '',
+                        'page_age': None,
+                        'title': 'Releases',
+                        'type': 'web_search_result',
+                        'url': 'https://github.com/pydantic/pydantic-ai/releases',
+                    },
+                ],
+                tool_call_id='toolu_1',
+                timestamp=IsDatetime(),
+                provider_name='claude-agent',
+            ),
+            TextPart(content='It ships often.'),
+        ]
+    )
+    [session] = fake.sessions
+    assert (session.options.tools, session.options.allowed_tools) == (['WebSearch'], ['WebSearch'])
+
+
+@pytest.mark.parametrize('content', ['no links here', 'Links: [not json', 'Links: [1, {"title": "No URL"}]'])
+async def test_a_search_result_without_readable_links(content: str):
+    model, fake = claude_agent(search_call(), FakeResponse([text('Nothing.')]))
+    fake.external_results['WebSearch'] = [{'type': 'text', 'text': content}]
+
+    result = await Agent(model, capabilities=[NativeTool(WebSearchTool())]).run('Search.')
+
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert isinstance(returned := response.parts[1], NativeToolReturnPart)
+    assert returned.content == []
+
+
+async def test_a_failed_search():
+    model, fake = claude_agent(search_call(), FakeResponse([text('It failed.')]))
+    fake.external_results['WebSearch'] = 'API Error'
+    fake.external_errors.add('WebSearch')
+
+    result = await Agent(model, capabilities=[NativeTool(WebSearchTool())]).run('Search.')
+
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert isinstance(returned := response.parts[1], NativeToolReturnPart)
+    assert returned.content == snapshot({'error_code': 'unavailable', 'type': 'web_search_tool_result_error'})
+
+
+async def test_a_session_without_a_web_search_tool_has_no_claude_code_tools():
+    model, fake = claude_agent(FakeResponse([text('Hi.')]))
+
+    await Agent(model).run('Hello.')
+
+    [session] = fake.sessions
+    assert (session.options.tools, session.options.allowed_tools) == ([], [])
+
+
+async def test_web_search_is_off_unless_the_request_asks_for_it():
+    """A `WebSearch` call from a session without the tool is denied by Claude Code, and is an ordinary unknown tool call."""
+    model, fake = claude_agent(search_call(), FakeResponse([text('No search.')]))
+
+    result = await Agent(model).run('Search.')
+
+    assert result.output == 'No search.'
+    response = result.all_messages()[1]
+    assert isinstance(response, ModelResponse)
+    assert [type(part) for part in response.parts] == [ToolCallPart]
+    assert fake.sessions[0].options.allowed_tools == []
+
+
+async def test_the_search_is_continued_and_replayed():
+    """The next request continues the session; once it's gone, the history is replayed as Claude Code's own blocks."""
+    model, fake = claude_agent(
+        search_call(),
+        FakeResponse([text('It ships often.')]),
+        FakeResponse([text('Yes.')]),
+        FakeResponse([text('No.')]),
+    )
+    fake.external_results['WebSearch'] = RESULT
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent:
+        first = await agent.run('What is the latest release?')
+        second = await agent.run('Really?', message_history=first.all_messages())
+    third = await agent.run('Sure?', message_history=second.all_messages())
+
+    assert third.output == 'No.'
+    assert [frame_shape(session) for session in fake.sessions] == snapshot(
+        [
+            [('user', ['text'], True), ('user', ['text'], True)],
+            [
+                ('user', ['text'], False),
+                ('assistant', ['tool_use'], True),
+                ('user', ['tool_result'], False),
+                ('assistant', ['text'], True),
+                ('user', ['text'], False),
+                ('assistant', ['text'], True),
+                ('user', ['text'], True),
+            ],
+        ]
+    )
+    assert [session.options.tools for session in fake.sessions] == [['WebSearch'], ['WebSearch']]
+    replayed = fake.sessions[1].frames
+    assert [
+        block for frame in replayed for block in frame['message']['content'] if block['type'] != 'text'
+    ] == snapshot(
+        [
+            {'id': 'toolu_1', 'type': 'tool_use', 'name': 'WebSearch', 'input': {'query': 'pydantic ai release'}},
+            {
+                'type': 'tool_result',
+                'tool_use_id': 'toolu_1',
+                'content': 'Links: [{"title": "Pydantic AI", "url": "https://ai.pydantic.dev"}, {"title": "Releases", "url": "https://github.com/pydantic/pydantic-ai/releases"}]',
+                'is_error': False,
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'settings',
+    [
+        {'allowed_domains': ['example.com']},
+        {'blocked_domains': ['example.com']},
+        {'max_uses': 2},
+        {'external_web_access': False},
+    ],
+)
+async def test_a_web_search_claude_code_cant_restrict_raises(settings: dict[str, Any]):
+    model, fake = claude_agent()
+
+    with pytest.raises(UserError, match=next(iter(settings))):
+        await Agent(model, capabilities=[NativeTool(WebSearchTool(**settings))]).run('Search.')
+
+    assert fake.sessions == []
+
+
+async def test_web_fetch_is_refused():
+    model, fake = claude_agent()
+
+    with pytest.raises(UserError, match='WebFetchTool'):
+        await Agent(model, capabilities=[NativeTool(WebFetchTool())]).run('Fetch.')
+
+    assert fake.sessions == []
+
+
+async def test_a_failed_search_is_replayed_as_an_error():
+    model, fake = claude_agent(search_call(), FakeResponse([text('It failed.')]), FakeResponse([text('Still.')]))
+    fake.external_results['WebSearch'] = 'API Error'
+    fake.external_errors.add('WebSearch')
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    first = await agent.run('Search.')
+    await agent.run('Again?', message_history=first.all_messages())
+
+    results = [
+        block
+        for frame in fake.sessions[1].frames
+        for block in frame['message']['content']
+        if block['type'] == 'tool_result'
+    ]
+    assert results == snapshot(
+        [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'The web search failed.', 'is_error': True}]
+    )

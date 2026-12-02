@@ -12,7 +12,8 @@ the history into it, so correctness never depends on the session that's kept.
 
 The model's function tools reach Claude Code as tools of an in-process MCP server. Claude Code calls them one at a
 time after the model's response ends; each call waits until the next request carries its result, so the turn
-continues in the same process. Claude Code's own tools, settings files, skills, MCP servers and connectors are off.
+continues in the same process. Claude Code's own tools, settings files, skills, MCP servers and connectors are off, except its `WebSearch` tool
+for a request with a `WebSearchTool`.
 """
 
 from __future__ import annotations as _annotations
@@ -28,15 +29,22 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection,
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NotRequired, cast
+from typing import Annotated, Literal, NotRequired, cast
 
 import anyio
 import httpx2
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from .. import __version__
-from ._claude_agent_mcp import MCP_PREFIX, ResponseEvents, replay_blocks, server_and_tool, tool_name_server
+from ._claude_agent_mcp import (
+    CLAUDE_CODE_WEB_SEARCH,
+    MCP_PREFIX,
+    ResponseEvents,
+    replay_blocks,
+    server_and_tool,
+    tool_name_server,
+)
 
 try:
     from anthropic.types.beta import (
@@ -186,6 +194,14 @@ class _Tool(BaseModel):
     input_schema: dict[str, JsonValue]
 
 
+class _WebSearchTool(BaseModel):
+    """Anthropic's web search tool, which `AnthropicModel` declares for a `WebSearchTool`: Claude Code's own replaces it."""
+
+    model_config = ConfigDict(extra='ignore')
+
+    type: Annotated[str, StringConstraints(pattern=r'^web_search_')]
+
+
 class _TextBlock(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
@@ -259,7 +275,7 @@ class _MessagesRequest(BaseModel):
     max_tokens: int
     messages: list[_Message]
     system: str | list[_TextBlock] | None = None
-    tools: list[_Tool] = []
+    tools: list[_Tool | _WebSearchTool] = []
     tool_choice: _ToolChoice | None = None
     thinking: _ThinkingConfig | None = None
     """Claude Code takes only the thinking configs it has a CLI flag for: a request with another can't be served."""
@@ -284,7 +300,12 @@ class _MessagesRequest(BaseModel):
 
     @property
     def callable_tools(self) -> list[_Tool]:
-        return self.tools if self.calls_tools else []
+        return [tool for tool in self.tools if isinstance(tool, _Tool)] if self.calls_tools else []
+
+    @property
+    def searches_web(self) -> bool:
+        """Whether the model may search the web, with Claude Code's own `WebSearch` tool."""
+        return self.calls_tools and any(isinstance(tool, _WebSearchTool) for tool in self.tools)
 
     @property
     def inherited_servers(self) -> bool | list[str]:
@@ -323,6 +344,7 @@ class _SessionConfig:
     keep_transcripts: bool
     betas: tuple[str, ...]
     output_schema: str | None
+    web_search: bool
 
     @classmethod
     def of(cls, request: _MessagesRequest) -> _SessionConfig:
@@ -342,6 +364,7 @@ class _SessionConfig:
             keep_transcripts=request.keep_transcripts,
             betas=request.betas,
             output_schema=json.dumps(request.output_schema, sort_keys=True) if request.output_schema else None,
+            web_search=request.searches_web,
         )
 
 
@@ -498,6 +521,8 @@ class _Session:
     """The configured name of each of the user's own MCP servers, by its name in Claude Code's tool names."""
     external_calls: set[str] = field(default_factory=set[str])
     """The IDs of the tool calls Claude Code ran itself."""
+    web_searches: set[str] = field(default_factory=set[str])
+    """The IDs of those that are web searches."""
     offered_servers: list[str] = field(default_factory=list[str])
     """The configured names of the user's own MCP servers the session offers."""
     pending_results: list[ToolResultBlock] = field(default_factory=list[ToolResultBlock])
@@ -729,7 +754,9 @@ class ClaudeCodeSessions:
         return ClaudeAgentOptions(
             model=config.model,
             system_prompt=system_prompt,
-            tools=[],
+            # Claude Code's own tools are off, except its `WebSearch` when the request has a `WebSearchTool`.
+            tools=[CLAUDE_CODE_WEB_SEARCH] if config.web_search else [],
+            allowed_tools=[CLAUDE_CODE_WEB_SEARCH] if config.web_search else [],
             mcp_servers={_MCP_SERVER: server},
             # Only `claude_agent_inherit_mcp_servers` lets Claude Code bring the user's own MCP servers and connectors.
             strict_mcp_config=not request.inherited_servers,
@@ -918,7 +945,11 @@ class _TurnStream(httpx2.AsyncByteStream):
         self._ended = False
         self._structured = _StructuredOutput()
         self._events = ResponseEvents(
-            own_prefix=_TOOL_PREFIX, server_names=session.server_names, external_calls=session.external_calls
+            own_prefix=_TOOL_PREFIX,
+            server_names=session.server_names,
+            external_calls=session.external_calls,
+            web_searches=session.web_searches,
+            web_search=session.config.web_search,
         )
 
     async def __aiter__(self) -> AsyncIterator[bytes]:

@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+from ..native_tools import WebSearchTool
 from . import ModelProfile, merge_profile
 from .anthropic import AnthropicModelProfile, anthropic_model_profile
 
@@ -10,9 +11,10 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
     Claude Code sends the Messages API request itself, from a system prompt, tool list and settings fixed when its
     session starts, so the request features it doesn't let a client control are turned off: cache breakpoints (it
     places its own), mid-conversation and request-scoped system messages, forced tool choice, Anthropic's server-side
-    tools, file and container IDs, and Anthropic's batch, thread, compaction, inference geo, fast mode and task budget
-    features. Documents in a user prompt reach the model, but a tool's result reaches Claude Code
-    over MCP, which carries only text and images, so a document a tool returns is replaced by a note.
+    tools other than web search, which Claude Code's own `WebSearch` tool serves, file and container IDs, and
+    Anthropic's batch, thread, compaction, inference geo and fast mode features. Documents in a user prompt reach the
+    model, but a tool's result reaches Claude Code over MCP, which carries only text and images, so a document a tool
+    returns is replaced by a note.
 
     Native (JSON schema) output is turned on for every model: Claude Code answers it with its `StructuredOutput` tool.
 
@@ -34,7 +36,7 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
             supports_json_schema_output=True,
             supports_document_input=False,
             supports_compaction_on_demand=False,
-            supported_native_tools=frozenset(),
+            supported_native_tools=frozenset({WebSearchTool}),
             tool_addition_mode=None,
             tool_deferral_mode=None,
             anthropic_supports_message_batches=False,

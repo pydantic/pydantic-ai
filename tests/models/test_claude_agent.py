@@ -19,7 +19,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, NativeOutput, Tool, ToolReturn
+from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, NativeOutput, Tool, ToolReturn, WebSearchTool
 from pydantic_ai._genai_prices import lookup_context_window
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -90,7 +90,7 @@ def test_infer_model():
     ) == (
         False,
         True,
-        frozenset(),
+        frozenset({WebSearchTool}),
     )
 
 
