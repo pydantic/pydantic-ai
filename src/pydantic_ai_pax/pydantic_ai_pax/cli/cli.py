@@ -17,11 +17,13 @@ from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Generator, Sequence
+
+    from pydantic import JsonValue
 
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
-    from pydantic_ai_pax.config import Settings, UpdateChannel
-    from pydantic_ai_pax.config.project_settings import ProjectSettings
+    from pydantic_ai_pax.config import UpdateChannel
+    from pydantic_ai_pax.config.managed import LaunchSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.imported_sessions import ImportSource
     from pydantic_ai_pax.runtime.worktrees import Worktree
@@ -382,12 +384,15 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
-    from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
+    from pydantic_ai_pax.commands import config_command, plugins_command, refuse_locked, refuse_widening
+    from pydantic_ai_pax.config.managed import load_managed_settings
 
     if args.command == 'plugins':
         return plugins_command(store, args.arguments)
+    managed = load_managed_settings()
+    refuse_locked(managed, args.arguments)
     refuse_widening(store, args.arguments)
-    return config_command(store, args.arguments)
+    return config_command(store, args.arguments, managed=managed)
 
 
 def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None') -> None:
@@ -544,25 +549,27 @@ def _settings_for(
     request_limit: int | None,
     agent: bool = False,
     agent_model: bool = False,
-) -> 'Callable[[ProjectSettings], Settings]':
+) -> 'LaunchSettings':
     """The settings Pax starts with beside a project file: saved ones, then the project's, then the launch flags.
 
-    With `agent`, launched with `--agent`: code mode off. With `agent_model`, no model: the agent's own one is used.
+    The managed settings file, when there is one, sits under the saved settings (its `defaults`) and over every
+    layer (its `locked` keys); a launch flag naming a locked key raises. With `agent`, launched with `--agent`:
+    code mode off. With `agent_model`, no model: the agent's own one is used.
     """
-    from pydantic_ai_pax.config import resolve_settings
+    from pydantic_ai_pax.config.managed import LaunchSettings, load_managed_settings
 
-    def settings_for(project: 'ProjectSettings') -> 'Settings':
-        overrides = store.overrides() | project.overrides
-        if model:
-            overrides['model'] = model
-        if request_limit is not None:
-            overrides['run.request_limit'] = request_limit
-        if agent:
-            overrides |= {'run.code_mode': False, 'run.speculative_code_mode': False}
-        settings = resolve_settings(overrides, stored=True)
-        return settings.model_copy(update={'model': None}) if agent_model else settings
-
-    return settings_for
+    flags: dict[str, JsonValue] = {}
+    if model:
+        flags['model'] = model
+    if request_limit is not None:
+        flags['run.request_limit'] = request_limit
+    return LaunchSettings(
+        store=store,
+        flags=flags,
+        implied={'run.code_mode': False, 'run.speculative_code_mode': False} if agent else {},
+        managed=load_managed_settings(),
+        agent_model=agent_model,
+    )
 
 
 def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Worktree':

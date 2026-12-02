@@ -13,8 +13,15 @@ from pydantic_ai_harness.permissions._capability import (
     ask_permissions,
     denial_message,
     permission_requests,
+    person_only_request,
 )
-from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict
+from pydantic_ai_harness.permissions._rules import (
+    PermissionRule,
+    PermissionRuleSpec,
+    PermissionVerdict,
+    parse_permission_rule,
+    parse_permission_rules,
+)
 
 __all__ = (
     'DEFAULT_ASK_COMMANDS',
@@ -31,5 +38,8 @@ __all__ = (
     'approval_ask',
     'ask_permissions',
     'denial_message',
+    'parse_permission_rule',
+    'parse_permission_rules',
     'permission_requests',
+    'person_only_request',
 )

@@ -167,6 +167,7 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
+| `/etc/pax/managed-settings.json` (see the table for other platforms) | [Managed settings](#managed-settings) |
 | `.pax/settings.json` in a repository | [Project settings](#project-settings) |
 | `.mcp.json` or `.pax/mcp_servers.json` in a repository | Project MCP servers, loaded after `/mcp trust accept` |
 
@@ -2485,6 +2486,65 @@ mounts the workspace read-only, so `pathlib` can't make such a change unasked. A
 can be asked in denies them. Commands are matched by their words, so one that builds the path as it runs, such as
 `cd .pax && ...` or a script the agent wrote, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
+
+### Managed settings
+
+An organization can set limits on the Pax installs it manages with a file the people running Pax cannot write. Pax reads
+it once, at startup. It is a client-side control on a machine the user controls: it keeps Pax within the organization's
+settings, and does not stop someone who can change the file or the code. A hard lock on models or base URLs
+belongs in a [gateway](../../../docs/gateway.md).
+
+| Platform | Location |
+|---|---|
+| Linux and other POSIX | `/etc/pax/managed-settings.json` |
+| macOS | `/Library/Application Support/Pax/managed-settings.json` |
+| Windows | `%ProgramData%\Pax\managed-settings.json` |
+
+No environment variable moves it. Without the file, nothing changes. A file the current user can write still
+applies, but `pax config show` warns that it is not locked down.
+
+```json
+{
+  "version": "2026-12-01",
+  "requirements": {
+    "max_permission_mode": "auto",
+    "permission_rules": {
+      "deny": ["Bash(curl:*)"],
+      "ask": ["Bash(git push:*)", "web_fetch"]
+    },
+    "locked": ["run.request_limit"]
+  },
+  "defaults": {"run.request_limit": 200, "display.theme": "default"}
+}
+```
+
+- **`requirements.max_permission_mode`**: the widest `/permissions` mode (`full`, `auto`, or `read-only`). A stored
+  mode that is wider applies clamped to it, and the footer and `/permissions` show the mode runs follow, marked
+  `(managed)`. Every sub-agent is held to it too.
+- **`requirements.permission_rules`**: [`Permissions`](../../../docs/harness/permissions.md#limits-from-outside-the-run)
+  managed rules, as `Tool(pattern)` strings by verdict. A `deny` refuses a call even when approved. An `ask`
+  holds it for you to answer, one call at a time: the question offers no **Approve for this session**, and nothing
+  remembers it. Your own rules and `/permissions` can only make Pax stricter.
+- **`defaults`**: values for settings, by their `/set` keys, that apply under everything you set yourself
+  (your saved settings, a project file, and launch flags).
+- **`requirements.locked`**: `/set` keys whose value is the one in `defaults`, whatever else sets it. Each needs a
+  value in `defaults`. `run.permissions` cannot be locked, since `max_permission_mode` is its limit, and neither can `model`: a later version adds requirements for models. A `model` in `defaults` is only a default.
+- **`version`**: a label you choose for the file's revision.
+
+Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
+`locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
+`max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
+`Managed by your organization (PATH)`.
+
+A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
+string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
+naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
+the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+it or a command naming it asks.
+
+When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
 
 ### A System One decision model
 

@@ -84,6 +84,8 @@ class Status:
     """Whether you trust the session's directory, painted after it; hidden for `None`, as for a host that decides."""
     permissions: Callable[[], PermissionMode | None] = lambda: None
     """The session's `/permissions` mode, read on each paint; hidden for `None`, as for a host without one."""
+    permissions_managed: Callable[[], bool] = lambda: False
+    """Whether the managed settings file holds `permissions` to a stricter mode than the stored one; painted `(managed)`."""
     context_tokens: int | None = None
     context_estimated: bool = False
     """`context_tokens` is a character estimate, made before any response reported usage; painted with `~`."""
@@ -263,7 +265,7 @@ class Status:
             'live': [(theme.MUTED, self.live())],
             'queued': [(theme.MUTED, f'queued: {queued}' if queued else '')],
             'assistant_age': [(theme.MUTED, age)],
-            'permissions': _permission_fragments(self.permissions()),
+            'permissions': _permission_fragments(self.permissions(), managed=self.permissions_managed()),
         }, shorter
 
     def _plugin_fragments(self) -> list[tuple[str, str]]:
@@ -408,11 +410,15 @@ class StatusLine:
 _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 'auto mode', 'read-only': 'read-only'}
 
 
-def _permission_fragments(mode: PermissionMode | None) -> list[tuple[str, str]]:
-    """The mode's label; `full access`, which runs everything without asking, in the warning colour."""
+def _permission_fragments(mode: PermissionMode | None, *, managed: bool = False) -> list[tuple[str, str]]:
+    """The mode's label; `full access`, which runs everything without asking, in the warning colour.
+
+    A mode your organization's managed settings hold you to is marked `(managed)`.
+    """
     if mode is None:
         return []
-    return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
+    label = _PERMISSION_LABELS[mode]
+    return [(theme.WARNING if mode == 'full' else theme.MUTED, f'{label} (managed)' if managed else label)]
 
 
 def _workspace_with_trust(path: str, trust: list[tuple[str, str]]) -> list[tuple[str, str]]:

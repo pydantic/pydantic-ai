@@ -661,7 +661,13 @@ def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, to
 
 
 def person_only_request(metadata: object) -> bool:
-    """Whether a deferred call's metadata says `Permissions` holds it for a person only to approve."""
+    """Whether a deferred call's `metadata` says `Permissions` holds it for a person only to approve.
+
+    A `PermissionRequest` carries the flag as `person_only`. This reads it from a plain approval's metadata, the
+    flow a managed `'ask'` on a tool that is neither a command nor a file write takes, so an approval handler can
+    offer such a call no approval for the session. Pass `DeferredToolRequests.metadata` for the call; any other
+    value is `False`.
+    """
     try:
         return _PersonOnlyMetadata.model_validate(metadata).permissions.person_only
     except ValidationError:

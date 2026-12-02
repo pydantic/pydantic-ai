@@ -1,0 +1,681 @@
+"""The managed settings file: its format, the one settings merge, what it refuses, and how it reaches `Permissions`."""
+
+import json
+import os
+import sys
+import warnings
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+import anyio
+import logfire
+import pytest
+from logfire.testing import TestExporter
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from pydantic import JsonValue
+
+from pydantic_ai import Agent, Tool
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
+from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
+from pydantic_ai_pax.cli import cli
+from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.commands import config_command, refuse_locked
+from pydantic_ai_pax.config import Settings, managed as managed_module
+from pydantic_ai_pax.config.managed import (
+    LaunchSettings,
+    LoadedManaged,
+    ManagedSettingsError,
+    layer_settings,
+    load_managed_settings,
+    managed_settings_path,
+)
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.permissions import (
+    APPROVE,
+    DENY,
+    MANAGED_ASK,
+    PROTECTED,
+    PROTECTED_REASONS,
+    PlainRequest,
+    approval_handler,
+    approval_question,
+    approval_reason,
+    permissions_command,
+    protected_paths,
+    session_permissions,
+)
+from pydantic_ai_pax.ui.rendering.status import Status
+from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run, run_command
+
+LOCKED_BY = "Locked by your organization's managed settings"
+
+PointAt = Callable[[Mapping[str, object] | str], Path]
+
+
+def answers(value: object) -> Callable[..., object]:
+    """A stand-in for a function like `os.access` that returns `value` whatever it is passed."""
+    return lambda *_args: value
+
+
+class Approving(Person):
+    """Approves every call it is asked about, keeping what it was asked."""
+
+    async def __call__(self, request: PermissionRequest) -> PermissionDecision:
+        self.asked.append(request)
+        return PermissionDecision(approved=True)
+
+
+def write_managed(tmp_path: Path, body: Mapping[str, object] | str) -> Path:
+    path = tmp_path / 'etc' / 'managed-settings.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(body if isinstance(body, str) else json.dumps(body))
+    return path
+
+
+def loaded(tmp_path: Path, body: Mapping[str, object] | str) -> LoadedManaged:
+    managed = load_managed_settings(write_managed(tmp_path, body))
+    assert managed is not None
+    return managed
+
+
+@pytest.fixture(autouse=True)
+def fresh_startup_read() -> None:
+    """The file at `managed_settings_path()` is read once per process, so each test starts without that read."""
+    managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> SettingsStore:
+    return SettingsStore(tmp_path / 'config.db')
+
+
+@pytest.fixture
+def point_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PointAt:
+    """Make Pax find the managed file at `tmp_path`, as it does at `managed_settings_path()`."""
+
+    def point(body: Mapping[str, object] | str) -> Path:
+        path = write_managed(tmp_path, body)
+        monkeypatch.setattr(managed_module, 'managed_settings_path', lambda: path)
+        return path
+
+    return point
+
+
+def context(store: SettingsStore, managed: LoadedManaged | None, **settings: JsonValue) -> CommandContext:
+    return CommandContext(
+        settings=Settings.model_validate(settings),
+        store=store,
+        apply_setting=lambda key, applied: None,
+        managed=managed,
+    )
+
+
+# Discovery and format
+
+
+@pytest.mark.parametrize(
+    ('platform', 'expected'),
+    [
+        ('linux', '/etc/pax/managed-settings.json'),
+        ('freebsd14', '/etc/pax/managed-settings.json'),
+        ('darwin', '/Library/Application Support/Pax/managed-settings.json'),
+        ('win32', str(Path('/programs') / 'Pax' / 'managed-settings.json')),
+    ],
+)
+def test_the_file_is_where_the_platform_keeps_it(platform: str, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, 'platform', platform)
+    monkeypatch.setenv('ProgramData', '/programs')
+    assert str(managed_settings_path()) == expected
+
+
+def test_windows_falls_back_to_the_default_program_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.delenv('ProgramData', raising=False)
+    assert managed_settings_path().parts[-2:] == ('Pax', 'managed-settings.json')
+    assert 'ProgramData' in str(managed_settings_path())
+
+
+def test_no_file_means_nothing_applies(tmp_path: Path, store: SettingsStore) -> None:
+    assert load_managed_settings(tmp_path / 'absent.json') is None
+    assert load_managed_settings(tmp_path / 'file' / 'managed-settings.json') is None
+    store.set('run.request_limit', 7)
+    assert layer_settings(store=store.overrides(), project={}).settings == Settings(request_limit=7)
+    assert layer_settings(store={}, project={}).set_by == {}
+
+
+def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
+    body = {
+        'version': 'v1',
+        'requirements': {
+            'max_permission_mode': 'auto',
+            'permission_rules': {'deny': ['Bash(curl:*)'], 'ask': ['web_fetch']},
+            'locked': ['run.request_limit'],
+        },
+        'defaults': {'run.request_limit': 200, 'display.theme': 'default'},
+    }
+    path = write_managed(tmp_path, body)
+    managed = load_managed_settings(path)
+    assert managed is not None
+    assert managed.path == path
+    assert managed.fingerprint.startswith('sha256:') and len(managed.fingerprint) == 71
+    assert managed.max_permission_mode == 'auto'
+    assert managed.locked == {'run.request_limit'}
+    assert len(managed.managed_rules) == 2
+    assert managed.defaults == {'run.request_limit': 200, 'display.theme': 'default'}
+    assert managed.span_attributes() == {
+        'pax.managed.source': f'file:{path}',
+        'pax.managed.fingerprint': managed.fingerprint,
+        'pax.managed.locked_ok': str(managed.locked_down).lower(),
+        'pax.managed.version': 'v1',
+    }
+    assert managed.listing() == [
+        f'Managed by your organization ({path})',
+        '  version: v1',
+        '  max_permission_mode: auto',
+        '  deny: Bash(curl:*)',
+        '  ask: web_fetch',
+        '  run.request_limit: 200 (locked)',
+        '  display.theme: "default"',
+    ]
+
+
+def test_the_file_is_read_once_at_startup(tmp_path: Path, point_at: PointAt) -> None:
+    path = point_at({'requirements': {'max_permission_mode': 'auto'}})
+    first = load_managed_settings()
+    assert first is not None and first.max_permission_mode == 'auto'
+    path.write_text('{"requirements": {"max_permission_mode": "read-only"}}')
+    assert load_managed_settings() is first
+    # An explicit path is always read.
+    fresh = load_managed_settings(path)
+    assert fresh is not None and fresh.max_permission_mode == 'read-only'
+
+
+def test_a_file_without_a_version_records_none(tmp_path: Path) -> None:
+    assert 'pax.managed.version' not in loaded(tmp_path, {}).span_attributes()
+
+
+@pytest.mark.parametrize('euid', [0, 1000])
+@pytest.mark.parametrize('writable', [True, False])
+def test_the_file_is_locked_down_unless_a_user_can_write_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, euid: int, writable: bool
+) -> None:
+    monkeypatch.setattr(os, 'geteuid', lambda: euid)
+    monkeypatch.setattr(os, 'access', answers(writable))
+    assert loaded(tmp_path, {}).locked_down is (euid == 0 or not writable)
+
+
+@pytest.mark.parametrize(
+    ('body', 'message'),
+    [
+        pytest.param('{nope', 'JSON', id='invalid-json'),
+        pytest.param({'requirements': {'max_permissions': 'auto'}}, 'requirements.max_permissions', id='requirement'),
+        pytest.param({'extra': 1}, 'extra: Extra inputs', id='top-level'),
+        pytest.param({'requirements': {'max_permission_mode': 'wide'}}, 'requirements.max_permission_mode', id='mode'),
+        pytest.param({'requirements': {'permission_rules': {'deny': ['Read(x)']}}}, 'permission_rules', id='rule'),
+        pytest.param({'requirements': {'permission_rules': {'deny': 'Bash'}}}, 'permission_rules', id='rule-type'),
+        pytest.param({'requirements': {'locked': ['nope']}}, 'requirements.locked nope: not a setting', id='unknown'),
+        pytest.param(
+            {'requirements': {'locked': ['run.tool_retries']}},
+            'requirements.locked run.tool_retries: needs a valid value',
+            id='no-default',
+        ),
+        pytest.param(
+            {'requirements': {'locked': ['model']}, 'defaults': {'model': 'openai:gpt-5.5'}},
+            'requirements.locked model: cannot be locked',
+            id='model',
+        ),
+        pytest.param(
+            {'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 0}},
+            'needs a valid value',
+            id='invalid-default',
+        ),
+        pytest.param(
+            {'requirements': {'locked': ['run.permissions']}, 'defaults': {'run.permissions': 'auto'}},
+            'max_permission_mode',
+            id='permissions',
+        ),
+    ],
+)
+def test_a_bad_file_stops_pax_naming_the_file_and_key(
+    tmp_path: Path, body: Mapping[str, object] | str, message: str
+) -> None:
+    path = write_managed(tmp_path, body)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # a rejected default warns before the lock check raises
+        with pytest.raises(ManagedSettingsError) as error:
+            load_managed_settings(path)
+    assert str(path) in str(error.value)
+    assert message in str(error.value)
+
+
+def test_an_unreadable_file_stops_pax(tmp_path: Path) -> None:
+    with pytest.raises(ManagedSettingsError, match=str(tmp_path)):
+        load_managed_settings(tmp_path)
+
+
+def test_a_bad_default_is_dropped_with_a_warning_and_the_rest_apply(tmp_path: Path) -> None:
+    path = write_managed(
+        tmp_path, {'defaults': {'nope': 1, 'run.request_limit': 0, 'display.theme': 'default', 'run.tool_retries': 5}}
+    )
+    with pytest.warns(UserWarning) as warned:
+        managed = load_managed_settings(path)
+    assert managed is not None
+    assert managed.defaults == {'display.theme': 'default', 'run.tool_retries': 5}
+    messages = [str(warning.message) for warning in warned]
+    assert any(f'{path}: ignoring defaults.nope' in message for message in messages)
+    assert any('defaults.run.request_limit' in message for message in messages)
+
+
+# The merge
+
+
+def test_each_layer_beats_the_one_below(tmp_path: Path) -> None:
+    managed = loaded(
+        tmp_path,
+        {
+            'requirements': {'locked': ['run.tool_retries']},
+            'defaults': {
+                'display.theme': 'default',
+                'run.request_limit': 100,
+                'run.tool_retries': 5,
+                'display.shell_lines': 11,
+                'display.grep_lines': 12,
+            },
+        },
+    )
+    layered = layer_settings(
+        store={'run.request_limit': 200, 'display.shell_lines': 21, 'run.tool_retries': 9},
+        project={'display.shell_lines': 31, 'display.grep_lines': 32},
+        flags={'model': 'openai:gpt-5.5'},
+        implied={'run.code_mode': False},
+        managed=managed,
+    )
+    settings = layered.settings
+    assert (settings.request_limit, settings.shell_lines, settings.grep_lines) == (200, 31, 32)
+    assert (settings.tool_retries, settings.model, settings.code_mode) == (5, 'openai:gpt-5.5', False)
+    assert layered.set_by == {
+        'display.theme': 'managed',
+        'run.request_limit': 'store',
+        'display.shell_lines': 'project',
+        'display.grep_lines': 'project',
+        'run.tool_retries': 'managed',
+        'model': 'flag',
+        'run.code_mode': 'flag',
+    }
+
+
+def test_a_managed_default_sits_under_everything_else(tmp_path: Path) -> None:
+    managed = loaded(tmp_path, {'defaults': {'run.request_limit': 100}})
+    assert layer_settings(store={}, project={}, managed=managed).settings.request_limit == 100
+    assert layer_settings(store={}, project={}, managed=managed).set_by == {'run.request_limit': 'managed'}
+    assert layer_settings(store={'run.request_limit': 5}, project={}, managed=managed).settings.request_limit == 5
+
+
+def test_a_launch_option_cannot_move_a_locked_key_but_a_flag_naming_one_refuses(tmp_path: Path) -> None:
+    managed = loaded(
+        tmp_path,
+        {
+            'requirements': {'locked': ['run.code_mode', 'run.request_limit']},
+            'defaults': {'run.code_mode': True, 'run.request_limit': 9},
+        },
+    )
+    # `--agent` implies code mode off; the lock wins.
+    assert layer_settings(store={}, project={}, implied={'run.code_mode': False}, managed=managed).settings.code_mode
+    with pytest.raises(
+        ManagedSettingsError, match=rf'--request-limit.*locked by your organization.*{managed.path.name}'
+    ):
+        layer_settings(store={}, project={}, flags={'run.request_limit': 3}, managed=managed)
+    # A model is only a default, so `-m` and `--agent`'s own model are not refused.
+    assert layer_settings(store={}, project={}, flags={'model': 'x:y'}, managed=managed).settings.model == 'x:y'
+
+
+def test_the_cli_settings_use_the_same_merge(tmp_path: Path, store: SettingsStore, point_at: PointAt) -> None:
+    point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9, 'model': 'a:b'}})
+    assert cli._settings_for(store, model=None, request_limit=None)(ProjectSettings()).request_limit == 9  # pyright: ignore[reportPrivateUsage]
+    assert cli._settings_for(store, model='x:y', request_limit=None)(ProjectSettings()).model == 'x:y'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ManagedSettingsError, match='--request-limit'):
+        cli._settings_for(store, model=None, request_limit=4)(ProjectSettings())  # pyright: ignore[reportPrivateUsage]
+
+
+def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> None:
+    launch = LaunchSettings(store=store, agent_model=True, flags={'model': 'openai:gpt-5.5'})
+    assert launch(ProjectSettings()).model is None
+    assert launch.set_by(ProjectSettings()) == {'model': 'flag'}
+
+
+def test_a_project_file_cannot_set_a_locked_key(tmp_path: Path, point_at: PointAt) -> None:
+    point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9}})
+    project = tmp_path / 'repo'
+    (project / '.pax').mkdir(parents=True)
+    (project / '.git').mkdir()
+    settings = project / '.pax' / 'settings.json'
+    settings.write_text('{"request_limit": 5}')
+    with pytest.raises(ValueError, match=r'request_limit` is locked by your organization.*managed-settings.json'):
+        load_project_settings(project)
+    settings.write_text('{"tool_retries": 5}')
+    assert load_project_settings(project).pending == {'run.tool_retries': 5}
+
+
+def test_a_project_file_loads_as_before_without_a_managed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(managed_module, 'managed_settings_path', lambda: tmp_path / 'absent.json')
+    project = tmp_path / 'repo'
+    (project / '.pax').mkdir(parents=True)
+    (project / '.git').mkdir()
+    (project / '.pax' / 'settings.json').write_text('{"request_limit": 5}')
+    assert load_project_settings(project).pending == {'run.request_limit': 5}
+
+
+def test_the_context_reports_the_layer_of_each_key(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(tmp_path, {'defaults': {'run.tool_retries': 5}})
+    store.set('run.request_limit', 7)
+    shown = context(store, managed)
+    assert shown.set_by('run.tool_retries') == 'managed'
+    assert shown.set_by('run.request_limit') == 'store'
+    assert shown.set_by('model') is None
+    shown.settings_for = LaunchSettings(store=store, flags={'model': 'x:y'}, managed=managed)
+    assert shown.set_by('model') == 'flag'
+
+
+def test_the_context_adopts_a_project_file_with_the_managed_layers(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(tmp_path, {'requirements': {'locked': ['run.tool_retries']}, 'defaults': {'run.tool_retries': 5}})
+    applied: list[str] = []
+    shown = CommandContext(
+        settings=Settings(), store=store, apply_setting=lambda key, settings: applied.append(key), managed=managed
+    )
+    shown._use_project(ProjectSettings(overrides={'display.shell_lines': 3, 'run.tool_retries': 1}))  # pyright: ignore[reportPrivateUsage]
+    assert (shown.settings.shell_lines, shown.settings.tool_retries) == (3, 5)
+
+
+# Refusals
+
+
+def test_a_locked_key_cannot_be_set_or_reset(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(
+        tmp_path, {'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9}}
+    )
+    shown = context(store, managed, request_limit=9)
+    with pytest.raises(ValueError, match=rf'{LOCKED_BY} \({managed.path}\)\.'):
+        shown.set_setting(['run.request_limit', '5'])
+    with pytest.raises(ValueError, match=LOCKED_BY):
+        shown.reset_setting('run.request_limit')
+    assert 'run.request_limit' not in store.overrides()
+    assert shown.set_setting(['run.tool_retries', '5']).startswith('Saved')
+
+
+def test_pax_config_refuses_a_locked_key_and_a_wider_mode(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(
+        tmp_path,
+        {
+            'requirements': {'locked': ['run.request_limit'], 'max_permission_mode': 'auto'},
+            'defaults': {'run.request_limit': 9},
+        },
+    )
+    for args in (['set', 'run.request_limit', '5'], ['reset', 'run.request_limit'], ['set', 'run.permissions', 'full']):
+        with pytest.raises(ValueError, match=LOCKED_BY):
+            refuse_locked(managed, args)
+        with pytest.raises(ValueError, match=LOCKED_BY):
+            config_command(store, args, managed=managed)
+    for args in (['set', 'run.permissions', 'read-only'], ['set', 'run.tool_retries', '2'], ['show'], ['set', 'x']):
+        refuse_locked(managed, args)
+    refuse_locked(None, ['set', 'run.request_limit', '5'])
+    assert config_command(store, ['set', 'run.tool_retries', '2'], managed=managed).startswith('Saved')
+
+
+def test_config_show_lists_managed_keys_first_and_warns_when_not_locked_down(
+    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    monkeypatch.setattr(os, 'access', answers(True))
+    managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'auto'}})
+    shown = config_command(store, ['show'], managed=managed)
+    assert shown.startswith(f'Managed by your organization ({managed.path})\n  max_permission_mode: auto\n')
+    assert f'{managed.path} can be changed by this user, so it is not locked down.' in shown
+    assert '"model"' in shown
+    monkeypatch.setattr(os, 'access', answers(False))
+    assert 'not locked down' not in config_command(store, [], managed=loaded(tmp_path, {}))
+    assert config_command(store, ['show']) == store.load().model_dump_json(indent=2)
+
+
+def test_permissions_wider_than_the_ceiling_are_refused(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'auto'}})
+    shown = context(store, managed)
+    with pytest.raises(ValueError, match=rf'{LOCKED_BY.rstrip(".")}.*auto or stricter'):
+        permissions_command(shown, ['full'])
+    assert 'Auto' in permissions_command(shown, ['auto'])
+    assert 'Read only' in permissions_command(shown, ['read-only'])
+    assert not store.overrides().get('run.permissions') == 'full'
+
+
+def test_a_stored_mode_wider_than_the_ceiling_applies_clamped(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'auto'}})
+    store.set('run.permissions', 'full')
+    shown = context(store, managed, permissions='full')
+    assert shown.effective_permissions() == 'auto'
+    listing = permissions_command(shown, [])
+    assert listing.startswith('Permissions: Auto')
+    assert f'Managed by your organization ({managed.path}): auto or stricter.' in listing
+    status = Status(
+        fields=lambda: ['permissions'],
+        permissions=shown.effective_permissions,
+        permissions_managed=lambda: shown.effective_permissions() != shown.settings.permissions,
+    )
+    assert status.text() == 'auto mode (managed)'
+    assert Status(fields=lambda: ['permissions'], permissions=lambda: 'auto').text() == 'auto mode'
+
+
+def test_without_a_file_permissions_are_as_they_were(store: SettingsStore) -> None:
+    shown = context(store, None, permissions='full')
+    assert shown.effective_permissions() == 'full'
+    assert permissions_command(shown, []).splitlines()[0].startswith('Permissions: Full access')
+    assert 'Managed' not in permissions_command(shown, [])
+    shown.set_setting(['run.permissions', 'read-only'])
+    assert shown.effective_permissions() == 'read-only'
+
+
+def test_the_ceiling_never_loosens_a_stricter_mode(tmp_path: Path) -> None:
+    managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'auto'}})
+    assert [managed.clamp(mode) for mode in ('full', 'auto', 'read-only')] == ['auto', 'auto', 'read-only']
+    assert loaded(tmp_path, {}).clamp('full') == 'full'
+    loaded(tmp_path, {}).refuse_mode('full')
+
+
+# Permissions
+
+
+def test_the_managed_file_is_a_protected_path(tmp_path: Path, store: SettingsStore) -> None:
+    managed = loaded(tmp_path, {})
+    spelled = {str(managed.path.absolute()), str(managed.path.resolve())}
+    assert spelled <= set(protected_paths(store, managed))
+    assert not spelled & set(protected_paths(store))
+
+
+async def test_a_protected_path_hold_gives_one_of_the_reasons_pax_recognises(tmp_path: Path) -> None:
+    """If the harness rewords a protected-path reason, `approval_reason` would stop saying `PROTECTED`."""
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, ('write_file', {'path': '.pax/settings.json', 'content': '{}'}), mode='auto')
+    command = await run(tmp_path, ('run_command', {'command': 'echo x > .pax/settings.json'}), mode='auto')
+    reasons = {asked.reason for asked in [*person.asked, *command.asked]}
+    assert len(reasons) == 2 and reasons == PROTECTED_REASONS
+    assert {approval_reason(asked) for asked in [*person.asked, *command.asked]} == {PROTECTED}
+
+
+async def test_a_managed_deny_refuses_a_command_in_full(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(
+        loaded, tmp_path, {'requirements': {'permission_rules': {'deny': ['Bash(rm:*)']}}}
+    )
+    person = await _run(tmp_path, managed, ('run_command', {'command': COMMAND}))
+    assert RAN == [] and person.asked == []
+
+
+async def test_a_managed_ask_holds_a_command_for_a_person(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(
+        loaded, tmp_path, {'requirements': {'permission_rules': {'ask': ['Bash(rm:*)']}}}
+    )
+    person = await _run(tmp_path, managed, ('run_command', {'command': COMMAND}))
+    [asked] = person.asked
+    assert asked.person_only and RAN == []
+    assert [option.label for option in approval_question(asked).questions[0].options] == [APPROVE, DENY]
+    assert approval_reason(asked) == asked.reason and 'managed' in asked.reason
+
+
+async def test_the_ceiling_holds_commands_in_the_run(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(loaded, tmp_path, {'requirements': {'max_permission_mode': 'read-only'}})
+    person = await _run(tmp_path, managed, ('run_command', {'command': 'echo hi'}), mode='full')
+    [asked] = person.asked
+    assert asked.person_only
+    assert approval_reason(asked) == asked.reason
+
+
+async def test_a_delegate_is_held_to_the_managed_layer(tmp_path: Path) -> None:
+    """The delegate gap: `SubAgents` carries the managed layer, so a delegate's command is held or refused."""
+    for verdict, asked_count in (('deny', 0), ('ask', 1)):
+        managed = await anyio.to_thread.run_sync(
+            loaded, tmp_path, {'requirements': {'permission_rules': {verdict: ['Bash(rm:*)']}}}
+        )
+        person = await _run(tmp_path, managed, delegating=True)
+        assert RAN == [] and len(person.asked) == asked_count
+
+
+async def test_a_managed_ask_on_another_tool_offers_only_approve_and_deny_and_asks_again(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(
+        loaded, tmp_path, {'requirements': {'permission_rules': {'ask': ['lookup']}}}
+    )
+    seen: list[str] = []
+
+    def lookup(term: str) -> str:
+        seen.append(term)
+        return f'found {term}'
+
+    person = Approving()
+    agent = Agent(
+        calling(('lookup', {'term': 'a'}), ('lookup', {'term': 'b'})),
+        deps_type=type(None),
+        tools=[Tool(lookup)],
+        capabilities=[*session_permissions(lambda: 'full', managed=managed), approval_handler(person)],
+    )
+    await agent.run('go')
+    assert seen == ['a', 'b']
+    assert len(person.asked) == 2
+    for asked in person.asked:
+        assert isinstance(asked, PlainRequest)
+        assert asked.person_only
+        question = approval_question(asked).questions[0]
+        assert [option.label for option in question.options] == [APPROVE, DENY]
+        assert question.question.startswith(f'{MANAGED_ASK} Run lookup?')
+        assert 'term' in question.question
+
+
+async def test_a_denied_plain_ask_tells_the_model_and_a_rule_reason_is_shown(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(
+        loaded, tmp_path, {'requirements': {'permission_rules': {'ask': ['lookup']}}}
+    )
+    ran: list[str] = []
+
+    def lookup(term: str) -> str:  # pragma: no cover
+        ran.append(term)
+        return term
+
+    person = Person()
+    agent = Agent(
+        calling(('lookup', {'term': 'a'})),
+        deps_type=type(None),
+        tools=[Tool(lookup)],
+        capabilities=[*session_permissions(lambda: 'full', managed=managed), approval_handler(person)],
+    )
+    result = await agent.run('go')
+    assert ran == [] and len(person.asked) == 1
+    assert 'The user denied this tool call, so it did not run.' in result.output
+
+
+async def test_a_plain_ask_without_a_reason_uses_the_managed_wording(tmp_path: Path) -> None:
+    from pydantic_ai import DeferredToolRequests, ToolCallPart
+    from pydantic_ai_pax.runtime.permissions import plain_requests
+
+    call = ToolCallPart('lookup', {}, tool_call_id='c1')
+    requests = DeferredToolRequests(approvals=[call], metadata={'c1': {'permissions': {'person_only': True}}})
+    [plain] = plain_requests(requests)
+    assert plain.reason == MANAGED_ASK
+    other = DeferredToolRequests(approvals=[call], metadata={'c1': {'reason': 'x'}})
+    assert plain_requests(other) == []
+    malformed = DeferredToolRequests(approvals=[call], metadata={'c1': 'text'})  # pyright: ignore[reportArgumentType]
+    assert plain_requests(malformed) == []
+
+
+async def _run(
+    workspace: Path,
+    managed: LoadedManaged,
+    *calls: tuple[str, Mapping[str, object]],
+    mode: str = 'full',
+    delegating: bool = False,
+) -> Person:
+    RAN.clear()
+    person = Person()
+    shell = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    capabilities: list[AbstractCapability[None]] = [
+        LocalWorkspace(workspace),
+        *session_permissions(lambda: mode, managed=managed),  # pyright: ignore[reportArgumentType]
+        approval_handler(person),
+    ]
+    if delegating:
+        capabilities.append(SubAgents[None](include_self=True, max_depth=2, agent_folders=None))
+        model = FunctionModel(_delegate_then_run)
+    else:
+        model = calling(*calls)
+    await Agent(model, deps_type=type(None), tools=[shell], capabilities=capabilities).run('go')
+    return person
+
+
+def _delegate_then_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+
+    first = next(part for part in messages[0].parts if isinstance(part, UserPromptPart))
+    returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returned:
+        return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+    if first.content == 'go':
+        return ModelResponse(
+            parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'clean up'}, tool_call_id='d1')]
+        )
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='r1')])
+
+
+# Audit
+
+
+async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(loaded, tmp_path, {'version': 'v7'})
+    exporter = TestExporter()
+    instance = logfire.configure(
+        local=True,
+        send_to_logfire=False,
+        console=False,
+        inspect_arguments=False,
+        additional_span_processors=[SimpleSpanProcessor(exporter)],
+    )
+    attributes = managed.span_attributes()
+    tracing = SessionTracing(instance=instance, session_id=lambda: None, attributes=attributes)
+    instrumentation = Instrumentation(
+        settings=InstrumentationSettings(
+            tracer_provider=instance.config.get_tracer_provider(), meter_provider=instance.config.get_meter_provider()
+        )
+    )
+    agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(run_command)], capabilities=[tracing, instrumentation])
+    await agent.run('go')
+    spans = [span for span in exporter.exported_spans if span.name in {'invoke_agent agent', 'running tool'}]
+    assert spans
+    for span in exporter.exported_spans:
+        if span.name == 'chat test' or span.name.startswith(('invoke_agent', 'running tool')):
+            assert dict(span.attributes or {}).items() >= attributes.items(), span.name
+
+
+def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(tmp_path: Path) -> None:
+    attributes = loaded(tmp_path, {}).span_attributes()
+    assert set(attributes) == {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.locked_ok'}
+    assert attributes['pax.managed.locked_ok'] in {'true', 'false'}
