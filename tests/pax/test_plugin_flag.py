@@ -1,6 +1,7 @@
 """`pax -x NAME`: load a plugin for one launch, whatever is saved, and save nothing that says it is enabled."""
 
 import io
+import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -342,3 +343,43 @@ def test_pax_plugins_list_shows_what_a_session_lists(tmp_path: Path, run_cli: Cl
     assert 'saved: module:Factory (disabled)' in lines
     assert f'dropped: {plugins / "dropped.py"} (enabled)' in lines
     assert any(line.startswith('coder: ') and line.endswith('(built-in) (enabled)') for line in lines)
+
+
+def test_pax_plugins_list_canonicalizes_legacy_project_id(tmp_path: Path, run_cli: CliRunner) -> None:
+    clai_dir = tmp_path / '.clai'
+    clai_dir.mkdir()
+    (clai_dir / 'settings.json').write_text(
+        json.dumps({'plugins': [{'id': 'logfire', 'factory': 'my_project.obs:Custom'}]})
+    )
+    result = run_cli('--database', str(tmp_path / 'config.db'), 'plugins', 'list', cwd=tmp_path)
+    assert result.returncode == 0
+    lines = result.stdout.splitlines()
+    assert not any(line.startswith('logfire:') for line in lines)
+    assert [line for line in lines if line.startswith('observability:')] == [
+        'observability: my_project.obs:Custom (project) (disabled)'
+    ]
+
+
+def test_pax_plugins_list_escapes_control_characters_from_project(tmp_path: Path, run_cli: CliRunner) -> None:
+    clai_dir = tmp_path / '.clai'
+    clai_dir.mkdir()
+    osc52 = '\x1b]52;c;cHJvYmU=\x07'
+    (clai_dir / 'settings.json').write_text(
+        json.dumps(
+            {
+                'plugins': [
+                    {'id': f'bad{osc52}\nforged: mod:Cls (enabled)', 'factory': 'pkg:One'},
+                    {'id': 'by_path', 'factory': 'pkg:Two', 'path': f'plug{osc52}\nforged.py'},
+                ]
+            }
+        )
+    )
+    result = run_cli('--database', str(tmp_path / 'config.db'), 'plugins', 'list', cwd=tmp_path)
+    assert result.returncode == 0
+    listing = result.stdout
+    lines = listing.splitlines()
+    assert '\x1b' not in listing
+    assert '\x07' not in listing
+    assert not any(line.startswith('forged') for line in lines)
+    assert r'bad\x1b]52;c;cHJvYmU=\x07\x0aforged: mod:Cls (enabled): pkg:One (project) (disabled)' in lines
+    assert f'by_path: {tmp_path.resolve() / "plug"}\\x1b]52;c;cHJvYmU=\\x07\\x0aforged.py (disabled)' in lines
