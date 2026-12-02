@@ -59,6 +59,7 @@ from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
+from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
@@ -211,6 +212,7 @@ from ._native_tools import (
     map_web_search_call_for_replay,
     map_web_search_tool_call,
     map_web_search_tool_param,
+    web_search_results_for_replay,
 )
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
@@ -2292,6 +2294,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             include.append('code_interpreter_call.outputs')
         if model_settings.get('openai_include_web_search_sources'):
             include.append('web_search_call.action.sources')
+        if model_settings.get('openai_include_web_search_results'):
+            include.append('web_search_call.results')
         if model_settings.get('openai_include_file_search_results'):
             include.append('file_search_call.results')
         if model_settings.get('openai_logprobs'):
@@ -3105,12 +3109,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_model_response(
         self, message_index: int, message: ModelResponse, context: _ResponsesMapMessagesContext
     ) -> None:
-        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
-        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
-        same_endpoint = message.provider_name != self.system or self.accepts_server_state(message)
         response_context = _ResponsesMapModelResponseContext(
             message=message,
-            same_endpoint=same_endpoint,
+            same_endpoint=self._same_endpoint(message),
             response_start=len(context.openai_messages),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
@@ -3131,15 +3132,61 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 responses.EasyInputMessageParam(role='user', content='\n\n'.join(response_context.carried_thinkings)),
             )
 
+    def _same_endpoint(self, message: ModelResponse) -> bool:
+        """Whether `message`'s server-side state may be sent back to this model's endpoint."""
+        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
+        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
+        return message.provider_name != self.system or self.accepts_server_state(message)
+
+    def _from_same_provider(self, message: ModelResponse, part: ModelResponsePart, *, same_endpoint: bool) -> bool:
+        """Whether `part` of `message` came from this provider, at an endpoint that shares its state (`same_endpoint`)."""
+        return same_endpoint and (
+            part.provider_name == self.system or (part.provider_name is None and message.provider_name == self.system)
+        )
+
+    def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
+        same_endpoint = self._same_endpoint(response)
+        return [
+            (part, text)
+            for part in response.parts
+            if isinstance(part, NativeToolCallPart)
+            and (
+                text := self._web_search_results_sent_back(
+                    part,
+                    response,
+                    from_same_provider=self._from_same_provider(response, part, same_endpoint=same_endpoint),
+                )
+            )
+        ]
+
+    def _web_search_results_sent_back(
+        self, item: NativeToolCallPart, message: ModelResponse, *, from_same_provider: bool
+    ) -> str | None:
+        """The results text `item` is sent back with, as a function call and its output, or `None` if it isn't.
+
+        One condition for both the pair (`_map_response_native_tool_call_part`) and its lookalike note
+        (`_native_results_as_tool_output`). Chaining isn't part of it: a request that continues from a stored response
+        sends the note without the pair.
+        """
+        if self._map_native_tool_call_replay(item, message) is not None:
+            return None
+        if not (from_same_provider or self.accepts_stateless_artifacts(message, item)):
+            return None
+        text = web_search_results_for_replay(item, message)
+        if text is not None and self.profile.get('may_tokenize_special_tokens_in_content', False):
+            # `prepare_messages` broke the tokens in the results as stored, but taking a ref out can join a new one, as
+            # `<` and `|start|>` around a citation marker do.
+            return break_special_tokens(text)
+        return text
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
     ) -> None:
-        message = response_context.message
-        from_same_provider = response_context.same_endpoint and (
-            item.provider_name == self.system or (item.provider_name is None and message.provider_name == self.system)
+        from_same_provider = self._from_same_provider(
+            response_context.message, item, same_endpoint=response_context.same_endpoint
         )
         # Two distinct gates. For native tool items whose state lives server-side
         # (web search, code interpreter, image generation, MCP), the item ID *is*
@@ -3368,13 +3415,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Text after the call starts a new message item.
             response_context.message_item = None
             return
-        # Hosted tool-search items carry their state inline, so they replay to any provider
-        # that accepts this one's stateless data; their IDs stay with the same provider.
-        if (
-            (from_same_provider or self.accepts_stateless_artifacts(response_context.message, item))
-            and item.tool_name == ToolSearchTool.kind
-            and item.tool_call_id
-        ):
+        # Hosted tool-search items and web search results carry their state inline, so they replay to any
+        # provider that accepts this one's stateless data; their IDs stay with the same provider.
+        replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
+        if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
             call_id, status, _ = tool_search_replay_details(item)
             tool_search_call = responses.response_input_item_param.ToolSearchCall(
                 call_id=call_id,
@@ -3386,8 +3430,33 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and item.id:
                 tool_search_call['id'] = item.id
             context.openai_messages.append(tool_search_call)
+        elif results := self._web_search_results_sent_back(
+            item, response_context.message, from_same_provider=from_same_provider
+        ):
+            self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
+
+    def _map_web_search_with_results(
+        self,
+        item: NativeToolCallPart,
+        results: str,
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay a web search call and its results as a function call and its output.
+
+        The API ignores results on a replayed `web_search_call` item, and doesn't restore them from its ID,
+        not even for a stored response.
+        """
+        call = ToolCallPart(tool_name=item.tool_name, args=item.args, tool_call_id=item.tool_call_id)
+        call_id = item.tool_call_id
+        context.openai_messages += [
+            self._map_function_call(call, call_id, None, context, should_send_item_id=False),
+            FunctionCallOutput(type='function_call_output', call_id=call_id, output=results),
+        ]
+        # The return part's status doesn't belong to an earlier call replayed by its ID.
+        response_context.web_search_item = None
 
     def _map_stateful_native_tool_call(
         self,
