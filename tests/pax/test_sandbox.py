@@ -6,7 +6,6 @@ proxy would send it to GitHub.
 """
 
 import base64
-import importlib.machinery
 import io
 import itertools
 import json
@@ -21,6 +20,7 @@ import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -1222,7 +1222,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 
     control = FakeE2B()
     module = control.module
-    module.__spec__ = importlib.machinery.ModuleSpec('e2b', None)
+    module.__spec__ = ModuleSpec('e2b', None)
     module.E2B = lambda api_key: control.client(api_key)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, 'e2b', module)
     monkeypatch.setattr('pydantic_ai_harness.e2b_sandbox._backend.e2b', module)
@@ -1237,7 +1237,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 class TestE2B:
     """E2B, through the SDK fake the harness's own E2B tests use: a live run needs a billed account."""
 
-    def test_missing(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_missing(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         e2b = E2BProvider()
         assert e2b.missing() == (
             'Add your E2B API key in /keys as E2B_API_KEY. Get one at https://e2b.dev/dashboard?tab=keys.'
@@ -1251,6 +1251,16 @@ class TestE2B:
         monkeypatch.setattr(e2b_provider, 'find_spec', not_installed)
         assert e2b.missing() == (
             "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b]'."
+        )
+        # Following the hint keeps the extras the `uv tool` install has, which its receipt records.
+        environment = tmp_path / 'pydantic-ai-pax'
+        environment.mkdir()
+        (environment / 'uv-receipt.toml').write_text(
+            '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n', encoding='utf-8'
+        )
+        monkeypatch.setattr(sys, 'prefix', str(environment))
+        assert e2b.missing() == (
+            "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b,groq]'."
         )
 
     async def test_create_reopen_delete(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1893,7 +1903,7 @@ async def fake_modal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncI
 
     control = FakeModal()
     control.host_root = tmp_path.resolve()
-    control.module.__spec__ = importlib.machinery.ModuleSpec('modal', None)
+    control.module.__spec__ = ModuleSpec('modal', None)
     monkeypatch.setitem(sys.modules, 'modal', control.module)
     yield control
     for made in control.sandboxes:

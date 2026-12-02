@@ -71,7 +71,8 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | Option | What it does |
 |---|---|
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
-| `-p`, `--prompt TEXT` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
+| `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
+| `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent; see [Your own agent](#your-own-agent) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
@@ -111,7 +112,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
-| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
+| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
 | `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
@@ -122,7 +123,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"full"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
-| `accounts.pool` | `true` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does. PROVIDER@default:MODEL runs the default account alone. |
+| `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
@@ -339,6 +340,14 @@ When a newer build exists, the status row shows `update <version or commit>: /up
 Pax checks once at startup and again when you change the channel, and only for
 `uv tool` installs. Offline, it shows nothing.
 
+Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
+environment still installed as `pydantic-clai2`, the status row shows
+`move to pax: /update` even when nothing is newer: `/update` installs `pydantic-ai-pax`
+as its own `uv tool`, at the running version if that is the latest, and restarts as
+`pax` with the same conversation. Your settings and sessions carry over. The old tool and
+its `clai2` command stay until you remove them: once no session uses `clai2`, run
+`uv tool uninstall pydantic-clai2`.
+
 `/update` opens the **About Pax** menu: the running version, a line saying whether
 it is the latest on the channel or which newer one is out, and the `updates.channel` row.
 Opening it checks too, even from a source checkout, and waits up to a second for the
@@ -379,7 +388,8 @@ Windows does not let a program replace files it is running from, so there
 an install exits Pax first and installs in a new PowerShell window; start `pax`
 again when that window reports success.
 
-The reinstall keeps only Pax's own packages, so add any extra `--with` packages
+The reinstall keeps the extras Pax was installed with, such as `pydantic-ai-pax[groq]`,
+which uv records in the tool environment. It does not keep `--with` packages, so add those
 again afterwards. Without uv on `PATH`, an install prints the complete command to
 run yourself, in PowerShell syntax on Windows. For `main` installs, it also
 writes the overrides file and includes its path in the printed command.
@@ -430,7 +440,7 @@ values for known settings and unsupported database schema versions still cause a
 /set display.thinking false
 /set run.request_limit 10000
 /set run.tool_retries 3
-/set accounts.pool false
+/set accounts.pool true
 ```
 
 `/set` on its own opens a full-screen menu, the same kind Code Puppy uses: the
@@ -748,7 +758,8 @@ depends on your account. Unknown prices and context limits are not inferred.
 
 The model catalog combines genai-prices' catalog
 filtered to providers Pydantic AI can run, plus core's own model list, plus
-whatever you have set now. The left side shows model names and marks the current
+whatever you have set now. Cloudflare suggestions use a representative verified set of native
+chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
 prices, and any settings you have saved for that model. Type to filter. Enter
 saves it in your model list and makes it the model for the next prompt. `Ctrl+S` opens that model's settings:
@@ -760,7 +771,8 @@ Pax installs the SDKs for OpenAI, Anthropic, and Google. Every other model provi
 has a Pax extra of the same name as its `pydantic-ai-slim` extra, such as `bedrock`,
 `groq`, `mistral`, or `typesafe` (TypeSafe's Jev), and `all` installs every provider
 and every `/sandbox` provider but `local`. Selecting a model whose provider SDK is
-missing from the Python Pax runs on fails right away, naming the extra to install,
+missing from the Python Pax runs on fails right away, naming the extra to install
+(with the extras a `uv tool` install already has, so the command keeps them),
 instead of on the next prompt:
 
 ```bash
@@ -959,7 +971,7 @@ fails the turn until you pick another. The row
 shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
 environment's key; a profile such as `openai@work` keeps its own sign-in unless its
-own model sets `api_key`. While `accounts.pool` runs a plain model on every signed-in
+own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
 if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
@@ -1122,8 +1134,8 @@ Logins you already had show up on their own.
 - **r** gives an account a name to show, such as your email.
 - **d** signs out, after asking. For a plugin's account, it only leaves the list;
   the plugin keeps its own sign-in.
-- **[** and **]** reorder accounts. The order is the order `@*`, and a model
-  without an account, try them in.
+- **[** and **]** reorder accounts. The order is the order `@*` tries them in,
+  and a model without an account when `accounts.pool` is on.
 
 Each account shows its current usage as it loads, without holding up the menu:
 `5h 92% · 7d 43%` on the row, and a bar with the reset time for each limit on the
@@ -1149,12 +1161,11 @@ when a request fails with a model API error, such as a rate or usage limit. Sign
 in to another account adds it to the rotation, with nothing else to change. If
 every account fails, Pax lists why each one did.
 
-A model that names no account, such as `claude-code:claude-opus-5-5`, works the
-same way: once its provider has two or more signed-in accounts, it runs on all of
-them in `/accounts` order, as `@*` does. With one, it runs on that one. To run the
-default account alone, write `PROVIDER@default:MODEL`; picking an account in
-`/model add` saves it that way. `/set accounts.pool false` turns this off, so a
-model without an account runs on the default one only, as it did before.
+A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
+default account. `/set accounts.pool true` makes it work like `@*` instead: once its
+provider has two or more signed-in accounts, it runs on all of them in `/accounts`
+order. With one, it runs on that one. `PROVIDER@default:MODEL` runs the default
+account alone either way; picking an account in `/model add` saves it that way.
 
 Under the menus, an account other than the default is a profile, written
 `PROVIDER@PROFILE`. You can type it instead:
@@ -1813,13 +1824,25 @@ with secrets masked: the end of a long output (about 16 KB), marked where earlie
 out, and the full output stays in its log. Results that arrive later, while the output is shown,
 open shown too. `pax -p` and redirected output are unchanged.
 
+In the interactive prompt, consecutive calls of the read-only file tools (`read_file`, `file_info`,
+`list_directory`, `list_files`, `find_files`, `search_files`, and `grep`), direct or from inside
+`run_code`, share one line that grows as they arrive, such as
+`● Explored 3 files, 2 searches, 1 listing · ctrl+o to expand`. Ctrl+O lists each call under it,
+with the arguments its own line would show. Any other tool call, visible text or thinking, a diff,
+or a failed call's row ends the line, and the next such call starts a new one. A `grep` keeps its
+own line while `display.tool_output` shows its results. `pax -p` and redirected output print one
+line per call. When `run_code` calls tools while it is still being written, those calls are its
+lines and no `● run_code` header is printed; a snippet that calls no tool shows `● run_code` and
+its code.
+
 To count calls instead of listing them, run `/set display.tool_calls grouped`. Consecutive calls share
 one live line, such as `● shell 4, grep 2, shell 3`. A count grows in place and is final once a different
 tool or other output follows. The `grouped` style shows only names and counts, so it ignores
 `display.tool_output` and `display.tool_arg_chars` and prints no result rows. File edits and
 writes still print their summary and diff, which ends the line.
 `/set` previews the headers of both styles when you pick one, without result rows.
-The default is `detailed`, one line per call.
+The default is `detailed`, one line per call, except that file reads, searches, and listings
+share one.
 
 ### Streaming
 
@@ -2146,8 +2169,11 @@ Under a bundled palette, your prompts sit on a grey background: the palette's
 background moved a little towards its text colour, lighter on a dark palette and
 darker on a light one. This needs a terminal that advertises 24-bit colour
 (`COLORTERM=truecolor`), since the nearest of 256 colours is often not grey; without
-it, prompts keep the bold text alone. Under `default` they keep the bold text alone
-too, on a light terminal background as on a dark one.
+it, prompts keep the bold text alone. Under `default` they get the same tint from
+the background the terminal itself reported (OSC 11): that colour moved towards white on a dark
+terminal and a little towards black on a light one, again with `COLORTERM=truecolor`. A background
+guessed from `COLORFGBG` only says light or dark, so it does not tint, and a terminal that does not
+answer keeps the bold text alone. A palette you choose with `/theme` keeps its own tint.
 
 All other choices come from Termflow's bundled registry, including
 `catppuccin_mocha`, `catppuccin_latte`, `tokyo_night`, and `github_light`. Pax adds
@@ -2873,14 +2899,7 @@ notice, until the next `/reload`; the coding tools still load.
 
 Skill commands are read on this machine. With a plugin that runs the agent in a
 sandbox, the model's catalog is read from the sandbox's workspace instead, so the
-two can differ. A plugin that adds a per-run capability function, such as
-`posthog` with browser sign-in, could supply a sandbox only after the catalog is
-read, so with one loaded the catalog is read from the project directory. In an
-untrusted folder ([Folder trust](#folder-trust)), those skills are then offered
-through `list_skills` and `load_skill`, which read the project directory even when
-the plugin runs the agent in a sandbox. In a trusted folder, if that plugin does run
-the agent in a sandbox, the skills' directories are paths on this machine that the
-sandbox may not reach.
+two can differ.
 
 ### Ask Pax about itself
 
@@ -3019,8 +3038,9 @@ The browser follows Code Puppy's project/session design:
   token counts. Recent sorting groups cards under headings that widen with age:
   **TODAY**, **YESTERDAY**, **LAST 7 DAYS**, **LAST 30 DAYS**, then one per month,
   each older card showing its date.
-- `f` cycles which sessions are listed: all of them, Pax's own, or those from
-  Claude Code or Codex. The header names the source while one is chosen.
+- `f` cycles which sessions are listed: all of them, Pax's (its own and the ones
+  you imported), or those from Claude Code or Codex. The header names the current
+  choice, such as **Source: all**.
 - Enter opens a project or resumes a session. Right opens a scrollable transcript,
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
@@ -3078,10 +3098,19 @@ Plain `/resume` lists them too, beside Pax's own sessions, in the project they
 were started in, each card saying which agent it comes from, such as **Claude
 Code · to import** for one not imported yet: Enter imports and resumes it, and
 Right previews it. Rename or delete it after importing it. The imported copy
-keeps saying where it came from, also once Pax renames it, and the web UI's
-sidebar shows the same label beside its title. Codex sessions a
-script ran with `codex exec` are not listed, but `--resume-codex SESSION-ID`
-imports one.
+takes the original's place in the list, saying **Claude Code · imported**, also
+once Pax renames it, and the web UI's sidebar shows the agent's name beside its
+title. When the original has changed since it was imported, as when you went on
+in Claude Code, the card says **imported, changed since**. A copy Pax has not
+continued is read again from the original when you resume it; once Pax adds a
+turn, the copy is Pax's own and resuming it doesn't bring in the newer turns.
+`/resume claude`, `/resume codex`, and their flags open the same browser with only
+that agent's sessions listed, and `f` lists the others.
+
+Sessions a script ran are not listed: Codex sessions run with `codex exec`, and
+Claude Code sessions run through the Agent SDK or `claude -p`. Sub-agents' transcripts
+are imported with their session, not listed on their own. `--resume-claude
+SESSION-ID` and `--resume-codex SESSION-ID` import a session that isn't listed.
 
 Importing copies the conversation into Pax's saved sessions. The originals are
 only read, never changed. Pax keeps what the model saw: prompts, answers,
@@ -3731,7 +3760,9 @@ before the first prompt, listing the ones there are. A plugin the project's
 
 Nothing saved changes: `/plugins list` shows a disabled plugin as `disabled,
 loaded for this launch`, and the next `pax` without `-x` leaves it off, even if
-the plugin saved its settings meanwhile. `/plugins disable NAME` or
+the plugin saved its settings meanwhile. If it fails to load, `/plugins` and the
+web UI show it as `failed` with the error, and `/plugins list` reads `disabled,
+failed for this launch: ERROR`. `/plugins disable NAME` or
 `/plugins remove NAME` turns it off for the rest of the launch, also through
 `/reload` and `/update`, and is saved as usual. `-x` can't be combined with
 `--agent`, which loads no plugins.
@@ -4083,16 +4114,33 @@ To pass deps or plugins, write a launcher that calls `chat` (see
 ### Headless mode
 
 ```bash
-pax -p "Explain this repository" -m anthropic:claude-sonnet-4-6
+pax "Explain this repository" -m anthropic:claude-sonnet-4-6
 pax -p "Continue the task" --resume SESSION-ID
+pax -w -- "-v flags in the test runner: what do they do?"
+git diff | pax -p -a my_agents:reviewer
+pax -a my_agents:extractor --output-format json "List the cities in README.md"
 ```
 
-`-p` / `--prompt` requires prompt text as an argument, never reads stdin,
-and runs one turn through tools to completion. Only the final answer is printed
+`pax PROMPT` and `-p TEXT` / `--prompt TEXT` run one turn through tools to completion.
+A first word that is not `acp`, `config`, `plugins`, `sessions`, or `update` starts the prompt,
+and the words after it are joined with spaces; options may come before or between them.
+A lowercase near-miss of a subcommand, such as `pax plugin list`, fails with a suggestion
+instead; send it with `-p` or after `--` to run it as a prompt.
+A word that starts with `-` may be read as an option even when quoted, so `pax "-m means model"`
+does not run that prompt: put the prompt after `--`, as in `pax [OPTIONS] -- PROMPT...`,
+and every word after `--` is prompt text, with or without `-p` before it. `-w`, `--resume`, `--resume-claude`, and
+`--resume-codex` take the next word as their value when one follows, so a prompt directly
+after one of them needs `--` or `-p`: `pax -w "fix the bug"` takes `fix the bug` as the
+worktree name and opens the interactive shell. `-p` with no text, or the prompt `-`
+before any `--`, reads the prompt from stdin instead, and fails if stdin is a terminal. Only the final answer is printed
 to stdout, without Markdown rendering, wrapping, banners, thinking, or tool output.
+A string output prints as it is; any other output, such as an agent's
+`output_type=City` model, prints as JSON. `--output-format json` prints a JSON object
+with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
-The turn is saved and can be resumed. With `-p`, `--resume` requires an explicit
-session ID; the browser cannot open. `--continue`, `--session-id`, and `--fork-session` work as
+The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
+session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
+the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 
 `-m` is the short form of `--model`. It overrides the saved, project, and
@@ -4181,6 +4229,9 @@ What it serves:
   and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
   `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
   `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
+  The model you launched with stays the session default. The session also offers your saved
+  non-chain models through ACP's `model` config option; a saved model that depends on
+  `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
   Skills in that folder are too, but those in the folders above it, up to the repository root, still

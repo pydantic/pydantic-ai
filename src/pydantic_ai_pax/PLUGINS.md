@@ -1097,7 +1097,9 @@ startup files. Use a separate OS identity or sandbox for untrusted agent work.
 `pax -x NAME` loads a plugin for one launch even when its declaration says
 `enabled: false`. Such a plugin sees itself in `host.plugins` as `on`, listed as
 `disabled, loaded for this launch`, and `host.save_settings` keeps its saved
-enabled flag as it was, so the next `pax` without `-x` leaves it off.
+enabled flag as it was, so the next `pax` without `-x` leaves it off. If it
+fails to load, `host.plugins` reports it as `failed` with its error, and it is
+listed as `disabled, failed for this launch: ERROR`.
 
 Three ways to install one:
 
@@ -1352,14 +1354,9 @@ binds harness `Skills` with `missing_directories='skip'` and
 a file, a single skill package, or unreadable is skipped with a notice, and the
 earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, for the `/skill-name` commands and the startup notices, and
-harness reads them again at the start of every turn for the model's catalog.
-With a plugin's capability function in the run, the run's workspace is chosen
-after `Skills` reads its catalog, so `coder` reads the catalog from the project
-directory. In an untrusted folder, those skills are then offered through
-`list_skills` and `load_skill`, which read the project directory too, even when
-the function supplies a sandbox. A `/skill-name` command reads them again when it
-runs, so it sends the current `SKILL.md`, and fails with a message when the
-skill is gone.
+harness reads them again at the start of every turn for the model's catalog. A
+`/skill-name` command reads them again when it runs, so it sends the current
+`SKILL.md`, and fails with a message when the skill is gone.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
@@ -2586,14 +2583,15 @@ for `/agent` and `/mcp`:
 ```
 
 The left side lists every plugin with `●` for on and `○` for off, a coloured
-status (`on`, `off`, `failed`, or `idle` when enabled but not loaded yet), and
-where it came from (`built-in`, `project`, `drop-in`, or `installed`). The
-colours follow your `/theme`. The right side shows details for the highlighted
-one: a description, its source, what it registered, whether it has a settings
-menu, and the last error if loading failed. The description is the first
-paragraph of the plugin's docstring: the class's for `module:Class`, otherwise
-the module's. Pax reads it from the source file without importing it, so a
-plugin that is off runs no code to describe itself.
+status (`on`, `off`, `failed` when an enabled or `pax -x` plugin failed to load,
+or `idle` when enabled but not loaded yet), and where it came from (`built-in`,
+`project`, `drop-in`, or `installed`). The colours follow your `/theme`. The
+right side shows details for the highlighted one: a description, its source,
+what it registered, whether it has a settings menu, and the last error if
+loading failed. The description is the first paragraph of the plugin's
+docstring: the class's for `module:Class`, otherwise the module's. Pax reads it
+from the source file without importing it, so a plugin that is off runs no code
+to describe itself.
 
 Enter or Space turns the highlighted plugin on or off; `c` configures it, `r`
 reloads it, and `d` removes it. Press `/` to search: while searching, every key you type
@@ -2622,7 +2620,8 @@ is still reported, and `/plugins enable`, `add`, and `reload` always report
 failures.
 
 With arguments `/plugins` is a plain command. The standalone `pax plugins list`
-reads saved declarations without loading plugin code. Adding, enabling, disabling,
+lists the same saved, drop-in, project, and built-in declarations as `/plugins list`, without loading plugin
+code, so it has no loaded or failed state. Adding, enabling, disabling,
 removing, configuring, and reloading plugins are
 available only inside a Pax session, since the agent can run `pax` from its shell:
 
@@ -3197,6 +3196,14 @@ An entry may also be a function that takes a `RunContext` and returns a
 capability (or `None`), for tools that should only exist in some runs, or that
 read settings saved since the plugin loaded.
 
+Such a function may return a workspace of its own, such as a sandbox, so Pax
+lets a workspace it returns take over from the session's directory. If yours
+never does, you can say so by wrapping it in `WorkspacelessCapability` from
+`pydantic_ai_pax.runtime.session`. Pax then attaches the session's directory up
+front, and a run whose function returns a workspace anyway fails instead of
+running somewhere else. A plain function works too; the wrapper only rules that
+case out.
+
 Markdown in streamed answers and thinking uses OSC 8 hyperlinks for link labels
 when writing to a terminal. The URL is also shown as text. Transcript replay keeps
 hyperlinks after resize, but does not replay clipboard, title, or palette commands.
@@ -3213,10 +3220,13 @@ diffs even with `display.tool_output` off. A finished shell command always adds 
 (`⎿ exit 0 · 23 lines`, red when it fails), and a failed or refused call
 whose result a renderer does not claim gets a red row with the reason. Other shell output and grep
 results are hidden from the terminal, not from the model; in the interactive prompt, Ctrl+O shows
-a command's returned output under its row. Set `/set display.tool_output true`
-to show those details; `display.shell_lines` and `display.grep_lines` then control
-preview lengths (20 lines each by default). This setting does not suppress file
-diffs, plugin renderers, or interactive questions. With `/set display.tool_calls grouped`,
+a command's returned output under its row. Consecutive calls of the read-only file tools
+(`read_file`, `file_info`, `list_directory`, `list_files`, `find_files`, `search_files`, and
+`grep`) that no renderer claims share one `● Explored …` line there, and Ctrl+O lists them
+under it. Set `/set display.tool_output true` to show those details; `display.shell_lines`
+and `display.grep_lines` then control preview lengths (20 lines each by default). This
+setting does not suppress file diffs, plugin renderers, or interactive questions. With
+`/set display.tool_calls grouped`,
 calls no renderer claims are counted by tool on one line instead, except `edit_file` and
 `write_file`, which still print their summary and diff; `display.tool_output`
 has no effect, and anything a renderer draws ends that line.
@@ -4076,7 +4086,7 @@ Each successful `/login NAME` or `/login NAME@PROFILE` puts the account in
 `/accounts`, under your first model's prefix (`claude-code`, not `claude`), so
 users can add, order, and pick your accounts without typing a profile, and
 `PREFIX@*:MODEL` tries them in that order. So does `PREFIX:MODEL` once two or more
-are listed, unless the user turns `accounts.pool` off; `PREFIX@default:MODEL`
+are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`
 reaches your `resolve`, never `resolve_profile`. Pax cannot see your tokens, so it
 lists an account from the time it signed in until the user removes it there;
 removing one does not sign it out of your plugin, and the menu says so. Offer your
@@ -4441,6 +4451,8 @@ with a provider, so no real model is called `add` or `settings`. `/model add`
 and `/model settings` remain as deprecated spellings.
 The list persists across sessions. The currently configured model is retained
 when upgrading; `/set model NAME` also saves the model in this list.
+Cloudflare suggestions include a representative verified set of native chat models and the Clef
+decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded.
 
 ### Terminal themes
 
@@ -4680,9 +4692,11 @@ accepted request when a turn fails or is cancelled.
 
 ## Headless CLI runs
 
-`pax -p "PROMPT" [-m PROVIDER:NAME]` runs one saved turn without an editor.
-Session and turn hooks still run; stream renderers do not. Host console output
-is suppressed, and stdout contains only the final answer. Plugin load failures
+`pax PROMPT` or `pax -p "PROMPT"` (`-p` alone reads the prompt from stdin) runs one
+saved turn without an editor. Session and turn hooks still run; stream renderers do
+not. Host console output is suppressed, and stdout contains only the final answer:
+the output as it is when it is a string, otherwise as JSON, or a JSON object with an
+`output` key under `--output-format json`. Plugin load failures
 abort the run. The `ask_user` plugin is skipped even if saved settings enable or
 replace it; this does not change those settings. `host.full_screen()` raises in
 headless mode. Plugins must not bypass the host by reading terminal input or

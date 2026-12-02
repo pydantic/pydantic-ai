@@ -122,10 +122,10 @@ class Settings(BaseModel):
         default=3, ge=0, description='Default retries per tool call. Explicit tool retry limits take precedence.'
     )
     pool_accounts: bool = Field(
-        default=True,
+        default=False,
         description=(
             'A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, '
-            'as @* does. PROVIDER@default:MODEL runs the default account alone.'
+            'as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone.'
         ),
     )
     code_mode: bool = Field(
@@ -221,7 +221,9 @@ class Settings(BaseModel):
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
-            'How tool calls print: detailed gives each call its own line with arguments; '
+            'How tool calls print: detailed gives each call its own line with arguments, and in the '
+            'interactive prompt collapses consecutive file reads, searches, and listings into one Explored '
+            'line Ctrl+O expands; '
             'grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output '
             'and display.tool_arg_chars; file diffs still print.'
         ),

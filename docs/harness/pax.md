@@ -211,9 +211,10 @@ with its exit code and line count, such as `⎿ exit 0 · 23 lines`, in red when
 command fails. A failed or refused call of any tool gets a red row with the reason.
 The rest of the shell output stays out of the way: press <kbd>Ctrl</kbd>+<kbd>O</kbd> to
 show it under the row, or `/set display.tool_output true` to always print a preview; the
-model always gets the full output. To list fewer lines, `/set display.tool_calls grouped`
-counts calls in a row instead, such as `● shell 4, grep 2`. That style prints no result
-rows.
+model always gets the full output. Consecutive file reads, searches, and listings share one
+line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
+call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
+instead, such as `● shell 4, grep 2`. That style prints no result rows.
 
 ### Questions from the model
 
@@ -388,8 +389,9 @@ A second account of the same provider is a profile, written `PROVIDER@PROFILE`:
 /model openai-codex@*:gpt-6-astra   # every signed-in Codex account, in /accounts order
 ```
 
-When a provider has more than one account, a model runs on the first one and moves to
-the next when it hits a rate or usage limit.
+A plain `PROVIDER:MODEL` runs on the provider's default account. With `PROVIDER@*:MODEL`,
+or `/set accounts.pool true`, a model runs on the first account and moves to the next when it
+hits a rate or usage limit.
 
 ### Fallback chains
 
@@ -440,7 +442,7 @@ closes; it stays saved, so click it to pick it up again. See
 
 ## Pax in your own code
 
-- `pax -p "Explain this repository"` runs one prompt and prints only the answer.
+- `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
 - `pax --agent my_module:agent` chats with your own Pydantic AI agent.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
@@ -570,8 +572,8 @@ There are two channels. Pick one with `/set updates.channel`:
 
 `/update now` works when Pax was installed with `uv tool install`. On Windows, Pax closes
 first and installs in a new PowerShell window; start `pax` again when it is done.
-`/update now` reinstalls `pydantic-ai-pax` without extras or `--with` packages, so add those
-again afterwards. See
+`/update now` reinstalls `pydantic-ai-pax` with the extras you installed it with, but without
+`--with` packages, so add those again afterwards. See
 [Updating](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#updating)
 in the reference for the details.
 
