@@ -1682,11 +1682,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     ) -> list[ModelMessage]:
         """`messages` with the request's instructions sent again after the latest compaction item this model sends."""
         instruction_parts = model_request_parameters.instruction_parts if model_request_parameters else None
-        if not instruction_parts:
+        instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
+        if instructions is None:
             return messages
         return _restate_instructions_after_compaction(
             messages,
-            InstructionPart.join(_render_append_parts(instruction_parts)),
+            instructions,
             self.accepts_stateless_artifacts,
             requires_encrypted_content=self.compaction_requires_encrypted_content,
         )
@@ -4925,7 +4926,7 @@ def _trim_messages_before_compaction(
 
 def _restate_instructions_after_compaction(
     messages: list[ModelMessage],
-    instructions: str | None,
+    instructions: str,
     accepts: _StatelessArtifactPredicate,
     *,
     requires_encrypted_content: bool,
@@ -4938,8 +4939,6 @@ def _restate_instructions_after_compaction(
     instructions after the item makes them the latest the model reads. It's the same text on every request
     after that compaction, so the prompt cache keeps it: its tokens are paid once per compaction.
     """
-    if not instructions:
-        return messages
     compaction_index = _latest_sent_compaction_index(
         messages, accepts, requires_encrypted_content=requires_encrypted_content
     )
