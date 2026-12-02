@@ -53,7 +53,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox) |
+| `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-sandbox-bubblewrap) |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
 | `/push [confirm]` | `git push -u origin BRANCH`; `confirm` is needed on the default branch |
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
@@ -2018,7 +2018,7 @@ Every field is independently selectable and reorderable:
 |---|---|
 | `model` | Selected model, including the focused subagent's name and short task ID when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
-| `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only` |
+| `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only`; `auto mode (no sandbox)` while the agent's commands run straight on this machine, with neither a [`/sandbox`](#sandboxes-sandbox) nor [bubblewrap](#bubblewrap-sandbox-bubblewrap) around them |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
@@ -2475,6 +2475,10 @@ the run finishes. A session with the terminal picker or the web UI's approval ca
 sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), which gets `/permissions`
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
+
+The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
+says `auto mode (no sandbox)` until a [`/sandbox`](#sandboxes-sandbox) conversation or, on Linux,
+[`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) does.
 
 ### A System One decision model
 
@@ -3185,7 +3189,7 @@ worker.
 
 ```text
 /set sessions.naming false
-/set sessions.naming_model openai:gpt-5-mini
+/set sessions.naming_model openai:gpt-6.1-terra
 /set sessions.naming_model null
 ```
 
@@ -3527,6 +3531,35 @@ run there can read it. It reaches every command started afterwards; a server sta
 needs a restart. The table says how long it lasts: one kept for this Pax session is gone once the session
 closes the sandbox, as an idle session does, or in a `/fork`, so the agent asks again. The agent asks only in the terminal,
 not in the web UI.
+
+### Bubblewrap: `/sandbox bubblewrap`
+
+On Linux, `/sandbox bubblewrap` (or `/sandbox bubblewrap on`) runs the agent's commands and file tools in a
+[bubblewrap](../../../docs/harness/bubblewrap-sandbox.md) wrapper around the folder each conversation works in,
+from the next turn. Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation on
+this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
+turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
+
+It is best effort, not a security boundary. It keeps a trusted agent from accidentally changing files outside
+its folder:
+
+- Commands and file tools can write only inside the folder. They see the rest of the machine read-only, and
+  each command gets its own empty `/tmp` and `/run`.
+- They share this machine's network, so `/permissions auto` still asks before commands that reach it.
+- They still run as you: they can read every file you can, such as SSH keys and cloud credentials, and see
+  and signal your other processes.
+- Files a command writes in the folder, such as Git hooks or a `Makefile`, run unwrapped when you run them later.
+- `!` lines are yours, and run without it.
+
+Don't start Pax in your home directory, or a folder containing it, with bubblewrap on: files there, such as
+shell startup files, run later outside the wrapper. The
+[harness docs](../../../docs/harness/bubblewrap-sandbox.md#what-it-doesnt-stop) list what it doesn't stop.
+
+It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
+`/sandbox bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
+start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
+fails. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+build that predates it ignores it.
 
 ### Computer use: `/computer-use`
 

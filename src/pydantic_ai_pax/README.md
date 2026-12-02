@@ -346,6 +346,12 @@ If your origin is not on GitHub, pushing from the sandbox needs credentials the 
 have. For what a sandboxed workspace can and cannot reach, and for
 running your own agent the same way, see [the workspace docs](https://pydantic.dev/docs/ai/core-concepts/workspace/#run-it-in-a-sandbox).
 
+On Linux, `/sandbox bubblewrap` is the lighter option: it keeps your conversations where they are and
+runs the agent's commands and file tools in a [bubblewrap](https://pydantic.dev/docs/ai/harness/bubblewrap-sandbox/) wrapper around the folder,
+where they can write only inside it. It needs the `bwrap` command, and is best effort, not a security
+boundary: commands still run as you, can read your files, and share your network. `/sandbox bubblewrap off`
+turns it off. In `/permissions auto`, the status row says `auto mode (no sandbox)` while neither is in place.
+
 ## Models and accounts
 
 ### Pick a model: `/model`
