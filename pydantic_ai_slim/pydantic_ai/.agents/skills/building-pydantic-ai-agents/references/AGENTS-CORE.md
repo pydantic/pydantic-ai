@@ -209,6 +209,7 @@ def search_articles(query: str) -> list[Article]:
     """Search the help center."""
     ...  # your own search
 
+
 result = agent.run_sync('How do I rotate my API key?')
 if isinstance(result.output, NeedsHuman):
     ...  # escalate to a person with result.output.missing_info
