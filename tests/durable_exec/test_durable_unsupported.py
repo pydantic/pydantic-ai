@@ -41,8 +41,6 @@ from .durable_unsupported_cases import (
     durable_unsupported_message,
 )
 
-pytestmark = pytest.mark.anyio
-
 
 class _Config:
     def base(self, role: OperationConfigRole, *, operation_id: DurableOperationId) -> None:
