@@ -118,7 +118,9 @@ from ..capabilities.abstract import (
     _reject_class_crossing_id,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputs,  # pyright: ignore[reportPrivateUsage]
+    durable_container_spec,
     leaf_capabilities,
+    reject_durable_unsupported,
     select_workspace,
 )
 from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
@@ -4202,6 +4204,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # the capability its factory returns here, so a second engine returned from one was not
         # there to count before binding. It was never bound either, since `for_run` is all it gets.
         _reject_second_of_a_kind(resolved_layers)
+        # Inside a durable container, refuse a capability that can't run durably among those the run resolved:
+        # one it adds, an `override(capabilities=...)` addition, and what a capability function or a
+        # `DynamicCapability` resolved to. The agent's own were checked when its durability capability bound.
+        if (spec := durable_container_spec(resolved_layers)) is not None:
+            reject_durable_unsupported(resolved_layers, spec, where='run')
         base_capability._validate_runtime_capabilities(  # pyright: ignore[reportPrivateUsage]
             ctx,
             [

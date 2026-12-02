@@ -672,10 +672,13 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(KeyError, match='no-such-kernel'):
             await IPythonKernel('no-such-kernel').start()
 
-    async def test_durable_execution_is_refused_before_any_code_runs(self) -> None:
-        agent = Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
-        with pytest.raises(UserError, match='`IPythonCodeMode` is not supported under durable execution'):
-            await agent.run('Hi')
+    def test_durable_execution_is_refused_when_the_agent_is_built(self) -> None:
+        with pytest.raises(
+            UserError,
+            match="`IPythonCodeMode` does not support durable execution with recording: a kernel's state cannot be "
+            'replayed',
+        ):
+            Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
 
 
 @pytest.mark.subprocess(reason='checks the lifecycle of the kernel process the capability launches')

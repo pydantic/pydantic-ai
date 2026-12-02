@@ -122,6 +122,7 @@ from ...workspace_fakes import (
     RecordingWorkspaceBackend,
 )
 from ...wrapped_retry_toolsets import call_probe_once, snapshot_probe_toolset
+from ..durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from ..span_utils import drop_fastmcp_client_spans
 
 try:
@@ -157,6 +158,7 @@ try:
         TemporalRunContext,
         deserialize_run_context,
     )
+    from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
 
 except ImportError:  # pragma: lax no cover
@@ -3182,6 +3184,41 @@ async def test_temporal_agent_rejects_a_workspace_inside_a_workflow(client: Clie
 async def test_temporal_agent_still_takes_a_workspace_outside_a_workflow() -> None:
     result = await temporal_agent_workspace_wrapper.run('Use the workspace probe.', workspace=FakeWorkspace('live'))
     assert result.output == '{"probe_workspace":"connected"}'
+
+
+def test_temporal_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='temporal_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        TemporalAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(TEMPORAL_ENGINE_SPEC, wrapper='TemporalAgent')
+
+
+@workflow.defn
+class TemporalAgentDurableUnsupportedRunWorkflow:
+    @workflow.run
+    async def run(self, case: str) -> str:
+        result = await simple_temporal_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+        return result.output  # pragma: no cover
+
+
+@pytest.mark.parametrize('case', list(RUN_CAPABILITY_CASES))
+async def test_temporal_agent_refuses_a_durable_unsupported_run_capability_in_a_workflow(
+    client: Client, case: str
+) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalAgentDurableUnsupportedRunWorkflow],
+        plugins=[AgentPlugin(simple_temporal_agent)],
+    ):
+        with workflow_raises(UserError, durable_unsupported_message(TEMPORAL_ENGINE_SPEC)):
+            await client.execute_workflow(
+                TemporalAgentDurableUnsupportedRunWorkflow.run,
+                args=[case],
+                id=f'{TemporalAgentDurableUnsupportedRunWorkflow.__name__}_{case}',
+                task_queue=TASK_QUEUE,
+            )
 
 
 def test_temporal_run_context_context_window_used_is_none_without_messages():

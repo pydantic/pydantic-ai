@@ -170,6 +170,7 @@ from ...batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, FailingBatchTestMo
 from ...continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ...realtime_connections import InferredConnection
 from ...schema_too_complex_utils import CompilingModel
+from ..durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from ..override_rebind_cases import REBIND_CASES, RebindCase
 from ..span_utils import drop_fastmcp_client_spans
 
@@ -209,6 +210,7 @@ try:
         temporalize_function_toolset,
     )
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
 
 except ImportError:  # pragma: lax no cover
@@ -546,6 +548,58 @@ async def test_durability_override_capabilities_in_workflow(client: Client):
     assert 'Capabilities added per-run inside a Temporal workflow are not supported: _OverrideExtra.' in str(
         exc_info.value.cause
     )
+
+
+# --- Capabilities that can't run durably ---
+
+
+def test_durability_refuses_a_durable_unsupported_capability_when_it_binds():
+    with pytest.raises(UserError) as exc_info:
+        Agent(
+            TestModel(),
+            name='durable_unsupported',
+            capabilities=[DurableUnsupportedCapability(id='live', defer_loading=True), TemporalDurability()],
+        )
+    assert str(exc_info.value) == durable_unsupported_message(TEMPORAL_ENGINE_SPEC)
+
+
+@workflow.defn
+class DurableUnsupportedRunWorkflow:
+    @workflow.run
+    async def run(self, case: str) -> str:
+        if case == 'override':
+            with simple_durable_agent.override(
+                capabilities=[*simple_durable_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                return (await simple_durable_agent.run('Hello')).output  # pragma: no cover
+        return (
+            await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+        ).output  # pragma: no cover
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_durability_refuses_a_durable_unsupported_run_capability_in_workflow(client: Client, case: str):
+    """Refused once the run resolves it, before the per-run registration check, including a capability function or
+    a `DynamicCapability` (#15737)."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DurableUnsupportedRunWorkflow],
+        plugins=[AgentPlugin(simple_durable_agent)],
+    ):
+        with workflow_raises(UserError, durable_unsupported_message(TEMPORAL_ENGINE_SPEC)):
+            await client.execute_workflow(
+                DurableUnsupportedRunWorkflow.run,
+                args=[case],
+                id=f'{DurableUnsupportedRunWorkflow.__name__}_{case}',
+                task_queue=TASK_QUEUE,
+            )
+
+
+async def test_durability_takes_a_durable_unsupported_run_capability_outside_a_workflow():
+    """Outside a workflow the durability capability is transparent."""
+    result = await simple_durable_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+    assert result.output == 'Echo: Hello'
 
 
 # --- Durability with the `ModelFallback` capability ---

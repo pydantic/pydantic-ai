@@ -15,9 +15,6 @@ from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
 from dbos._error import (
     DBOSPatchNondeterminismError,
-    DBOSUnexpectedStepError,
-    DBOSWorkflowCancelledError,
-    DBOSWorkflowConflictIDError,
 )
 from pydantic import TypeAdapter, ValidationError
 
@@ -35,10 +32,8 @@ from pydantic_ai.durable_exec._base import (
     selects_child_workflow,
     toolset_selects_child_workflow,
 )
-from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams, ToolsetCallToolId, ToolsetKind
 from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
@@ -58,6 +53,7 @@ from ._agent import DBOSParallelExecutionMode
 from ._function_toolset import ToolInstanceDefaultsGateToolset
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
+from ._spec import DBOS_ENGINE_SPEC
 from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, sleep_in_workflow
 
 if TYPE_CHECKING:
@@ -108,26 +104,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         ```
     """
 
-    engine_spec = DurabilityEngineSpec(
-        engine_name='DBOS',
-        durable_unit_noun='step',
-        durable_unit_plural='steps',
-        durable_container_noun='workflow',
-        codec=IDENTITY_CODEC,
-        unsupported_runtime_toolset_kinds=frozenset({'mcp', 'dynamic'}),
-        wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
-        toolset_lifecycles={'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
-        tool_call_result_upgrade_lenient=True,
-        journal_discovery=True,
-        sequential_tools_in_durable_context=False,
-        tool_config_key=None,
-        # `DBOS.cancel_workflow()` aborts the run with one of these `BaseException`s rather than a
-        # `CancelledError`: `DBOSWorkflowCancelledError` when a step starts (or a preemptible step is
-        # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
-        # the workflow was cancelled tries to record its result after the cancel handed ownership off.
-        cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
-        nondeterminism_error_types=(DBOSUnexpectedStepError,),
-    )
+    engine_spec = DBOS_ENGINE_SPEC
     # No `tool_config_key`: DBOS takes no per-tool step config, and tool metadata other than
     # `{'dbos': {'child_workflow': ...}}` is ignored (as it was before this capability existed). It
     # can't be supported without changing durable history: a step is registered once per name, and

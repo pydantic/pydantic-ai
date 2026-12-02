@@ -38,6 +38,7 @@ from pydantic_ai.agent.abstract import (
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -56,11 +57,11 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
-    reject_durable_unsupported_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
+from ._durability import PrefectDurability
 from ._model import PrefectModel
 from ._toolset import prefectify_toolset
 
@@ -81,7 +82,7 @@ from ._types import TaskConfig, default_task_config
 # through tasks, and a hook would do provider I/O that a flow retry re-executes. `PrefectDurability`
 # handles workspaces; the wrapper refuses them.
 _reject_workspace_in_flow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
-    engine='Prefect', container_noun='flow', capability='PrefectDurability'
+    spec=PrefectDurability.engine_spec, capability='PrefectDurability'
 )
 
 
@@ -137,7 +138,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 The function takes the toolset, the task config, the tool-specific task config, and the tool-specific task config by name.
         """
         super().__init__(wrapped)
-        reject_durable_unsupported_capabilities(wrapped, wrapper='PrefectAgent')
+        reject_durable_unsupported([wrapped.root_capability], PrefectDurability.engine_spec, wrapper='PrefectAgent')
 
         self._name = name or wrapped.name
         self._event_stream_handler = event_stream_handler

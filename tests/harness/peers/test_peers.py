@@ -1048,7 +1048,10 @@ class TestPeers:
 
             durability = PrefectDurability()
         network = ScriptedNetwork([])
-        with pytest.raises(UserError, match='Peers does not support durable execution'):
+        with pytest.raises(
+            UserError,
+            match=r'`Peers` does not support durable execution with \w+: inbox reads and peer sends are not recorded',
+        ):
             Agent(
                 text_model(), name='peers', deps_type=object, capabilities=[Peers[object](network=network), durability]
             )

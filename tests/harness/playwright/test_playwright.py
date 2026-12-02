@@ -63,6 +63,7 @@ from pydantic_ai_harness.playwright import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
@@ -2351,17 +2352,23 @@ class TestDurabilityRejection:
         pytest.importorskip('temporalio')
         from pydantic_ai.durable_exec.temporal import TemporalDurability  # needs the temporal extra
 
-        with pytest.raises(UserError, match='does not support durable execution'):
+        with pytest.raises(
+            UserError,
+            match='`PlaywrightBrowser` does not support durable execution with Temporal: a live Chromium browser '
+            'cannot survive activity replay or worker restart',
+        ):
             Agent(TestModel(), capabilities=[PlaywrightBrowser(), TemporalDurability()])
 
     @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
     def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
         agent = Agent(TestModel(), name='playwright_legacy', capabilities=[PlaywrightBrowser()])
+        engine, unit, _ = LEGACY_WRAPPER_NOUNS[wrapper]
         with pytest.raises(
             UserError,
             match=(
-                f'`PlaywrightBrowser` does not support durable execution, so the deprecated `{wrapper}` cannot wrap '
-                'an agent that uses it: a live Chromium browser cannot survive activity replay or worker restart'
+                f'`PlaywrightBrowser` does not support durable execution with {engine}, so the deprecated `{wrapper}` '
+                f'cannot wrap an agent that uses it: a live Chromium browser cannot survive {unit} replay or worker '
+                'restart'
             ),
         ):
             wrap_in_legacy_durable_agent(wrapper, agent)
