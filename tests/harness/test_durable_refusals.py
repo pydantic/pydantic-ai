@@ -114,7 +114,7 @@ def test_binding_to_a_durable_agent_is_refused(engine: str, capability: str) -> 
     durability = _durability(engine)
     build, message = _BINDING_REFUSALS[capability]
     with pytest.raises(UserError, match=f'^{re.escape(message)}'):
-        Agent(TestModel(), name=f'{engine}_refusal', capabilities=[build(), durability])
+        Agent(TestModel(), name=f'{engine}_refusal', deps_type=type(None), capabilities=[build(), durability])
 
 
 _IPYTHON_REFUSAL = "`IPythonCodeMode` is not supported under durable execution: a kernel's state cannot be replayed."
@@ -123,7 +123,9 @@ _IPYTHON_REFUSAL = "`IPythonCodeMode` is not supported under durable execution: 
 def _agent(engine: str) -> tuple[Agent[None, str], BaseDurabilityCapability[None], IPythonCodeMode[None]]:
     durability = _durability(engine)
     code_mode = IPythonCodeMode[None]()
-    agent = Agent(TestModel(), name=f'{engine}_{uuid4().hex}', capabilities=[code_mode, durability])
+    agent = Agent(
+        TestModel(), name=f'{engine}_{uuid4().hex}', deps_type=type(None), capabilities=[code_mode, durability]
+    )
     return agent, durability, code_mode
 
 
