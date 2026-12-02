@@ -217,8 +217,10 @@ event stream outside any tool call, and a refused navigation already shows in it
 
 Each `drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps
 it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
-(`cdp_browser.drive.goal`) when the run includes content. The model runs it makes are ordinary agent runs inside
-that span: they are traced when every agent is instrumented, as with `Agent.instrument_all()`.
+(`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`,
+`cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They are traced
+when the run that called `drive` is, with that run's `include_content`, since they read page text and write field
+values; `Agent.instrument_all()` settings do not override it. Their spans go to the global tracer provider.
 
 ## Choosing a browser capability
 

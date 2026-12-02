@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Sequence
-from contextlib import AsyncExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Annotated, Self
 from urllib.parse import urlparse
@@ -375,7 +375,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     event_params = await event
         except TimeoutError:
             if result is None:
-                await self._stop_page_script(tab)
+                await tab.stop_script(SETUP_TIMEOUT_SECONDS)
                 raise ModelRetry(
                     f'{method} did not answer within {timeout:g}s, so the page script was stopped; '
                     'try a simpler command or a longer timeout'
@@ -434,8 +434,3 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'Only http and https URLs can be opened, got {url!r}')
         if (reason := await refusal_reason(self.policy, EgressRequest(url=url, kind='navigation'))) is not None:
             raise ModelRetry(f'{url!r} is refused by the egress policy: {reason}')
-
-    async def _stop_page_script(self, tab: CDPSession) -> None:
-        """Stop the page's running script, such as `while (true) {}`, so the tab answers the next command."""
-        with anyio.move_on_after(SETUP_TIMEOUT_SECONDS), suppress(CDPError):
-            await tab.send('Runtime.terminateExecution')

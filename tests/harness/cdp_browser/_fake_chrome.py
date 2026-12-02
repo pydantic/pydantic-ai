@@ -83,6 +83,8 @@ class FakeChrome:
     """Target types whose `Fetch.enable` is answered with an error."""
     unanswered_targets: set[str] = field(default_factory=set[str])
     """Target types whose `Fetch.enable` is never answered."""
+    unanswered_methods: set[str] = field(default_factory=set[str])
+    """Methods never answered, as an input event a page handler never returns from."""
     redirects: dict[str, str] = field(default_factory=dict[str, str])
     """Navigation URLs that redirect, and where to: the redirect is paused as a request of its own, as Chrome does."""
     close_after_auto_attach: bool = False
@@ -217,6 +219,8 @@ class FakeChrome:
         self.received.append((session_id, method, params))
         if method in self.errors:
             await self.send_raw({'id': message['id'], 'error': {'code': -32000, 'message': self.errors[method]}})
+            return
+        if method in self.unanswered_methods:
             return
         if method in self.bare_replies:
             await self.send_raw({'id': message['id']})

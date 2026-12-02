@@ -15,11 +15,13 @@ from pathlib import Path
 from typing import TypeVar
 
 import anyio
+from opentelemetry.trace import NoOpTracer
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, Choices, RunContext, StructuredContent, UsageLimits
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
@@ -62,6 +64,7 @@ MAX_STEPS = 40
 DEFAULT_MAX_PAGE_CHARS = 20_000
 REQUEST_TIMEOUT_SECONDS = 30.0
 OP_TIMEOUT_SECONDS = 10.0
+INPUT_TIMEOUT_SECONDS = 10.0
 SETTLE_TIMEOUT_SECONDS = 2.5
 SETTLE_POLL_SECONDS = 0.15
 NAV_LOAD_TIMEOUT_SECONDS = 10.0
@@ -153,6 +156,17 @@ def _nested_limits(ctx: RunContext[object]) -> UsageLimits:
     )
 
 
+def _nested_instrumentation(ctx: RunContext[object]) -> InstrumentationSettings | bool:
+    """Trace the nested model runs when the outer run is traced, and with its content setting.
+
+    The nested runs read page text and write field values, so they follow the outer run's `include_content` rather
+    than whatever `Agent.instrument_all()` says. Their spans go to the global tracer provider.
+    """
+    if isinstance(ctx.tracer, NoOpTracer):
+        return False
+    return InstrumentationSettings(include_content=ctx.trace_include_content)
+
+
 def _default_settings(model: DriverModel) -> ModelSettings | None:
     return {'timeout': REQUEST_TIMEOUT_SECONDS} if isinstance(model, str) else None
 
@@ -190,6 +204,7 @@ class PageDriver:
         self._context_id: int | None = None
         self._last_step: tuple[str, str] | None = None
         self._repeats = 0
+        self._instrument = _nested_instrumentation(ctx)
 
     def _text_model(self) -> DriverModel | None:
         if self.config.text_model is not None:
@@ -226,6 +241,7 @@ class PageDriver:
             instructions=DIALOG_INSTRUCTIONS,
             model_settings=_default_settings(self.config.model),
         )
+        agent.instrument = self._instrument
         state = StructuredContent(
             value={'goal': self.goal, 'dialog_type': dialog_type, 'message': message, 'history': self._history[-5:]}
         )
@@ -310,16 +326,31 @@ class PageDriver:
             event.cancel()
         self._context_id = None
 
+    async def _input(self, method: str, params: dict[str, object]) -> None:
+        """Send one input event, which Chrome answers only once the page has handled it.
+
+        A page whose handler never returns would hold the tab, and `drive`, forever, so the page script is stopped
+        after `INPUT_TIMEOUT_SECONDS`, as `browser_cdp` does.
+        """
+        try:
+            with anyio.fail_after(INPUT_TIMEOUT_SECONDS):
+                await self.tab.send(method, params)
+        except TimeoutError:
+            await self.tab.stop_script(OP_TIMEOUT_SECONDS)
+            raise CDPError(
+                f'{method} did not answer within {INPUT_TIMEOUT_SECONDS:g}s, so the page script was stopped'
+            ) from None
+
     async def _click_point(self, x: float, y: float) -> None:
-        await self.tab.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
+        await self._input('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
         for kind in ('mousePressed', 'mouseReleased'):
-            await self.tab.send(
+            await self._input(
                 'Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}
             )
 
     async def _press_enter(self) -> None:
-        await self.tab.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Enter', 'text': '\r'})
-        await self.tab.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Enter'})
+        await self._input('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Enter', 'text': '\r'})
+        await self._input('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Enter'})
 
     async def _click_element(self, el: Element, failed: str) -> None:
         """Click the middle of an element, dismissing a cookie banner first when one covers it."""
@@ -346,6 +377,7 @@ class PageDriver:
             instructions=DRIVER_INSTRUCTIONS,
             model_settings=_default_settings(self.config.model),
         )
+        agent.instrument = self._instrument
         state = StructuredContent(
             value={
                 'goal': self.goal,
@@ -382,6 +414,7 @@ class PageDriver:
             instructions=TIEBREAK_INSTRUCTIONS,
             model_settings=_default_settings(model),
         )
+        agent.instrument = self._instrument
         payload = json.dumps(
             {
                 'goal': self.goal,
@@ -415,6 +448,7 @@ class PageDriver:
             instructions=TEXT_INSTRUCTIONS,
             model_settings=_default_settings(model),
         )
+        agent.instrument = self._instrument
         payload = json.dumps(
             {
                 'goal': self.goal,
@@ -436,9 +470,9 @@ class PageDriver:
         prep = await self._call_js('prepare', OpResult, element_id=el.id)
         if prep.error:
             raise _StepFailed(failed, prep.detail or prep.error)
-        await self.tab.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Backspace'})
-        await self.tab.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Backspace'})
-        await self.tab.send('Input.insertText', {'text': entry.text})
+        await self._input('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Backspace'})
+        await self._input('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Backspace'})
+        await self._input('Input.insertText', {'text': entry.text})
         if entry.press_enter:
             await self._press_enter()
         shown = '(hidden)' if el.secret else repr(entry.text)
@@ -525,8 +559,8 @@ class PageDriver:
     async def run(self, *, url: str | None = None, max_steps: int | None = None) -> str:
         """Drive the browser toward `self.goal` and return a structured text report.
 
-        The drive is one `cdp_browser.drive` span; the nested decision, text, tiebreak and dialog model runs are
-        instrumented as the user configured agent instrumentation, and appear inside it.
+        The drive is one `cdp_browser.drive` span; the nested decision, text, tiebreak and dialog model runs appear
+        inside it when the outer run is traced (see `_nested_instrumentation`).
         """
         limit = max(MIN_STEPS, min(MAX_STEPS, max_steps if max_steps is not None else self.config.max_steps))
         with self.ctx.tracer.start_as_current_span('cdp_browser.drive') as span:

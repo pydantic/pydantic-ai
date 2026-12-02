@@ -10,6 +10,7 @@ import json
 from collections.abc import Callable
 
 import pytest
+from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -28,6 +29,7 @@ from tests.harness.cdp_browser._driver_helpers import (
     text_entry_model,
 )
 from tests.harness.cdp_browser._fake_chrome import FakeChrome
+from tests.harness.conftest import agent_run_names
 
 BUTTON: dict[str, object] = {'id': 1, 'role': 'button', 'label': 'Go'}
 FIELD: dict[str, object] = {'id': 2, 'role': 'textbox', 'label': 'Search', 'editable': True}
@@ -165,6 +167,18 @@ class TestDriveFailures:
         assert 'status: done' in report
         assert report.count('Clicked link "Next"') == 3
 
+    async def test_a_page_that_never_handles_a_click_is_stopped_and_reported(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(driver_module, 'INPUT_TIMEOUT_SECONDS', 0)
+        chrome.driver_op_handler = _page()
+        chrome.unanswered_methods.add('Input.dispatchMouseEvent')
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1']))))
+        assert (
+            'Action failed: Input.dispatchMouseEvent did not answer within 0s, so the page script was stopped' in report
+        )
+        assert 'Runtime.terminateExecution' in [m for _, m, _ in chrome.received]
+
     async def test_long_page_text_is_truncated(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']), max_page_chars=4)))
@@ -253,3 +267,25 @@ class TestDriveTelemetry:
             'cdp_browser.drive.steps': 1,
             'cdp_browser.drive.max_steps': 15,
         }
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_nested_runs_are_traced_without_content_when_the_run_excludes_it(
+        self, chrome: FakeChrome, capfire: CaptureLogfire
+    ) -> None:
+        chrome.driver_op_handler = _page()
+        driver = CDPDriver(choice_model(['type_2', 'done']), text_model=text_entry_model('secret-shoes'))
+        agent = Agent(outer_agent_model('Search'), capabilities=[CDPBrowser(driver=driver)])
+        agent.instrument = InstrumentationSettings(include_content=False)
+        await agent.run('go')
+        assert {'cdp_driver', 'cdp_driver_text'} <= set(agent_run_names(capfire))
+        assert 'secret-shoes' not in json.dumps(capfire.exporter.exported_spans_as_dict())
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_nested_runs_are_not_traced_when_the_run_is_not(
+        self, chrome: FakeChrome, capfire: CaptureLogfire
+    ) -> None:
+        chrome.driver_op_handler = _page()
+        agent = Agent(outer_agent_model('Look'), capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))])
+        agent.instrument = False
+        await agent.run('go')
+        assert 'cdp_driver' not in agent_run_names(capfire)
