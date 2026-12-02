@@ -24,6 +24,7 @@ validator rejects it. The translation rewrites the raw JSON rather than going th
 from __future__ import annotations
 
 import json
+import re
 from typing import get_args
 
 from ag_ui.core import InputContent, Message
@@ -72,6 +73,8 @@ _KNOWN_SOURCE_TYPES_BY_CONTENT_TYPE = _known_source_tags(InputContent)
 
 HAS_BINARY_INPUT_PART = 'binary' in _KNOWN_INPUT_CONTENT_TYPES
 """Whether the installed SDK still accepts the `binary` input part, which 1.0 retired."""
+
+_SURROGATE = re.compile('[\ud800-\udfff]')
 
 
 def _unknown_tag(item: dict[str, JsonValue], discriminator: str, known: frozenset[str]) -> str | None:
@@ -129,7 +132,7 @@ def _translate_binary_part(item: dict[str, JsonValue]) -> dict[str, JsonValue] |
 
 
 def _read_payload(body: bytes) -> tuple[dict[str, JsonValue], list[JsonValue]] | None:
-    """The JSON object `body` holds and its `messages` list, or `None` when it holds no such list."""
+    """The JSON object `body` holds and its `messages` list, or `None` when it holds no such list or a lone surrogate."""
     try:
         payload: JsonValue = json.loads(body)
     except (ValueError, RecursionError):
@@ -144,6 +147,20 @@ def _read_payload(body: bytes) -> tuple[dict[str, JsonValue], list[JsonValue]] |
     messages = payload.get('messages')
     if not isinstance(messages, list):
         return None
+    # `json.loads` decodes an escape such as `\udce9` into a lone surrogate, which the caller's parse
+    # rejected as invalid JSON, so a body holding one keeps that rejection whatever else it carries. The
+    # walk covers skipped items too, and uses a stack because from Python 3.12 `json.loads` loads nesting
+    # past the recursion limit.
+    pending: list[JsonValue] = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and _SURROGATE.search(value):
+            return None
     return payload, messages
 
 

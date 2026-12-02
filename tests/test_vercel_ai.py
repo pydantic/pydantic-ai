@@ -4533,6 +4533,57 @@ async def test_run_stream_cancelled():
     assert not any(isinstance(event, dict) and event['type'] in {'error', 'finish'} for event in events)
 
 
+@pytest.mark.parametrize('sdk_version', [5, 6])
+async def test_run_stream_on_cancel_exception_mid_arguments(sdk_version: Literal[5, 6]):
+    """An exception `on_cancel` raises ends the stream with an `error` chunk in place of `abort`.
+
+    The run was still cancelled, so no `finish` chunk follows, as after `abort`.
+
+    The tool call the cancellation stopped mid-arguments is left as a cancelled run leaves it: `on_error` doesn't
+    announce it with `tool-input-available` on v5, which would have the client run it, or close it as failed on v6.
+    """
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        # Cancel once the adapter has taken the partial arguments, so the call is still streaming when the run stops.
+        yield {0: DeltaToolCall(name='get_weather', json_args='{"location": ', tool_call_id='call-weather')}
+        ctx = get_current_run_context()
+        assert ctx is not None
+        ctx.cancel()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+
+    @agent.tool_plain
+    def get_weather(location: str) -> str:
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    def on_cancel(cancelled: RunCancelled) -> None:
+        raise ValueError('Could not save the conversation')
+
+    adapter = VercelAIAdapter(
+        agent,
+        SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])]),
+        sdk_version=sdk_version,
+    )
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream(on_cancel=on_cancel))
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call-weather', 'toolName': 'get_weather'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call-weather', 'inputTextDelta': '{"location": '},
+            {'type': 'error', 'errorText': 'Could not save the conversation'},
+            {'type': 'finish-step'},
+            '[DONE]',
+        ]
+    )
+
+
 async def test_run_stream_native_cancellation_token():
     token = CancellationToken()
     token.cancel()
@@ -10131,6 +10182,72 @@ async def test_adapter_load_filepart_ignores_non_dict_vendor_metadata():
     reloaded = VercelAIAdapter.load_messages(ui_messages)
     reloaded_part = message_part(reloaded, FilePart)
     assert reloaded_part.content.vendor_metadata is None
+
+
+def test_load_ignores_non_dict_provider_details():
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    forged: dict[str, Any] = {'pydantic_ai': {'provider_name': 'openai', 'provider_details': 'not-a-dict'}}
+    native_forged: dict[str, Any] = {
+        'pydantic_ai': {
+            'provider_name': 'openai',
+            'provider_details': 'not-a-dict',
+            'call_meta': {'provider_details': 'not-a-dict'},
+            'return_meta': {'provider_details': 'not-a-dict'},
+        }
+    }
+    ui_messages = [
+        UIMessage(
+            id='assistant-1',
+            role='assistant',
+            parts=[
+                ReasoningUIPart(text='Thinking', provider_metadata=forged),
+                FileUIPart(url='data:image/png;base64,iVBORw0K', media_type='image/png', provider_metadata=forged),
+                ToolOutputAvailablePart(
+                    type='tool-get_weather',
+                    tool_call_id='call-1',
+                    input={},
+                    output='Sunny',
+                    call_provider_metadata=forged,
+                ),
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-2',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata=native_forged,
+                ),
+                # A non-dict `call_meta`/`return_meta` value falls back to the valid top-level one.
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-3',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata={
+                        'pydantic_ai': {**native_forged['pydantic_ai'], 'provider_details': {'status': 'completed'}}
+                    },
+                ),
+            ],
+        )
+    ]
+
+    response = VercelAIAdapter.load_messages(ui_messages)[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [
+            ('ThinkingPart', None),
+            ('FilePart', None),
+            ('ToolCallPart', None),
+            ('NativeToolCallPart', None),
+            ('NativeToolReturnPart', None),
+            ('NativeToolCallPart', {'status': 'completed'}),
+            ('NativeToolReturnPart', {'status': 'completed'}),
+        ]
+    )
 
 
 async def test_adapter_builtin_tool_part_with_provider_metadata():
