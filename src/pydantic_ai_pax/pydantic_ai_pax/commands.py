@@ -403,22 +403,12 @@ def plugins_command(
         case [] | ['list']:
             from rich.console import Console
 
-            from pydantic_ai_pax.plugins.loader import PluginEntry
-            from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, same_plugin
+            from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
             from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
             process = ProcessPlugins[None](store=store, builtin=builtin)
             pinned = canonical_plugin_declarations(project)
-            declared = process.declared(pinned, console=Console(stderr=True))
-            entries = (
-                PluginEntry[None](
-                    declaration=declaration,
-                    path=Path(declaration.path) if declaration.path is not None else None,
-                    builtin=same_plugin(declaration, process.builtin.get(name)),
-                    project=same_plugin(declaration, pinned.get(name)),
-                )
-                for name, declaration in sorted(declared.items())
-            )
+            entries = process.declared_entries(pinned, console=Console(stderr=True))
             return (
                 '\n'.join(
                     f'{terminal_text(e.name, keep="")}: {terminal_text(e.source, keep="")} '

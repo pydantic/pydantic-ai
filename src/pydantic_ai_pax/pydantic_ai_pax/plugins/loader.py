@@ -69,7 +69,13 @@ from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, PromptInputs, handling, same_plugin
+from pydantic_ai_pax.plugins.process_plugins import (
+    DeclaredPlugin,
+    LiveRuntime,
+    ProcessPlugins,
+    PromptInputs,
+    handling,
+)
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
@@ -102,13 +108,9 @@ class PluginSettingsError(PluginError, ValueError):
 
 
 @dataclass(kw_only=True)
-class PluginEntry(Generic[DepsT]):
+class PluginEntry(DeclaredPlugin, Generic[DepsT]):
     """One `/plugins` row: the saved declaration plus what is loaded right now."""
 
-    declaration: PluginSettings
-    path: Path | None
-    builtin: bool = False
-    project: bool = False
     loaded: LoadedPlugin[DepsT] | None = None
     error: str | None = None
     ignored: str | None = None
@@ -117,23 +119,9 @@ class PluginEntry(Generic[DepsT]):
     """The loaded plugin that already includes this one, which keeps it off; see `compatibility.INCLUDED`."""
 
     @property
-    def name(self) -> str:
-        """The plugin id used by `/plugins` commands."""
-        return self.declaration.id
-
-    @property
     def shipped(self) -> bool:
         """Declared by Pax or the project file, so `add` replaces it and `remove` restores it."""
         return self.builtin or self.project
-
-    @property
-    def source(self) -> str:
-        """The file path for drop-in plugins, otherwise the import string."""
-        if self.path is not None:
-            return str(self.path)
-        if self.project:
-            return f'{self.declaration.factory} (project)'
-        return f'{self.declaration.factory} (built-in)' if self.builtin else self.declaration.factory
 
     @property
     def origin(self) -> PluginOrigin:
@@ -309,17 +297,14 @@ class SessionPlugins(Generic[DepsT]):
         """Saved declarations plus drop-in files, keeping the loaded state of each."""
         if not self.enabled:
             return []
-        declared = self._process.declared(self._project, console=self._console)
-        builtin = self._process.builtin
         refreshed: dict[str, PluginEntry[DepsT]] = {}
-        for name in sorted(declared):
-            previous = self._entries.get(name)
-            path = declared[name].path
-            refreshed[name] = PluginEntry(
-                declaration=declared[name],
-                path=Path(path) if path is not None else None,
-                builtin=same_plugin(declared[name], builtin.get(name)),
-                project=same_plugin(declared[name], self._project.get(name)),
+        for item in self._process.declared_entries(self._project, console=self._console):
+            previous = self._entries.get(item.name)
+            refreshed[item.name] = PluginEntry(
+                declaration=item.declaration,
+                path=item.path,
+                builtin=item.builtin,
+                project=item.project,
                 loaded=previous.loaded if previous else None,
                 error=previous.error if previous else None,
                 ignored=previous.ignored if previous else None,

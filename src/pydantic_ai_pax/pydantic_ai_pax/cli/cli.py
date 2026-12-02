@@ -382,8 +382,8 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
-    from pydantic_ai_pax.app import STOCK_PLUGINS
     from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
+    from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
     from pydantic_ai_pax.config.project_settings import load_project_settings
 
     if args.command == 'plugins':
