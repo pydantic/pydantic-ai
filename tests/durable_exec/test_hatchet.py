@@ -99,7 +99,6 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.durable_exec.hatchet._event_stream import task_event_stream_handler
     from pydantic_ai.durable_exec.hatchet._operation_backend import (
-        _model_error_message,  # pyright: ignore[reportPrivateUsage]
         _rebuild_error,  # pyright: ignore[reportPrivateUsage]
         _summary_metadata,  # pyright: ignore[reportPrivateUsage]
         hatchet_task_name,
@@ -966,6 +965,17 @@ def _build_json_argument(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+def _build_unencodable_model_error(hatchet: Hatchet) -> Scenario:
+    """A model error whose response body isn't UTF-8, so the model request task can't encode it."""
+
+    def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(status_code=400, model_name='rejecting', body=b'\xff')
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(FunctionModel(reject), name='unencodable_model_error', capabilities=[durability])
+    return _scenario(hatchet, agent, durability)
+
+
 def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenario]:
     continuation, continuation_model = _build_continuation(hatchet)
     CONTINUATION_MODELS.append(continuation_model)
@@ -986,6 +996,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
         'json_argument': _build_json_argument(hatchet),
+        'unencodable_model_error': _build_unencodable_model_error(hatchet),
         **{
             name: _build_tool_metadata(hatchet, name, metadata, **flags)
             for name, (metadata, flags) in TOOL_METADATA_CASES.items()
@@ -1294,15 +1305,24 @@ def test_request_sets_cross_sorted():
     assert payload == {'model_request_parameters': {'revealed_tool_names': ['alpha', 'bravo', 'charlie']}}
 
 
-def test_diverged_replay_fails_the_run():
-    """Hatchet's error for a replay that diverged from the event log fails the run, even raised in a Code Mode sandbox."""
+def test_engine_spec_names_hatchet_nondeterminism_error():
+    """The engine spec names Hatchet's error for a replay that diverged from the event log as a nondeterminism error.
+
+    That's what lets the shared durable layer let it fail the run, even raised in a Code Mode sandbox.
+    """
     assert HATCHET_ENGINE_SPEC.nondeterminism_error_types == (NonDeterminismError,)
 
 
-def test_model_error_with_unencodable_body_crosses_as_text():
-    """A model error whose body isn't UTF-8 crosses as its message instead of failing the task with an encoding error."""
+async def test_model_error_with_unencodable_body_crosses_as_text(app: App):
+    """A model error whose body isn't UTF-8 crosses as its message instead of failing the task with an encoding error.
+
+    The durable task can't rebuild an error that crossed as text, so the run fails with Hatchet's `TaskRunError`.
+    """
     error = ModelHTTPError(status_code=400, model_name='rejecting', body=b'\xff')
-    assert _model_error_message(error) == str(error)
+    output = await _run(app, 'unencodable_model_error')
+    assert output['error'] == 'TaskRunError'
+    assert output['message'].startswith(f'_RetryableModelError: {error}\n')
+    assert 'UnicodeDecodeError' not in output['message']
 
 
 @pytest.mark.parametrize('kind', list(UNRETRYABLE_ERRORS))
@@ -1658,8 +1678,15 @@ async def test_event_stream_publish_failure_fails_the_run(
 
 
 @pytest.mark.parametrize('fails', [False, True])
-async def test_event_stream_outside_durable_task_publishes_nothing(app: App, fails: bool):
+async def test_event_stream_outside_durable_task_publishes_nothing(
+    app: App, monkeypatch: pytest.MonkeyPatch, fails: bool
+):
     """Outside a durable task, an agent with `event_stream` streams to its handler in-process, succeeding or failing."""
+
+    async def publish(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError('published outside a durable task')  # pragma: no cover
+
+    monkeypatch.setattr(app.hatchet.streams, 'aio_publish', publish)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if fails:
