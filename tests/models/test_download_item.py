@@ -1,4 +1,5 @@
 import re
+from collections.abc import Sequence
 from unittest.mock import patch
 
 import anyio
@@ -7,8 +8,9 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, VideoUrl
-from pydantic_ai.images.base import ImageGenerationModel
+from pydantic_ai.images.base import ImageGenerationInput, ImageGenerationModel
 from pydantic_ai.images.result import ImageGenerationResult
+from pydantic_ai.images.settings import ImageGenerationSettings
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models import (
     ModelRequestContext,
@@ -272,11 +274,20 @@ async def test_image_generation_downloads_share_one_total_per_request(monkeypatc
     _serve_text_files(monkeypatch, 1024)
 
     class DownloadingImageModel(ImageGenerationModel):
-        model_name = 'downloading'
-        system = 'test'
+        @property
+        def model_name(self) -> str:
+            return 'downloading'
 
-        async def generate(  # pyright: ignore[reportIncompatibleMethodOverride]
-            self, prompt: str, *, images: object = None, settings: object = None
+        @property
+        def system(self) -> str:
+            return 'test'
+
+        async def generate(
+            self,
+            prompt: str,
+            *,
+            images: Sequence[ImageGenerationInput] | None = None,
+            settings: ImageGenerationSettings | None = None,
         ) -> ImageGenerationResult:
             for i in range(3):
                 await _download_item(DocumentUrl(url=f'https://93.184.215.14/doc{i}.txt'), data_format='bytes')

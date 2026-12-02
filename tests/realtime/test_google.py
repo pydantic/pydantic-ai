@@ -1718,9 +1718,14 @@ async def test_send_tool_result_downloads_share_one_total(monkeypatch: pytest.Mo
 
 
 async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The images seeded from `message_history` share one download total for the whole seed."""
-    images = _serve_images(monkeypatch)
-    history = [ModelRequest(parts=[UserPromptPart(content=[*images, 'describe these'])])]
+    """The images seeded from `message_history` share one download total for the whole seed, across turns."""
+    first, second, third = _serve_images(monkeypatch)
+    # Each turn stays under the total on its own; only a total shared by the whole seed is exceeded.
+    history = [
+        ModelRequest(parts=[UserPromptPart(content=[first, second, 'describe these'])]),
+        ModelResponse(parts=[TextPart('two charts')]),
+        ModelRequest(parts=[UserPromptPart(content=[third, 'and this one'])]),
+    ]
 
     with (
         patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
