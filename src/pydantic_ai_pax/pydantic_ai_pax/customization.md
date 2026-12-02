@@ -717,26 +717,20 @@ pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
 classes for required methods. Supply that Model instance to Agent as above.
-To chat with an Agent instance you already have, skip the launcher and run
-pax --agent MODULE:ATTR (or -a), for example
-pax --agent pydantic_ai.main:my_cool_agent. Pax appends the launch directory to
-sys.path, after installed packages, so a module next to where you start Pax
-resolves without installing it. It does so only when nothing installed has the
-module's top-level name. A module there whose top-level name is also installed
-resolves against the installed package instead, so it usually fails with "module
-not found". ATTR must name an Agent instance, not a class or factory. A path
-ending in .yaml, .yml, or .json loads an agent spec
-(https://pydantic.dev/docs/ai/core-concepts/agent-spec/). Either runs with
-deps=None, so an agent with required deps_type or deps_schema is refused at launch.
-For that session only, Pax loads no plugins at all: no built-ins (so no stock
-Coder or ask_user), no saved or drop-in user plugins, and no project plugins, and
-/plugins reports that plugins are off. Nothing saved changes, so the next plain
-pax loads plugins as before. The agent keeps its own model unless -m or
-CLAI_MODEL selects another; a saved or project model does not replace it. Code
-mode starts off, whatever is saved, until /set run.code_mode true. -p runs
-the same agent headlessly, --resume and --worktree work as usual, and --agent
-cannot be combined with the config or plugins subcommands. A launcher is still the
-way to pass deps, plugins, or builtin_plugins.
+To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
+-a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
+agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR must
+name an Agent instance, not a class or factory; Pax appends the launch directory
+to sys.path after installed packages only when nothing installed shares the
+module's top-level name (otherwise the installed package wins). Either runs with
+deps=None, so an agent with required deps_type or deps_schema is refused at
+launch. For that session only (without changing saved settings), Pax loads no
+plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
+reports them off. The agent keeps its model unless -m or CLAI_MODEL overrides it
+(saved/project models do not). Code mode starts off until /set run.code_mode
+true. -p, --resume, and --worktree work as usual; --agent cannot combine with
+the config or plugins subcommands. Use a launcher to pass deps, plugins, or
+builtin_plugins.
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
