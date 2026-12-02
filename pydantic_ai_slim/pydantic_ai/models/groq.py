@@ -13,7 +13,6 @@ from pydantic_core import from_json
 
 from .. import ModelHTTPError, _model_errors, _utils, usage
 from .._gateway_cost import gateway_reported_cost
-from .._output import DEFAULT_OUTPUT_TOOL_NAME
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
 from .._utils import generate_tool_call_id, guard_tool_call_id as _guard_tool_call_id, number_to_datetime
@@ -49,7 +48,7 @@ from ..messages import (
     VideoUrl,
 )
 from ..native_tools import AbstractNativeTool, WebSearchTool
-from ..output import OutputObjectDefinition
+from ..output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ..profiles import DEFAULT_THINKING_TAGS, ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.groq import GROQ_GPT_OSS_REASONING_EFFORT_MAP
 from ..providers import Provider, infer_provider
@@ -396,6 +395,10 @@ class GroqModel(Model[AsyncGroq]):
             overriding.append('groq_reasoning_effort')
         return tuple(overriding)
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_translate_thinking` sends an explicit format instead of the one `thinking_summary` maps to.
+        return ('groq_reasoning_format',) if model_settings.get('groq_reasoning_format') else ()
+
     def _translate_thinking(
         self,
         model_settings: GroqModelSettings,
@@ -405,12 +408,16 @@ class GroqModel(Model[AsyncGroq]):
         """Get reasoning format, falling back to unified thinking when provider-specific setting is not set."""
         if fmt := model_settings.get('groq_reasoning_format'):
             return fmt
+        if disable_via_effort:
+            # qwen3 truly disables reasoning via `reasoning_effort='none'` (set in `extra_body`),
+            # so no reasoning format is needed.
+            return NOT_GIVEN
         thinking = model_request_parameters.thinking
+        thinking_summary = model_settings.get('thinking_summary')
+        if thinking_summary is not None and self.profile.get('supports_thinking', False):
+            # Groq's reasoning models all reason by default, so this applies without a `thinking` setting too.
+            return 'parsed' if thinking_summary else 'hidden'
         if thinking is False:
-            if disable_via_effort:
-                # qwen3 truly disables reasoning via `reasoning_effort='none'` (set in `extra_body`),
-                # so no reasoning format is needed.
-                return NOT_GIVEN
             if self.profile.get('thinking_always_enabled', False) and not self.profile.get(
                 'groq_supports_graded_reasoning_effort', False
             ):
