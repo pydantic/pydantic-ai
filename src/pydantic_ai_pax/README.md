@@ -21,6 +21,24 @@ happens. Use the model you like: sign in with your ChatGPT or GitHub Copilot
 subscription, or bring an API key for OpenAI, Anthropic, or another provider Pydantic AI
 supports.
 
+Pax is batteries included. The coding agent it ships with is the Harness's
+[`Coder`](https://pydantic.dev/docs/ai/harness/coder/), already composed, so you do not assemble it yourself:
+
+- [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) for reading, writing and editing files, with
+  [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) for running commands
+- [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) to approve or refuse an action before it happens
+- [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) so the agent can delegate a task and keep its own context clear
+- [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/) and [`AnnounceWorkingDirectory`](https://pydantic.dev/docs/ai/harness/announce-working-directory/) so it knows
+  the repository it is working in
+- [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/) to keep a long session inside the context window
+- [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) and [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) for the
+  rough edges of real tool use
+- a [sandbox](https://pydantic.dev/docs/ai/capabilities/overview/) when you want the agent's commands off your machine, from
+  [Docker](https://pydantic.dev/docs/ai/harness/docker-container/) to [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/)
+
+The same pieces are available one at a time if you are building your own agent instead, which is what the
+[Harness](https://pydantic.dev/docs/ai/harness/) is for.
+
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
