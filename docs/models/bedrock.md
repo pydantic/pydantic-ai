@@ -513,7 +513,7 @@ model = BedrockConverseModel(
 agent = Agent(model)
 ```
 
-Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, or on a cancelled token count, boto3 starts no further retry of it. An attempt it already started still runs to its end in boto3's thread.
+Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled. An attempt boto3 already started still runs to its end in its thread.
 
 #### Retry Modes
 
