@@ -32,15 +32,15 @@ In a programmatic hand-off, the first agent returns a typed result, application 
 ```python
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
 
 
 class Triage(BaseModel):
     category: Literal['refund', 'bug', 'question']
-    order_id: str | None
-    amount: float | None
+    order_id: str | None = Field(default=None, min_length=1)
+    amount: float | None = Field(default=None, gt=0)
 
 
 triage_agent = Agent('openai:gpt-5.2', name='triage_agent', output_type=Triage)
