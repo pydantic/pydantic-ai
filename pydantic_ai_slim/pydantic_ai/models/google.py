@@ -1859,7 +1859,7 @@ class _GoogleStreamedFunctionCall:
             yield ','
         self._need_comma[level] = True
         if isinstance(segments[level], str):
-            yield f'"{segments[level]}":'
+            yield f'{json.dumps(segments[level])}:'
         if raw_json is not None:
             yield raw_json
         else:
@@ -1881,7 +1881,7 @@ class _GoogleStreamedFunctionCall:
                 yield ','
             self._need_comma[level] = True
             opener = '{' if isinstance(segments[level + 1], str) else '['
-            yield (f'"{seg}":' if isinstance(seg, str) else '') + opener
+            yield (f'{json.dumps(seg)}:' if isinstance(seg, str) else '') + opener
             self._open.append(seg)
             self._closers.append('}' if opener == '{' else ']')
             self._need_comma.append(False)
@@ -1909,22 +1909,66 @@ class _GoogleStreamedFunctionCall:
         return 'null'  # pragma: no cover
 
 
+_JSON_PATH_ESCAPES = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '/': '/', '\\': '\\', "'": "'", '"': '"'}
+
+
 def _parse_google_json_path(json_path: str) -> tuple[list[str | int], bool]:
-    """Parse a Vertex `partial_args` JSONPath (RFC 9535): `$.meta.author`, `$.tags[0]`, or a bare `$.tags[]`."""
+    """Parse a Vertex `partial_args` JSONPath (RFC 9535) into its member names and array indexes.
+
+    Handles `$.meta.author`, `$.tags[0]`, `$['key with.dots']`, `$["key"]` and a bare `$.tags[]`, which closes the array.
+    """
+    if not json_path.startswith('$'):
+        raise _unsupported_json_path(json_path)
     segments: list[str | int] = []
     closes_array = False
-    for raw in json_path.removeprefix('$').lstrip('.').split('.'):
-        key, _, selectors = raw.partition('[')
-        if key:
-            segments.append(key)
-        # Each `[...]` selector is its own segment, so `matrix[0][1]` is two index segments.
-        for selector in selectors.split('[') if selectors else ():
-            index = selector.removesuffix(']')
-            if index:
-                segments.append(int(index))
-            else:
-                closes_array = True
+    i = 1
+    while i < len(json_path):
+        if json_path[i] == '.':
+            end = i + 1
+            while end < len(json_path) and json_path[end] not in '.[':
+                end += 1
+            segments.append(json_path[i + 1 : end])
+            i = end
+        elif json_path.startswith('[]', i):
+            closes_array = True
+            i += 2
+        elif json_path.startswith(("['", '["'), i):
+            name, i = _read_quoted_selector(json_path, i + 1)
+            segments.append(name)
+        elif json_path[i] == '[' and (end := json_path.find(']', i)) > i + 1 and json_path[i + 1 : end].isdigit():
+            segments.append(int(json_path[i + 1 : end]))
+            i = end + 1
+        else:
+            raise _unsupported_json_path(json_path)
     return segments, closes_array
+
+
+def _read_quoted_selector(json_path: str, start: int) -> tuple[str, int]:
+    """Read the quoted member name at `start` (its opening quote), returning it and the index after its `]`."""
+    quote = json_path[start]
+    chars: list[str] = []
+    i = start + 1
+    while i < len(json_path) and json_path[i] != quote:
+        char = json_path[i]
+        if char == '\\':
+            escape = json_path[i + 1 : i + 2]
+            if escape == 'u' and len(hex_digits := json_path[i + 2 : i + 6]) == 4:
+                chars.append(chr(int(hex_digits, 16)))
+                i += 6
+                continue
+            if escape not in _JSON_PATH_ESCAPES:
+                raise _unsupported_json_path(json_path)
+            char = _JSON_PATH_ESCAPES[escape]
+            i += 1
+        chars.append(char)
+        i += 1
+    if not json_path.startswith(f'{quote}]', i):
+        raise _unsupported_json_path(json_path)
+    return ''.join(chars), i + 2
+
+
+def _unsupported_json_path(json_path: str) -> UnexpectedModelBehavior:
+    return UnexpectedModelBehavior(f'Unsupported JSONPath in streamed function call arguments: {json_path!r}')
 
 
 @dataclass

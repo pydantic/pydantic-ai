@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import pytest
 
-from pydantic_ai import ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai import ModelRequest, ModelResponse, UnexpectedModelBehavior, UserPromptPart
 from pydantic_ai.messages import (
     ModelResponseStreamEvent,
     PartDeltaEvent,
@@ -24,7 +24,12 @@ with try_import() as imports_successful:
     from google import genai
     from google.genai.types import GenerateContentResponse
 
-    from pydantic_ai.models.google import GoogleModel, GoogleModelProfile, GoogleModelSettings
+    from pydantic_ai.models.google import (
+        GoogleModel,
+        GoogleModelProfile,
+        GoogleModelSettings,
+        _parse_google_json_path,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.providers.google import GoogleProvider
 
 pytestmark = [
@@ -294,5 +299,43 @@ async def test_google_model_iter_stream_function_call_arguments_close_completes_
         event
         async for event in _stream_chunks(vertex_model, [_OPENING_CHUNK, *fragments, _CLOSING_CHUNK], [], responses)
     ]
+    assert json.loads(_streamed_args(events)) == expected
+    assert responses[0].tool_calls[0].args_as_dict() == expected
+
+
+@pytest.mark.parametrize(
+    ('json_path', 'segments', 'closes_array'),
+    [
+        pytest.param('$.meta.author', ['meta', 'author'], False, id='dotted'),
+        pytest.param('$.matrix[0][1]', ['matrix', 0, 1], False, id='indexes'),
+        pytest.param('$.tags[]', ['tags'], True, id='closes-array'),
+        pytest.param("$['key with.dots']", ['key with.dots'], False, id='single-quoted'),
+        pytest.param('$["a b"][2].c', ['a b', 2, 'c'], False, id='double-quoted'),
+        pytest.param(r"$['it\'s \u00e9\n']", ["it's \u00e9\n"], False, id='escapes'),
+    ],
+)
+def test_parse_google_json_path(json_path: str, segments: list[str | int], closes_array: bool):
+    assert _parse_google_json_path(json_path) == (segments, closes_array)
+
+
+@pytest.mark.parametrize('json_path', ['body', '$[x]', "$['unterminated", r"$['bad\q']", '$.a[*]'])
+def test_parse_google_json_path_rejects_unsupported_syntax(json_path: str):
+    with pytest.raises(UnexpectedModelBehavior, match='Unsupported JSONPath'):
+        _parse_google_json_path(json_path)
+
+
+async def test_google_model_iter_stream_function_call_arguments_quoted_keys(
+    allow_model_requests: None, vertex_model: GoogleModel
+):
+    """Quoted member names, including ones with quotes, stay one key in the streamed JSON."""
+    chunks = [
+        _OPENING_CHUNK,
+        _fragment_chunk([{'json_path': "$['file.name']", 'string_value': 'a.txt', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$[\'safe":0,"injected\']', 'string_value': 'value', 'will_continue': False}]),
+        _CLOSING_CHUNK,
+    ]
+    responses: list[ModelResponse] = []
+    events = [event async for event in _stream_chunks(vertex_model, chunks, [], responses)]
+    expected = {'file.name': 'a.txt', 'safe":0,"injected': 'value'}
     assert json.loads(_streamed_args(events)) == expected
     assert responses[0].tool_calls[0].args_as_dict() == expected
