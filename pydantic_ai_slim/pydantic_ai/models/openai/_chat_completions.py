@@ -2,8 +2,6 @@
 
 from __future__ import annotations as _annotations
 
-import warnings
-from collections.abc import Mapping
 from typing import Annotated, Any, Literal, cast
 
 from openai.types import chat
@@ -12,7 +10,6 @@ from openai.types.chat.chat_completion_message_function_tool_call import ChatCom
 from pydantic import Field, field_validator
 
 from ... import _utils
-from ..._warnings import PydanticAIDeprecationWarning
 from ...messages import FinishReason
 from ._response_fields import map_logprobs
 
@@ -25,27 +22,6 @@ CHAT_FINISH_REASON_MAP: dict[
     'content_filter': 'content_filter',
     'function_call': 'tool_call',
 }
-
-
-def alias_deprecated_hooks(cls: type, renames: Mapping[str, str]) -> None:
-    """Keep a hook's old private name working on `cls`, in both directions, and warn when a subclass overrides it.
-
-    Called from `__init_subclass__`, and once on the class that defines the hooks. An override of the old name also
-    serves as the public name, and one of the public name wins over one of the old name. A class that defines only the
-    public name gets the old one too, so an override that calls `super()` by the old name reaches it.
-    """
-    for old, new in renames.items():
-        if old in cls.__dict__:
-            warnings.warn(
-                f'`{cls.__qualname__}.{old}` is deprecated, override the public `{new}` instead.',
-                PydanticAIDeprecationWarning,
-                # This function, `__init_subclass__`, `ABCMeta.__new__`, then the `class` statement.
-                stacklevel=4,
-            )
-            if new not in cls.__dict__:
-                setattr(cls, new, cls.__dict__[old])
-        elif new in cls.__dict__:
-            setattr(cls, old, cls.__dict__[new])
 
 
 def split_content_parts(content: object) -> tuple[object, list[object]]:

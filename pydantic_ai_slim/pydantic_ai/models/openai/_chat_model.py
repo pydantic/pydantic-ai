@@ -51,6 +51,7 @@ from ..._utils import (
     now_utc as _now_utc,
     number_to_datetime,
 )
+from ..._warnings import alias_deprecated_hooks
 from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
 from ...messages import (
     AudioUrl,
@@ -122,7 +123,6 @@ from ._caching import (
 from ._chat_completions import (
     CHAT_FINISH_REASON_MAP,
     LenientChatCompletion,
-    alias_deprecated_hooks,
     map_provider_details,
     map_tool_call_provider_details,
     raw_non_text_content_parts,
@@ -280,7 +280,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
     def __init__(
         self,
@@ -1701,7 +1701,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         )
 
 
-alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)
+alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
 
 def _chat_extra_body(

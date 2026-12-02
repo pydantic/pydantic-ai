@@ -128,7 +128,8 @@ async def test_validate_response_override_repairs_stream(allow_model_requests: N
     unrepaired, _ = _object_arguments_agent(OpenAIChatModel)
     with pytest.raises(UnexpectedModelBehavior):
         async with unrepaired.run_stream('Which city?'):
-            pass  # pragma: no cover: the stream fails to open on the unrepaired chunk
+            # The stream fails to open on the unrepaired chunk.
+            pass  # pragma: no cover
 
     agent, received = _object_arguments_agent(_StreamRepairingModel)
     async with agent.run_stream('Which city?') as stream:

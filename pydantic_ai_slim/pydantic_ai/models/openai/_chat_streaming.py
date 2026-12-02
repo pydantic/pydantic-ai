@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from ... import _utils, usage
 from ..._utils import now_utc as _now_utc, number_to_datetime
+from ..._warnings import alias_deprecated_hooks
 from ...exceptions import ModelConnectionError
 from ...messages import FinishReason, ModelResponseStreamEvent, PartStartEvent, TextPart, ThinkingPart
 from ...profiles import DEFAULT_THINKING_TAGS
@@ -25,7 +26,6 @@ from .._decode_errors import MapStreamDecodeErrors
 from .._tool_call_ids import stored_tool_call_id
 from ._chat_completions import (
     CHAT_FINISH_REASON_MAP,
-    alias_deprecated_hooks,
     map_provider_details,
     map_tool_call_provider_details,
     split_content_parts,
@@ -82,7 +82,7 @@ class OpenAIStreamedResponse(StreamedResponse):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
     async def close_stream(self) -> None:
         await self._response.source.close()
@@ -467,4 +467,4 @@ class OpenAIStreamedResponse(StreamedResponse):
         return self._timestamp
 
 
-alias_deprecated_hooks(OpenAIStreamedResponse, _DEPRECATED_HOOKS)
+alias_deprecated_hooks(OpenAIStreamedResponse, _DEPRECATED_HOOKS)  # TODO(v3): remove
