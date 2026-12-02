@@ -180,11 +180,14 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
     if isinstance(result, ToolReturn):
         return_value: object = result.return_value
         extra_content = result.content
+        complete = result.complete
     else:
         return_value = result
         extra_content = None
+        complete = None
 
-    return_part = ToolReturnPart(tool_name=tool_name, tool_call_id=task_id, content=return_value)
+    # `complete` comes along so a partial result still ends with the incomplete-result note.
+    return_part = ToolReturnPart(tool_name=tool_name, tool_call_id=task_id, content=return_value, complete=complete)
     # The frame's attributes name the call the "running in background" reply announced, so the result needs no
     # preamble. `ToolReturn.content` is the tool's too, so it goes in the same frame, after what the tool returned.
     content: list[UserContent] = [return_part.model_response_str(), *return_part.files]
