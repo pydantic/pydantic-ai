@@ -42,6 +42,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Protocol
 from uuid import uuid4
 
@@ -50,6 +51,7 @@ import asyncpg
 import pytest
 
 from pydantic_ai import Agent, Conversation
+from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -1804,6 +1806,45 @@ async def test_conversation_store_save_sharing_a_message_a_delete_is_releasing_k
                 resume.set()
 
         assert await store.load(kept.conversation_id) == kept
+
+
+@pytest.mark.parametrize('isolation', ['repeatable read', 'serializable'])
+async def test_conversation_store_concurrent_writers_on_a_pool_defaulting_to_a_stricter_isolation(
+    isolation: str,
+) -> None:
+    """Each write sets `READ COMMITTED` itself, so a race ends in success or `ConversationConflict`, not a serialization error."""
+    async with live_tables() as (_, prefix):
+        driver_pool = await asyncpg.create_pool(  # pyright: ignore[reportUnknownMemberType]
+            postgres_url(), min_size=1, max_size=4, server_settings={'default_transaction_isolation': isolation}
+        )
+        try:
+            store = PostgresConversationStore(as_store_pool(driver_pool), table=prefix, media_store=None)
+            conversation = Conversation(messages=_user_messages())
+            await store.save(conversation)
+            conversation_id = conversation.conversation_id
+
+            async def save(text: str) -> None:
+                loaded = await store.load(conversation_id)
+                assert loaded is not None
+                loaded.messages.extend(_user_messages(text))
+                try:
+                    await store.save(loaded)
+                except ConversationConflict:
+                    pass
+
+            for round_ in range(5):
+                async with anyio.create_task_group() as tg:
+                    for i in range(4):
+                        tg.start_soon(save, f'{round_}-{i}')
+                        tg.start_soon(partial(store.update, conversation_id, title=f'{round_}-{i}'))
+
+            async with anyio.create_task_group() as tg:
+                for _ in range(4):
+                    tg.start_soon(store.delete, conversation_id)
+
+            assert await store.load(conversation_id) is None
+        finally:
+            await driver_pool.close()
 
 
 async def test_conversation_store_shares_a_prefix_with_the_step_store() -> None:
