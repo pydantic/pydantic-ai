@@ -74,6 +74,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'pydantic_ai_slim/pydantic_ai/(_ssrf\.py|common_tools/web_fetch\.py'
             r'|capabilities/(web_fetch|file_understanding)\.py)'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_egress\.py|(playwright|browser_use|cdp_browser)/.*)'
+            r'|src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/cdp_browser\.py'
             r'|tests/test_(ssrf|web_fetch)\.py'
         ),
         diff_tokens=re.compile(
