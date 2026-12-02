@@ -96,14 +96,14 @@ class _StreamRepairingModel(OpenAIChatModel):
         return _RepairingStreamedResponse
 
 
-def _object_arguments_agent(model_cls: type[OpenAIChatModel]) -> tuple[Agent[None, str], list[dict[str, Any]]]:
+def _object_arguments_agent(model_cls: type[OpenAIChatModel]) -> tuple[Agent[None, str], list[dict[str, str]]]:
     client = AsyncOpenAI(
         api_key='test',
         base_url='http://test/v1',
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_object_arguments_handler)),
     )
     agent = Agent(model_cls('test-model', provider=OpenAIProvider(openai_client=client)))
-    received: list[dict[str, Any]] = []
+    received: list[dict[str, str]] = []
 
     @agent.tool_plain
     def get_city(country: str) -> str:
