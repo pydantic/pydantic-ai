@@ -1671,6 +1671,53 @@ class TestStreamingHooks:
             await stream.get_output()
         assert 'after_model_request' in cap.log
 
+    async def test_interrupted_stream_response_is_not_acted_on_when_resumed(self):
+        """A resumed run doesn't act on a response `after_model_request` never saw.
+
+        A stream cut off by an error records its response as `'interrupted'` without running the hooks. A run
+        resumed with no new prompt keeps that response for its history and billing, closes out its tool call, and
+        sends a request after it, so the call never runs unchecked.
+        """
+        tools_run: list[str] = []
+
+        async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='do_work', json_args='{}', tool_call_id='call-1')}
+            raise RuntimeError('stream broke')
+
+        agent = Agent(FunctionModel(simple_model_function, stream_function=stream_function))
+
+        @agent.tool_plain
+        def do_work() -> str:
+            tools_run.append('do_work')
+            return 'worked'
+
+        with capture_run_messages() as messages:
+            with pytest.raises(RuntimeError, match='stream broke'):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()
+
+        assert isinstance(messages[-1], ModelResponse)
+        assert messages[-1].state == 'interrupted'
+        assert tools_run == []
+
+        result = await agent.run(message_history=messages)
+        assert tools_run == []
+        assert result.output == 'response from model'
+        assert result.all_messages()[2] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='do_work',
+                        content='The tool call was interrupted before a result was produced.',
+                        tool_call_id='call-1',
+                        metadata={'pydantic_ai_synthesized_tool_return': True},
+                        timestamp=IsDatetime(),
+                        outcome='interrupted',
+                    )
+                ]
+            )
+        )
+
 
 class TestWrapRunEventStream:
     """Tests for the wrap_run_event_stream hook."""
