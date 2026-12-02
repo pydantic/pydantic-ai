@@ -579,14 +579,21 @@ def test_sanitize_messages_counts_files_api_urls_in_the_uploaded_files_warning()
     ],
 )
 def test_sanitize_messages_files_api_url_forms(url: str, kept: bool):
+    """Each URL form is dropped or kept alike in user content and nested in a tool return."""
     item = DocumentUrl(url, media_type='application/pdf')
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(['look', item])])]
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(['look', item])]),
+        ModelRequest(parts=[ToolReturnPart('fetch', ['see file', {'file': item}], tool_call_id='call-1')]),
+    ]
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         sanitized = sanitize_messages(messages)
 
     assert message_part(sanitized, UserPromptPart).content == (['look', item] if kept else ['look'])
+    assert message_part(sanitized, ToolReturnPart, message_index=1).content == (
+        ['see file', {'file': item}] if kept else ['see file', {}]
+    )
     assert any("provider(s) ['google']" in str(warning.message) for warning in caught) is not kept
 
 
