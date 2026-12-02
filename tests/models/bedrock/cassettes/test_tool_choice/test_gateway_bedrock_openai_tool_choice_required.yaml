@@ -1,0 +1,84 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6.1-terra/converse
+    headers:
+      amz-sdk-invocation-id:
+      - de2cf4bc-0e88-49cb-876e-bb82d541675f
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "288"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Say hello.
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_weather
+              inputSchema:
+                json:
+                  type: object
+                  properties:
+                    city:
+                      type: string
+          toolChoice:
+            any: {}
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.000188USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0002USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 873
+        output:
+          message:
+            content:
+            - reasoningContent:
+                redactedContent: >-
+                  cnNuX2V5SmhiR2NpT2lKRlV6STFOaUlzSW5SNWNDSTZJbUZ5WTJncmFuZHpJaXdpY0hKdlptbHNaU0k2SW1GeVkyZ3RNU0lzSW1semN5STZJbUYzY3lJc0ltdHBaQ0k2SWtWWmRTMUpkRGhpZG5SdE4xVktYMEpYTlZoc01FdzFkbkUwYjFwR1gwNVpTak5EY1daMmFUWnFWWGNpTENKalpYSjBhV1pwWTJGMFpTSTZJbVY1U21oaVIyTnBUMmxLUmxWNlNURk9hVWx6U1c1U05XTkRTVFpKYlVaNVdUSm5kR015Ykc1aWJWWjVTekp3TTJONVNYTkpia0o1WWpKYWNHSkhWV2xQYVVwb1kyMU9iMHhVUldsTVEwcHdZek5OYVU5cFNtaGtNMDFwVEVOS2NtRlhVV2xQYVVsNVZHNU9TR1Z1V205aE1uUlhaRmRrTUZnd1ZuSk9WbWhvVm1wT1RWRjZTWGxXZWtVMVRWZGpOV0ZWV1hwVVJYQjNWbTFhYm1SdFNtNUpiakF1WlhsS2NXUXljMmxQYm5OcFlUTlNOVWxxYjJsU1ZVMXBURU5LYW1OdVdXbFBhVXBSVEZSSk1VNXBTWE5KYm1kcFQybEtiMUZYYUVKU1JUVnZXREpXTTFSVVRuRmhNVUpRV2taa1JsbFVWa1JYUkVaVVlXcENXVnBXWkc1amJHeFpVa1YzTUdGVVFuVmhWa0pLU1dsM2FXVlRTVFpKYkdoRVdWUkdNMVJVUWxkaFJ6aDRWRlZ3UmsxSVVtOWxTR2hPV20xd1ZsUjZUbTFrV0VKdVkwUlNhbFZyTldaVVZXaHdVMjV3Wms5SGMybE1RMG94WXpKVmFVOXBTbnBoVjJOcFRFTkthR0pIWTJsUGFVcEdWWHBKTVU1cFNYTkpiWFJ3V2tOSk5rbHJWbHBrVXpGS1pFUm9hV1J1VW5ST01WWkxXREJLV0U1V2FITk5SWGN4Wkc1Rk1HSXhjRWRZTURWYVUycE9SR05YV2pKaFZGcHhWbGhqYVdaVGQybGpTRXAyWkcxc2ExcFlTbnBKYW5CaVNXMDVhR0ZUU21STVEwb3pZMjFzTUZwV09XMWpiVGwwU1dwdmVFNTZhekpOVkZrMFRtcFJORXhEU2pOamJXd3dXbFk1TVdKdVVuQmlRMGsyVFZSak5VNXFTVEZPVkVFd1QwTjNhV050Vm1oYVJqa3hZbTVTY0dKRFNUWk5WR2MxVFVSck1VMUVVWGROU0RBdVIwTkNkVVZzVTJVdE1FNUhhRFJwZVZaRk16TTNUVlpMUmtabU9FUnpiMDh6TTJFMlUxSnZWelJFUVhKaVZWUXlMVzlIVjBGeU1WWkxTbHBpWjFCYU5raG9TVmx0Tlc1NWEzSTNiVXhNTjFReU5XOUZjM2NpTENKcGMzTmZiV1YwWVNJNmV5SnliM1YwYVc1bklqb2lTVUZFT0NKOWZRLmV5SndjbTkwWldOMFpXUWlPaUpsZVVwcFkyMUdkVmt5YUdaaFYxRnBUMmxLVFdONlVrNVZNVGx6VFVVMU1XSXhSblpUV0U1UVQwWkdSbUpJWkZKSmFYZHBZekpHYzJSRFNUWkpia1pKVW10YVVGcDZSbEZWUkVaM1pESm9TR051Ykd0V1JYQnZWRzVrTlU5SVdrOVdWazVyVkd4T1RVNXNjRTlTUkdjMVUxWm5lbE5IYzJsTVEwcHFZakkxTUZwWE5UQllNalYyWW0xT2JFbHFiMmxrYm05MFYwWnZkRlZ0U2s1VmJFcEtUbE14VlZwNVNYTkpia3BzV1RKc2QyRlhWblZrU0UxcFQyeDBOMGx1UW5OWldGSnRZak5LZEVscWIybFpXR1I2U1dsM2FXRXliR3RKYW05cFYxVk9hV1J1VWpST1ZVNXVUMGhDUzFWVE1VOU1XR3hOVWtWU2JHSXpjR3hPYW1SU1ZqQjRiRTVGYTNSVVJFNVpVMFZ3VkZKWE9YbFNVMGx6U1cxV2RWa3pTalZqU0ZKc1drWTVhV050Um5WWk1tZHBUMmxLU0Zwc2JHdGlhM2MxWW0xS1ZHUllVbkpVUm5CdldYcGFjbU14T1hSaVJrWk9XbTVHZVZsVmR6QlBWMDE1WTFWYWNGSlVhekpqV0VKb1ZGTXhNbEl6Ykd0YVJWb3lXVEJPYkdOWVdUTlpWRXBSVWpKTk1tRXlNVTlWVldoc1VsWkdNbGxVVG1oa1ZFcDZZMWhyTlZWSFRrUmlNVVpDWVcxT2NsSnJaREJoUjNSR1pFaHNjV1JYU1hSa2JWWm1WREU0TUUxSVJuTk5WVEZNVGxWd2NGUXlaREZqUkZJMldEQmtkbUp0T0hsYVZtaExZbXRzYTJGcVRsRk5NazQxVDFoR2VHRkdjRFpaTVVKcFpETkNSR1ZYY0VwVWJuQlNaVlZOTUZGdVduTmhXRnBLWlcweE1tUXlNREZhTTJSVFRsZFNabGxYU214V2FURTFZbXRhYkdOVmJHWlZhbXh4V0hwT1NreFhkSEJXVldSVFRGZGFSVlpJY0VWVFIxcGhaRVprVEdOdVZUSlZWbHA0WlVkc1RGRnNTbFJaVmtKSFkwVktkRTlJU1ROWGJYQlhWVVpGZWxveWRIRlVNMlJIVWtkcmRHSklVbEZTTVhCVVpXczVWRmd3WkhGbGEyTXhaVlZzU2xOVVdsSk9NM0IzVVd4c01HRkZkRTlWUkU1V1RtNWtjbVF4UW5GT1JYUllVMnN4V2sxVVNqQmlSVEIwWlZVeFIxbFZWbmRXUkdONFpXcEdNbUpITUhsUmFrWk1WVlpPU1UxdFRraFpNV2g1Vld4c2Rsb3hTbmRrYTBweFpETkNVR1ZzVG5aTlJWbzFVVE5XUldOVmVFTlBWbHBDV0RCS2JGSkhSa1pNVlVaU1pHNVpORlJzUms5bFJGWTBVbGMxVW1OdVFtbGtNR1JIV210U1RXUXpiSHBWVlZKTFZHczBNbUl5V2t4YVYyY3dVbXhzY0ZSRlVrOWhNalUxWkRGR05WbFdRbnBSVlVwWldtNUtSRk5IYkRGTlJGcHZURlJTTUZGc1VuRlRhbHB2WlVWT1FtSlhjRVpaVjBaclVWaE9iVkZYY0VoVVZGSTJaV3RXYTFKNlJtWlBSM00wVVcxa1VWTldPVEZUVlhBeVdteGtNRmd3YkhaaGJXODBZbXBzZUdGVWFFMWtWVll6VkZaQ2JWUXdkRmhaVjNodVVrVmtWMDlFYUVoVU0zQmhWVU5LT1ZoWU1DSXNJbU5wY0dobGNuUmxlSFFpT2lKT2RHbERZbVZtWDAxRlRWTm5RMkp5VkY5a2FtdGxUMlZKV1dGb2RHNXlRa3BhTW1SRGN6aGZhMU5IVDJadk5HOUxVemsxVjBsMWRVTnNOMVJmY1MxdU1rWmhORGszVTBKSlUycGtkbEpGY0VONFpuQnplRlZVY0RobFJrdDBVRmRUV0c1TFJHNVlja05VZVVOd2JXMVpjVk4wVFhkMVVrZHVUMDAyWkZSSmEwaERkRVJKYnpCWlRWbzVORkF5TkVkVU0xcFdjbXRvWTBwb1ExcDNXbkY2YkZBM1MyNWxhWFZZVm1KM1FuWlpTa1F3UjNWeWFubFBabDlFV1VaSldUQnBXRFF6V1Y5dFRsUndibU5GTlhNdGRIcEthbEZGVkdSd1VXcGhUR0pVYUVkQlYzQTRZVTU1V0c5dVdtVTJNazlQYkVKalVIUlpkSEp2YUZoeWNqWTBPVTVOTkc5R1VXOW1VM1E1U3pWU2FVdGFWVVZTY0doTlUzTmZhV2hNVG5aR1FUTXpVbEE1U1RkMlVGTlBiVWRoYVZoNU5WTXhiSGxoV0ROWlVVWndZekF6VkVWVU9IQTBVSGgzTUhSeWNuZGxNV05MVERWSFVXaGhaRk5wU1U5cFpXMDFaVTAxV1VzemFXbDNRVTVSTW1Kb1RFRnZTMDgzVlVwd1dscEpUbmhRV0dORVNGSmhVa0pCTkhab09VWkJTa0ZxTFhCblZEWllhREZVWVVkYVdHUnZUakp0WVdKU2NtTnRhWGwzVURka2ExWjRjMlpHT1ZoblJUZHJja010TldFMmNFOUpZM1l0T0VoUFpYUmljV3R5WDBKNGJVOTVTRlppVUMweE4yWk5ZVW93WXpOMFgzQnhhalZaTWtSblUxWmpUMVl4VERsU1NFZFhTMGMxY2tzdFoxWTNYMWRJWTFkU1RIZzJWRkF3U1VwaGEydHVWbnBPT0VwVVFVaDVZMVppVGxkSFdYQXpUblF0U2tsR1RGcFJia2xKTTBvM01rOWllRmxrUVc1Q1dEY3hNV05rWkRnMmJGQjNZVlEyYjBjeFJWRnRSM2RWV2xaclF6TlNSRFJzYjNacVoxbFJlRTVMVG5sNmVtNUpNMk5KYTNCNWJFUlZUVFZvTmpWdU5reGZVVlZRYkhaU1ZFdzNUa1ZzYWxSaWJEQTRNbTlLV0RCbVNUbFhkM1IxU1VsVU9GVlZhMGRXTTB4bmVFOUdkbGxJU1VWcFRGUlBRbk5WYTJwV01HWlNhV2h2YjFKTmN6RlpjMGhrV0hNeWFtaFlVbEZOVVcxT1dHVTJibk5yT1Y5d1RsWldOV3BTUVhGeGJuTnpTMWRPYVU1clZGbzVkbWhqWkdoRGFtUklVSG8zYm5Ka2VqWk5hRTFwTTBWRVNIY2lmUS53aDRkSXdlQ2JOd3ZrU05RcUdoMHc2TFlCbUl0bDlubnNDYk9zWFR3U0NfSUZUMlpEZlJ5SDI0WDNZZTkwcGZiS1BQOUtqVGpXUlJfdkpOdkNkN19KQQ==
+            - toolUse:
+                input: {}
+                name: get_weather
+                toolUseId: call_ed8f445d2e81525b9d3637e2d9defec9
+            role: assistant
+        stopReason: tool_use
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 38
+          outputTokens: 30
+          serverToolUsage: {}
+          totalTokens: 68
+          logfire_ai_gateway:
+            cost: "0.000188"
+          pydantic_ai_gateway:
+            cost_estimate: "0.000188"
+  recorded_at: 2026-12-02T02:54:13.925930+00:00
