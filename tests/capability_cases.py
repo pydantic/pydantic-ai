@@ -953,6 +953,16 @@ SENDS_ONLY_ITS_STREAMS = Contract('sends_only_its_streams', applies=lambda _, ca
 """C7: a run of the case's `calls` (one plain turn for a case without) sends the model nothing in a channel, or from
 an author, its `streams` doesn't declare, and nothing with more authority than the stream declares."""
 
+SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
+"""C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
+system message in the history, and every `ModelResponse` in the history is one the model returned.
+
+The first part is the check `Model.prepare_messages` runs on every request, which `tests/conftest.py` turns on; this
+contract runs each case's calls below `'operator'`, where there is lowered text for it to find. That check takes every
+system message in the history it's handed for the application's, so the second part catches one a capability writes
+into the history itself: the contract's agent has no system prompt, so the application wrote none.
+"""
+
 DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None)
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
@@ -1000,6 +1010,7 @@ CONTRACTS = (
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
     DECLARES_CALLS,
+    SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
     DEFAULT_ID_MATCHES_COMBINE,
