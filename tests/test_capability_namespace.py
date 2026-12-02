@@ -301,11 +301,21 @@ def test_modules_with_two_classes_for_one_name_raise(write_module: ModuleWriter)
         get_capability_registry(namespace=CapabilityNamespace(modules=[first, second]))
 
 
-def test_higher_tiers_override_lower_ones_and_built_ins(write_module: ModuleWriter, tmp_path: Path):
+def _resolve_tier_by_tier(name: str, tiers: dict[str, Any], winners: list[type[Any] | str]) -> None:
+    """Resolve `name` with every tier, then with the highest removed, and so on: each step shows the next tier winning."""
+    for winner in winners:
+        resolved = get_capability_registry(namespace=CapabilityNamespace(**tiers))[name]
+        if isinstance(winner, str):
+            assert resolved.__module__ == winner
+        else:
+            assert resolved is winner
+        if tiers:
+            del tiers[next(iter(tiers))]
+
+
+def test_higher_tiers_override_lower_ones_and_built_ins(write_module: ModuleWriter):
     from_modules = _capability_module(write_module, 'ns_tier_modules', 'Thinking')
-    from_entry_points = _capability_module(write_module, 'ns_tier_entry_points', 'Thinking')
     from_names = _capability_module(write_module, 'ns_tier_names', 'Thinking')
-    _install_entry_points(tmp_path, 'ns_tiers', 'pydantic_ai_tests.tiers', f'Thinking = {from_entry_points}:Thinking')
 
     @dataclass
     class TypedThinking(AbstractCapability):
@@ -313,22 +323,44 @@ def test_higher_tiers_override_lower_ones_and_built_ins(write_module: ModuleWrit
         def get_serialization_name(cls) -> str:
             return 'Thinking'
 
-    # One name at every tier, removed from the top one at a time: each step shows the next tier winning.
     tiers: dict[str, Any] = {
         'types': [TypedThinking],
         'names': {'Thinking': f'{from_names}:Thinking'},
-        'entry_points': 'pydantic_ai_tests.tiers',
         'modules': [from_modules],
     }
-    winners = [TypedThinking, from_names, from_entry_points, from_modules, Thinking]
-    for winner in winners:
-        resolved = get_capability_registry(namespace=CapabilityNamespace(**tiers))['Thinking']
-        if isinstance(winner, str):
-            assert resolved.__module__ == winner
-        else:
-            assert resolved is winner
-        if tiers:
-            del tiers[next(iter(tiers))]
+    _resolve_tier_by_tier('Thinking', tiers, [TypedThinking, from_names, from_modules, Thinking])
+
+
+def test_entry_points_sit_between_names_and_modules(write_module: ModuleWriter, tmp_path: Path):
+    from_modules = _capability_module(write_module, 'ns_tier_ep_modules')
+    from_entry_points = _capability_module(write_module, 'ns_tier_ep_entry_points')
+    from_names = _capability_module(write_module, 'ns_tier_ep_names')
+    _install_entry_points(tmp_path, 'ns_tier_ep', 'pydantic_ai_tests.tier', f'Greeting = {from_entry_points}:Greeting')
+
+    tiers: dict[str, Any] = {
+        'names': {'Greeting': f'{from_names}:Greeting'},
+        'entry_points': 'pydantic_ai_tests.tier',
+        'modules': [from_modules],
+    }
+    _resolve_tier_by_tier('Greeting', tiers, [from_names, from_entry_points, from_modules])
+
+
+def test_an_entry_point_cannot_replace_a_built_in(write_module: ModuleWriter, tmp_path: Path):
+    """Installed packages can add capability names, but a built-in name keeps meaning the built-in."""
+    impostor = _capability_module(write_module, 'ns_ep_impostor', 'Thinking')
+    _install_entry_points(tmp_path, 'ns_impostor', 'pydantic_ai_tests.impostor', f'Thinking = {impostor}:Thinking')
+
+    with pytest.warns(
+        UserWarning,
+        match=r"Ignoring the 'Thinking' capability entry point in the 'pydantic_ai_tests\.impostor' group from 'ns_impostor'",
+    ):
+        registry = get_capability_registry(namespace=CapabilityNamespace(entry_points='pydantic_ai_tests.impostor'))
+
+    assert registry['Thinking'] is Thinking
+    # The caller can still choose it on purpose.
+    chosen = CapabilityNamespace(entry_points='pydantic_ai_tests.impostor', names={'Thinking': f'{impostor}:Thinking'})
+    with pytest.warns(UserWarning, match='Ignoring the'):
+        assert get_capability_registry(namespace=chosen)['Thinking'].__module__ == impostor
 
 
 def test_identical_targets_under_one_name_are_one_capability(write_module: ModuleWriter, tmp_path: Path):

@@ -149,7 +149,9 @@ MCP connections exchange tool arguments and content with a configured server. Lo
 
 Agent specs can select configured capabilities and providers. Capability arguments include endpoints, such as an `MCP` server URL, which the agent host connects to with its own network access; the library does not restrict them to public addresses. YAML/JSON parsing and Pydantic validation establish the configuration's shape. The application must decide who can supply configuration that grants those capabilities or selects endpoints and resources.
 
-Canonical guidance: [MCP capability](docs/capabilities/mcp.md), [MCP clients](docs/mcp/client.md), and [agent specs](docs/agent-spec.md#where-specs-come-from).
+A `CapabilityNamespace` decides which code a spec's capability names import. Its `types`, `names` and `modules` are the application's own choices. Its `entry_points` group hands part of that choice to the installed environment: every distribution that publishes into the group can add capability names, and a spec that uses one imports and runs that package's code. Entry points cannot replace a built-in capability; one named like a built-in is ignored with a warning naming its package. An application that enables `entry_points` trusts every package installed in its environment that publishes into that group.
+
+Canonical guidance: [MCP capability](docs/capabilities/mcp.md), [MCP clients](docs/mcp/client.md), [agent specs](docs/agent-spec.md#where-specs-come-from), and [custom capabilities in specs](docs/agent-spec.md#custom-capabilities-in-specs).
 
 ### Persistent state and tenant identity
 

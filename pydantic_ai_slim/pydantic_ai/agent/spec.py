@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import pkgutil
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -282,10 +283,11 @@ class CapabilityNamespace:
     A spec names a capability by its bare class name, such as `- Coder: {}`, and never by an import
     path, so the caller decides which class each name means. A name resolves in the first of these
     tiers that has it, in this order: `types`, `names`, `entry_points`, `modules`, then the built-in
-    capabilities. A higher tier therefore deliberately overrides a lower one, including a built-in,
-    while two different classes for one name within a single tier raise an error: for
-    `entry_points`, which installed packages fill, only when a spec uses that name, as does an
-    installed entry point that fails to load. Neither appears in the generated JSON schema.
+    capabilities. A higher tier deliberately overrides a lower one, including a built-in, except that
+    `entry_points`, which installed packages fill rather than the caller, can only add names: an entry
+    point named like a built-in is ignored with a warning naming its package. Two different classes for
+    one name within a single tier raise an error: for `entry_points`, only when a spec uses that name, as
+    does an installed entry point that fails to load. Neither appears in the generated JSON schema.
 
     `names` and `entry_points` only point at a `module:attribute` target, and nothing is imported
     until a spec actually uses that name. `modules` are imported when the namespace is used, since
@@ -462,8 +464,10 @@ def _capability_registry(
         label='capability',
     )
     modules_tier = _modules_tier(namespace.modules)
-    entry_point_tier = _entry_point_tier(namespace.entry_points) if namespace.entry_points is not None else {}
     built_ins: dict[str, _Target] = dict(CAPABILITY_TYPES)
+    entry_point_tier = (
+        _entry_point_tier(namespace.entry_points, built_ins.keys()) if namespace.entry_points is not None else {}
+    )
 
     # Fill from the highest tier down, so a name keeps the first tier that has it. Without a namespace,
     # that is the order the registry always had: custom types, then the built-ins.
@@ -488,15 +492,31 @@ def _modules_tier(modules: Sequence[str]) -> dict[str, _Target]:
     )
 
 
-def _entry_point_tier(group: str) -> dict[str, _Target]:
+def _entry_point_tier(group: str, built_in_names: Collection[str]) -> dict[str, _Target]:
+    """The group's entry points by name, without any that would replace a built-in capability.
+
+    Installed packages fill this tier, not the caller, so they can add capability names but never change
+    what a built-in name means: an entry point named like one is ignored with a warning naming its package.
+    Overriding a built-in stays something the caller does on purpose, through `types` or `names`.
+    """
+    entries: list[tuple[str, _Target]] = []
+    for ep in importlib.metadata.entry_points(group=group):
+        if ep.name in built_in_names:
+            package = ep.dist.name if ep.dist is not None else 'an unknown package'
+            warnings.warn(
+                f'Ignoring the {ep.name!r} capability entry point in the {group!r} group from {package!r}: '
+                f'entry points can add capabilities but not replace the built-in {ep.name!r}. '
+                'To use it anyway, list it in `CapabilityNamespace.names` or `types`.',
+                UserWarning,
+                stacklevel=4,
+            )
+            continue
+        # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too. An entry point can
+        # name a bare module, which then fails as "not a capability"; typeshed types `attr` as `str`, but it is
+        # `None` for a bare module.
+        entries.append((ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module))
     return _named_tier(
-        # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too.
-        [
-            # An entry point can name a bare module, which then fails as "not a capability".
-            # typeshed types `attr` as `str`, but it is `None` for a bare module.
-            (ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module)
-            for ep in importlib.metadata.entry_points(group=group)
-        ],
+        entries,
         f'the `{group}` entry points',
         # Installed packages fill this tier, not the caller, so a clash breaks only specs that use the name.
         lazy=True,
