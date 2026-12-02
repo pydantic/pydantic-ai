@@ -942,9 +942,12 @@ async def test_on_cancel_exception_ends_stream_with_run_error() -> None:
             EventType.RUN_ERROR,
         ]
     )
-    error = events[-1]
-    assert isinstance(error, RunErrorEvent)
-    assert error.message == 'Could not save the conversation'
+    assert [event.model_dump(exclude={'timestamp'}, exclude_none=True) for event in events[-2:]] == snapshot(
+        [
+            {'type': EventType.CUSTOM, 'name': 'saving', 'value': 3},
+            {'type': EventType.RUN_ERROR, 'message': 'Could not save the conversation'},
+        ]
+    )
 
 
 async def test_aclose_finalizes_native_stream_in_the_closing_task() -> None:

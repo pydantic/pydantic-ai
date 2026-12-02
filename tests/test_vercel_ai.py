@@ -4533,16 +4533,6 @@ async def test_run_stream_cancelled():
     assert not any(isinstance(event, dict) and event['type'] in {'error', 'finish'} for event in events)
 
 
-async def _stream_args_then_cancel(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-    """Stream part of a tool call's arguments, then cancel the run once the adapter has taken them."""
-    yield {0: DeltaToolCall(name='get_weather', json_args='{"location": ', tool_call_id='call-weather')}
-    ctx = get_current_run_context()
-    assert ctx is not None
-    ctx.cancel()
-    await asyncio.Event().wait()
-    raise AssertionError('unreachable')  # pragma: no cover
-
-
 @pytest.mark.parametrize('sdk_version', [5, 6])
 async def test_run_stream_on_cancel_exception_mid_arguments(sdk_version: Literal[5, 6]):
     """An exception `on_cancel` raises ends the stream with an `error` chunk in place of `abort`.
@@ -4550,7 +4540,17 @@ async def test_run_stream_on_cancel_exception_mid_arguments(sdk_version: Literal
     The tool call the cancellation stopped mid-arguments is left as a cancelled run leaves it: `on_error` doesn't
     announce it with `tool-input-available` on v5, which would have the client run it, or close it as failed on v6.
     """
-    agent = Agent(model=FunctionModel(stream_function=_stream_args_then_cancel))
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        # Cancel once the adapter has taken the partial arguments, so the call is still streaming when the run stops.
+        yield {0: DeltaToolCall(name='get_weather', json_args='{"location": ', tool_call_id='call-weather')}
+        ctx = get_current_run_context()
+        assert ctx is not None
+        ctx.cancel()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
 
     @agent.tool_plain
     def get_weather(location: str) -> str:
