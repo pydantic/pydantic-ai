@@ -123,6 +123,8 @@ When the approved call resumes, the model's arguments are validated again, hooks
 
 Once you've gathered the user's approvals or denials, you can build a [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults] object with an `approvals` dictionary that maps each tool call ID to a boolean, a [`ToolApproved`][pydantic_ai.tools.ToolApproved] object (with optional `override_args`), or a [`ToolDenied`][pydantic_ai.tools.ToolDenied] object (with an optional custom `message` to provide to the model). You can also provide a `metadata` dictionary on `DeferredToolResults` that maps each tool call ID to a dictionary of metadata that will be available in the tool's [`RunContext.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata] attribute. This `DeferredToolResults` object can then be provided to one of the agent run methods as `deferred_tool_results`, alongside the original run's [message history](message-history.md) or its [conversation](#pausing-a-conversation), which also keeps the requests for when the answers come later.
 
+With [instrumentation](logfire.md) enabled, each resolved approval decision is recorded on its tool span as `pydantic_ai.tool.approval.decision` (`'approved'` or `'denied'`). Denied calls emit a tool span even though the tool function does not run, and both outcomes respect `include_content=False` by withholding tool arguments, results, and denial messages while keeping the decision attribute.
+
 Here's an example that shows how to require approval for all file deletions, and for updates of specific protected files:
 
 ```python {title="tool_requires_approval.py"}

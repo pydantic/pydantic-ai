@@ -37,6 +37,7 @@ from pydantic_ai._instrumentation import (
     safe_to_json,
     serialize_any,
     tool_result_otel_value,
+    tool_span_attributes,
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
@@ -663,39 +664,12 @@ class Instrumentation(AbstractCapability[Any]):
         raise error
 
     def _tool_span_attributes(self, call: ToolCallPart) -> dict[str, Any]:
-        """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
-
-        Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
-        attributes — they only differ in how the result is serialized and which exceptions
-        are special-cased, which stays in the call-site `try/except`.
-        """
-        names = self._instrumentation_names
-        include_content = self.settings.include_content
-        return {
-            'gen_ai.operation.name': 'execute_tool',
-            'gen_ai.tool.name': call.tool_name,
-            'gen_ai.tool.call.id': call.tool_call_id,
-            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
-            **get_agent_run_baggage_attributes(),
-            'logfire.msg': f'running tool: {call.tool_name}',
-            'logfire.json_schema': to_json(
-                {
-                    'type': 'object',
-                    'properties': {
-                        **(
-                            {
-                                names.tool_arguments_attr: {'type': 'object'},
-                                names.tool_result_attr: {'type': 'object'},
-                            }
-                            if include_content
-                            else {}
-                        ),
-                        'gen_ai.tool.name': {},
-                        'gen_ai.tool.call.id': {},
-                    },
-                }
-            ).decode(),
-        }
+        """Build the span attributes shared by `wrap_tool_execute` and `on_tool_validate_error`."""
+        return tool_span_attributes(
+            call,
+            self._instrumentation_names,
+            include_content=self.settings.include_content,
+        )
 
     async def _run_tool_span(
         self,
@@ -817,6 +791,8 @@ class Instrumentation(AbstractCapability[Any]):
         handler: WrapToolExecuteHandler,
     ) -> Any:
         attributes = self._tool_span_attributes(call)
+        if ctx.tool_call_approved:
+            attributes[self._instrumentation_names.tool_approval_decision_attr] = 'approved'
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,

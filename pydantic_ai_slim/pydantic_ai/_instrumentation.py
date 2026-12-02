@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry.baggage import get_baggage, remove_baggage
-from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, Status, StatusCode, Tracer, get_current_span
+from opentelemetry.trace import INVALID_SPAN, NoOpTracer, Span, SpanKind, Status, StatusCode, Tracer, get_current_span
 from opentelemetry.util.types import AttributeValue
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 from pydantic_core import PydanticSerializationError, to_json
@@ -30,13 +30,21 @@ if TYPE_CHECKING:
 
     from genai_prices.types import PriceCalculation
 
+    from pydantic_ai._run_context import RunContext
     from pydantic_ai.capabilities.abstract import AbstractCapability
-    from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ModelResponse, MultiModalContent
+    from pydantic_ai.messages import (
+        InstructionPart,
+        ModelMessage,
+        ModelRequest,
+        ModelResponse,
+        MultiModalContent,
+        ToolCallPart,
+    )
     from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
     from pydantic_ai.models.instrumented import InstrumentationSettings
     from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
     from pydantic_ai.settings import ModelSettings
-    from pydantic_ai.tools import AgentDepsT, ToolDefinition
+    from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolDenied
     from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 
 DEFAULT_INSTRUMENTATION_VERSION = 5
@@ -1404,6 +1412,9 @@ class InstrumentationNames:
     tool_deferral_name_attr: ClassVar[str] = 'pydantic_ai.tool.deferral.name'
     tool_deferral_metadata_attr: ClassVar[str] = 'pydantic_ai.tool.deferral.metadata'
 
+    # Set on tool spans for calls resolved through an approval decision ('approved' or 'denied')
+    tool_approval_decision_attr: ClassVar[str] = 'pydantic_ai.tool.approval.decision'
+
     # Set on tool spans for calls that failed before execution; absent on execution failures
     tool_failure_stage_attr: ClassVar[str] = 'pydantic_ai.tool.failure_stage'
 
@@ -1484,3 +1495,73 @@ class InstrumentationNames:
         if self.output_tool_span_name == 'execute_tool':
             return f'execute_tool {tool_name}'
         return self.output_tool_span_name
+
+
+def tool_span_attributes(
+    call: ToolCallPart,
+    names: InstrumentationNames,
+    *,
+    include_content: bool,
+    msg: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical `execute_tool` span attributes for a tool call."""
+    return {
+        'gen_ai.operation.name': 'execute_tool',
+        'gen_ai.tool.name': call.tool_name,
+        'gen_ai.tool.call.id': call.tool_call_id,
+        **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
+        **get_agent_run_baggage_attributes(),
+        'logfire.msg': msg or f'running tool: {call.tool_name}',
+        'logfire.json_schema': to_json(
+            {
+                'type': 'object',
+                'properties': {
+                    **(
+                        {
+                            names.tool_arguments_attr: {'type': 'object'},
+                            names.tool_result_attr: {'type': 'object'},
+                        }
+                        if include_content
+                        else {}
+                    ),
+                    'gen_ai.tool.name': {},
+                    'gen_ai.tool.call.id': {},
+                },
+            }
+        ).decode(),
+    }
+
+
+def record_denied_tool_call_span(
+    ctx: RunContext[Any] | None,
+    call: ToolCallPart,
+    denied: ToolDenied,
+) -> None:
+    """Emit a tool span for a deferred tool call whose approval was denied.
+
+    Denied calls never reach `wrap_tool_execute` because the tool body does not run.
+    Recording a span here gives operators auditing approval controls a per-call trace
+    record for denials alongside the `'approved'` marker on executed calls.
+    """
+    if ctx is None or isinstance(ctx.tracer, NoOpTracer):
+        return
+    names = InstrumentationNames.for_version(ctx.instrumentation_version)
+    include_content = ctx.trace_include_content
+    attributes = tool_span_attributes(
+        call,
+        names,
+        include_content=include_content,
+        msg=f'tool call denied: {call.tool_name}',
+    )
+    attributes[names.tool_approval_decision_attr] = 'denied'
+    if ctx.realtime:
+        attributes['pydantic_ai.realtime'] = True
+    with start_as_current_span(
+        ctx.tracer,
+        names.get_tool_span_name(call.tool_name),
+        attributes=attributes,
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        if include_content and span.is_recording():
+            span.set_attribute(names.tool_result_attr, denied.message)

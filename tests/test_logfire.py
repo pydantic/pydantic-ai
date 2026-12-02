@@ -32,7 +32,13 @@ from pydantic_ai import (
 )
 from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    Hooks,
+    ProcessHistory,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import (
@@ -49,7 +55,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
-from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
+from pydantic_ai.tools import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    RunContext,
+    ToolApproved,
+    ToolDefinition,
+    ToolDenied,
+)
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -4599,6 +4612,254 @@ def test_deferral_unexpected_exception_still_errors_v5(capfire: CaptureLogfire) 
     # No deferral attributes should be set
     assert 'pydantic_ai.tool.deferral.name' not in tool_span['attributes']
     assert 'pydantic_ai.tool.deferral.metadata' not in tool_span['attributes']
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+def test_deferred_tool_approval_decision_resume(capfire: CaptureLogfire, include_content: bool) -> None:
+    """Resuming deferred tool calls records `'approved'` and `'denied'` decisions and honors `include_content`."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('approve_me', {'x': 'private-arg-1'}, tool_call_id='call-approve'),
+                    ToolCallPart('deny_me', {'x': 'private-arg-2'}, tool_call_id='call-deny'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5, include_content=include_content))],
+    )
+    executed: list[str] = []
+
+    @agent.tool
+    def approve_me(ctx: RunContext[Any], x: str) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+        executed.append(f'approve_me:{x}')
+        return f'ran:{x}'
+
+    @agent.tool
+    def deny_me(ctx: RunContext[Any], x: str) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+        executed.append(f'deny_me:{x}')  # pragma: no cover
+        return f'ran:{x}'  # pragma: no cover
+
+    first = agent.run_sync('go')
+    assert isinstance(first.output, DeferredToolRequests)
+    assert [c.tool_call_id for c in first.output.approvals] == ['call-approve', 'call-deny']
+
+    deferral_spans = [s for s in _get_spans(capfire) if s['attributes'].get('gen_ai.operation.name') == 'execute_tool']
+    assert len(deferral_spans) == 2
+    for span in deferral_spans:
+        assert span['attributes']['pydantic_ai.tool.deferral.name'] == 'ApprovalRequired'
+        assert 'pydantic_ai.tool.approval.decision' not in span['attributes']
+
+    capfire.exporter.clear()
+
+    resumed = agent.run_sync(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={
+                'call-approve': ToolApproved(),
+                'call-deny': ToolDenied('private-denial-reason'),
+            }
+        ),
+    )
+    assert resumed.output == 'done'
+    assert executed == ['approve_me:private-arg-1']
+
+    tool_spans = {
+        s['attributes']['gen_ai.tool.call.id']: s
+        for s in _get_spans(capfire)
+        if s['attributes'].get('gen_ai.operation.name') == 'execute_tool'
+    }
+    assert set(tool_spans) == {'call-approve', 'call-deny'}
+
+    approved_span = tool_spans['call-approve']
+    assert approved_span['name'] == 'execute_tool approve_me'
+    assert approved_span['attributes']['logfire.msg'] == 'running tool: approve_me'
+    assert approved_span['attributes']['pydantic_ai.tool.approval.decision'] == 'approved'
+    _assert_span_ok_without_exception(approved_span)
+
+    denied_span = tool_spans['call-deny']
+    assert denied_span['name'] == 'execute_tool deny_me'
+    assert denied_span['attributes']['gen_ai.tool.name'] == 'deny_me'
+    assert denied_span['attributes']['logfire.msg'] == 'tool call denied: deny_me'
+    assert denied_span['attributes']['pydantic_ai.tool.approval.decision'] == 'denied'
+    _assert_span_ok_without_exception(denied_span)
+
+    if include_content:
+        assert approved_span['attributes']['gen_ai.tool.call.arguments'] == {'x': 'private-arg-1'}
+        assert approved_span['attributes']['gen_ai.tool.call.result'] == 'ran:private-arg-1'
+        assert denied_span['attributes']['gen_ai.tool.call.arguments'] == {'x': 'private-arg-2'}
+        assert denied_span['attributes']['gen_ai.tool.call.result'] == 'private-denial-reason'
+    else:
+        for span in (approved_span, denied_span):
+            assert 'gen_ai.tool.call.arguments' not in span['attributes']
+            assert 'gen_ai.tool.call.result' not in span['attributes']
+        serialized = str(capfire.exporter.exported_spans_as_dict())
+        assert 'private-arg-1' not in serialized
+        assert 'private-arg-2' not in serialized
+        assert 'private-denial-reason' not in serialized
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_approval_decision_inline_handler(capfire: CaptureLogfire) -> None:
+    """Inline `HandleDeferredToolCalls` resolution records `'approved'` and `'denied'` decisions."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('approve_me', {'x': 1}, tool_call_id='call-approve'),
+                    ToolCallPart('deny_me', {'x': 2}, tool_call_id='call-deny'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    def handle_deferred(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(
+            approvals={
+                'call-approve': True,
+                'call-deny': ToolDenied('blocked by policy'),
+            }
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5)),
+            HandleDeferredToolCalls(handler=handle_deferred),
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def approve_me(x: int) -> int:
+        return x + 1
+
+    @agent.tool_plain(requires_approval=True)
+    def deny_me(x: int) -> int:  # pragma: no cover
+        return x + 1
+
+    result = agent.run_sync('go')
+    assert result.output == 'done'
+
+    tool_spans = [s for s in _get_spans(capfire) if s['attributes'].get('gen_ai.operation.name') == 'execute_tool']
+    decisions = [
+        (
+            s['attributes']['gen_ai.tool.call.id'],
+            s['attributes'].get('pydantic_ai.tool.deferral.name'),
+            s['attributes'].get('pydantic_ai.tool.approval.decision'),
+        )
+        for s in tool_spans
+    ]
+    assert set(decisions) == {
+        ('call-approve', None, 'approved'),
+        ('call-deny', None, 'denied'),
+    }
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_approval_decision_handle_call_inline(capfire: CaptureLogfire) -> None:
+    """Single-call inline resolution via `ToolManager.handle_call` records approval decisions and leaves normal tools unmarked."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('dispatch', {}, tool_call_id='outer-call')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def handle_deferred(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
+        for call in requests.approvals:
+            if call.tool_call_id == 'inner-approve':
+                approvals[call.tool_call_id] = ToolApproved()
+            else:
+                approvals[call.tool_call_id] = ToolDenied('denied inline')
+        return DeferredToolResults(approvals=approvals)
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5)),
+            HandleDeferredToolCalls(handler=handle_deferred),
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def guarded(x: int) -> int:
+        return x * 10
+
+    @agent.tool
+    async def dispatch(ctx: RunContext[Any]) -> str:
+        assert ctx.tool_manager is not None
+        approved_res = await ctx.tool_manager.handle_call(
+            ToolCallPart('guarded', {'x': 3}, tool_call_id='inner-approve')
+        )
+        denied_res = await ctx.tool_manager.handle_call(ToolCallPart('guarded', {'x': 4}, tool_call_id='inner-deny'))
+        assert approved_res == 30
+        assert denied_res == ToolDenied('denied inline')
+        return 'ok'
+
+    assert agent.run_sync('go').output == 'done'
+
+    tool_spans = [s for s in _get_spans(capfire) if s['attributes'].get('gen_ai.operation.name') == 'execute_tool']
+    outer_spans = [s for s in tool_spans if s['attributes']['gen_ai.tool.call.id'] == 'outer-call']
+    assert len(outer_spans) == 1
+    assert 'pydantic_ai.tool.approval.decision' not in outer_spans[0]['attributes']
+
+    resolved = {
+        s['attributes']['gen_ai.tool.call.id']: s
+        for s in tool_spans
+        if 'pydantic_ai.tool.approval.decision' in s['attributes']
+    }
+    assert set(resolved) == {'inner-approve', 'inner-deny'}
+    assert resolved['inner-approve']['attributes']['pydantic_ai.tool.approval.decision'] == 'approved'
+    assert resolved['inner-deny']['attributes']['pydantic_ai.tool.approval.decision'] == 'denied'
+    assert resolved['inner-deny']['attributes']['gen_ai.tool.call.result'] == 'denied inline'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denied_span_v2(capfire: CaptureLogfire) -> None:
+    """Denied tool spans follow v2 span naming and argument/result attribute names."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('deny_me', {'x': 7}, tool_call_id='call-v2')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=deprecated_instrumentation_settings(version=2))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def deny_me(x: int) -> int:  # pragma: no cover
+        return x
+
+    first = agent.run_sync('go')
+    assert isinstance(first.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    resumed = agent.run_sync(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-v2': ToolDenied('nope')}),
+    )
+    assert resumed.output == 'done'
+
+    denied_span = _get_tool_span(capfire)
+    assert denied_span['name'] == 'running tool'
+    assert denied_span['attributes']['logfire.msg'] == 'tool call denied: deny_me'
+    assert denied_span['attributes']['tool_arguments'] == {'x': 7}
+    assert denied_span['attributes']['tool_response'] == 'nope'
+    assert denied_span['attributes']['pydantic_ai.tool.approval.decision'] == 'denied'
+    _assert_span_ok_without_exception(denied_span)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

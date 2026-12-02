@@ -31,6 +31,7 @@ from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import within_ceiling
+from ._instrumentation import record_denied_tool_call_span
 from ._tool_status import (
     FINAL_RESULT_PROCESSED,
     OUTPUT_EXECUTION_FAILED,
@@ -980,6 +981,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                         raise RuntimeError('Expected validated tool call')  # pragma: no cover
                     tool_result = await self._execute_tool_call(validated)
                 case ToolDenied():
+                    record_denied_tool_call_span(self.tool_manager.ctx, call, tool_call_result)
                     tool_result = tool_call_result
                 case exceptions.ToolFailed():
                     m = _messages.ToolReturnPart(
