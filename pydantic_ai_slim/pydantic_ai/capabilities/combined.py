@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -634,6 +634,46 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 await capability.before_run(cap_ctx)
+
+    # --- Activation lifecycle hooks ---
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Activate each active child that isn't yet, in dispatch order, recording it in the run's activation record.
+
+        If a child's `on_activate` raises, the children this call activated before it are deactivated again, so
+        a failed activation leaves nothing of it behind.
+        """
+        activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+        newly_activated: list[AbstractCapability[AgentDepsT]] = []
+        try:
+            for capability in self._dispatch:
+                if id(capability) in activated or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                    continue
+                await capability.on_activate(cap_ctx)
+                activated[id(capability)] = capability
+                newly_activated.append(capability)
+        except Exception as error:
+            if rollback_errors := await _deactivate_in_order(reversed(newly_activated), ctx):
+                raise ExceptionGroup(
+                    '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
+                ) from None
+            raise
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Deactivate every child the run activated, in reverse order of activation, then raise what failed.
+
+        A failing `on_deactivate` doesn't stop the others: its exception is raised once all of them ran, with
+        several raised together as an `ExceptionGroup`.
+        """
+        activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+        mine = {id(capability) for capability in self._dispatch}
+        errors = await _deactivate_in_order(
+            [capability for key, capability in reversed(activated.items()) if key in mine], ctx
+        )
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup('`on_deactivate` failed for several capabilities', errors)
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         for capability in self._dispatch:
@@ -1356,6 +1396,23 @@ def _settings_entry(
 
         return attributed_settings
     return cap_settings
+
+
+async def _deactivate_in_order(
+    capabilities: Iterable[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT]
+) -> list[Exception]:
+    """Deactivate `capabilities` in the order given, dropping each from the run's activation record first.
+
+    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped.
+    """
+    errors: list[Exception] = []
+    for capability in list(capabilities):
+        ctx._activated_capabilities.pop(id(capability), None)  # pyright: ignore[reportPrivateUsage]
+        try:
+            await capability.on_deactivate(_ctx_for_cap(capability, ctx))
+        except Exception as error:
+            errors.append(error)
+    return errors
 
 
 def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:

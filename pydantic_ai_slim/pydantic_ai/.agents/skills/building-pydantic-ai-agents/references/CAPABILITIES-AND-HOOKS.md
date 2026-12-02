@@ -142,6 +142,7 @@ agent = Agent('openai:gpt-5.2', name='hooks_agent', capabilities=[hooks])
 Important hook families:
 
 - run-level hooks (`before_run`, `after_run`, `wrap_run`, `on_run_error`)
+- activation hooks (`on_activate`, `on_deactivate`), which fire once per activation of a capability rather than once per run
 - node-level hooks (`before_node_run`, `after_node_run`, `wrap_node_run`, `on_node_run_error`)
 - model-request hooks (`before_model_request`, `prepare_model_request`, `after_model_request`, `wrap_model_request`, `on_model_request_error`)
 - tool-validation and tool-execution hooks, each with `before_*`, `after_*`, `wrap_*`, and `on_*_error` variants
@@ -232,6 +233,23 @@ Reach for a custom capability when:
 Keep custom capabilities focused. If the user only needs one tool or one hook, do not introduce a capability.
 
 Give a capability an `id` when its instructions should be addressable. You declare `InstructionPart.name`; the framework issues `InstructionPart.id` as an `InstructionId`, whose source identifies the agent, toolset, or capability and whose optional name identifies one named part. It renders and serializes as `agent`, `toolset:<id>`, `capability:<id>`, or one of those followed by `:<name>`. Compare the structured source and name in Python; use `str(part.id)` only when a persisted string key is required. Naming a part whose source has no `id` of its own leaves `id` as `None`: the name still travels with the part, but nothing addresses it.
+
+### Set Up and Tear Down With `on_activate` and `on_deactivate`
+
+`before_run` and `wrap_run` run once, when the run starts, for the capabilities active then; a deferred capability loaded mid-run (by the model's `load_capability` or `ctx.load_capability()`) never gets them. Put what a capability sets up for itself, and that must also work when it's loaded mid-run, in `on_activate(ctx)`, and release it in `on_deactivate(ctx)`; keep `before_run` for checks that concern the run as a whole.
+
+| When | `on_activate` | `on_deactivate` |
+|---|---|---|
+| Always-on, or deferred and already loaded in the history the run resumes from | As the run's first step begins | At run end |
+| Deferred, loaded by the model | In the `load_capability` call, after its toolsets are entered | At run end |
+| Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
+| Run fails or is cancelled | | Still runs, shielded from cancellation |
+
+- Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`.
+- A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere it propagates and fails the run.
+- Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several.
+- Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. A realtime session is a run and fires them too.
+- `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.
 
 ### Isolate Mutable State Per Run
 

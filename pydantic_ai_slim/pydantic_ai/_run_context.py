@@ -567,6 +567,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     this one is the answer for a call the model has already made, where it is. See `AnchoredEvidence`.
     """
 
+    _activated_capabilities: dict[int, AbstractCapability[RunContextAgentDepsT]] = field(
+        default_factory=lambda: {}, repr=False
+    )
+    """The capabilities `on_activate` ran for in this run, in order of activation, keyed by `id()`.
+
+    What guarantees each is deactivated exactly once. Shared by reference by every copy of the run's context, like
+    `loaded_capability_ids`.
+    """
+
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
     """The capability whose hook is currently being dispatched, if any."""
 

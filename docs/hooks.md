@@ -130,8 +130,12 @@ Use on-demand hooks for optional behavior that only applies after the capability
 | `after_run` | `after_run=` | `after_run` |
 | `run` | `run=` | `wrap_run` |
 | `run_error` | `run_error=` | `on_run_error` |
+| `activate` | `activate=` | `on_activate` |
+| `deactivate` | `deactivate=` | `on_deactivate` |
 
 The run lifecycle is dispatched once per agent run. `wrap_run` (registered via `hooks.on.run`) runs once and encloses `before_run`, graph iteration with `on_run_error` recovery, and `after_run`; a wrapper that does not call its handler skips those inner hooks.
+
+`activate` and `deactivate` fire each time a capability becomes active and stops being active, rather than once per run: unlike `before_run`, `activate` also fires for a [deferred capability](capabilities/on-demand.md) the model or your code loads mid-run, and `deactivate` runs for every active capability when the run ends, even when it fails or is cancelled. Use them for setup and teardown that must also work for a capability loaded mid-run; [Activation hooks](capabilities/custom.md#activation-hooks) has the table of when each fires. On a deferred `Hooks` instance, they fire when it's loaded.
 
 A [realtime session](realtime/capabilities.md) is a run: the same four hooks fire once around the session, with `wrap_run` recovery and `after_run` result transformation applied when the session closes.
 

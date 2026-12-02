@@ -1,0 +1,489 @@
+"""`on_activate` and `on_deactivate` fire once per activation of a capability, including one loaded mid-run."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import anyio
+import anyio.lowlevel
+import pytest
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    Hooks,
+    WrapperCapability,
+)
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.toolsets import FunctionToolset
+
+from ._inline_snapshot import snapshot
+
+pytestmark = pytest.mark.anyio
+
+
+class _Toolset(FunctionToolset[Any]):
+    """A toolset that writes when it's entered and exited, to the log it was given."""
+
+    def __init__(self, log: list[str], name: str) -> None:
+        super().__init__(id=f'{name}-tools')
+        self.log = log
+        self.name = name
+
+        @self.tool_plain
+        def lookup() -> str:
+            return f'{name} looked up'
+
+    async def __aenter__(self):
+        self.log.append(f'{self.name}: toolset enter')
+        return await super().__aenter__()
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        self.log.append(f'{self.name}: toolset exit')
+        return await super().__aexit__(*args)
+
+
+@dataclass
+class _Recorder(AbstractCapability[Any]):
+    """A capability that writes each lifecycle hook it receives to a shared log."""
+
+    log: list[str] = field(default_factory=list[str])
+    fail_activate: int = 0
+    fail_deactivate: bool = False
+    with_toolset: bool = True
+
+    def __post_init__(self) -> None:
+        self.toolset = _Toolset(self.log, self.id or 'anon') if self.with_toolset else None
+
+    def get_toolset(self) -> _Toolset | None:
+        return self.toolset
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        self.log.append(f'{self.id}: before_run')
+
+    async def on_activate(self, ctx: RunContext[Any]) -> None:
+        if self.fail_activate:
+            self.fail_activate -= 1
+            raise RuntimeError(f'{self.id} cannot activate')
+        self.log.append(f'{self.id}: activate (active={self.id in ctx.active_capability_ids})')
+
+    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+        self.log.append(f'{self.id}: deactivate')
+        if self.fail_deactivate:
+            raise RuntimeError(f'{self.id} cannot deactivate')
+
+
+def _recorder(name: str, log: list[str], *, deferred: bool = False, **kwargs: Any) -> _Recorder:
+    return _Recorder(
+        log=log, id=name, description=f'The {name}.' if deferred else None, defer_loading=deferred, **kwargs
+    )
+
+
+def _answers(log: list[str]):
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        log.append('model request')
+        return ModelResponse(parts=[TextPart('done')])
+
+    return answer
+
+
+def _loads(log: list[str], *names: str):
+    """Loads each of `names` in turn, one per response, then answers."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        log.append('model request')
+        if len(returns) < len(names):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': names[len(returns)]})])
+        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+    return model_fn
+
+
+async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at_the_end() -> None:
+    log: list[str] = []
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log)])
+
+    await agent.run('hi')
+
+    assert log == snapshot(
+        [
+            'audit: before_run',
+            'audit: toolset enter',
+            'audit: activate (active=True)',
+            'model request',
+            'audit: deactivate',
+            'audit: toolset exit',
+        ]
+    )
+
+
+async def test_a_deferred_capability_that_is_never_loaded_is_never_activated() -> None:
+    log: list[str] = []
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('billing', log, deferred=True)])
+
+    await agent.run('hi')
+
+    assert log == ['model request']
+
+
+async def test_a_capability_the_model_loads_activates_at_the_load_and_deactivates_at_the_end() -> None:
+    log: list[str] = []
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[_recorder('billing', log, deferred=True)])
+
+    result = await agent.run('hi')
+
+    # Activated inside the `load_capability` call, once its toolset is entered, so before the model's next request.
+    # `before_run` isn't run late for it.
+    assert log == snapshot(
+        [
+            'model request',
+            'billing: toolset enter',
+            'billing: activate (active=True)',
+            'model request',
+            'billing: deactivate',
+            'billing: toolset exit',
+        ]
+    )
+    assert "Capability 'billing' loaded" in str(result.output)
+
+
+@pytest.mark.parametrize('where', ['before_run', 'before_model_request', 'tool'])
+async def test_a_capability_loaded_from_code_activates_before_the_request_that_follows(where: str) -> None:
+    log: list[str] = []
+    hooks = Hooks[Any]()
+
+    @hooks.on.before_run
+    def load_before_run(ctx: RunContext[Any]) -> None:
+        if where == 'before_run':
+            ctx.load_capability('billing')
+
+    @hooks.on.before_model_request
+    def load_before_request(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        if where == 'before_model_request':
+            ctx.load_capability('billing')
+        return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        log.append('model request')
+        if where == 'tool' and len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('open_case', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_recorder('billing', log, deferred=True), hooks])
+
+    @agent.tool
+    def open_case(ctx: RunContext[Any]) -> str:
+        ctx.load_capability('billing')
+        return 'opened'
+
+    await agent.run('hi')
+
+    # Not in the load's own step, which had no toolset to enter or hook to run for it yet, but where the request it
+    # rides on is prepared, and once, however many requests follow. `before_run` isn't run late for it.
+    assert (
+        log
+        == {
+            'before_run': [
+                'billing: toolset enter',
+                'billing: activate (active=True)',
+                'model request',
+                'billing: deactivate',
+                'billing: toolset exit',
+            ],
+            'before_model_request': [
+                'billing: toolset enter',
+                'billing: activate (active=True)',
+                'model request',
+                'billing: deactivate',
+                'billing: toolset exit',
+            ],
+            'tool': [
+                'model request',
+                'billing: toolset enter',
+                'billing: activate (active=True)',
+                'model request',
+                'billing: deactivate',
+                'billing: toolset exit',
+            ],
+        }[where]
+    )
+
+
+async def test_a_capability_loaded_in_the_history_a_run_resumes_from_activates_at_its_start() -> None:
+    log: list[str] = []
+    capability = _recorder('billing', log, deferred=True)
+    first = await Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability]).run('hi')
+    log.clear()
+
+    await Agent(FunctionModel(_answers(log)), capabilities=[capability]).run(
+        'again', message_history=first.all_messages()
+    )
+
+    assert log == snapshot(
+        [
+            'billing: before_run',
+            'billing: toolset enter',
+            'billing: activate (active=True)',
+            'model request',
+            'billing: deactivate',
+            'billing: toolset exit',
+        ]
+    )
+
+
+async def test_capabilities_deactivate_in_reverse_order_of_activation() -> None:
+    log: list[str] = []
+    agent = Agent(
+        FunctionModel(_loads(log, 'late')),
+        capabilities=[
+            _recorder('first', log, with_toolset=False),
+            _recorder('late', log, deferred=True, with_toolset=False),
+            _recorder('second', log, with_toolset=False),
+        ],
+    )
+
+    await agent.run('hi')
+
+    assert [line for line in log if 'activate' in line or 'deactivate' in line] == snapshot(
+        [
+            'first: activate (active=True)',
+            'second: activate (active=True)',
+            'late: activate (active=True)',
+            'late: deactivate',
+            'second: deactivate',
+            'first: deactivate',
+        ]
+    )
+
+
+async def test_a_deferred_group_activates_and_deactivates_with_its_children() -> None:
+    log: list[str] = []
+    group = CombinedCapability[Any](
+        [_recorder('one', log, with_toolset=False), _recorder('two', log, with_toolset=False)],
+        id='group',
+        description='A group.',
+        defer_loading=True,
+    )
+    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+
+    await agent.run('hi')
+
+    assert log == snapshot(
+        [
+            'model request',
+            'one: activate (active=True)',
+            'two: activate (active=True)',
+            'model request',
+            'two: deactivate',
+            'one: deactivate',
+        ]
+    )
+
+
+async def test_a_run_that_fails_still_deactivates() -> None:
+    log: list[str] = []
+
+    def fails(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('model down')
+
+    agent = Agent(FunctionModel(fails), capabilities=[_recorder('audit', log)])
+
+    with pytest.raises(RuntimeError, match='model down'):
+        await agent.run('hi')
+
+    assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
+
+
+async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellation() -> None:
+    log: list[str] = []
+    scope = anyio.CancelScope()
+
+    @dataclass
+    class Slow(_Recorder):
+        async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+            # A checkpoint in a cancelled scope raises, unless the teardown is shielded from it.
+            await anyio.lowlevel.checkpoint()
+            await super().on_deactivate(ctx)
+
+    async def cancels(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(cancels), capabilities=[Slow(log=log, id='audit', with_toolset=False)])
+    with scope:
+        await agent.run('hi')
+
+    assert scope.cancelled_caught
+    assert log == ['audit: before_run', 'audit: activate (active=True)', 'audit: deactivate']
+
+
+async def test_a_failing_on_activate_at_the_start_fails_the_run_and_deactivates_the_rest() -> None:
+    log: list[str] = []
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[
+            _recorder('first', log, with_toolset=False),
+            _recorder('second', log, fail_activate=1, with_toolset=False),
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match='second cannot activate'):
+        await agent.run('hi')
+
+    assert log == ['first: before_run', 'second: before_run', 'first: activate (active=True)', 'first: deactivate']
+
+
+async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_failure() -> None:
+    log: list[str] = []
+    capability = _recorder('billing', log, deferred=True, fail_activate=1)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+
+    result = await agent.run('hi')
+
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert 'billing cannot activate' in str(result.output)
+    # Its toolset is exited again, it stays unloaded, and it was never active to deactivate.
+    assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit', 'model request'])
+
+
+async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
+    log: list[str] = []
+    group = CombinedCapability[Any](
+        [_recorder('one', log, with_toolset=False), _recorder('two', log, fail_activate=1, with_toolset=False)],
+        id='group',
+        description='A group.',
+        defer_loading=True,
+    )
+    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+
+    result = await agent.run('hi')
+
+    assert "Couldn't load capability 'group'" in str(result.output)
+    assert log == ['model request', 'one: activate (active=True)', 'one: deactivate', 'model request']
+
+
+async def test_a_failing_rollback_is_raised_with_the_failed_activation() -> None:
+    log: list[str] = []
+    group = CombinedCapability[Any](
+        [
+            _recorder('one', log, fail_deactivate=True, with_toolset=False),
+            _recorder('two', log, fail_activate=1, with_toolset=False),
+        ],
+        id='group',
+        description='A group.',
+        defer_loading=True,
+    )
+    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+
+    result = await agent.run('hi')
+
+    assert 'two cannot activate' in str(result.output)
+    assert log == ['model request', 'one: activate (active=True)', 'one: deactivate', 'model request']
+
+
+async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards() -> None:
+    log: list[str] = []
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[
+            _recorder('first', log, fail_deactivate=True, with_toolset=False),
+            _recorder('second', log, with_toolset=False),
+            _recorder('third', log, fail_deactivate=True, with_toolset=False),
+        ],
+    )
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await agent.run('hi')
+
+    assert sorted(str(error) for error in exc_info.value.exceptions) == [
+        'first cannot deactivate',
+        'third cannot deactivate',
+    ]
+    assert log[-3:] == ['third: deactivate', 'second: deactivate', 'first: deactivate']
+
+    single = Agent(
+        FunctionModel(_answers([])), capabilities=[_recorder('only', [], fail_deactivate=True, with_toolset=False)]
+    )
+    with pytest.raises(RuntimeError, match='only cannot deactivate'):
+        await single.run('hi')
+
+
+async def test_wrappers_and_hooks_receive_the_pair() -> None:
+    log: list[str] = []
+    hooks = Hooks[Any]()
+
+    @hooks.on.activate
+    async def activate(ctx: RunContext[Any]) -> None:
+        log.append('hooks: activate')
+
+    @hooks.on.deactivate(timeout=5)
+    def deactivate(ctx: RunContext[Any]) -> None:
+        log.append('hooks: deactivate')
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[WrapperCapability(wrapped=_recorder('audit', log, with_toolset=False)), hooks],
+    )
+
+    await agent.run('hi')
+
+    assert [line for line in log if 'activate' in line] == [
+        'audit: activate (active=True)',
+        'hooks: activate',
+        'hooks: deactivate',
+        'audit: deactivate',
+    ]
+
+
+async def test_a_single_capability_without_a_combination_is_activated() -> None:
+    log: list[str] = []
+    capability = _recorder('audit', log, with_toolset=False)
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[capability])
+
+    await agent.run('hi')
+
+    assert log == ['audit: before_run', 'audit: activate (active=True)', 'model request', 'audit: deactivate']
+
+
+async def test_a_run_resumed_with_deferred_tool_results_activates_before_it_executes_the_tool() -> None:
+    log: list[str] = []
+
+    def calls_the_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {}, tool_call_id='refund')])
+        return ModelResponse(parts=[TextPart('refunded')])
+
+    agent = Agent(
+        FunctionModel(calls_the_tool),
+        capabilities=[_recorder('audit', log, with_toolset=False)],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def refund() -> str:
+        log.append('refund')
+        return 'done'
+
+    first = await agent.run('hi')
+    assert isinstance(first.output, DeferredToolRequests)
+    log.clear()
+
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'refund': True}),
+    )
+
+    assert log == ['audit: before_run', 'audit: activate (active=True)', 'refund', 'audit: deactivate']
