@@ -216,6 +216,9 @@ k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 # TODO(adtyavrdhn): Remove after 2026-11-30 10:00 UTC, then run `uv lock` and
 # `uv lock --script .github/scripts/pydantic-ai-runner`.
 boxd = "2026-11-23T10:00:00Z"
+# semver 3.1.3 fixes GHSA-3qgw-g8j9-rcg4. This cutoff admits it and leaves out 3.2.0.
+# TODO(dsfaccini): Remove after 2026-12-03 10:00 UTC, then run `uv lock`.
+semver = "2026-11-26T10:00:00Z"
 
 [dependency-groups]
 dev = [
