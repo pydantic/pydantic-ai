@@ -1024,7 +1024,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
       the server. Only a history an adapter run produced carries the UI message ids this matches on;
       for one persisted another way, a regenerate is always rejected and an edit is appended.
     - A client tool result is kept only if it answers a tool call that is still unanswered at the end
-      of `message_history`. Others are dropped with a warning.
+      of `message_history`. Others are dropped with a warning. A kept result is rebuilt from the stored
+      call it answers, so it takes that call's tool name, whatever tool the client's own messages name.
     - A tool approval or denial from the request has to answer a tool call that is still unanswered at
       the end of `message_history`. A request with one that doesn't, such as for a tool call the model
       didn't make or one that was already answered, is rejected with a protocol error event, and no tool
