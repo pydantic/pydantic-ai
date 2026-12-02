@@ -33,6 +33,7 @@ from typing import Literal
 
 import pytest
 
+from pydantic_ai.exceptions import ModelFeature, ModelFeatureUnsupportedError
 from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
@@ -165,7 +166,19 @@ FEATURES = [
 
 FEATURE_IDS = {feature.id for feature in FEATURES}
 
-DECISION_MODELS = frozenset({'TypeSafeModel', 'SystemOneModel', 'OpenAIDecisionsModel', 'GoogleDecisionsModel'})
+MODEL_FEATURES: dict[str, ModelFeature] = {
+    'output_tools': 'tool_output',
+    'native_output': 'native_output',
+    'allow_image_output': 'image_output',
+}
+"""The probed features `Model.prepare_request` refuses from the profile, by the `ModelFeature` its error names.
+
+A refusal of one of these raises `ModelFeatureUnsupportedError`, so `ModelFallback` can move on to another model.
+"""
+
+DECISION_MODELS = frozenset(
+    {'TypeSafeModel', 'SystemOneModel', 'OpenAIDecisionsModel', 'GoogleDecisionsModel', 'CloudflareDecisionsModel'}
+)
 """Decision models judge a conversation through one output tool rather than answer it, so these features don't apply."""
 
 FEATURE_CASES = [case for case in CASES if case.id not in DECISION_MODELS]
@@ -175,6 +188,8 @@ PROMPT_FILE_SENT_AS_IS = (
 )
 
 SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
+    ('CloudflareChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
+    ('CloudflareChatModel', 'document_input'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/15904',
     ('OpenAIChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
     ('OpenRouterModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
     ('SnowflakeModel', 'function_tools'): (
@@ -212,8 +227,8 @@ DROPPED_BECAUSE: dict[tuple[str, str], str] = {
 """Why each feature that's silently dropped is allowed to be: a documented filter, a deliberate skip, or a tracked gap."""
 
 
-async def _outcome(case: Case, feature: Feature) -> tuple[Outcome, bool | None, str]:
-    """The feature's outcome, the value of its profile flag if it has one, and the error message if it raised."""
+async def _outcome(case: Case, feature: Feature) -> tuple[Outcome, bool | None, BaseException | None]:
+    """The feature's outcome, the value of its profile flag if it has one, and the error if it raised."""
     without = await case.probe({}, feature.without)
     assert without.payload is not None, f'{case.id} sent nothing for the request without {feature.id}'
     profile = without.observed.profile
@@ -223,8 +238,8 @@ async def _outcome(case: Case, feature: Feature) -> tuple[Outcome, bool | None, 
         error = with_feature.observed.error
         assert error is not None, f'{case.id} sent nothing for {feature.id} and raised nothing'
         # The suite turns warnings into errors, but outside it a warning lets the request go on without the feature.
-        return ('dropped' if isinstance(error, Warning) else 'raises'), flag, f'{type(error).__name__}: {error}'
-    return ('dropped' if with_feature.payload == without.payload else 'sent'), flag, ''
+        return ('dropped' if isinstance(error, Warning) else 'raises'), flag, error
+    return ('dropped' if with_feature.payload == without.payload else 'sent'), flag, None
 
 
 def _expected(case: Case, feature: Feature, flag: bool | None) -> str:
@@ -249,10 +264,24 @@ async def test_request_features_match_the_profile(case: Case, allow_model_reques
     outcomes = {feature_id: outcome for feature_id, (_, outcome, _, _) in observed.items()}
     expected = {feature_id: _expected(case, feature, flag) for feature_id, (feature, _, flag, _) in observed.items()}
     assert outcomes == expected, f'{case.id}:\n' + '\n'.join(
-        f'{feature_id} (`{feature.flag}={flag}`): expected {expected[feature_id]}, got {outcome} {message}'
-        for feature_id, (feature, outcome, flag, message) in observed.items()
+        f'{feature_id} (`{feature.flag}={flag}`): expected {expected[feature_id]}, got {outcome} {_describe(error)}'
+        for feature_id, (feature, outcome, flag, error) in observed.items()
         if outcome != expected[feature_id]
     )
+    wrong_errors = {
+        feature_id: _describe(error)
+        for feature_id, (_, outcome, _, error) in observed.items()
+        if outcome == 'raises'
+        and (model_feature := MODEL_FEATURES.get(feature_id)) is not None
+        and not (isinstance(error, ModelFeatureUnsupportedError) and error.feature == model_feature)
+    }
+    assert not wrong_errors, (
+        f'{case.id} refuses these without `ModelFeatureUnsupportedError` naming the feature: {wrong_errors}'
+    )
+
+
+def _describe(error: BaseException | None) -> str:
+    return '' if error is None else f'{type(error).__name__}: {error}'
 
 
 def test_exceptions_name_known_cases_and_features():
