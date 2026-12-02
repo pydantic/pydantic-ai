@@ -628,8 +628,9 @@ def _take_new_turn(
     Without the client's assistant ids, the two can't be told apart.
 
     Tool results in the new turn are kept only for calls the stored history's last response is still
-    waiting on, and each is rebuilt from the stored call it answers, so it takes that call's tool name, not
-    the one the client sent. Copies of the results kept from the cut request are dropped without a warning, as an
+    waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
+    name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
+    sent. Copies of the results kept from the cut request are dropped without a warning, as an
     honest client resubmits them too, and other results with one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
