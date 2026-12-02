@@ -868,6 +868,22 @@ async def test_tool_search_toolset_search_blank_query(query: str):
         await searchable.call_tool(_SEARCH_TOOLS_NAME, {'queries': [query]}, ctx, search_tool)
 
 
+@pytest.mark.parametrize('query', ['---', '!!!', '...'])
+async def test_tool_search_toolset_search_punctuation_only_query_returns_normally(query: str):
+    """A non-blank query with no word in it is a search that finds nothing, not a malformed argument."""
+    toolset = _create_function_toolset()
+    searchable = ToolSearchToolset(wrapped=toolset)
+    ctx = _build_run_context(None)
+
+    tools = await searchable.get_tools(ctx)
+    search_tool = tools[_SEARCH_TOOLS_NAME]
+
+    result = await searchable.call_tool(_SEARCH_TOOLS_NAME, {'queries': [query]}, ctx, search_tool)
+    assert result == snapshot(
+        {'discovered_tools': [], 'message': 'No matching tools found. The tools you need may not be available.'}
+    )
+
+
 async def test_tool_search_toolset_max_results():
     """Test that results are capped at `_MAX_SEARCH_RESULTS` (10)."""
     toolset: FunctionToolset = FunctionToolset()
@@ -9070,6 +9086,128 @@ async def test_keyword_search_max_results_slicing(max_results: int, expected: li
     corpus = [('z', 'alpha beta'), ('a', 'alpha'), ('b', 'alpha beta'), ('k', 'unmatched')]
     results = await _keyword_search_results([corpus], [['alpha', 'beta']], max_results=max_results)
     assert results == [{'discovered_tools': [{'name': name} for name in expected]}]
+
+
+_FORECAST_RU = ('forecast', 'Получить прогноз погоды для города.')
+_METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить прогноз погоды.')]
+
+
+@pytest.mark.parametrize(
+    'corpus,query,expected',
+    [
+        pytest.param([_FORECAST_RU], 'прогноз погоды', ['forecast'], id='cyrillic'),
+        pytest.param([_FORECAST_RU], 'ПРОГНОЗ', ['forecast'], id='cyrillic-uppercase'),
+        pytest.param(
+            [('forecast', 'Λήψη πρόγνωσης καιρού για μια πόλη.')], 'πρόγνωση καιρού', ['forecast'], id='greek'
+        ),
+        pytest.param([('forecast', 'احصل على حالة الطقس في المدينة.')], 'الطقس', ['forecast'], id='arabic'),
+        pytest.param([('forecast', 'मौसम का पूर्वानुमान')], 'मेज़', [], id='hindi-no-letter-match'),
+        pytest.param(_METEO_CORPUS, 'météo', ['meteo'], id='accented-latin'),
+        pytest.param(_METEO_CORPUS, 'été', [], id='accented-latin-no-letter-match'),
+        pytest.param(
+            [('english_forecast', 'Get weather information'), ('chinese_forecast', '天气预报')],
+            'weather 天气预报',
+            ['english_forecast', 'chinese_forecast'],
+            id='mixed-english-chinese',
+        ),
+        pytest.param(
+            [('forecast', '天气预报1'), ('unrelated', 'Return schema version 1')],
+            '天气预报1',
+            ['forecast'],
+            id='chinese-with-digit',
+        ),
+        pytest.param([('menu', 'Show the café menu.')], 'café', ['menu'], id='nfd-query-nfc-description'),
+        pytest.param([('menu', 'Show the café menu.')], 'café', ['menu'], id='nfc-query-nfd-description'),
+    ],
+)
+async def test_keyword_search_matches_non_ascii_words(
+    corpus: list[tuple[str, str | None]], query: str, expected: list[str]
+) -> None:
+    """Words outside ASCII match whole, as ASCII words do, and a non-ASCII query never spends a retry."""
+    [result] = await _keyword_search_results([corpus], [[query]])
+    assert [match['name'] for match in result['discovered_tools']] == expected
+
+
+_ASCII_CORPUS: list[tuple[str, str | None]] = [
+    ('github_get_me', 'Get the authenticated GitHub user profile.'),
+    ('github_create_comment', 'Create a comment on an issue or pull request.'),
+    ('get_weather', 'Get the current weather for a city.'),
+    ('getWeatherV2', 'Weather API v2: hourly forecast, 7-day outlook.'),
+    ('send_email', 'Send an e-mail via SMTP.'),
+    ('two_factor', "Generate a 2FA code; don't share it."),
+    ('http_fetch', 'Fetch a URL over HTTP/HTTPS.'),
+    ('calc_v2_total', 'Compute totals (v2) for invoice #42.'),
+    ('no_description', None),
+]
+_ASCII_QUERIES: list[list[str]] = [
+    ['github profile'],
+    ['get me'],
+    ['me'],
+    ['WEATHER'],
+    ['weather forecast'],
+    ['e-mail'],
+    ['email'],
+    ['2fa'],
+    ["don't"],
+    ['http'],
+    ['v2'],
+    ['42'],
+    ['getweatherv2'],
+    ['description'],
+    ['github', 'comment', 'get'],
+    ['nothing matches'],
+]
+
+
+async def test_keyword_search_ascii_ranking_control() -> None:
+    """ASCII-only searches keep their exact matches and order, on both keyword search paths."""
+    toolset_results = [
+        [match['name'] for match in (await _keyword_search_results([_ASCII_CORPUS], [queries]))[0]['discovered_tools']]
+        for queries in _ASCII_QUERIES
+    ]
+    tool_defs = [ToolDefinition(name=name, description=description) for name, description in _ASCII_CORPUS]
+    ctx = _build_run_context(None)
+    function_results = [keywords_search(ctx, queries, tool_defs) for queries in _ASCII_QUERIES]
+    assert {'toolset': toolset_results, 'keywords_search': function_results} == snapshot(
+        {
+            'toolset': [
+                ['github_get_me', 'github_create_comment'],
+                ['github_get_me', 'get_weather'],
+                ['github_get_me'],
+                ['get_weather', 'getWeatherV2'],
+                ['getWeatherV2', 'get_weather'],
+                ['send_email'],
+                ['send_email'],
+                ['two_factor'],
+                ['two_factor'],
+                ['http_fetch'],
+                ['getWeatherV2', 'calc_v2_total'],
+                ['calc_v2_total'],
+                ['getWeatherV2'],
+                ['no_description'],
+                ['github_get_me', 'github_create_comment', 'get_weather'],
+                [],
+            ],
+            'keywords_search': [
+                ['github_get_me', 'github_create_comment'],
+                ['github_get_me', 'get_weather'],
+                ['github_get_me'],
+                ['get_weather', 'getWeatherV2'],
+                ['getWeatherV2', 'get_weather'],
+                ['send_email'],
+                ['send_email'],
+                ['two_factor'],
+                ['two_factor'],
+                ['http_fetch'],
+                ['getWeatherV2', 'calc_v2_total'],
+                ['calc_v2_total'],
+                ['getWeatherV2'],
+                ['no_description'],
+                ['github_get_me', 'github_create_comment', 'get_weather'],
+                [],
+            ],
+        }
+    )
 
 
 async def test_anthropic_replays_search_whose_matches_are_no_longer_declared(allow_model_requests: None):
