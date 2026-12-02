@@ -1314,7 +1314,7 @@ async def test_durability_fallback_passes_wait_on_a_durable_timer(client: Client
     await Replayer(
         workflows=[PassesDurableAgentWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
-        plugins=[AgentPlugin(passes_durable_agent)],
+        plugins=[PydanticAIPlugin(), AgentPlugin(passes_durable_agent)],
     ).replay_workflow(history)
     assert _pass_calls == ['pass_primary', 'pass_target', 'pass_primary']
 
