@@ -29,11 +29,9 @@ from pydantic_ai_harness.planning import (
     TaskStatus,
 )
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.runtime.sessions import PLAN_DATABASE as PLAN_DATABASE
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
-
-PLAN_DATABASE = 'plan.db'
-"""The plans' database, in the folder that holds the settings database and `sessions.db`."""
 
 _MARKS = {
     TaskStatus.pending: ('◻', ''),

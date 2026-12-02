@@ -27,12 +27,14 @@ from pydantic_ai_harness.planning import PlanItem, Planning, SqlitePlanStore, Ta
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, render_plan_panel
+from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
@@ -145,6 +147,57 @@ async def test_the_plan_follows_the_conversation_through_resume_and_new(tmp_path
     assert [item.status for item in stored] == [TaskStatus.completed, TaskStatus.in_progress, TaskStatus.pending]
     # Created owner-only, like `sessions.db`.
     assert stat.S_IMODE(database.stat().st_mode) == 0o600
+
+
+async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path) -> None:
+    script = Script()
+    settings_database = tmp_path / 'config.db'
+    first = Shell(tmp_path, script, settings_database=settings_database)
+    await first.start()
+    await first.session.prompt('plan')
+    first_id = first.session.conversation_id
+
+    second = Shell(tmp_path, script, settings_database=settings_database)
+    await second.start()
+    await second.session.prompt('plan')
+    second_id = second.session.conversation_id
+
+    # Deleting runs through `Sessions.delete` (no `planning` plugin loaded), removing only the deleted session's plan.
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    context = CommandContext(
+        settings=Settings(model=None),
+        store=SettingsStore(settings_database),
+        apply_setting=lambda key, settings: None,
+    )
+    service = Sessions(
+        session=Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path),
+        store=store,
+        context=context,
+    )
+    await service.delete(first_id)
+
+    database = tmp_path / PLAN_DATABASE
+    assert await SqlitePlanStore(str(database), session=first_id).get_items() == []
+    kept = await SqlitePlanStore(str(database), session=second_id).get_items()
+    assert [item.id for item in kept] == ['migrate', 'endpoint', 'tests']
+
+    # Deleting a session when `plan.db` does not exist never creates one.
+    no_plan_dir = tmp_path / 'no_plan'
+    no_plan_dir.mkdir()
+    no_plan_store = SqliteSessionStore(database=no_plan_dir / 'sessions.db')
+    ephemeral = Session(Agent(TestModel()), deps=None, conversations=no_plan_store, workspace=no_plan_dir)
+    await ephemeral.prompt('hi')
+    no_plan_service = Sessions(
+        session=Session(Agent(TestModel()), deps=None, conversations=no_plan_store, workspace=no_plan_dir),
+        store=no_plan_store,
+        context=CommandContext(
+            settings=Settings(model=None),
+            store=SettingsStore(no_plan_dir / 'config.db'),
+            apply_setting=lambda key, settings: None,
+        ),
+    )
+    await no_plan_service.delete(ephemeral.conversation_id)
+    assert not (no_plan_dir / PLAN_DATABASE).exists()
 
 
 async def test_each_change_draws_the_plan_once(tmp_path: Path) -> None:

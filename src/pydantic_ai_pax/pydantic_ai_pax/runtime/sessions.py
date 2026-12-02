@@ -16,6 +16,7 @@ from rich.console import Console
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.step_persistence import StepPersistence
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationOrder,
@@ -50,6 +51,9 @@ from pydantic_ai_pax.ui.rendering.usage_report import usage_command
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 ResultT = TypeVar('ResultT')
+
+PLAN_DATABASE = 'plan.db'
+"""The plans' database, in the folder that holds the settings database and `sessions.db`."""
 
 
 class Sessions(Generic[DepsT, OutputT]):
@@ -311,7 +315,7 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('Session changed. Refresh and rename again.')
 
     async def delete(self, conversation_id: str) -> None:
-        """Delete a saved conversation, not the current one, with its Monty state; one running elsewhere is refused."""
+        """Delete a saved conversation, not the current one, with its Monty state and todo plan; one running elsewhere is refused."""
         if conversation_id == self.session.conversation_id:
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
@@ -429,11 +433,14 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then the `run_code` REPL code mode kept for it; one another live session holds is refused."""
+        """Delete a saved session, then its `run_code` REPL and todo plan; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
+        plan_database = self.store.database.with_name(PLAN_DATABASE)
+        if await run_sync(plan_database.exists):
+            await SqlitePlanStore(str(plan_database), session=source.id).set_items([])
 
     async def _preview(self, conversation_id: str, *, imports: ImportCatalog) -> str:
         try:
