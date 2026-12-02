@@ -1782,14 +1782,16 @@ terminal.
 
 While `web` is loaded it answers `ask_user_question` itself, in the browser and in the
 terminal picker at once, whichever answers first; the `ask_user` plugin stays off meanwhile,
-as `/plugins` shows. Settings, as `/plugins add web pydantic_ai_pax.builtin_plugins.web '{...}'`:
+as `/plugins` shows. Under `pax --web --agent`, `web` adds no `ask_user_question` tool or
+instructions and instead asks in the browser about the agent's own calls that need approval,
+such as `requires_approval=True` tools. Settings, as `/plugins add web pydantic_ai_pax.builtin_plugins.web '{...}'`:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `host` | `127.0.0.1` | One address to listen on, not `0.0.0.0`. Anything but loopback lets other machines reach it. |
 | `port` | `0` | Port to listen on; `0` picks a free one each launch. |
 | `open_browser` | `true` | Open the browser when the server starts. |
-| `ask_user` | `true` | Answer questions in the browser too, taking over from the `ask_user` plugin. |
+| `ask_user` | `true` | Answer questions in the browser too, taking over from the `ask_user` plugin. Under `pax --web --agent`, asks in the browser about the agent's own approval calls; when off, they are denied without asking. |
 
 Security: the browser can make the agent run commands as you. The server binds `127.0.0.1` by
 default and checks every request. The `Host` header must name the server's own address, which

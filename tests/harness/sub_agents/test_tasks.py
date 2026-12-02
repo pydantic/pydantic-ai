@@ -10,6 +10,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from stat import S_IMODE
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -40,7 +41,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
@@ -2018,3 +2019,72 @@ async def test_restore_adds_a_finished_task_unless_it_has_run_since(tmp_path: Pa
     for invalid in (replace(task, status='running'), replace(task, id='bad'), replace(task, run_id='bad')):
         with pytest.raises(ValueError, match='Only a finished task with a valid identity'):
             await memory.restore(invalid)
+
+
+def usage_history() -> list[ModelMessage]:
+    """Two requests and two tool calls, one of which was retried."""
+    return [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(
+            parts=[ToolCallPart('look', {}, tool_call_id='a'), ToolCallPart('look', {}, tool_call_id='b')],
+            usage=RequestUsage(input_tokens=10, output_tokens=2),
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('look', 'ok', tool_call_id='a'),
+                ToolReturnPart('look', 'again', tool_call_id='b', outcome='retried'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=20, output_tokens=3)),
+    ]
+
+
+EXPECTED_USAGE = RunUsage(input_tokens=30, output_tokens=5, requests=2, tool_calls=1)
+
+
+async def test_a_settled_task_carries_its_usage_so_reading_it_needs_no_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner)
+        (record,) = owner.records.values()
+        task_id = record.id
+        record.messages = usage_history()
+        await owner.save(record)
+        assert record.usage == EXPECTED_USAGE and not record.messages
+        # Resuming it clears the usage until it settles again.
+        record.status = 'running'
+        await owner.save(record)
+        assert record.usage is None
+        assert owner.usage(task_id) == EXPECTED_USAGE
+        record.status = 'finished'
+        await owner.save(record)
+
+    async with DelegationTasks(directory=tmp_path).opened() as reopened:
+        assert reopened.records[task_id].messages == []
+        assert reopened.records[task_id].usage == EXPECTED_USAGE
+        monkeypatch.setattr(reopened, 'history', Mock(side_effect=AssertionError('the history was read')))
+        read = reopened.usage(task_id)
+        assert read == EXPECTED_USAGE
+        # Mutating the returned `RunUsage` doesn't corrupt the record's stored usage.
+        read.input_tokens = 0
+        assert reopened.usage(task_id) == EXPECTED_USAGE
+
+
+async def test_a_task_saved_without_usage_reads_it_from_its_history(tmp_path: Path) -> None:
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner)
+        (record,) = owner.records.values()
+        task_id = record.id
+        record.messages = usage_history()
+        await owner.save(record)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    assert data.pop('usage') is not None
+    path.write_text(json.dumps(data))
+
+    async with DelegationTasks(directory=tmp_path).opened() as old:
+        assert old.records[task_id].usage is None
+        assert await anyio.to_thread.run_sync(old.usage, task_id) == EXPECTED_USAGE
