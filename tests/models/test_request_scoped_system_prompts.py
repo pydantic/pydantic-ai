@@ -827,10 +827,10 @@ async def review_budget_runs(
 
 @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_reevaluated_dynamic_prompt_keeps_request_scope():
-    """A re-evaluated dynamic prompt keeps `scope='request'`, and its new value reaches the next request.
+    """A dynamic prompt rewritten with its new value keeps `scope='request'`, so it's still sent with its own request only.
 
-    The answered copy stays as it was, out of every later request, and the new value goes in the continuation's
-    own request, sent at its end like any current request-scoped prompt.
+    The first run sends it at the end of the request that holds it. The continuation rewrites it where it is, in a
+    request that's been answered, so no later request shows it, the new value included.
     https://github.com/pydantic/pydantic-ai/issues/15625
     """
     sent, dynamic_parts = await review_budget_runs('request', None)
@@ -842,30 +842,28 @@ async def test_reevaluated_dynamic_prompt_keeps_request_scope():
                 ('user-prompt', 'Review invoice A.', ''),
                 ('text', 'ok', ''),
                 ('user-prompt', 'Review invoice B.', ''),
-                ('user-prompt', '<system>Review slots left: 1</system>', ''),
             ],
         ]
     )
-    assert dynamic_parts == snapshot([(0, 'Review slots left: 2', 'request'), (2, 'Review slots left: 1', 'request')])
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'request')])
 
 
 async def test_reevaluated_dynamic_prompt_keeps_request_scope_with_native_support():
-    """A model that clears request-scoped prompts itself gets the answered copy unchanged, and the new value after it."""
+    """A model that clears request-scoped prompts itself is sent the rewritten prompt where it is, for its API to clear."""
     sent, dynamic_parts = await review_budget_runs('request', NATIVE_REQUEST_SCOPE)
 
     assert sent == snapshot(
         [
-            [('user-prompt', 'Review invoice A.', ''), ('system', 'Review slots left: 2', 'request')],
+            [('system', 'Review slots left: 2', 'request'), ('user-prompt', 'Review invoice A.', '')],
             [
-                ('user-prompt', 'Review invoice A.', ''),
-                ('system', 'Review slots left: 2', 'request'),
-                ('text', 'ok', ''),
                 ('system', 'Review slots left: 1', 'request'),
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
                 ('user-prompt', 'Review invoice B.', ''),
             ],
         ]
     )
-    assert dynamic_parts == snapshot([(0, 'Review slots left: 2', 'request'), (2, 'Review slots left: 1', 'request')])
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'request')])
 
 
 @pytest.mark.parametrize(
