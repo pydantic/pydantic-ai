@@ -707,6 +707,19 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
 starts none of them.
 
+# Only `main` saves uv caches
+
+The repository's Actions cache storage holds 40 GB. GitHub evicts the least recently used caches
+past that limit, and a merge group restores only its own caches and `main`'s (#15958). So only a
+run on `main` saves a uv cache, and the cache set `main` saves must fit in that limit.
+
+Give a new uv cache key only to an environment that no job caches yet. A job that installs another
+job's environment, or all but a few packages of it, restores that job's key with
+`save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
+the first save fixes the key's contents. Below Python 3.14, `test-all-extras` saves the
+`all-extras` key, about 3 GB per Python, and `quality`, `docs-only`, `test-examples` and
+`test-harness-browser-use` restore it.
+
 # `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
 
 `priority-sla.yml` comments on each open P1 or P2 issue that sat past its window.
