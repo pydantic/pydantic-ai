@@ -119,7 +119,9 @@ class DurabilityEngineSpec:
     point on replay. That loop must also reject delivery from any other thread or loop: its
     `call_soon_threadsafe()` must raise `NotImplementedError`, as Temporal's workflow loop does, so a
     token fired out of band raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of
-    cancelling the run at an unrecorded point. An ordinary asyncio loop doesn't qualify.
+    cancelling the run at an unrecorded point. An ordinary asyncio loop doesn't qualify. Such a loop can't be
+    woken from another thread, so an engine that sets this also sets
+    [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop] to `False`.
     """
 
     replays_orchestrator_code: bool = False
@@ -127,8 +129,10 @@ class DurabilityEngineSpec:
 
     This tells a capability that runs its own code in the durable container whether that code must not
     branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
-    replay would make them diverge. Temporal and Azure Durable Task set it. DBOS and AWS Lambda also
-    re-run workflow code but keep the default for now (#12539).
+    replay would make them diverge. Temporal, Azure Durable Task, DBOS, AWS Lambda, Absurd, and pgtask
+    set it: each re-runs the container's code on recovery and matches its durable units to the recorded
+    ones in order. Prefect keeps the default because it caches task results by input rather than by
+    position, and Render because a retried run starts over with no recorded progress.
     """
 
     thread_wakeable_loop: bool = True
@@ -138,7 +142,9 @@ class DurabilityEngineSpec:
     with `call_soon_threadsafe()`, as with Temporal's workflow loop and the loop Azure Durable Task
     orchestrators run on. This tells a capability whose async work completes on a thread of its own
     whether to call that work through a blocking portal instead: a helper thread with an ordinary loop,
-    while the container's thread waits for each call.
+    while the container's thread waits for each call. An engine that sets
+    [`accepts_cancellation_token`][pydantic_ai.durable_exec.DurabilityEngineSpec.accepts_cancellation_token]
+    has such a loop, so it sets this to `False`.
     """
 
     bounds_blocking_orchestrator_code: bool = False

@@ -77,6 +77,8 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(SuspendTask,),
+        # A retried run re-runs the task handler, which finds each step's checkpoint by name and occurrence count.
+        replays_orchestrator_code=True,
     )
     # Absurd has no non-retryable error type, so a serialization failure retries under the task's `RetryStrategy`.
 

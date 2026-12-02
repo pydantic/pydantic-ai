@@ -225,7 +225,10 @@ def test_public_engine_builder_exports() -> None:
 
 
 def test_engine_spec_orchestrator_code_defaults() -> None:
-    """An engine that declares nothing runs container code once, on an ordinary loop, with no engine bound on blocking."""
+    """An engine that declares nothing runs container code once, on an ordinary loop, with no engine bound on blocking.
+
+    Not a VCR test: these are static declared defaults that involve no provider request for a cassette to cover.
+    """
     spec = DurabilityEngineSpec(engine_name='Defaults', durable_unit_noun='unit', durable_container_noun='container')
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
         False,

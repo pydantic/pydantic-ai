@@ -20,7 +20,6 @@ from typing_extensions import TypedDict, TypeIs
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
@@ -76,8 +75,9 @@ from pydantic_ai_harness._monty_exec import (
     TurnComplete,
     TurnFeed,
     WorkerFailure,
+    active_durability,
     check_monty_sandbox,
-    in_durable_task_orchestration,
+    durable_engine_spec,
     in_temporal_workflow,
     module_attrs,
     module_functions,
@@ -193,26 +193,16 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
     return handler
 
 
-def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
 def in_durable_execution(ctx: RunContext[object]) -> bool:
     """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return bool(_active_durability(ctx))
+    return bool(active_durability(ctx))
 
 
 def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
     """`configured` without the elapsed-time limit when `run_code` executes in code a durable engine replays.
 
     An elapsed timer may make the original run and replay take different branches, so they call tools in
-    another order. Inside a Temporal workflow `replayed` also covers the deprecated `TemporalAgent`, which
-    has no durability capability.
+    another order. `DurabilityEngineSpec.replays_orchestrator_code` says which engines replay.
     """
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
@@ -221,7 +211,7 @@ def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseExcep
     """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
     return tuple(
         error_type
-        for capability in _active_durability(ctx)
+        for capability in active_durability(ctx)
         for error_type in capability.engine_spec.nondeterminism_error_types
     )
 
@@ -1555,11 +1545,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         *,
         type_check_stubs: str | None,
         limits: ResourceLimits,
-        replays: bool,
         use_portal: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
-        """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
-        if replays and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
+        """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session.
+
+        Turns leave workflow code only where Monty needs the portal, since only there does the workflow
+        thread block for as long as the snippet runs.
+        """
+        if use_portal and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since neither engine's timeout stops a running activity.
             feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
@@ -1694,13 +1687,13 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # behavior as a normal call while presenting one combined result to the model.
         capture = execution.capture
 
-        # Temporal workflow code and Durable Task orchestrator code both replay, and neither loop can be
-        # woken from Monty's thread, so Monty is called through a portal (see `call_monty`).
-        replays = in_temporal_workflow() or in_durable_task_orchestration()
+        spec = durable_engine_spec(ctx)
+        # Monty is called through a portal in workflow code whose loop Monty's thread can't wake.
+        use_portal = spec is not None and not spec.thread_wakeable_loop
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = _replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
+        limits = _replay_safe_limits(configured, replayed=spec is not None and spec.replays_orchestrator_code)
         reraise = _nondeterminism_error_types(ctx)
-        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=replays):
+        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=use_portal):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
         executor = partial(
@@ -1709,8 +1702,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             valid_names=callable_defs,
             sequential_names=sequential_tools,
             global_sequential=global_sequential,
-            # The configured limit, kept under durable execution too: Monty's elapsed-time
-            # check is dropped there for replay, but sleeps are charged what they request.
+            # The configured limit, kept in replayed workflow code too: Monty's elapsed-time
+            # check is dropped there, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
             # Already converted in `__post_init__`; this narrows the field's type.
             os_handler=as_os_handler(self.os_access),
@@ -1727,8 +1720,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 capture,
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
-                replays=replays,
-                use_portal=replays,
+                use_portal=use_portal,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 
