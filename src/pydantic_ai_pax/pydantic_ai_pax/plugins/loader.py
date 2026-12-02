@@ -207,7 +207,8 @@ class SessionPlugins(Generic[DepsT]):
         declarations shipped with Pax, as a host with one session does. `project` comes from the
         session's `.clai/settings.json`; the store overrides it and the built-ins.
 
-        `enabled=False` lists and loads no plugins at all, without changing anything saved.
+        `enabled=False` lists and loads no plugins at all, without changing anything saved, except those named
+        in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
         `conversation`, `status`, `submit_prompt`, `send_input`, `interrupt`, `sessions`, `setting`, `tasks`,
@@ -252,6 +253,8 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
+        self.kept: frozenset[str] = frozenset()
+        """With `enabled=False`, the plugins still listed, as their declarations say; ignored otherwise."""
         self._base = PluginHost[None](
             name='',
             console=console,
@@ -295,12 +298,32 @@ class SessionPlugins(Generic[DepsT]):
         """Folder scanned for drop-in plugin files."""
         return self._process.plugins_dir
 
+    def _kept_entries(self, declared: Sequence[DeclaredPlugin]) -> list[DeclaredPlugin]:
+        """The `kept` plugins of `declared`, never a declaration only the project makes, which needs approving first.
+
+        A repository can declare a kept name with its own factory; the shipped plugin stands in for it, and a
+        name only the project declares is left out.
+        """
+        kept: list[DeclaredPlugin] = []
+        for item in declared:
+            if item.name not in self.kept:
+                continue
+            if item.declaration is self._project.get(item.name):
+                if (shipped := self._process.builtin.get(item.name)) is None:
+                    continue
+                item = DeclaredPlugin(declaration=shipped, path=None, builtin=True, project=False)
+            kept.append(item)
+        return kept
+
     def entries(self) -> list[PluginEntry[DepsT]]:
         """Saved declarations plus drop-in files, keeping the loaded state of each."""
-        if not self.enabled:
+        if not (self.enabled or self.kept):
             return []
+        declared = self._process.declared_entries(self._project, console=self._console)
+        if not self.enabled:
+            declared = self._kept_entries(declared)
         refreshed: dict[str, PluginEntry[DepsT]] = {}
-        for item in self._process.declared_entries(self._project, console=self._console):
+        for item in declared:
             previous = self._entries.get(item.name)
             refreshed[item.name] = PluginEntry(
                 declaration=item.declaration,
