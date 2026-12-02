@@ -71,7 +71,7 @@ def publication(
         body += '\n\n' + result.discussion
     if not inline:
         for comment in comments:
-            body += f'\n\n###`{comment.path}:{comment.line}` (`{comment.side}`)\n\n{comment.body}'
+            body += f'\n\n### `{comment.path}:{comment.line}` (`{comment.side}`)\n\n{comment.body}'
     if engine is not None:
         body += f'\n\n{REVIEW_ENGINES[engine]}'
     engine_marker = f' engine={engine}' if engine is not None else ''

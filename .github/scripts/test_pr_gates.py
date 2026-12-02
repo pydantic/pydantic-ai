@@ -1525,7 +1525,7 @@ def test_publisher_body_fallback_writes_the_optional_prefix():
     finding = Finding(path='a.py', line=3, side='RIGHT', body='Optional, rename this')
     result = ReviewResult(verdict='APPROVE', comments=[finding], discussion='')
     body = json.loads(publication(result, HEAD, 20, inline=False, engine=None))['body']
-    assert '\n\nOptional: rename this\n\n' in body
+    assert '\n\n### `a.py:3` (`RIGHT`)\n\nOptional: rename this\n\n' in body
 
 
 @pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'])
