@@ -42,10 +42,15 @@ from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
 CAPABILITY_ID = 'cdp_browser'
-_DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
+_DESCRIPTION = (
+    'Browse the web in a real Chrome browser — open websites, search online (shopping, flights, docs, prices, etc.), '
+    'fill forms, click buttons, read pages, and take screenshots using `browser_cdp`. Load whenever the user asks to '
+    'look something up on a website or interact with a web page.'
+)
 _DESCRIPTION_WITH_DRIVER = (
-    'Drive a Chrome tab using a fast decision-model driver (`drive`) or raw Chrome DevTools Protocol commands '
-    '(`browser_cdp`).'
+    'Browse the web in a real Chrome browser — open websites, search online (shopping, flights, docs, prices, etc.), '
+    'fill forms, click buttons, read pages, and interact with any site using a fast decision-model driver (`drive`) or '
+    'raw CDP (`browser_cdp`). Load whenever the user asks to look something up on a website or do anything in a browser.'
 )
 
 
