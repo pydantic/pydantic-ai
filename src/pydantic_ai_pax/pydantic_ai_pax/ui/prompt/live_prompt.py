@@ -482,7 +482,7 @@ class LivePrompt:
             self.notice = ''
             self.accept(follow_up=True, keep_position=True)
         elif key == 's':
-            if self._steered(self.buffer.text.strip()):
+            if self._draft_steered(self.buffer.text.strip()):
                 self.finish_steering(self.buffer.text.strip())
             else:
                 self.notice = 'Cannot steer; nothing was sent.'
@@ -932,10 +932,14 @@ class LivePrompt:
         command = expand_bare_command(text)
         return self.steer is not None and source is None and can_steer(command) and self.steer(command)
 
+    def _draft_steered(self, text: str) -> bool:
+        """Steer the draft, which stays an agent's message while it edits one."""
+        return self._steered(text, source=self._editing.source if self._editing is not None else None)
+
     def steer_draft(self) -> None:
         """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
         text = self.buffer.text.strip()
-        if not self._steered(text):
+        if not self._draft_steered(text):
             if (
                 self.busy_delivery() == 'next-checkpoint'
                 and self.interrupts.active

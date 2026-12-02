@@ -13,8 +13,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import anyio
 import httpx
@@ -26,6 +24,7 @@ from rich.console import Console
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -71,7 +70,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import AgentMessageSession, ConversationChanged, LiveSession, PluginHost
+from pydantic_ai_pax.plugins import AgentMessageSession, Conversation, ConversationChanged, LiveSession, PluginHost
 from pydantic_ai_pax.runtime.agent_voice import AgentMessagesPart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -1057,6 +1056,36 @@ async def test_the_prompt_queues_an_agents_message_in_the_editor_and_refuses_it_
         line_mode.send_agent_message('hello', source='orchestrating agent')
 
 
+async def test_an_agents_message_recalled_for_editing_never_steers_as_the_users(tmp_path: Path) -> None:
+    """Editing a queued agent message keeps it the agent's, so steering the draft can't hand it over as the user's."""
+    steered: list[str] = []
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: steered.append(text) is None,
+    )
+    shell.send_agent_message('please run the tests', source='orchestrating agent')
+    [entry] = shell.editor.queued_prompts()
+    shell.editor.edit_queue_entry(entry)
+    shell.editor.steer_draft()
+    assert steered == []
+    assert [(queued.text, queued.source) for queued in shell.editor.queued_prompts()] == [
+        ('please run the tests', 'orchestrating agent')
+    ]
+    # The delivery choice's steer is the draft's too.
+    [entry] = shell.editor.queued_prompts()
+    shell.editor.edit_queue_entry(entry)
+    shell.editor.choose_delivery()
+    shell.editor.arm_queue()
+    shell.editor.delivery_key('s', 's')
+    assert steered == []
+
+
 def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> None:
     host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
     with pytest.raises(RuntimeError, match='has no prompt to enter input at'):
@@ -1074,35 +1103,39 @@ def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> Non
     assert sent[-1] == ('again', 'orchestrating agent')
 
 
+class OlderSession(LiveSession):
+    """A `LiveSession` written before `send_agent_message` existed: it takes input only through `send_input`."""
+
+    def __init__(self, conversation: Conversation) -> None:
+        self._conversation = conversation
+        self.entered: list[str] = []
+
+    @property
+    def conversation(self) -> Conversation:
+        return self._conversation
+
+    def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
+        self.entered.append(text)
+
+
+def older_channel() -> tuple[SessionChannel, OlderSession]:
+    host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
+    session = OlderSession(host.conversation)
+    assert not isinstance(session, AgentMessageSession)
+    return SessionChannel(session=session, service=WebService(host=host)), session
+
+
 def test_a_live_session_without_agent_messages_gets_the_text_as_input() -> None:
     """A `LiveSession` written before `send_agent_message` existed keeps working: the text arrives as `send_input`."""
-    entered: list[str] = []
-
-    class OlderSession:
-        conversation = SimpleNamespace(conversation_id='c1')
-
-        def send_input(self, text: str, /, *, images: Sequence[object] = ()) -> None:
-            entered.append(text)
-
-    session = OlderSession()
-    assert not isinstance(session, AgentMessageSession)
-    channel = SessionChannel(session=cast('LiveSession', session), service=cast('WebService', None))
+    channel, session = older_channel()
     channel.send_agent_message('  say hi  ', source='orchestrating agent')
-    assert entered == ['say hi']
+    assert session.entered == ['say hi']
 
 
 @pytest.mark.parametrize('line', ['/clear', 'clear', '!rm -rf build'])
 def test_a_live_session_without_agent_messages_refuses_an_agents_command_line(line: str) -> None:
     """Typed into an older session's prompt, an agent's command or shell line would run, so it's refused."""
-    entered: list[str] = []
-
-    class OlderSession:
-        conversation = SimpleNamespace(conversation_id='c1')
-
-        def send_input(self, text: str, /, *, images: Sequence[object] = ()) -> None:
-            entered.append(text)  # pragma: no cover
-
-    channel = SessionChannel(session=cast('LiveSession', OlderSession()), service=cast('WebService', None))
+    channel, session = older_channel()
     with pytest.raises(ValueError, match='command line'):
         channel.send_agent_message(line, source='orchestrating agent')
-    assert entered == []
+    assert session.entered == []
