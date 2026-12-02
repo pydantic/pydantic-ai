@@ -97,10 +97,12 @@ async def _run(
         assert resolve is not None
         await resolve(db.client, records.tokens[0])
 
+    task_id: str | None = None
     async with anyio.create_task_group() as tg:
         if resolve is not None:
             tg.start_soon(resolve_when_asked)
         task_id = await run_in_task(db, body, attempts=2)
+    assert task_id is not None
     return task_id
 
 
