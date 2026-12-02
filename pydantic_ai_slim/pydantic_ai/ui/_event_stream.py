@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, TypeAlias, TypeVar, cast
 from uuid import uuid4
 
+import anyio
 from opentelemetry.trace import get_current_span
 
 from pydantic_ai import _utils
@@ -121,14 +122,14 @@ async def dispatch_callback(
     The async iterator the callback returns is closed here, so a consumer that closes this generator finalizes the
     callback's own generator too, rather than leaving it to the event loop's async generator finalizer.
     """
+    events: AsyncIterator[EventT]
     if inspect.isasyncgenfunction(callback):
         # Fast path for the common `async def ... yield` form.
-        async with aclosing(callback(arg)) as events:
-            async for event in events:
-                yield event
+        events = callback(arg)
     elif _utils.is_async_callable(callback):
         # `async def ... return None`, or a callable object with a coroutine `__call__`.
         await callback(arg)
+        return
     else:
         # A plain callable can still return an async iterator or awaitable that neither
         # `isasyncgenfunction` nor `is_async_callable` detects (a `def` that returns an async
@@ -136,14 +137,19 @@ async def dispatch_callback(
         # off-thread in case it's blocking-sync, then honour whatever it returned so those
         # `Callable[..., AsyncIterator]` / `Callable[..., Awaitable]` forms aren't silently dropped.
         result = await _utils.run_in_executor(callback, arg)
-        if isinstance(result, AsyncIterator):
-            try:
-                async for event in result:
-                    yield event
-            finally:
-                await _utils.aclose_if_supported(result)
-        elif inspect.isawaitable(result):
-            await result
+        if not isinstance(result, AsyncIterator):
+            if inspect.isawaitable(result):
+                await result
+            return
+        events = result
+    try:
+        async for event in events:
+            yield event
+    finally:
+        # Shielded, so the callback's cleanup finishes when the stream is closed inside a cancelled `anyio` scope,
+        # as it did when the event loop's async generator finalizer ran it in another task.
+        with anyio.CancelScope(shield=True):
+            await _utils.aclose_if_supported(events)
 
 
 @dataclass

@@ -919,7 +919,10 @@ async def test_on_cancel_run_error_ends_stream() -> None:
 
 
 async def test_on_complete_run_error_ends_stream() -> None:
-    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_complete` callback yields on a run that succeeded. See #15801."""
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_complete` callback yields on a run that succeeded. See #15801.
+
+    `TestModel`, not a recording: the callback's event, not the provider's response, decides how the stream ends.
+    """
 
     async def on_complete(result: AgentRunResult[Any]) -> AsyncIterator[BaseEvent]:
         yield RunErrorEvent(message='Could not save the conversation')

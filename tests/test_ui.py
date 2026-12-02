@@ -453,7 +453,10 @@ async def _stream_until_callback_event(
     *,
     with_store: bool = False,
 ) -> AsyncIterator[str]:
-    """A `DummyUIAdapter` run that calls `callback` as its `callback_name`, consumed up to the callback's `'<callback>'` event."""
+    """A `DummyUIAdapter` run that calls `callback` as its `callback_name`, consumed up to the callback's `'<callback>'` event.
+
+    `TestModel`, not a recording: no provider response changes how the stream closes its callback.
+    """
     agent = Agent(model=TestModel())
 
     @agent.tool
@@ -497,11 +500,8 @@ async def test_run_stream_close_finalizes_callback_in_the_closing_task(
         finally:
             finalized_in.append(asyncio.current_task())
 
-    def returning_events(arg: Any) -> AsyncIterator[str]:
-        return events(arg)
-
     stream = await _stream_until_callback_event(
-        callback_name, returning_events if returns_generator else events, with_store=with_store
+        callback_name, (lambda arg: events(arg)) if returns_generator else events, with_store=with_store
     )
     await _utils.aclose_if_supported(stream)
 
@@ -525,6 +525,29 @@ async def test_run_stream_close_propagates_callback_cleanup_error(callback_name:
     stream = await _stream_until_callback_event(callback_name, events)
     with pytest.raises(ValueError, match='Could not save the conversation'):
         await _utils.aclose_if_supported(stream)
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_in_cancelled_scope_finishes_callback_cleanup(
+    callback_name: Literal['on_complete', 'on_cancel'],
+):
+    """Closing the stream inside a cancelled `anyio` scope still runs an `on_complete` or `on_cancel` generator's async cleanup to its end."""
+    cleaned_up: list[bool] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            await anyio.lowlevel.checkpoint()
+            cleaned_up.append(True)
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await _utils.aclose_if_supported(stream)
+
+    assert cleaned_up == [True]
 
 
 async def test_event_stream_error_closes_open_text():
