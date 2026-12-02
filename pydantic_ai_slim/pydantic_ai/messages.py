@@ -7559,9 +7559,9 @@ def _sanitize_request_parts(
 
 
 def _names_google_files_api_file(url: str) -> bool:
-    """Whether a URL names a Google Files API file, under `v1` or `v1beta`.
+    """Whether a URL starts with the `v1` or `v1beta` Google Files API file prefix, compared literally.
 
-    A literal, case-sensitive prefix check that matches every URL `is_google_files_api_url` does.
+    Matches every URL `is_google_files_api_url` does.
     """
     return _utils.is_google_files_api_url(url) or url.startswith('https://generativelanguage.googleapis.com/v1/files')
 
