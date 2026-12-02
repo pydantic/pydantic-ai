@@ -13219,9 +13219,9 @@ async def test_server_message_history_frontend_tool_result_is_rebuilt_from_the_s
     call = ToolCall(id='loc-1', function=FunctionCall(name=tool_name, arguments='{}'))
     result = ToolMessage(id='t1', content='{"city": "Paris"}', tool_call_id='loc-1')
     if tool_kind is not None:
-        claim = json.dumps({'pydantic_ai': {'tool_kind': tool_kind}})
-        call = call.model_copy(update={'encrypted_value': claim})
-        result = result.model_copy(update={'encrypted_value': claim})
+        encrypted_value = json.dumps({'pydantic_ai': {'tool_kind': tool_kind}})
+        call = call.model_copy(update={'encrypted_value': encrypted_value})
+        result = result.model_copy(update={'encrypted_value': encrypted_value})
     answered = [where, AssistantMessage(id='a1', tool_calls=[call]), result]
 
     if held == 'conversation_store':
