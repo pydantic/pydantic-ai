@@ -192,12 +192,13 @@ def _suite_requirements(paths: list[Path]) -> dict[str, Path]:
             continue
         seen.add(file)
         for name in _imports(file):
+            if name.startswith('tests.') or name == 'tests':
+                # Importing a `tests` module also runs the `__init__.py` of each package above it: read them all.
+                parts = name.split('.')
+                files.extend(found for i in range(1, len(parts) + 1) if (found := _module_file('.'.join(parts[:i]))))
             path = _required_path(name)
-            if path is None or path in EXEMPT:
-                continue
-            required.setdefault(path, file)
-            if path.startswith('tests/'):
-                files.append(ROOT / path)
+            if path is not None and path not in EXEMPT:
+                required.setdefault(path, file)
     return required
 
 

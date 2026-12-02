@@ -383,10 +383,11 @@ When a capability needs machinery of that weight:
 - Keep its runtime dependency behind the capability's own extra, so importing the
   root package never pulls it in (see "Capability Submodules And Exports").
 - Scope its expensive CI job to the capability. The `detect` step of the
-  `harness-integration-changes` job runs `git diff` between the event's base and
-  head commits over each heavy job's paths, and the heavy job runs only when a PR,
-  merge group or branch push touched them. Run the heavy job unconditionally on
-  tags so releases still exercise the live path:
+  `harness-integration-changes` job runs `git diff` over each heavy job's paths,
+  between the commit a change was built on and the commit CI runs (for a PR, its
+  merge commit's first parent and the merge commit), and the heavy job runs only
+  when a PR, merge group or branch push touched them. Run the heavy job
+  unconditionally on tags so releases still exercise the live path:
   `if: always() && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.<name> == 'true')`.
 - List on the job's `detect` line every path whose change can change what the
   suite tests: each harness package and `tests/` helper the suite imports, and
