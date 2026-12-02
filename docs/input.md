@@ -215,7 +215,7 @@ Support for file URLs varies depending on type and provider:
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Gemini API) | [YouTube](models/google.md#document-image-audio-and-video-input), [Files API](models/google.md#document-image-audio-and-video-input) | All other URLs | — |
 | [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] (both transports) | URLs accepted by the Interactions API | — | — |
 | [`XaiModel`][pydantic_ai.models.xai.XaiModel] | `ImageUrl` | `DocumentUrl` | `AudioUrl`, `VideoUrl` |
-| [`MistralModel`][pydantic_ai.models.mistral.MistralModel] | `ImageUrl`, `DocumentUrl` (PDF) | `DocumentUrl` (`text/plain`) | `AudioUrl`, `VideoUrl`, `DocumentUrl` (non-PDF, non-text) |
+| [`MistralModel`][pydantic_ai.models.mistral.MistralModel] | `ImageUrl`, `DocumentUrl` (PDF) | `DocumentUrl` (text formats) | `AudioUrl`, `VideoUrl`, `DocumentUrl` (non-PDF, non-text) |
 | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] | S3 URLs (`s3://`) | `ImageUrl`, `DocumentUrl`, `VideoUrl` (Nova only) | `AudioUrl`, and `VideoUrl` outside Nova |
 | [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] | `ImageUrl`, `DocumentUrl`, `VideoUrl` | `AudioUrl` | — |
 
@@ -250,6 +250,14 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
     Don't construct [`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] from untrusted user input without validating the scheme and scope. For frontend-initiated uploads to cloud storage, convert references like `s3://bucket/key` into pre-signed `https://` URLs server-side before constructing the file URL part. `force_download=True` only works for `http(s)://` URLs (it routes through the library's HTTP client and applies SSRF protection); cloud-storage schemes like `s3://` and `gs://` aren't supported by the local download path and are forwarded to the provider as-is. Only use `force_download='allow-local'` for server-authored URLs, since it allows local network access.
 
     The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] and [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download]. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
+
+### Blocked addresses
+
+When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves to, a private address. `force_download='allow-local'` allows private addresses, but cloud metadata addresses stay blocked.
+
+The private-address block covers the special-purpose ranges that IANA's [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml) registries list as not globally reachable, such as the loopback, private-use and link-local ranges, plus the multicast ranges. The IPv6 forms that embed an IPv4 address are decoded instead, and an address in one is blocked when the IPv4 address it embeds is. The forms are IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under the well-known prefix `64:ff9b::/96` or the local-use prefix `64:ff9b:1::/48`.
+
+A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
 
 ## Uploaded Files
 

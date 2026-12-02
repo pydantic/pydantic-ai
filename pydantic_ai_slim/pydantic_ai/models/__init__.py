@@ -64,6 +64,7 @@ from .._capability_parts import (
     LookalikeNaming,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
+    lowered_text_in_system_voice,
     render_capability_part,
     render_capability_parts,
 )
@@ -154,6 +155,7 @@ from ..messages import (
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaPart,
+    NativeToolCallPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
     PartEndEvent,
     PartStartEvent,
@@ -906,6 +908,27 @@ class _SettingsLayer(NamedTuple):
     """Whether the user can set a provider-specific setting here, so the warning can suggest it."""
 
 
+_check_system_voice = False
+"""Whether `Model.prepare_messages` checks that no text below `'operator'` reaches the model as a system message.
+
+Off by default, since the check looks for each such text in every system message, on every request. The test suite
+turns it on (`tests/conftest.py`), so every request a test prepares is checked: see "Voice and authority" in
+`agent_docs/capability-conformance.md`.
+"""
+
+
+class _SystemVoiceLeak(AssertionError):
+    """Raised by `_check_lowered_text_out_of_system_voice`, so a test can tell it from any other failed assertion."""
+
+
+def _check_lowered_text_out_of_system_voice(authored: list[ModelMessage], rendered: list[ModelMessage]) -> None:
+    """Raise if text below `'operator'` in `authored` is in a system message in `rendered`, when the check is on."""
+    if not _check_system_voice:
+        return
+    if found := lowered_text_in_system_voice(authored, rendered):
+        raise _SystemVoiceLeak('\n'.join(found))
+
+
 def _warn_unified_setting_overridden(
     layers: Sequence[_SettingsLayer], unified_key: str, value: object, overriding: Sequence[str]
 ) -> None:
@@ -1305,6 +1328,53 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
             cls.request_stream = budgeted_request_stream
 
+    @classmethod
+    def _time_requests_at_the_model_boundary(cls) -> None:
+        """Have each method of `cls` that sends a request record when it was sent and how long the model took on it.
+
+        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a
+        response is timed where its request is sent, by the model that answers it rather than one that passes it on (see
+        `_answers_requests_itself`): a `FallbackModel` response carries the time of the model that produced it, and a
+        durable model's response the time recorded where its request ran, which a replay returns as is. A response that
+        already has them keeps them, so the innermost model's win.
+        """
+        request = cls.__dict__.get('request')
+        if inspect.iscoroutinefunction(request):
+
+            @wraps(request)
+            async def timed_request(self: Model, *args: Any, **kwargs: Any) -> ModelResponse:
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                response = await request(self, *args, **kwargs)
+                if self._answers_requests_itself:
+                    # In place, as the agent fills in `run_id`, so the response stays the object the model returned.
+                    if response.duration is None:
+                        response.duration = _ns_to_timedelta(time.perf_counter_ns() - start_ns)
+                    if response.request_timestamp is None:
+                        response.request_timestamp = requested_at
+                return response
+
+            cls.request = timed_request
+
+        request_stream = cls.__dict__.get('request_stream')
+        if inspect.isfunction(request_stream):
+
+            @wraps(request_stream)
+            @asynccontextmanager
+            async def timed_request_stream(
+                self: Model, *args: Any, **kwargs: Any
+            ) -> AsyncGenerator[StreamedResponse, None]:
+                # Taken before the stream is opened, which is when the request is sent.
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                async with request_stream(self, *args, **kwargs) as stream:
+                    if stream._request_start_ns is None and self._answers_requests_itself:
+                        stream._request_start_ns = start_ns
+                        stream._request_timestamp = requested_at
+                    yield stream
+
+            cls.request_stream = timed_request_stream
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # `@dataclass` generates `__eq__` and `__repr__` from the subclass's own fields, which leaves out the
@@ -1328,6 +1398,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             cls.resolve_cache_retention = legacy
         cls._restore_special_tokens_at_the_model_boundary()
         cls._budget_downloads_at_the_model_boundary()
+        cls._time_requests_at_the_model_boundary()
 
     def resolve_cache_retention(self, model_settings: ModelSettings | None) -> timedelta | None:
         """Resolve prompt cache retention requested by model settings.
@@ -2122,23 +2193,21 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         and moves the current request's ones to the end of the last request. On every profile, a downgraded
         request-scoped capability part goes there too once rendered, and is left out once answered.
 
-        Also wraps non-leading `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s when
-        the profile's `supports_inline_system_prompts` is `False`; a request-scoped one the API clears itself
-        (`supports_request_scoped_system_prompts`) gets the same tags and stays a `SystemPromptPart`. On such a
-        profile the system prompt also says what the tag means, from the request the `framing_announcement` setting
-        says (see `_announce_in_standing_prompt` and `_get_instruction_parts`).
-        Nothing the user or a tool wrote is
-        rewritten. A user, tool, file, compaction summary, retry feedback or carried reasoning item whose text resembles
-        a frame gets a note next to it, and on a profile with inline system messages the first request with a
-        frame or a note gets the announcement (see `_note_lookalike_frames`). It also converts
-        `SpeechPart`s from realtime session history into `UserPromptPart`s /
-        `TextPart`s that any model can consume, replaces each file a tool returned that the
-        profile's file-input flags say the model can't read with a note naming it, and puts the
-        tool results in each request in the order of the calls they answer, so the request bytes
-        (and the provider's prompt cache) don't depend on the order a history happened to store
-        them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
-        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful
-        tool return of a string goes out as a `{"tool_output": ...}` JSON string field.
+        Also wraps non-leading `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s when the profile's
+        `supports_inline_system_prompts` is `False`; a request-scoped one the API clears itself
+        (`supports_request_scoped_system_prompts`) gets the same tags and stays a `SystemPromptPart`. On such a profile
+        the system prompt also says what the tag means, from the request the `framing_announcement` setting says (see
+        `_announce_in_standing_prompt` and `_get_instruction_parts`). Nothing the user or a tool wrote is rewritten. A
+        user, tool, file, compaction summary, retry feedback or carried reasoning item, or a native tool result the
+        adapter sends back as a function tool's output, whose text resembles a frame gets a note next to it, and on a
+        profile with inline system messages the first request with a frame or a note gets the announcement (see
+        `_note_lookalike_frames`). It also converts `SpeechPart`s from realtime session history into `UserPromptPart`s /
+        `TextPart`s that any model can consume, replaces each file a tool returned that the profile's file-input flags
+        say the model can't read with a note naming it, and puts the tool results in each request in the order of the
+        calls they answer, so the request bytes (and the provider's prompt cache) don't depend on the order a history
+        happened to store them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
+        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful tool return of
+        a string goes out as a `{"tool_output": ...}` JSON string field.
 
         Subclasses normally don't need to override this; the framework calls it on the
         agent's behalf in `_agent_graph._make_request` so per-adapter message-prep code
@@ -2154,6 +2223,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
@@ -2293,6 +2363,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         messages = _move_request_scoped_prompts_to_tail(messages, self._goes_in_request_scoped_tail)
 
+        # Every system message is still a `SystemPromptPart` here: the wrap below only moves them to `<system>` blocks,
+        # and what's added after is the framework's own announcement.
+        _check_lowered_text_out_of_system_voice(authored_history, messages)
+
         if not inline_system:
             unwrapped = messages
             messages = _wrap_non_leading_system_prompts(
@@ -2418,13 +2492,18 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         around either. So does reasoning this adapter
         carries into a user turn, with its note last in the request before that reply: the request has gone out by the
         time the reply is replayed, so anywhere earlier in it would move the prompt cache's prefix. A reply with no
-        request right before it, such as one that opens the history, gets its note in the next request instead.
+        request right before it, such as one that opens the history, gets its note in the next request instead. A native
+        tool result this adapter sends back as a function tool's output (`_native_results_as_tool_output`) gets its note
+        last in the request after that reply, worded like any tool result's note, also when that request continues from
+        a stored response and so doesn't send the result again: a note added to a request that already went out would
+        change the history the stored response's `history_digest` covers.
 
         On a model with inline system messages, the first request with a frame on the user channel or a note also
         gets the announcement when `announce` is set (see `_framing_announcement`), as a mid-conversation
         `SystemPromptPart` (on the others it goes in the system prompt instead; see `_announce_in_standing_prompt` and
         `_get_instruction_parts`). The frames counted are the retry feedback fences, a compaction summary, a tool's
-        files moved onto the user channel and reasoning carried into a user turn. The request is found from the history
+        files moved onto the user channel, reasoning carried into a user turn, and notes for native tool results sent
+        back as a function tool's output. The request is found from the history
         alone, so the announcement stays in the same place on every later request.
 
         Requests made inside `second_model_prompt()` (a judge or summarizer reading a transcript) get neither. Every
@@ -2448,7 +2527,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             )
             following = messages[index + 1 : index + 2]
             earlier = _replies_noted_later(messages, index)
-            frame_at = self._frame_index_with_thinking(parts, frame_at, following=[*following, *earlier])
+            tool_output_notes = self._carried_tool_output_notes(message, _replies_since_request(messages, index))
+            frame_at = self._frame_index_with_carried_content(
+                parts, frame_at, following=[*following, *earlier], tool_output_notes=tool_output_notes
+            )
             has_frame = has_frame or frame_at is not None
             if frame_at is not None and pending_announcement:
                 pending_announcement = False
@@ -2458,6 +2540,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 )
                 parts.insert(frame_at, announcement)
             parts.extend(self._carried_thinking_notes(message, following=following, earlier=earlier))
+            parts.extend(tool_output_notes)
             if _parts_changed(parts, message.parts):
                 message = replace(message, parts=parts)
                 changed = True
@@ -2716,17 +2799,23 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             frame_at = len(parts)
         return frame_at
 
-    def _frame_index_with_thinking(
-        self, parts: list[ModelRequestPart], frame_at: int | None, *, following: list[ModelMessage]
+    def _frame_index_with_carried_content(
+        self,
+        parts: list[ModelRequestPart],
+        frame_at: int | None,
+        *,
+        following: list[ModelMessage],
+        tool_output_notes: Sequence[SystemPromptPart],
     ) -> int | None:
-        """`frame_at`, or the end of a request's `parts` when only its reply's reasoning frames the user turn.
+        """`frame_at`, or the end of a request's `parts` when only what replies carry gets a frame or a note there.
 
-        `following` is the message after the request, if any: reasoning in it that this adapter replays in a user turn
-        is a frame there.
+        `following` are the replies whose reasoning is noted in the request: reasoning in them that this adapter
+        replays in a user turn is a frame there. `tool_output_notes` are the request's notes for native tool results
+        the replies since the previous request send back as a function tool's output (`_carried_tool_output_notes`).
         """
         if frame_at is not None:
             return frame_at
-        return len(parts) if self._carried_thinking(following) else None
+        return len(parts) if tool_output_notes or self._carried_thinking(following) else None
 
     def _carried_thinking(self, following: list[ModelMessage]) -> list[ThinkingPart]:
         """The reasoning in `following` that this adapter replays in a user turn."""
@@ -2759,6 +2848,36 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if tags := [tag for part in self._carried_thinking(replies) for tag in lookalike_tags(part.content)]:
                 notes.append(self._lookalike_note(request, 'thinking', tags, preceding=preceding, genuine_change=False))
         return notes
+
+    def _carried_tool_output_notes(self, request: ModelRequest, replies: list[ModelMessage]) -> list[_FrameworkNote]:
+        """The notes `request` gets for lookalikes in native tool results that `replies` send back as a tool's output.
+
+        `replies` are the replies since the request before `request`. A note goes in the request after its reply, never
+        in one that already went out, and names the tool and call like any tool result's note.
+        """
+        return [
+            self._lookalike_note(
+                request,
+                'tool',
+                tags,
+                preceding=True,
+                genuine_change=False,
+                tool_name=call.tool_name,
+                tool_call_id=call.tool_call_id,
+            )
+            for response in replies
+            if isinstance(response, ModelResponse)
+            for call, text in self._native_results_as_tool_output(response)
+            if (tags := lookalike_tags(text))
+        ]
+
+    def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
+        """The native tool results in `response` that this adapter sends back as a function tool's output.
+
+        Each comes with its text as sent, so a lookalike in it gets a tool result's note in the request after
+        `response`. Empty by default.
+        """
+        return []
 
     def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
         """Whether this adapter replays `part` of `message` as an `<assistant_thinking>` frame in a user turn.
@@ -3166,6 +3285,10 @@ def _first_request_has_standing_prompt(messages: Sequence[ModelMessage]) -> bool
     return first_request is not None and _standing_system_prompt_count(first_request) > 0
 
 
+def _ns_to_timedelta(ns: int) -> timedelta:
+    return timedelta(microseconds=ns / 1_000)
+
+
 @dataclass
 class StreamedResponse(ABC):
     """Streamed response from an LLM when calling a tool."""
@@ -3196,6 +3319,15 @@ class StreamedResponse(ABC):
     request."""
     _cancelled: bool = field(default=False, init=False)
     _finished: bool = field(default=False, init=False)
+    _request_start_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the model that answers the request started sending it, set where it opened this stream."""
+    _request_timestamp: datetime | None = field(default=None, init=False, repr=False)
+    """When the model that answers the request started sending it, as `ModelResponse.request_timestamp`."""
+    _provider_end_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the provider sent its last event so far, or ended the stream.
+
+    The time the consumer took over the last event before asking for the next is left out, so a slow consumer doesn't
+    add to the response's `duration`."""
     _first_chunk_monotonic: float | None = field(default=None, init=False)
     """`time.perf_counter()` stamped on the first event surfaced to the consumer, or `None` if nothing
     was yielded; surfaced as a duration by the `time_to_first_chunk` method."""
@@ -3315,12 +3447,28 @@ class StreamedResponse(ABC):
                         self._finished = True
 
             events = restore_special_tokens_in_stream(
-                self._get_event_iterator(), self._parts_manager.special_token_restorer
+                self._timed_provider_events(self._get_event_iterator()), self._parts_manager.special_token_restorer
             )
             if self._request_deadline is not None:
                 events = self._request_deadline.iterate(events)
             self._event_iterator = iterator_with_cancel_guard(iterator_with_part_end(iterator_with_final_event(events)))
         return self._event_iterator
+
+    async def _timed_provider_events(
+        self, iterator: AsyncIterator[ModelResponseStreamEvent]
+    ) -> AsyncIterator[ModelResponseStreamEvent]:
+        """`iterator`, the provider's events, stamping `_provider_end_ns` as each arrives and when the stream ends."""
+        # How long the consumer held the last event before asking for the next one.
+        held_ns = 0
+        while True:
+            try:
+                event = await anext(iterator)
+            except StopAsyncIteration:
+                self._provider_end_ns = time.perf_counter_ns() - held_ns
+                return
+            self._provider_end_ns = received_ns = time.perf_counter_ns()
+            yield event
+            held_ns = time.perf_counter_ns() - received_ns
 
     def _part_canonical_system(self, part: ModelResponsePart) -> str | None:
         """The `canonical_system` that applies to `part`: this response's, if `part` is from this response's provider."""
@@ -3415,6 +3563,8 @@ class StreamedResponse(ABC):
             parts=self._parts_manager.get_parts(),
             model_name=self.model_name,
             timestamp=self.timestamp,
+            request_timestamp=self._request_timestamp,
+            duration=self._duration(),
             usage=self.usage,
             provider_name=self.provider_name,
             provider_url=self.provider_url,
@@ -3426,6 +3576,15 @@ class StreamedResponse(ABC):
             metadata=self.metadata,
             failed_attempts=self.failed_attempts,
         )
+
+    def _duration(self) -> timedelta | None:
+        """How long the model has taken on the response so far: until the provider's last event, or the stream's end.
+
+        `None` until the stream yields an event or ends, or when it wasn't opened by the model that answers the request.
+        """
+        if self._request_start_ns is None or self._provider_end_ns is None:
+            return None
+        return _ns_to_timedelta(self._provider_end_ns - self._request_start_ns)
 
     @property
     def usage(self) -> RequestUsage:
@@ -3762,8 +3921,8 @@ def _suggest_known_model_id_from_provider_error(  # pyright: ignore[reportUnused
     """The closest known model ID for a name the provider itself rejected, or `None`.
 
     The result rides on `ModelHTTPError.suggested_model_id` rather than a dedicated exception type.
-    Only some model classes carry a not-found signal at all — `MistralModel`, `CohereModel`,
-    `HuggingFaceModel` and `XaiModel` map their errors without one — so a distinct type would assert
+    Only some model classes carry a not-found signal at all — `CohereModel`, `HuggingFaceModel` and
+    `XaiModel` map their errors without one — so a distinct type would assert
     a taxonomy that holds for part of the matrix only. A hint that is sometimes absent degrades
     harmlessly; an exception type that is sometimes absent misclassifies.
     """
@@ -3809,14 +3968,18 @@ def infer_model_profile(model: str) -> ModelProfile:
         return DEFAULT_PROFILE
 
     try:
-        # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, and `GoogleProvider` a Gemini
-        # model for `generateContent`, so each decisions endpoint's model class brings its own profile, as
-        # `OpenAIDecisionsModel._provider_model_profile` and `GoogleDecisionsModel._provider_model_profile` do.
-        provider_profile = (
-            decision_model_profile(model_name)
-            if provider in ('openai-decisions', 'google-decisions')
-            else provider_class.model_profile(model_name)
-        )
+        # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, `GoogleProvider` a Gemini
+        # model for `generateContent` and `CloudflareProvider` a Workers AI chat model, so each decisions endpoint's
+        # model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
+        # `GoogleDecisionsModel._provider_model_profile` and `CloudflareDecisionsModel._provider_model_profile` do.
+        if provider in ('openai-decisions', 'google-decisions'):
+            provider_profile = decision_model_profile(model_name)
+        elif provider == 'cloudflare-decisions':
+            from ..profiles.cloudflare import cloudflare_decisions_model_profile
+
+            provider_profile = cloudflare_decisions_model_profile(model_name)
+        else:
+            provider_profile = provider_class.model_profile(model_name)
     except (ValueError, UserError):
         return DEFAULT_PROFILE
     profile = provider_profile or DEFAULT_PROFILE
@@ -3834,10 +3997,19 @@ def infer_model_profile(model: str) -> ModelProfile:
 
 
 def _decisions_model(
-    model_kind: Literal['openai-decisions', 'google-decisions'], model_name: str, provider: Provider[object]
+    model_kind: Literal['system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'],
+    model_name: str,
+    provider: Provider[object],
 ) -> Model:
-    """The model for a provider's decisions endpoint, which takes the provider its other models take."""
+    """The model for a decisions endpoint, on its own provider class or the one the provider's other models take."""
     match model_kind:
+        case 'system-one':
+            from ..providers.system_one import SystemOneProvider
+            from .system_one import SystemOneModel
+
+            if not isinstance(provider, SystemOneProvider):
+                raise UserError('System One models require a `SystemOneProvider`.')
+            return SystemOneModel(model_name, provider=provider)
         case 'openai-decisions':
             from ..providers.openai import OpenAIProvider
             from .openai_decisions import OpenAIDecisionsModel
@@ -3852,6 +4024,13 @@ def _decisions_model(
             if not isinstance(provider, GoogleProvider):
                 raise UserError('Google Decisions models require a `GoogleProvider`.')
             return GoogleDecisionsModel(model_name, provider=provider)
+        case 'cloudflare-decisions':
+            from ..providers.cloudflare import CloudflareProvider
+            from .cloudflare_decisions import CloudflareDecisionsModel
+
+            if not isinstance(provider, CloudflareProvider):
+                raise UserError('Cloudflare Decisions models require a `CloudflareProvider`.')
+            return CloudflareDecisionsModel(model_name, provider=provider)
         case _:
             assert_never(model_kind)
 
@@ -3974,14 +4153,14 @@ def infer_model(  # noqa: C901
         from .typesafe import TypeSafeModel
 
         return TypeSafeModel(model_name, provider=provider)
-    elif model_kind == 'system-one':
-        from ..providers.system_one import SystemOneProvider
-        from .system_one import SystemOneModel
+    elif model_kind == 'cloudflare':
+        from ..providers.cloudflare import CloudflareProvider
+        from .cloudflare import CloudflareChatModel
 
-        if not isinstance(provider, SystemOneProvider):
-            raise UserError('System One models require a `SystemOneProvider`.')
-        return SystemOneModel(model_name, provider=provider)
-    elif model_kind in ('openai-decisions', 'google-decisions'):
+        if not isinstance(provider, CloudflareProvider):
+            raise UserError('Cloudflare models require a `CloudflareProvider`.')
+        return CloudflareChatModel(model_name, provider=provider)
+    elif model_kind in ('system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'):
         return _decisions_model(model_kind, model_name, provider)
     elif model_kind == 'anthropic':
         from .anthropic import AnthropicModel
@@ -5094,16 +5273,23 @@ def _parts_changed(parts: Sequence[ModelRequestPart], original: Sequence[ModelRe
     return len(parts) != len(original) or any(new is not old for new, old in zip(parts, original))
 
 
+def _replies_since_request(messages: list[ModelMessage], index: int) -> list[ModelMessage]:
+    """The replies between the request at `index` and the request before it, or every message before `index`."""
+    start = index
+    while start > 0 and not isinstance(messages[start - 1], ModelRequest):
+        start -= 1
+    return messages[start:index]
+
+
 def _replies_noted_later(messages: list[ModelMessage], index: int) -> list[ModelMessage]:
     """The replies before the request at `index` that the request before them doesn't hold the reasoning note for.
 
     That's every reply since the previous request but the one right after it, or every reply before `index` when no
     request came before.
     """
-    start = index
-    while start > 0 and not isinstance(messages[start - 1], ModelRequest):
-        start -= 1
-    return messages[start + 1 if start > 0 else 0 : index]
+    replies = _replies_since_request(messages, index)
+    # Fewer replies than messages before `index` means a request came before them, holding the first one's note.
+    return replies[1:] if len(replies) < index else replies
 
 
 def _has_lasting_system_prompt(parts: Sequence[ModelRequestPart]) -> bool:
