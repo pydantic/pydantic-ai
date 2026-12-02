@@ -206,8 +206,8 @@ def test_bedrock_converse_rejects_proprietary_openai() -> None:
     # Proprietary GPT models Converse doesn't serve (GPT-5.4, GPT-5.5, GPT-5.6 Cyber — and future GPT
     # generations until verified on Converse) are flagged by the profile (`bedrock_supported_on_converse=False`)
     # and `BedrockConverseModel` raises at construction with a pointer to `BedrockMantleProvider`.
-    # Exact names, not a prefix: GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, and GPT-6.1 Sol are served on
-    # Converse; `gpt-5.6-cyber` is not.
+    # Exact names, not a prefix: GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2
+    # Sol/Astra are served on Converse; `gpt-5.6-cyber` is not.
     for model_name in (
         'openai.gpt-5.6-cyber',
         'openai.gpt-5.4',
