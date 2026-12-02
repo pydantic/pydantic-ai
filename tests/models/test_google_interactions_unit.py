@@ -1158,6 +1158,27 @@ async def test_prompt_content_and_file_references(
     downloader.assert_awaited_once()
 
 
+async def test_files_api_file_url_is_sent_as_a_uri(
+    mock_model: GoogleInteractionsModel, mock_google: MockGoogle, allow_model_requests: None
+):
+    """A `FileUrl` without `force_download` is sent as a `uri`, a `v1/files/` Google Files API URL included.
+
+    Pinned on the request body offline, which a cassette's request matching doesn't check.
+    """
+    url = 'https://generativelanguage.googleapis.com/v1/files/abc123'
+    await model_request(mock_model, [ModelRequest(parts=[UserPromptPart([ImageUrl(url, media_type='image/png')])])])
+    content = TypeAdapter(list[dict[str, JsonValue]]).validate_python(mock_google.requests[-1]['input'])[0]['content']
+    assert content == snapshot(
+        [
+            {
+                'type': 'image',
+                'uri': 'https://generativelanguage.googleapis.com/v1/files/abc123',
+                'mime_type': 'image/png',
+            }
+        ]
+    )
+
+
 @pytest.mark.parametrize('user_turn', [False, True])
 async def test_unstored_history_and_cross_api_signatures(
     mock_model: GoogleInteractionsModel, mock_google: MockGoogle, user_turn: bool, allow_model_requests: None
