@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import pytest
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
+    CompactionStartEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -19,7 +21,7 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import PruneToolResults
@@ -45,7 +47,18 @@ class Script:
             self.seen.append(list(messages))
             return self.responses[len(self.seen) - 1]
 
-        return FunctionModel(respond)
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            # A listener on an immediately dispatched event streams the run.
+            for index, part in enumerate(respond(messages, info).parts):
+                if isinstance(part, ToolCallPart):
+                    yield {
+                        index: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)
+                    }
+                else:
+                    assert isinstance(part, TextPart)
+                    yield part.content
+
+        return FunctionModel(respond, stream_function=stream)
 
 
 def _agent(script: Script, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
@@ -244,6 +257,28 @@ class TestPruneToolResults:
         returns = _returns(result.all_messages())
         assert returns['g1'] == JUNK
         assert returns['p1'] == 'Not pruned: the summary is not shorter than the result.'
+
+    @pytest.mark.parametrize(
+        ('reason', 'answer'),
+        [
+            ('activity state has not been saved', 'Not pruned: activity state has not been saved.'),
+            (None, 'Not pruned: pruning was held back for now.'),
+        ],
+    )
+    async def test_a_cancelled_prune_answers_that_it_did_not_prune(self, reason: str | None, answer: str) -> None:
+        hooks = Hooks[None]()
+
+        @hooks.on.event(CompactionStartEvent)
+        async def hold(ctx: RunContext[None], event: CompactionStartEvent) -> None:
+            event.cancel(reason)
+
+        script = Script([GREP, _prune('g1'), DONE])
+
+        result = await _agent(script, hooks, PruneToolResults()).run('find the TODOs')
+
+        returns = _returns(result.all_messages())
+        assert returns['g1'] == JUNK
+        assert returns['p1'] == answer
 
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')

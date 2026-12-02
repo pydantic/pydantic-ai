@@ -703,7 +703,7 @@ async def compact_with_span(
     tokenizer: Callable[[str], int] | None = None,
     reason: CompactionReason | None = 'threshold',
     focus: str | None = None,
-    on_cancel: Callable[[], None] | None = None,
+    on_cancel: Callable[[str | None], None] | None = None,
     background: BackgroundOutcome | None = None,
 ) -> list[ModelMessage]:
     """Run *compact* between core's compaction events, and emit a `compact_messages` span when it changes the history.
@@ -729,17 +729,17 @@ async def compact_with_span(
             recorded as `compaction.model_requested`. `None` emits no events, for a compaction
             outside an agent run, which has no event stream to dispatch them on.
         focus: What the compaction should keep, reported on the start event.
-        on_cancel: Called when a listener cancelled the attempt, which then neither compacts nor
-            records a span.
+        on_cancel: Called with the listener's `cancel_reason` when a listener cancelled the attempt,
+            which then neither compacts nor records a span.
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
     """
     # Snapshotted so a strategy that edits `messages` in place is still measured against what it was given.
     before = list(messages)
     events = _CompactionEvents(ctx=ctx, strategy=strategy, reason=reason, focus=focus, messages=before)
-    if not await events.start():
+    if (cancelled := await events.start()) is not None:
         if on_cancel is not None:
-            on_cancel()
+            on_cancel(cancelled.cancel_reason)
         return messages
     token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
@@ -807,10 +807,10 @@ class _CompactionEvents:
         # buffer is one a strategy is driven with directly: neither has a stream to dispatch on.
         return self.reason is not None and self.ctx._event_stream_buffer is not None  # pyright: ignore[reportPrivateUsage]
 
-    async def start(self) -> bool:
-        """Emit the start event, dispatched immediately; whether no listener cancelled it."""
+    async def start(self) -> CompactionStartEvent | None:
+        """Emit the start event, dispatched immediately; the event when a listener cancelled it."""
         if not self._emits:
-            return True
+            return None
         assert self.reason is not None
         model = self.ctx.model
         event = CompactionStartEvent(
@@ -822,7 +822,7 @@ class _CompactionEvents:
             tokens_before=_latest_context_tokens(self.messages),
         )
         await self.ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
-        return not event.cancelled
+        return event if event.cancelled else None
 
     async def end(self, compacted: list[ModelMessage]) -> None:
         """Emit the end event, when *compacted* holds a new `CompactionPart` for its record.

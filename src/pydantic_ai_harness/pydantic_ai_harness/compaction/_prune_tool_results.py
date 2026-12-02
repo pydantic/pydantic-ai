@@ -117,9 +117,18 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
             step = replace_returns(messages[start:end], {tool_call_id: content})
             return [*messages[:start], *step, *messages[end:]]
 
+        cancelled: list[str | None] = []
         ctx.messages[:] = await compact_with_span(
-            ctx, strategy=self.strategy_id, messages=messages, compact=prune, reason='model_requested'
+            ctx,
+            strategy=self.strategy_id,
+            messages=messages,
+            compact=prune,
+            reason='model_requested',
+            on_cancel=cancelled.append,
         )
+        if cancelled:
+            [reason] = cancelled
+            return f'Not pruned: {reason}.' if reason else 'Not pruned: pruning was held back for now.'
         return result
 
 

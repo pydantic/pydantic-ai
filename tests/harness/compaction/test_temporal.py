@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, on_event
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import (
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 pytest.importorskip('temporalio')
 
@@ -23,7 +36,7 @@ from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
-from pydantic_ai_harness.compaction import SummarizingCompaction
+from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction, TieredCompaction
 from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -99,3 +112,89 @@ async def test_temporal_summary_failures_still_propagate_as_activity_errors() ->
                 assert isinstance(caught.value.cause, ActivityError)
                 assert isinstance(caught.value.cause.cause, ApplicationError)
                 assert caught.value.cause.cause.type == error_type
+
+
+_events: list[str] = []
+
+
+@dataclass
+class _RecordEvents(AbstractCapability[None]):
+    @on_event(CompactionStartEvent, CompactionEndEvent)
+    async def record(self, ctx: RunContext[None], event: CompactionStartEvent | CompactionEndEvent) -> None:
+        _events.append(event.event_kind)
+
+
+def _request_compaction(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+    raise NotImplementedError('a listener streams the run')
+
+
+async def _stream_request_compaction(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        yield 'done'
+    else:
+        yield {0: DeltaToolCall('compact_context', '{}', tool_call_id='c1')}
+
+
+class _Summary:
+    """A tier that writes a summary without a model, keeping the step that asked for it."""
+
+    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
+        return [ModelRequest(parts=[CompactionPart(content='requested summary')]), *messages[-2:]]
+
+
+composed_agent = Agent(
+    FunctionModel(_request_compaction, stream_function=_stream_request_compaction),
+    name='composed_compact_on_request',
+    deps_type=type(None),
+    capabilities=[
+        _RecordEvents(),
+        CompactOnRequest(TieredCompaction[None](tiers=[_Summary()], target_tokens=1)),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+
+
+@workflow.defn
+class ComposedCompactOnRequestWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [composed_agent]
+
+    @workflow.run
+    async def run(self) -> list[str]:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('explore')]),
+            ModelResponse(parts=[TextPart('explored')]),
+        ]
+        result = await composed_agent.run('continue', message_history=history)
+        return [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, CompactionPart) and part.content is not None
+        ]
+
+
+async def test_temporal_composed_strategy_emits_one_pair_from_the_workflow() -> None:
+    """The tiers run inside the `compact` activity and emit nothing there; the workflow emits the outer pair."""
+    _events.clear()
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client,
+            task_queue='composed-compact-on-request',
+            workflows=[ComposedCompactOnRequestWorkflow],
+            workflow_runner=runner,
+        ):
+            summaries = await client.execute_workflow(
+                ComposedCompactOnRequestWorkflow.run,
+                id=uuid4().hex,
+                task_queue='composed-compact-on-request',
+                execution_timeout=timedelta(seconds=30),
+            )
+
+    assert summaries == ['requested summary']
+    assert _events == ['compaction_start', 'compaction_end']

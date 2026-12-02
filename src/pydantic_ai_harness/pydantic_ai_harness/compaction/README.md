@@ -1162,8 +1162,9 @@ comes after the strategy's trigger fires and before it rewrites the history. Its
 dispatched immediately: a capability listener (`@on_event`, `hooks.on.event`) or `@agent.on_event`
 can `cancel()` it, and the strategy then leaves the history as it is for this request. A cancelled
 attempt isn't a compaction: it records no `compact_messages` span and no receipt, a
-`CompactOnRequest` request it drops doesn't count against `max_per_run`, and the strategy's trigger
-fires again on a later request.
+`CompactOnRequest` request it drops doesn't count against `max_per_run`, a `PruneToolResults` prune
+answers the model `Not pruned:` with the listener's reason, and the strategy's trigger fires again
+on a later request.
 
 The end event follows when the compaction left a new `CompactionPart` in the history: the summary of
 `SummarizingCompaction`, or of a `TieredCompaction` or `FallbackCompaction` whose result holds one.
