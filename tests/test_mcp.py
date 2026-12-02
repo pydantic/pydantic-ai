@@ -1145,7 +1145,7 @@ class TestMCPToolsetIntegration:
         # Only a legacy session lets the server send a request in the middle of another request.
         toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
         toolset.set_sampling_model(FunctionModel(sample))
-        reading = asyncio.Event()
+        reading = anyio.Event()
         opening_agent = Agent(call_tool('read_sampled_text'), deps_type=str, toolsets=[toolset])
 
         @opening_agent.tool_plain
@@ -1208,8 +1208,8 @@ class TestMCPToolsetIntegration:
         Only a kept-alive stdio session falls back on the runs making requests, so nothing here warns.
         """
         server: FastMCP[None] = FastMCP('sampler')
-        hold_in_flight = asyncio.Event()
-        resource_sampled = asyncio.Event()
+        hold_in_flight = anyio.Event()
+        resource_sampled = anyio.Event()
 
         @server.tool()
         async def hold_until_sampled() -> str:
