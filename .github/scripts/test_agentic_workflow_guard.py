@@ -3343,21 +3343,25 @@ jobs:
 @pytest.mark.parametrize(
     ('ref', 'count', 'jobs'),
     [
-        pytest.param('', 1, '`at-claude`', id='no-ref'),
-        pytest.param('ref: ${{ github.sha }}\n', 1, '`at-claude`', id='event-sha'),
-        pytest.param('ref: ${{ github.event.pull_request.head.sha }}\n', 1, '`at-claude`', id='pr-head'),
-        pytest.param('', -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
+        pytest.param(None, 1, '`at-claude`', id='no-ref'),
+        pytest.param('${{ github.sha }}', 1, '`at-claude`', id='event-sha'),
+        pytest.param('${{ github.event.pull_request.head.sha }}', 1, '`at-claude`', id='pr-head'),
+        pytest.param(None, -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
     ],
 )
-def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, ref: str, count: int, jobs: str):
-    """Without `ref:`, a pull request review event checks out the merge commit, whose `Makefile` the setup steps run."""
+def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, ref: str | None, count: int, jobs: str):
+    """Every checkout in `at-claude.yml` sets the default branch as its `ref:`."""
     source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
     workflows = tmp_path / '.github' / 'workflows'
     _write(workflows / 'at-claude.yml', source)
     assert check_at_claude_setup_checkout(workflows) == []
 
-    default_branch = 'ref: ${{ github.event.repository.default_branch }}\n'
-    _write(workflows / 'at-claude.yml', source.replace(default_branch, ref, count))
+    line = '\n          ref: {}'
+    replacement = '' if ref is None else line.format(ref)
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace(line.format('${{ github.event.repository.default_branch }}'), replacement, count),
+    )
     (violation,) = check_at_claude_setup_checkout(workflows)
     assert violation.check == 'at-claude-setup-checkout'
     assert violation.message.endswith(f'Jobs: {jobs}.')
