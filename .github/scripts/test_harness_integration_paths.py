@@ -3,6 +3,8 @@
 A pull request that changes only a module the suite imports, and that the line leaves out, skips the live job. These
 tests read the suite each job runs through its `make integration-*` target, and fail when the job's `detect` line misses
 the suite itself, a `pydantic_ai_harness` package or module the suite imports, or a helper under `tests/` it imports.
+A name the suite imports from the package root, such as `from pydantic_ai_harness import Memory`, requires the package
+that defines it: the suite runs that package's code.
 They read the imports of the suite's own files and of the `tests/` helpers it imports, not those of the harness modules
 it reaches. So the line lists by hand the harness modules a store or backend imports, such as `_history.py` for the step
 stores, and the `pydantic_ai_slim` code a suite runs.
