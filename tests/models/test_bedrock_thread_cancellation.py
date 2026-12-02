@@ -4,6 +4,9 @@ botocore blocks its thread until the endpoint answers or its `read_timeout` pass
 stalled endpoint with a client whose call, or its stream's first read, blocks until the test releases it, so they can
 check that a `request_timeout` or a cancellation ends the request while the thread is still blocked, and that what the
 thread gets afterwards is closed. A real endpoint can't be made to stall on cue.
+
+The retry tests drive a real botocore client instead, whose attempts a `before-send` handler answers in-process, so
+botocore's own retry loop decides what to send after the request was given up on.
 """
 
 from __future__ import annotations
@@ -26,11 +29,15 @@ from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import ModelRequestTimeout
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import try_import
 
 with try_import() as imports_successful:
     import boto3
+    import botocore.endpoint
+    from botocore.awsrequest import AWSPreparedRequest, AWSResponse
+    from botocore.compat import HTTPHeaders
     from botocore.config import Config
     from botocore.hooks import HierarchicalEmitter
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
@@ -208,3 +215,113 @@ async def test_request_timeout_ends_a_stream_read_blocked_on_a_real_connection(a
     finally:
         done.set()
         server.close()
+
+
+@dataclass
+class _RawResponse:
+    """The raw HTTP response botocore reads a body or an event stream from."""
+
+    body: bytes
+    closed: threading.Event = field(default_factory=threading.Event)
+
+    def stream(self) -> Iterator[bytes]:
+        yield self.body
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+class _StubEndpoint:
+    """A real `bedrock-runtime` client whose attempts are answered in-process rather than sent.
+
+    Each of the first `failures` attempts gets a 503, which botocore retries, and every later one succeeds. Each attempt
+    waits until `release` is set, and the first one calls `on_sent` on the event loop first, to give up on the request
+    from there while that attempt is in flight.
+    """
+
+    def __init__(self, *, failures: int) -> None:
+        self.failures = failures
+        self.attempts = 0
+        self.on_sent: Callable[[], None] | None = None
+        self.release = threading.Event()
+        self.finished = threading.Event()
+        """Set once the botocore call returns or raises."""
+        # A `ConverseStream` response's event stream is closed unread, so the `Converse` body serves both operations.
+        self.success = _RawResponse(
+            b'{"output": {"message": {"role": "assistant", "content": [{"text": "retried"}]}}, "stopReason": "end_turn",'
+            b' "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}'
+        )
+        self.client: BedrockRuntimeClient = boto3.client(  # pyright: ignore[reportUnknownMemberType]
+            'bedrock-runtime',
+            region_name='us-east-1',
+            endpoint_url='https://bedrock.stub',
+            aws_access_key_id='test',
+            aws_secret_access_key='test',
+            config=Config(retries={'mode': 'standard', 'total_max_attempts': 3}),
+        )
+        events = self.client.meta.events
+        # A `before-send` handler's response replaces the HTTP request; the stubs type handlers as returning `None`.
+        events.register('before-send.bedrock-runtime', self.send)  # pyright: ignore[reportArgumentType]
+        events.register('after-call.bedrock-runtime', self.finish)
+        events.register('after-call-error.bedrock-runtime', self.finish)
+
+    def send(self, request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        self.attempts += 1
+        if self.on_sent is not None and self.attempts == 1:
+            anyio.from_thread.run_sync(self.on_sent)
+        self.release.wait(READINESS_WAIT_TIMEOUT)
+        if self.attempts > self.failures:
+            return AWSResponse(request.url, 200, HTTPHeaders(), self.success)
+        headers = HTTPHeaders.from_dict({'x-amzn-ErrorType': 'ServiceUnavailableException'})
+        return AWSResponse(request.url, 503, headers, _RawResponse(b'{"message": "unavailable"}'))
+
+    def finish(self, **_: object) -> None:
+        self.finished.set()
+
+    @property
+    def model(self) -> BedrockConverseModel:
+        return BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=self.client))
+
+
+@pytest.fixture
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send each retry at once rather than wait out botocore's backoff."""
+
+    def sleep(seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(botocore.endpoint, 'time', SimpleNamespace(sleep=sleep))
+
+
+@pytest.mark.parametrize('blocks', ['converse', 'converse_stream'])
+async def test_abandoned_request_sends_no_further_attempt(allow_model_requests: None, no_backoff: None, blocks: Blocks):
+    """A request given up on while an attempt is in flight sends no retry once that attempt fails."""
+    endpoint = _StubEndpoint(failures=3)
+    with anyio.CancelScope() as scope:
+        endpoint.on_sent = scope.cancel
+        await _request(endpoint.model, blocks)
+    assert scope.cancelled_caught
+    endpoint.release.set()
+    assert await anyio.to_thread.run_sync(endpoint.finished.wait, READINESS_WAIT_TIMEOUT)
+    assert endpoint.attempts == 1
+
+
+async def test_waiting_request_keeps_botocore_retries(allow_model_requests: None, no_backoff: None):
+    """A request that's still waited on gets botocore's retries as before."""
+    endpoint = _StubEndpoint(failures=1)
+    endpoint.release.set()
+    response = await model_request(endpoint.model, [ModelRequest.user_text_prompt('hi')])
+    assert response.text == 'retried'
+    assert endpoint.attempts == 2
+
+
+async def test_stream_response_after_abandonment_is_closed(allow_model_requests: None):
+    """A `ConverseStream` response that succeeds after the request was given up on is closed."""
+    endpoint = _StubEndpoint(failures=0)
+    with anyio.CancelScope() as scope:
+        endpoint.on_sent = scope.cancel
+        await _request(endpoint.model, 'converse_stream')
+    assert scope.cancelled_caught
+    endpoint.release.set()
+    assert await anyio.to_thread.run_sync(endpoint.success.closed.wait, READINESS_WAIT_TIMEOUT)
+    assert endpoint.attempts == 1
