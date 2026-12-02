@@ -192,10 +192,18 @@ class _TextBlock(BaseModel):
     text: str
 
 
+class _TaskBudget(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    total: int
+    """Claude Code takes only the total; `ClaudeAgentModel` warns about a `remaining`."""
+
+
 class _OutputConfig(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
     effort: EffortLevel | None = None
+    task_budget: _TaskBudget | None = None
 
 
 class _Message(BaseModel):
@@ -296,6 +304,7 @@ class _SessionConfig:
     tools: str
     thinking: str
     effort: EffortLevel | None
+    task_budget: int | None
     max_tokens: int
     inherit_mcp_servers: str
     keep_transcripts: bool
@@ -311,6 +320,9 @@ class _SessionConfig:
             tools=json.dumps([tool.model_dump() for tool in request.callable_tools], sort_keys=True),
             thinking=json.dumps(request.thinking, sort_keys=True),
             effort=request.output_config.effort if request.output_config else None,
+            task_budget=request.output_config.task_budget.total
+            if request.output_config and request.output_config.task_budget
+            else None,
             max_tokens=request.max_tokens,
             inherit_mcp_servers=json.dumps(request.inherited_servers),
             keep_transcripts=request.keep_transcripts,
@@ -714,6 +726,7 @@ class ClaudeCodeSessions:
             hooks={'PreToolUse': hooks},
             thinking=request.thinking,
             effort=config.effort,
+            task_budget={'total': config.task_budget} if config.task_budget is not None else None,
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',

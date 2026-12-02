@@ -352,6 +352,29 @@ async def test_anthropic_betas_reach_claude_code_as_anthropic_betas():
     ]
 
 
+async def test_claude_code_takes_the_anthropic_task_budget():
+    model, fake = claude_agent(FakeResponse([text('Ok.')]), FakeResponse([text('Ok.')]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await Agent(model).run('Hi')
+        budget = AnthropicModelSettings(anthropic_task_budget={'type': 'tokens', 'total': 50_000})
+        await Agent(model).run('Hi', model_settings=budget)
+
+    # The budget is a flag Claude Code starts with, so the second run gets a session of its own.
+    assert [session.options.task_budget for session in fake.sessions] == [None, {'total': 50_000}]
+
+
+async def test_a_task_budgets_remaining_warns():
+    model, fake = claude_agent(FakeResponse([text('Ok.')]))
+    budget = AnthropicModelSettings(anthropic_task_budget={'type': 'tokens', 'total': 50_000, 'remaining': 40_000})
+
+    with pytest.warns(UnsupportedSettingWarning, match='`remaining` of `anthropic_task_budget`'):
+        await Agent(model).run('Hi', model_settings=budget)
+
+    assert fake.sessions[0].options.task_budget == {'total': 50_000}
+
+
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():
     """Like a Prefect task timeout, which cancels the anyio scope the session closes in."""
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])

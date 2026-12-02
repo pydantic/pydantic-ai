@@ -42,7 +42,7 @@ _WARNED_ANTHROPIC_SETTINGS = frozenset({'anthropic_metadata'})
 
 Claude Code builds the request itself and drops the other `anthropic_*` settings it doesn't take silently, as tuning
 knobs, apart from those `AnthropicModel` already reports or rejects because the Claude Code profile turns them off
-(`anthropic_inference_geo`, `anthropic_speed`, `anthropic_task_budget`).
+(`anthropic_inference_geo` and `anthropic_speed`).
 """
 
 
@@ -155,6 +155,13 @@ class ClaudeAgentModel(AnthropicModel):
             warnings.warn(
                 f'The `{name}` setting is not supported by model {self.model_id!r} and will be ignored: '
                 'Claude Code builds the request itself.',
+                UnsupportedSettingWarning,
+                stacklevel=3,
+            )
+        if 'remaining' in cast('AnthropicModelSettings', model_settings or {}).get('anthropic_task_budget', {}):
+            warnings.warn(
+                f'The `remaining` of `anthropic_task_budget` is not supported by model {self.model_id!r} and will be '
+                'ignored: Claude Code takes only the `total`.',
                 UnsupportedSettingWarning,
                 stacklevel=3,
             )

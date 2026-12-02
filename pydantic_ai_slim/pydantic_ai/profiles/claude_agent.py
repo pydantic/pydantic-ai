@@ -38,7 +38,7 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
             anthropic_supports_message_threads=False,
             anthropic_supports_inference_geo=False,
             anthropic_supports_fast_speed=False,
-            anthropic_supports_task_budgets=False,
+            anthropic_supports_task_budgets=True,
             anthropic_binds_thinking_blocks=False,
             anthropic_accepts_file_and_container_ids=False,
             anthropic_count_tokens_accepts_server_tools=False,
