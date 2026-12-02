@@ -109,6 +109,15 @@ def test_a_run_whose_jobs_github_does_not_list_is_left_out(outputs: Path):
     )
 
 
+def test_runs_github_does_not_list_that_leave_too_few_fail_the_check(outputs: Path):
+    api = FakeApi([*[300.0] * 20, *[200.0] * 20], unlisted=range(1, 40))
+
+    assert pyright_trend.main(api, NOW) == 1
+
+    assert (outputs / 'output').read_text() == 'slower=false\n'
+    assert 'GitHub did not list the jobs of 39 of the newest 40 `main` runs' in (outputs / 'summary.md').read_text()
+
+
 def test_too_few_runs_with_the_step_are_not_judged(outputs: Path):
     api = FakeApi([*[300.0] * 20, *[None] * 10, *[200.0] * 19])
 

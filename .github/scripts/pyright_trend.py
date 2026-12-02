@@ -50,11 +50,12 @@ def gh_api(arguments: Sequence[str]) -> list[str]:
 
 
 def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
-    """Judge the newest `main` runs as the module docstring says, and return `0`.
+    """Judge the newest `main` runs as the module docstring says, and return an exit code.
 
     A failed call to list the runs raises. A run whose jobs cannot be listed is left out of the windows: GitHub can
     answer one run's job list with a 502 on every try, which would otherwise fail every check while that run is among
-    the newest.
+    the newest. Returns `1` when the runs left out leave too few to judge, so an outage or a spent rate limit fails the
+    check instead of passing it unjudged, and `0` otherwise.
     """
     repo = os.environ['GITHUB_REPOSITORY']
     runs = [
@@ -69,6 +70,7 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
         )
     ]
     slower = False
+    code = 0
     if not runs or (now or datetime.now(UTC)) - datetime.fromisoformat(runs[0][1]) > FRESH_FOR:
         report = (
             f'No `main` run finished in the last {FRESH_FOR.total_seconds() / 60:g} minutes, so nothing new to judge.'
@@ -98,7 +100,13 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
                 )
                 if len(durations) == 2 * WINDOW:
                     break
-        if len(durations) < 2 * WINDOW:
+        if len(durations) < 2 * WINDOW and unlisted:
+            report = (
+                f'GitHub did not list the jobs of {unlisted} of the newest {len(runs)} `main` runs, and '
+                f'{len(durations)} of the rest ran `{STEP_NAME}`; {2 * WINDOW} are needed.'
+            )
+            code = 1
+        elif len(durations) < 2 * WINDOW:
             report = (
                 f'Only {len(durations)} of the newest {len(runs)} `main` runs ran `{STEP_NAME}`; '
                 f'{2 * WINDOW} are needed.'
@@ -115,8 +123,8 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
                 f'{newer / older:.2f} times as long, '
                 f'{"at or over" if slower else "under"} the {SLOWDOWN_FACTOR:g} times that reports a slowdown.'
             )
-        if unlisted:
-            report += f' GitHub did not list the jobs of {unlisted} `main` run(s), which were left out.'
+            if unlisted:
+                report += f' GitHub did not list the jobs of {unlisted} `main` run(s), which were left out.'
     print(report)
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(summary, 'a', encoding='utf-8') as file:
@@ -124,7 +132,7 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
     if output := os.environ.get('GITHUB_OUTPUT'):
         with open(output, 'a', encoding='utf-8') as file:
             file.write(f'slower={"true" if slower else "false"}\n')
-    return 0
+    return code
 
 
 if __name__ == '__main__':
