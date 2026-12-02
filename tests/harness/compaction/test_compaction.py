@@ -85,7 +85,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -189,6 +189,7 @@ def _make_ctx(
         messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
         usage_limits: UsageLimits | None = None
         model: Model = dataclasses.field(default_factory=TestModel)
+        model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
@@ -1268,6 +1269,139 @@ class TestCompaction:
         assert observed_settings == [ModelSettings(temperature=1.0, max_tokens=1_024)]
         assert summary_settings == original_summary_settings
         assert model_defaults == original_model_defaults
+
+    async def test_summary_on_the_run_model_inherits_run_model_settings(self):
+        """A data-handling setting like a storage opt-out reaches the summary request, not just the run's own."""
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1)])
+        run_settings = ModelSettings(temperature=1.0, extra_body={'store': False})
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert observed_settings == [run_settings, run_settings]
+
+    async def test_summary_model_settings_override_inherited_run_model_settings(self):
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        comp = SummarizingCompaction(max_messages=2, keep_messages=1, model_settings=ModelSettings(temperature=0.0))
+        agent = Agent(FunctionModel(respond), capabilities=[comp])
+        run_settings = ModelSettings(temperature=1.0, extra_body={'store': False})
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert observed_settings == [ModelSettings(temperature=0.0, extra_body={'store': False}), run_settings]
+
+    async def test_summary_on_its_own_model_does_not_inherit_run_model_settings(self):
+        """The run's settings are meant for the run's model, so a summarizer on another model doesn't get them."""
+        observed_settings: list[ModelSettings | None] = []
+
+        def summarize(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A summary.')])
+
+        comp = SummarizingCompaction(model=FunctionModel(summarize), max_messages=2, keep_messages=1)
+        agent = Agent(FunctionModel(_summary_response), capabilities=[comp])
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
+        )
+
+        assert observed_settings == [None]
+
+    async def test_summary_follows_the_settings_of_a_rerouted_request(self):
+        """A capability that sends the request to another model with its own settings sends the summary there too.
+
+        The run's settings stay with the run's model, so a key in its headers never reaches the other model.
+        """
+        routed_settings = ModelSettings(temperature=0.5)
+        observed_settings: list[ModelSettings | None] = []
+
+        def routed(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        routed_model = FunctionModel(routed)
+
+        class Reroute(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return dataclasses.replace(request_context, model=routed_model, model_settings=routed_settings)
+
+        agent = Agent(
+            FunctionModel(_summary_response),
+            deps_type=type(None),
+            capabilities=[Reroute(), SummarizingCompaction(max_messages=2, keep_messages=1)],
+        )
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
+        )
+
+        assert observed_settings == [routed_settings, routed_settings]
+
+    async def test_summary_follows_the_settings_a_capability_sets_on_the_request(self):
+        """A capability ahead of compaction that changes the request's settings, not its model, changes the summary's."""
+        store_opt_out = ModelSettings(extra_body={'store': False})
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        class OptOutOfStorage(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return dataclasses.replace(request_context, model_settings=store_opt_out)
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[OptOutOfStorage(), SummarizingCompaction(max_messages=2, keep_messages=1)],
+        )
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')])
+
+        assert observed_settings == [store_opt_out, store_opt_out]
+
+    async def test_summary_on_the_run_model_leaves_out_the_run_tool_settings(self):
+        """The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
+
+        `FunctionModel` doesn't resolve `tool_choice`, so this pins the settings the summary request gets.
+        """
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1)])
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'found'  # pragma: no cover
+
+        run_settings = ModelSettings(
+            tool_choice=ToolOrOutput(function_tools=['lookup']), parallel_tool_calls=False, extra_body={'store': False}
+        )
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert observed_settings == [ModelSettings(extra_body={'store': False}), run_settings]
 
     async def test_compaction_replaces_old_messages(self):
         comp = SummarizingCompaction(model='test:m', max_messages=3, keep_messages=1, preserve_first_user_message=False)

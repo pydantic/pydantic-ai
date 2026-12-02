@@ -679,7 +679,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Settings for the dedicated summary model call.
 
     These merge over defaults carried by `model`, allowing the summary call to use a
-    policy that differs from the running agent without mutating the model.
+    policy that differs from the running agent without mutating the model. When `model` is
+    `None`, they also merge over the settings of the request being compacted, which the
+    summary call inherits so that a setting like `openai_store=False` applies to it too.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -1184,6 +1186,15 @@ async def write_summary(
             f'{ctx.model.model_name!r}, which cannot produce text. Set `model=` on SummarizingCompaction '
             'to a language model to summarize with.'
         )
+    # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
+    inherited_settings: ModelSettings | None = None
+    if summarizer.model is None and ctx.model_settings:
+        # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
+        inherited_settings = copy.copy(cast('ModelSettings', ctx.model_settings))
+        # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
+        inherited_settings.pop('tool_choice', None)
+        inherited_settings.pop('parallel_tool_calls', None)
+    model_settings = merge_model_settings(inherited_settings, summarizer.model_settings)
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
     agent: Agent[None, str] = Agent(
@@ -1192,13 +1203,13 @@ async def write_summary(
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),
         instructions=summarizer.instructions,
-        model_settings=summarizer.model_settings,
+        model_settings=model_settings,
         capabilities=list(summarizer.summarization_capabilities),
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(
         summarizer,
-        _summary_input_budget(summarizer, model),
+        _summary_input_budget(summarizer, model, model_settings),
         messages,
         skip_previous_summary=previous_summary is not None,
     )
@@ -1243,19 +1254,21 @@ def record_summary_calls(written: WrittenSummary | str) -> None:
 
 
 def _summary_input_budget(
-    summarizer: SummarizingCompaction[AgentDepsT], model: Model | AbstractModel | str
+    summarizer: SummarizingCompaction[AgentDepsT],
+    model: Model | AbstractModel | str,
+    model_settings: ModelSettings | None,
 ) -> int | None:
     """The tokens a summary request's prompt can take in the summarizer's context window, or `None` when it isn't known.
 
     The window is the summarizer model's own (its profile's, else the pricing registry's). What's left for the
-    summary is the summarizer's `max_tokens` setting, else 8,192 tokens or a quarter of the window, whichever is
+    summary is the summary request's `max_tokens` setting, else 8,192 tokens or a quarter of the window, whichever is
     smaller. The instructions are sent with every request, so they're taken off too.
     """
     default_reserve = 8_192
     window = resolve_context_window(model)
     if window is None:
         return None
-    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, summarizer.model_settings)
+    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, model_settings)
     reserve = (settings or {}).get('max_tokens') or min(default_reserve, window // 4)
     return window - reserve - estimate_text_tokens(summarizer.instructions, summarizer.tokenizer)
 

@@ -895,8 +895,10 @@ summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackComp
 `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the
 parent run's limits.
 
-`model_settings` merges over the summary model's defaults without mutating the model or the
-dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
+With `model=None`, the summary request inherits the model settings of the request being
+compacted, such as `openai_store=False`. A summarizer with its own `model` doesn't, since those
+settings are meant for the run's model. `model_settings` merges over the inherited settings and the
+summary model's defaults without mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
 agent's capabilities do not run on the summary call.
 
 The summary request is non-streaming unless `event_stream_handler` is set. Pass a handler to watch
