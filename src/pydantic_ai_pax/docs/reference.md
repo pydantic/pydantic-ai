@@ -130,6 +130,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | User-only JSON list of user-global instruction files or directories loaded before repository instructions when `repo_context` `global_files` is on. Use `[]` to turn them off. |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
 
 ### Environment variables at a glance
@@ -364,6 +365,9 @@ Installing replaces the files of the `uv tool` environment, which would break an
 `pax` process running from it. So on Linux and macOS, while another `pax` runs from that
 install, `/update now` and `pax update` install nothing and name the processes' IDs: quit
 them, then update again. A `pax` started while uv installs is not covered, so start none then.
+Once another process, or a `uv tool install` you ran, has replaced the install, the `pax`
+still running from it installs nothing either: it tells you to quit and run
+`pax --resume <ID>`, which continues the conversation in the new build.
 
 `pax update` (or `pax --update`) installs the same way without starting a session: it prints uv's output
 and a last line saying what it did, then exits instead of restarting, so the next `pax`
@@ -604,13 +608,17 @@ every later session; `/plugins enable repo_context` brings it back. See
 
 ### Repository instructions
 
-`repo_context` reads the workspace's instruction file and those above it. Two
-user-only settings set where that walk stops, and which shared directories an
-instruction symlink may point into:
+`repo_context` reads the workspace's instruction file, those above it, and your
+user-global instruction files (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`,
+`~/.codex/AGENTS.md` by default, before repository instructions so repository rules
+take precedence where they conflict). Three user-only settings control where the
+walk stops, which shared directories an instruction symlink may point into, and
+which user-global files load:
 
 ```text
 /set repo_context.walk_up_roots '["~", "/srv/projects"]'
 /set repo_context.autoload_symlink_roots '["~/agent-context"]'
+/set repo_context.global_file_paths '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'
 ```
 
 The walk reads ancestors up to the nearest listed root that contains the
@@ -629,7 +637,19 @@ users can write to, such as `/tmp`. To scan only the workspace, turn the walk of
 it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
-Both settings are user-only, not plugin JSON options; `.clai/settings.json`
+`repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
+Missing files are skipped, identical targets or contents load once, and `self`
+delegates carry the same global instructions with `repo_context`. While the
+`repo_context` plugin is loaded with `global_files` on, these files receive
+`'operator'` authority on Pax's local workspace even in untrusted folders
+(skipping any entry that resolves to the workspace or one of its ancestors). Set
+`repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
+`repo_context` plugin to turn them off. `pax acp` honors saved
+`repo_context.global_file_paths` and saved `repo_context` plugin opt-outs on
+startup; `open_stock_agent` defaults `repo_context.global_files` off (pass
+`plugin_settings={'repo_context': {'global_files': True}}` to opt in).
+
+These settings are user-only, not plugin JSON options; `.clai/settings.json`
 rejects their fields. Use absolute paths, `~`, or `~/...`, not relative paths,
 `~other-user`, or environment-variable interpolation. Single-quote each whole
 JSON list as above, which also keeps paths containing spaces in one argument,
@@ -2623,6 +2643,47 @@ at the end of the first turn after the task finishes. A summary that is never us
 it counts toward the usage of the turn that started it, even when it finishes after that turn. It
 only applies with the `summarization` strategy.
 
+### Loop detection
+
+The built-in `detect_loops` plugin is on by default. It is harness
+[Detect Loops](../../../docs/harness/detect-loops.md) with `action='nudge'`: when the model
+repeats itself without making progress, Pax adds a short note asking it to change its approach or
+say what is blocking it, and the turn goes on. Until it finds a loop it adds nothing to a request,
+no instructions and no tools, so a turn without one sends what it would without the plugin.
+
+It looks for:
+
+| Loop | Found when |
+|---|---|
+| the same result | the same tool call (same tool, same arguments) returned the same result 3 times in a row |
+| two calls in turn | two tool calls alternated, A-B-A-B, for 3 cycles |
+| the same call | the same tool call was made 5 times within the last 10 tool calls |
+| the same answer | 3 responses in a row without tool calls had the same text, which takes a check on the answer that asks the model to retry more than once (Pax allows one output retry) |
+| the same call at once | one response made the same tool call 5 times |
+| repeated thinking | a response's thinking repeated the same passage back to back, past about 2,000 characters |
+
+The note joins the next request after the tool results, and stays in the conversation from then
+on; nothing earlier is rewritten. For repeated thinking, Pax instead stops that response and
+asks again with the note on that one request, which counts as one of the turn's output retries: a
+model that loops a second time ends the turn with `Exceeded maximum output retries`. Visible text and
+tool call arguments are not checked for repeated passages, since they can repeat on purpose, such as
+a line you asked for many times or a file of identical rows, and stopping them would end the turn.
+
+Only this turn's responses count, so a loop has to build up again after a new prompt or a resume.
+In code mode (`run.code_mode`, on by default) the model calls tools from inside `run_code`, and
+Pax compares the `run_code` calls themselves: running the same code again counts, but calling one
+tool the same way from code that differs each time does not.
+
+A note does not stop a model that ignores it; `run.request_limit` does. A tool polled on purpose
+until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
+`/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
+your own declaration of the harness capability under the same id, with the settings from its
+page:
+
+```text
+/plugins add detect_loops pydantic_ai_harness.detect_loops:DetectLoops '{"repeated_result_threshold": 5, "stream_channels": ["thinking"]}'
+```
+
 ### Task delegation
 
 The stock `coder` plugin exposes `delegate_task`, which starts a fresh conversation
@@ -2676,8 +2737,17 @@ activity, and failures each have their own role colour.
 
 #### Delegate models and review directory
 
-Enable **Sub-agents**, then configure **Delegate models** in `/plugins configure coder` to offer named model choices to
-`delegate_task`. An empty mapping keeps model inheritance unchanged. Each entry names a model
+With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
+and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
+`chain:cheap`), for a sub-agent. Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no
+setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
+sub-agent sends its task and any files it reads to the provider of the model it runs on. The
+list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
+do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.
+
+To offer named choices of your own instead, or to restrict which models delegation can use, configure **Delegate models**
+in `/plugins configure coder`. A configured mapping replaces the `/model` list. An empty mapping uses the saved
+`/model` list, or keeps model inheritance unchanged when no other model is saved. Each entry names a model
 (`PROVIDER[@ACCOUNT]:MODEL`) or saved chain, with an optional description and model settings:
 
 ```json
@@ -2723,7 +2793,7 @@ delegate_task(
 `/tasks` shows the selected directory. Review cannot resume or fan out. Its file tools reject writes
 and paths outside their root, including symlink escapes. This is a restriction on the tools and
 workspace API, not operating-system isolation. Review uses normal model inheritance unless a call
-selects a configured menu option; enabling Review does not choose a model. Review requires
+selects a model from the menu; enabling Review does not choose a model. Review requires
 **Sub-agents** and is off by default (`review_agent=false`). Its setting is tagged
 `coder-review-agent`, independently of the menu's `coder-delegate-models` tag. Older builds ignore
 settings they cannot read while preserving them for the next compatible build.
@@ -3233,7 +3303,9 @@ history, not the in-flight turn's progress. Every Pax on the machine shares
 for the lock, so it can delay a tool result or a cancel by up to 30 seconds; one
 still locked out then is skipped instead of failing the turn. Resume then uses an
 earlier checkpoint, and a tool whose completion was skipped is listed under
-unknown effects.
+unknown effects. Saving the conversation waits up to 30 seconds too. If it is
+still locked out when a turn ends, the turn still finishes, and Pax saves it with
+your next prompt, before switching conversations, or when the session closes.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
 newest available step checkpoint and warns you to inspect external effects. A

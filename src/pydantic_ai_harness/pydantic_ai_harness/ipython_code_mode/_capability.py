@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, field
+from typing import ClassVar
 
 from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
@@ -37,6 +38,8 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[IPythonCodeMode()])
     ```
     """
+
+    _durable_unsupported_reason: ClassVar[str | None] = "a kernel's state cannot be replayed"
 
     tools: ToolSelector[AgentDepsT] = field(default='all')
     """Which tools to define as functions in the kernel.
