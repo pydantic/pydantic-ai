@@ -66,17 +66,13 @@ class Recorder(AbstractCapability[Any]):
         return [event.event_kind for event in self.events]
 
 
-def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('done')])
-
-
 async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'done'
 
 
 def main_model() -> FunctionModel:
     # A listener on an immediately dispatched event streams the run, so the model streams too.
-    return FunctionModel(reply, stream_function=stream_reply, model_name='main')
+    return FunctionModel(stream_function=stream_reply, model_name='main')
 
 
 def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
