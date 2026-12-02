@@ -181,7 +181,7 @@ async def test_the_servers_are_found_once_after_they_load():
 
 async def test_a_user_without_servers_doesnt_wait_for_them_again(monkeypatch: pytest.MonkeyPatch):
     """Finding no servers waits once; a session offers none, so it doesn't wait for any."""
-    monkeypatch.setattr(_claude_agent_sessions, '_MCP_STATUS_WAIT', 0.01)
+    monkeypatch.setattr(_claude_agent_sessions, '_MCP_STATUS_WAIT', 0)
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]), mcp_servers=[])
     agent = Agent(model, model_settings=ALL)
 
