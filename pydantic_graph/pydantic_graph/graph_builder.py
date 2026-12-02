@@ -1406,6 +1406,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         node_id: str | None = None,
         parent_fork_id: str | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]: ...
     @overload
     def join(
@@ -1416,6 +1417,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         node_id: str | None = None,
         parent_fork_id: str | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]: ...
 
     def join(
@@ -1427,6 +1429,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         node_id: str | None = None,
         parent_fork_id: str | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]:
         if initial_factory is UNSET:
             initial_factory = lambda: initial  # pyright: ignore[reportAssignmentType]  # noqa: E731
@@ -1437,6 +1440,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             initial_factory=cast(Callable[[], OutputT], initial_factory),
             parent_fork_id=ForkID(parent_fork_id) if parent_fork_id is not None else None,
             preferred_parent_fork=preferred_parent_fork,
+            takes_ctx=takes_ctx,
         )
 
     # Edge building

@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import functools
 from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
 
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.join import (
@@ -296,15 +299,8 @@ async def test_reducer_with_deps_access():
     assert result == 60
 
 
-async def test_join_plain_reducer_with_keyword_only_parameter():
-    """A plain reducer with an optional keyword-only parameter is still called as (current, inputs).
-
-    https://github.com/pydantic/pydantic-ai/issues/13444
-    """
-
-    def sum_configured(current: int, value: int, *, weight: int = 1) -> int:
-        return current + weight * value
-
+async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | None = None) -> int:
+    """Join the values 1 and 2 from two parallel steps with `reducer`, starting from 0."""
     g = GraphBuilder(output_type=int)
 
     @g.step
@@ -315,7 +311,7 @@ async def test_join_plain_reducer_with_keyword_only_parameter():
     async def second(ctx: StepContext[None, None, None]) -> int:
         return 2
 
-    join = g.join(sum_configured, initial=0)
+    join = g.join(reducer, initial=0, takes_ctx=takes_ctx)
 
     g.add(
         g.edge_from(g.start_node).to(first, second),
@@ -323,32 +319,55 @@ async def test_join_plain_reducer_with_keyword_only_parameter():
         g.edge_from(join).to(g.end_node),
     )
 
-    result = await g.build().run()
-    assert result == 3
+    return await g.build().run()
 
 
-async def test_join_partial_plain_reducer_with_keyword_only_parameter():
-    """functools.partial of a keyword-only-configured plain reducer is still called as (current, inputs).
+def _sum_weighted(current: int, value: int, *, weight: int = 1) -> int:
+    return current + weight * value
+
+
+@pytest.mark.parametrize(
+    ('reducer', 'expected'),
+    [(_sum_weighted, 3), (functools.partial(_sum_weighted, weight=10), 30)],
+    ids=['keyword-only', 'partial'],
+)
+async def test_join_plain_reducer_declared_with_takes_ctx_false(reducer: Any, expected: int):
+    """A plain reducer whose keyword-only parameters make its signature look like a context reducer's.
 
     https://github.com/pydantic/pydantic-ai/issues/13444
     """
+    assert await _run_two_parallel_values_through(reducer, takes_ctx=False) == expected
 
-    def sum_configured(current: int, value: int, *, weight: int = 1) -> int:
-        return current + weight * value
 
-    sum_weighted = functools.partial(sum_configured, weight=10)
+async def test_join_infers_a_context_injecting_decorator_by_default():
+    """A `functools.wraps` decorator that injects `ReducerContext` reports the wrapped plain signature.
 
-    g = GraphBuilder(output_type=int)
+    Without `takes_ctx`, the reducer is still inferred as a context reducer from its three parameters, as before
+    `takes_ctx` existed, so the decorator keeps receiving the context.
+    """
+
+    def sum_with_deps(current: int, value: int, *, deps: object = None) -> int:
+        assert deps == 'deps'
+        return current + value
+
+    def with_deps(f: Any) -> Any:
+        @functools.wraps(f)
+        def wrapper(ctx: ReducerContext[None, str], current: int, value: int) -> int:
+            return f(current, value, deps=ctx.deps)
+
+        return wrapper
+
+    g = GraphBuilder(output_type=int, deps_type=str)
 
     @g.step
-    async def first(ctx: StepContext[None, None, None]) -> int:
+    async def first(ctx: StepContext[None, str, None]) -> int:
         return 1
 
     @g.step
-    async def second(ctx: StepContext[None, None, None]) -> int:
+    async def second(ctx: StepContext[None, str, None]) -> int:
         return 2
 
-    join = g.join(sum_weighted, initial=0)
+    join = g.join(with_deps(sum_with_deps), initial=0)
 
     g.add(
         g.edge_from(g.start_node).to(first, second),
@@ -356,8 +375,7 @@ async def test_join_partial_plain_reducer_with_keyword_only_parameter():
         g.edge_from(join).to(g.end_node),
     )
 
-    result = await g.build().run()
-    assert result == 30
+    assert await g.build().run(deps='deps') == 3
 
 
 async def test_reduce_list_extend():
