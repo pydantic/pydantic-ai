@@ -286,6 +286,22 @@ def test_durability_engine_spec_rejects_missing_lifecycle() -> None:
         )
 
 
+def test_durability_engine_spec_rejects_a_cancellation_token_on_a_thread_wakeable_loop() -> None:
+    with pytest.raises(
+        UserError,
+        match=(
+            r'Invalid Test durability engine spec: '
+            r'`accepts_cancellation_token=True` requires `thread_wakeable_loop=False`\.'
+        ),
+    ):
+        DurabilityEngineSpec(
+            engine_name='Test',
+            durable_unit_noun='unit',
+            durable_container_noun='container',
+            accepts_cancellation_token=True,
+        )
+
+
 def test_durability_engine_spec_rejects_empty_nouns() -> None:
     with pytest.raises(
         UserError,

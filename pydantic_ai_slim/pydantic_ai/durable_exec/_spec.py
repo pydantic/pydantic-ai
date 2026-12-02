@@ -171,5 +171,7 @@ class DurabilityEngineSpec:
         missing_lifecycles = self.wrapped_toolset_kinds - self.toolset_lifecycles.keys()
         if missing_lifecycles:
             errors.append(f'missing toolset lifecycles for: {sorted(missing_lifecycles)!r}')
+        if self.accepts_cancellation_token and self.thread_wakeable_loop:
+            errors.append('`accepts_cancellation_token=True` requires `thread_wakeable_loop=False`')
         if errors:
             raise UserError(f'Invalid {self.engine_name} durability engine spec: {"; ".join(errors)}.')
