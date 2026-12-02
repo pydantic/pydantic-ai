@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
@@ -271,6 +272,15 @@ class TestCompactOnRequest:
         await agent.run('continue', message_history=_history())
 
         assert summarized_by == ['strategy']
+        durability = RecordingDurability.from_agent(agent)
+        assert durability is not None
+        assert [name for name, _ in durability.calls] == snapshot(
+            [
+                'same_id_summarizers__model.request',
+                'same_id_summarizers__capability__compact_on_request.compact',
+                'same_id_summarizers__model.request',
+            ]
+        )
 
     def test_rejects_non_positive_guards(self) -> None:
         with pytest.raises(ValueError, match='min_tokens must be positive'):

@@ -249,7 +249,7 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
         partial_function = cast('partial[object]', target)
         target = partial_function.func
         bound_args = (*partial_function.args, *partial_function.keywords.values())
-    capability = getattr(target, '__self__', None)
+    capability: AbstractCapability[Any] | None = getattr(target, '__self__', None)
     marker = get_durable_operation_marker(target)
     if marker is None or not isinstance(capability, AbstractCapability):
         return False

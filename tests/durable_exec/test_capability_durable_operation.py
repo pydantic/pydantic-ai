@@ -1689,6 +1689,9 @@ async def test_an_operation_on_a_same_id_capability_in_a_field_runs_on_that_capa
 
     Dispatching it would run the registered capability's configuration instead of the caller's, from a
     hook and from inside the holder's own unit alike, and record a unit that isn't the caller's.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
     """
     registered = RegisteredEcho('registered')
     holder = HoldsEcho(Echo('nested'))
@@ -1759,7 +1762,11 @@ SAME_ID_CASES = [
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SAME_ID_CASES])
 async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(case: SameIdCase) -> None:
-    """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`."""
+    """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
     registered = RegisteredEcho('registered')
     holder = HoldsEcho(Echo('nested'))
     capabilities, run_capabilities = case.place(registered, holder)
@@ -1773,7 +1780,11 @@ async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_register
 
 
 async def test_an_operation_on_the_agents_capability_dispatches_to_its_run_copy() -> None:
-    """A capability the agent was built with is the one the run registered, even after `for_run` copied it."""
+    """A capability the agent was built with is the one the run registered, even after `for_run` copied it.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
     echo = EchoWithRunCopy('registered')
     caller = HoldsEcho(echo)
     agent = Agent(TestModel(), name='run_copy', capabilities=[echo, caller, RecordingDurability()])
