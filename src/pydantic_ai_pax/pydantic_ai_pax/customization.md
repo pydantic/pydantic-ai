@@ -128,9 +128,8 @@ class Search(Plugin):
 ```
 
 Restart Pax to discover the drop-in, or use /plugins enable search while running.
-The agent has the search tools on the next prompt and /greet Ada prints Hello Ada.
-Use /plugins reload search after editing. Alternatively install an importable
-Python package in Pax's Python environment and run /plugins add search
+/greet Ada prints Hello Ada. Use /plugins reload search after editing. Or
+install a package in Pax's Python environment and run /plugins add search
 my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability
 class. For a bare capability class, the optional JSON supplies constructor
@@ -212,9 +211,7 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. The conversation remains visible, and the question stays pinned
-above its choices while output streams. Enter or a number selects;
-for multiple selections it toggles, then Done submits. /plugins disable ask_user removes the tool. To answer the
+ask_user_question. /plugins disable ask_user removes the tool. To answer the
 questions somewhere other than the terminal, declare ask_user again with a
 module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
 own async answerer; see PLUGINS.md.
@@ -372,6 +369,7 @@ return a replacement string or a boolean to decide a host action.
 from collections.abc import Sequence
 
 from pydantic import BaseModel
+from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Capability
 from pydantic_ai_pax.plugins import Plugin, TurnStart
 
@@ -385,14 +383,26 @@ class Concise(Plugin[Options]):
         event.text = self.settings.prefix + event.text
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        tools = Capability[None](instructions='Use word_count for exact counts.')
+        tools = Capability[None](instructions='Use word_count and line_count.')
 
         @tools.tool_plain
         def word_count(*, text: str) -> int:
             return len(text.split())
 
+        @tools.tool
+        async def line_count(ctx: RunContext[None], path: str) -> int:
+            try:
+                return len((await ctx.workspace.read_text(path)).splitlines())
+            except FileNotFoundError:
+                raise ModelRetry(f'{path} does not exist.')
+
         return (tools,)
 ```
+
+A tool that takes `ctx: RunContext[None]` first gets the run's context:
+`ctx.workspace`, `ctx.messages`, and `ctx.deps` (None in Pax). Read files through
+the workspace, as `line_count` does, not `Path` or `open()`, which read Pax's own
+machine. The workspace follows the agent into a sandbox and respects read-only limits.
 
 Pass options as JSON with /plugins add NAME module '{"prefix": "..."}'. Settings
 are validated when the plugin loads; a plugin without a type parameter takes none.
@@ -713,7 +723,7 @@ Choose one source of coding tools, never both: either keep Coder() in
 capabilities as above, or drop it from capabilities and call chat(agent,
 deps=None, builtin_plugins=DEFAULT_PLUGINS) with DEFAULT_PLUGINS from
 pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
-/plugins manage them. Passing both loads two sets of coding tools. A fully custom protocol belongs in a Pydantic AI Model and
+/plugins manage them. A fully custom protocol belongs in a Pydantic AI Model and
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
 classes for required methods. Supply that Model instance to Agent as above.
