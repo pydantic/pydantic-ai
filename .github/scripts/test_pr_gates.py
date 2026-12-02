@@ -759,6 +759,7 @@ def test_findings_before_a_clean_retry_still_make_the_head_unclean(state: str, l
     ('state', 'body', 'discussion', 'resolved', 'fails'),
     [
         pytest.param('APPROVED', 'Optional: consider this', '', True, False, id='resolved-optional'),
+        pytest.param('APPROVED', 'Optional, consider this', '', True, False, id='resolved-optional-comma'),
         pytest.param('UNVERIFIED', 'Optional: consider this', '', True, True, id='unverified-approval'),
         pytest.param('APPROVED', 'Optional: consider this', '', False, True, id='unresolved-optional'),
         pytest.param('APPROVED', 'Fix this', '', True, True, id='resolved-blocking'),
@@ -1518,6 +1519,13 @@ def test_publisher_binds_inline_comments_to_one_marked_review():
         json.loads(publication(result.model_copy(update={'verdict': 'INCOMPLETE'}), HEAD, 20, engine=None))['event']
         == 'COMMENT'
     )
+
+
+def test_publisher_body_fallback_writes_the_optional_prefix():
+    finding = Finding(path='a.py', line=3, side='RIGHT', body='Optional, rename this')
+    result = ReviewResult(verdict='APPROVE', comments=[finding], discussion='')
+    body = json.loads(publication(result, HEAD, 20, inline=False, engine=None))['body']
+    assert '\n\nOptional: rename this\n\n' in body
 
 
 @pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'])
