@@ -276,11 +276,11 @@ async def test_image_generation_downloads_share_one_total_per_request(monkeypatc
     class DownloadingImageModel(ImageGenerationModel):
         @property
         def model_name(self) -> str:
-            return 'downloading'
+            return 'downloading'  # pragma: no cover
 
         @property
         def system(self) -> str:
-            return 'test'
+            return 'test'  # pragma: no cover
 
         async def generate(
             self,
