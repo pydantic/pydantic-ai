@@ -753,10 +753,11 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra and GPT-6.1
         # Sol reject `effort='none'` here too, verified with live requests).
         return BedrockModelProfile(
-            # All eight accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra answer wrong more
-            # often while it reasoned, and GPT-5.6 Luna take extra requests to finish runs with both function tools and
-            # an output tool, so those two don't force tool use. See https://github.com/pydantic/pydantic-ai/issues/15360.
-            bedrock_supports_tool_choice=model_name not in {'gpt-5.6-terra', 'gpt-5.6-luna'},
+            # All eight accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra and GPT-6 Luna answer
+            # wrong more often while they reasoned, and GPT-5.6 Luna take extra requests to finish runs with both
+            # function tools and an output tool, so those three don't force tool use.
+            # See https://github.com/pydantic/pydantic-ai/issues/15360.
+            bedrock_supports_tool_choice=model_name not in {'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'},
             bedrock_disallows_sampling_settings=True,
             bedrock_supports_stop_sequences=False,
             bedrock_thinking_variant='openai_responses',

@@ -4669,7 +4669,7 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
 async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
     allow_model_requests: None, gateway_api_key: str | None
 ) -> None:
-    """GPT-6 Luna's profile enables forced tool choice, so the output tool is forced while the model reasons."""
+    """GPT-6 Sol's profile enables forced tool choice, so the output tool is forced while the model reasons."""
 
     class DigitCount(BaseModel):
         count: int
@@ -4679,12 +4679,12 @@ async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
         api_key=gateway_api_key or 'test-api-key',
         base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
     )
-    model = BedrockConverseModel('global.openai.gpt-6-luna', provider=provider)
+    model = BedrockConverseModel('global.openai.gpt-6-sol', provider=provider)
     agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
     with _capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
 
-    assert result.output == snapshot(DigitCount(count=615))
+    assert result.output == snapshot(DigitCount(count=633))
     assert [
         (
             sent['additionalModelRequestFields'],
@@ -4716,7 +4716,9 @@ async def test_gateway_bedrock_openai_tool_choice_required(
         )
 
     assert [sent['toolConfig'].get('toolChoice') for sent in sent_requests] == snapshot([{'any': {}}])
-    assert [type(part).__name__ for part in response.parts] == snapshot(['ThinkingPart', 'ToolCallPart'])
+    assert response.parts[-1] == snapshot(
+        ToolCallPart(tool_name='get_weather', args={}, tool_call_id='call_056aa2a803db5fa5ac926733d3ca0ab1')
+    )
 
 
 async def test_bedrock_thinking_false_openai_responses_variant_always_on(

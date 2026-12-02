@@ -176,16 +176,16 @@ while it reasons. A `thinking` setting does not change this: `tool_choice='requi
 
 ### OpenAI GPT tool choice
 
-On Converse, Pydantic AI sends a `toolChoice` to GPT-5.6 Sol, GPT-6 Sol, Luna and Astra, and GPT-6.1 Sol and Terra,
-with or without thinking: `tool_choice='required'`, a single forced tool, and an output tool send a forced
-`toolChoice`, and function tools in a run that can end with text are offered under `toolChoice={'auto': {}}`.
+On Converse, Pydantic AI sends a `toolChoice` to GPT-5.6 Sol, GPT-6 Sol and Astra, and GPT-6.1 Sol and Terra, with or
+without thinking: `tool_choice='required'`, a single forced tool, and an output tool send a forced `toolChoice`, and
+function tools in a run that can end with text are offered under `toolChoice={'auto': {}}`.
 
-GPT-5.6 Terra and GPT-5.6 Luna accept a forced `toolChoice` too, but Pydantic AI doesn't send one to them: in live
-runs, forcing made GPT-5.6 Terra answer wrong more often while it reasoned, and GPT-5.6 Luna take extra requests to
-finish runs with both function tools and an output tool. Their output tool is offered without a forced `toolChoice`,
-and `tool_choice='required'` or a single forced tool raises a [`UserError`][pydantic_ai.exceptions.UserError]. To
-force tool use with them anyway, set the profile flag:
-`BedrockConverseModel('global.openai.gpt-5.6-luna', profile={'bedrock_supports_tool_choice': True})`.
+GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna accept a forced `toolChoice` too, but Pydantic AI doesn't send one to them:
+in live runs, forcing made GPT-5.6 Terra and GPT-6 Luna answer wrong more often while they reasoned, and GPT-5.6 Luna
+take extra requests to finish runs with both function tools and an output tool. Their output tool is offered without a
+forced `toolChoice`, and `tool_choice='required'` or a single forced tool raises a
+[`UserError`][pydantic_ai.exceptions.UserError]. To force tool use with them anyway, set the profile flag:
+`BedrockConverseModel('global.openai.gpt-6-luna', profile={'bedrock_supports_tool_choice': True})`.
 
 ### Claude thinking from other platforms
 
