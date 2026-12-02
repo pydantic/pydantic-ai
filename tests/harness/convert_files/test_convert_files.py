@@ -235,6 +235,27 @@ class TestConvertFiles:
             if expected_format == 'PNG':
                 assert converted.getpixel((9, 0)) == (255, 0, 0)
 
+    async def test_transparent_image_converted_to_jpeg_composites_onto_white(self) -> None:
+        raw = Image.new('RGBA', (16, 16), (0, 0, 0, 0))
+        for x in range(8):
+            for y in range(8):
+                raw.putpixel((x, y), (0, 0, 0, 255))
+        buffer = io.BytesIO()
+        raw.save(buffer, format='AVIF')
+        avif = BinaryContent(buffer.getvalue(), media_type='image/avif')
+
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', avif])
+
+        (sent,) = _images(recorder.requests[0])
+        assert sent.media_type == 'image/jpeg'
+        with Image.open(io.BytesIO(sent.data)) as converted:
+            assert converted.format == 'JPEG'
+            transparent_pixel = converted.getpixel((15, 15))
+            opaque_pixel = converted.getpixel((2, 2))
+            assert isinstance(transparent_pixel, tuple) and all(channel > 240 for channel in transparent_pixel)
+            assert isinstance(opaque_pixel, tuple) and all(channel < 20 for channel in opaque_pixel)
+
     async def test_corrupt_image_is_sent_unchanged_and_run_completes(self) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))
         corrupt = BinaryContent(b'not an image', media_type='image/heic')

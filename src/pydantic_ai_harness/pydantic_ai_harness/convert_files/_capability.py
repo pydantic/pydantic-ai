@@ -267,8 +267,21 @@ def _converted(data: bytes, target: str, max_pixels: int) -> bytes:
         with ImageOps.exif_transpose(image) as oriented:
             output = io.BytesIO()
             if target == 'image/jpeg':
-                oriented.convert('RGB').save(output, format='JPEG', quality=_JPEG_QUALITY)
+                with _to_rgb(oriented) as rgb:
+                    rgb.save(output, format='JPEG', quality=_JPEG_QUALITY)
             else:
                 # An animated GIF keeps its first frame; a mode PNG can't hold, such as a CMYK TIFF, becomes RGBA.
                 (oriented if oriented.mode in _PNG_MODES else oriented.convert('RGBA')).save(output, format='PNG')
             return output.getvalue()
+
+
+def _to_rgb(image: Image.Image) -> Image.Image:
+    """Convert `image` to RGB for JPEG, compositing transparent pixels onto white instead of dropping alpha."""
+    if image.has_transparency_data:
+        with (
+            Image.new('RGBA', image.size, 'white') as background,
+            image.convert('RGBA') as rgba,
+            Image.alpha_composite(background, rgba) as composited,
+        ):
+            return composited.convert('RGB')
+    return image.convert('RGB')
