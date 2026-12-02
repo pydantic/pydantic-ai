@@ -72,7 +72,7 @@ from pydantic_ai_harness.planning._toolset import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr, RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 from tests.harness._rendering import sent_messages
 from tests.models.conftest import cache_breakpoints, json_objects
 
@@ -280,12 +280,6 @@ async def test_concurrent_runs_plan_tools_do_not_wait_for_each_other() -> None:
             tg.start_soon(partial(agent.run, 'first', deps=first_store))
             await first_store.entered.wait()
             tg.start_soon(partial(agent.run, 'second', deps=second_store))
-
-
-class FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
 async def test_run_copy_keeps_registered_toolset() -> None:
