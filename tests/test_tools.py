@@ -16,6 +16,9 @@ from typing import Annotated, Any, Literal, cast
 import pydantic_core
 import pytest
 from griffe import Docstring
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
@@ -47,7 +50,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.capabilities import HandleDeferredToolCalls, IncludeToolReturnSchemas, Instrumentation, PrepareTools
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -64,6 +67,7 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.tools import (
@@ -2063,6 +2067,95 @@ def test_tool_raises_approval_required():
         ]
     )
     assert result.output == snapshot('Done!')
+
+
+def _approval_test_agent(
+    exporter: InMemorySpanExporter, executed: list[bool]
+) -> Agent[None, str | DeferredToolRequests]:
+    """An instrumented agent whose only tool requires approval, for approval-decision span tests."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    return agent
+
+
+def _approval_decision_events(exporter: InMemorySpanExporter) -> list[tuple[str, dict[str, Any]]]:
+    """The approval decision events on the exported `execute_tool` spans: `(span name, event attributes)`."""
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
+        for event in span.events
+        if event.name == 'pydantic_ai.tool.approval_decision'
+    ]
+
+
+def test_deferred_tool_approval_recorded_on_tool_span():
+    """An approved deferred call records the decision as an event on the resumed run's `execute_tool` span."""
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+    agent = _approval_test_agent(exporter, executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == [True]
+    assert _approval_decision_events(exporter) == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': True},
+            )
+        ]
+    )
+
+
+def test_deferred_tool_denial_recorded_on_tool_span():
+    """A denied deferred call records the decision as an event on an `execute_tool` span, though the tool never runs."""
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+    agent = _approval_test_agent(exporter, executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert _approval_decision_events(exporter) == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+            )
+        ]
+    )
 
 
 @pytest.mark.parametrize('approval', [None, 'yes'])

@@ -35,6 +35,8 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
 
+When a run resumes with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], each approval decision is recorded as a `pydantic_ai.tool.approval_decision` event on the call's `execute_tool` span, with `gen_ai.tool.call.id`, `gen_ai.tool.name` and `approved` attributes, so the trace shows whether the call was approved or denied. An approved call carries the event on the span of its execution. A denied call never executes, so its event is recorded on a span opened for the attempt, with the same attributes. An approval granted inside the run by a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler is recorded the same way when the call executes; a denial the handler returns is not recorded.
+
 ## Using Logfire
 
 The quickest way to start is the Logfire wizard. Run it from your project:
