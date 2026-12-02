@@ -1537,6 +1537,24 @@ print(result.output)
 
 If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
 
+Pydantic AI never sends `user_id` to a model provider, because that would disclose your user's identity to a third party. Some providers accept an end-user identifier per request to detect abuse, such as OpenAI's [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] or Anthropic's [`anthropic_metadata`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_metadata]. To send one, opt in with [dynamic model settings](#dynamic-model-settings), and send a hash rather than the ID itself, as the providers recommend:
+
+```python {title="run_user_id_provider.py"}
+import hashlib
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.openai import OpenAIChatModelSettings
+
+
+def end_user_settings(ctx: RunContext) -> OpenAIChatModelSettings:
+    if ctx.user_id is None:
+        return {}
+    return {'openai_safety_identifier': hashlib.sha256(ctx.user_id.encode()).hexdigest()}
+
+
+agent = Agent('{{ openai:medium }}', model_settings=end_user_settings)
+```
+
 #### Concurrency Limiting
 
 You can limit the number of concurrent agent runs using the `max_concurrency` parameter.
