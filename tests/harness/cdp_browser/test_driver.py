@@ -453,6 +453,11 @@ class TestCDPDriver:
         # Last launch was kept open: no Browser.close after the final launch.
         methods = [m for _, m, _ in chrome.received]
         assert methods[-1] != 'Browser.close'
+        # Headed launch automatically installs the visual overlay script.
+        assert any(
+            m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
+            for _, m, p in chrome.received
+        )
 
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:

@@ -35,6 +35,7 @@ from pydantic_ai_harness.cdp_browser._client import (
     launch_chrome,
 )
 from pydantic_ai_harness.cdp_browser._driver import MAX_STEPS, MIN_STEPS, CDPDriver, PageDriver
+from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
@@ -173,6 +174,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         chrome_sandbox: bool = True,
         user_data_dir: str | Path | None = None,
         extra_args: Sequence[str] = (),
+        overlay: bool | None = None,
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         driver: CDPDriver | None = None,
@@ -186,6 +188,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_sandbox = chrome_sandbox
         self.user_data_dir = user_data_dir
         self.extra_args = tuple(extra_args)
+        self.overlay = overlay
         self.allowed_methods = frozenset(allowed_methods)
         self.driver = driver
         self._lazy = False
@@ -257,7 +260,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     )
                 )
                 attached = False
-            self._tab = await self._open_tab(self._client, create_tab=attached)
+            tab = await self._open_tab(self._client, create_tab=attached)
+            use_overlay = (not effective_headless) if self.overlay is None else self.overlay
+            if use_overlay:
+                overlay_tab = OverlaySession(tab)
+                await overlay_tab.install()
+                tab = overlay_tab
+            self._tab = tab
         except BaseException:
             await stack.aclose()
             raise
@@ -435,6 +444,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
             self._active_driver = runner
             try:
+                if isinstance(tab, OverlaySession):
+                    with tab.shown_for(DRIVER_OVERLAY_DELAY):
+                        return await runner.run(url=url, max_steps=max_steps)
                 return await runner.run(url=url, max_steps=max_steps)
             finally:
                 self._active_driver = None

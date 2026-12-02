@@ -88,6 +88,13 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     extra_args: Sequence[str] = ()
     """Additional command-line flags passed to Chrome on launch (e.g. CloakBrowser fingerprint flags)."""
 
+    overlay: bool | None = None
+    """Show a visual cursor and labelled bounding box around elements the agent interacts with.
+
+    Defaults to `None`, which enables the overlay automatically when running headed (`headless=False`) and disables it
+    when headless. Set `True` or `False` to force it on or off.
+    """
+
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
     """The CDP commands the model may send. Defaults to `DEFAULT_ALLOWED_CDP_METHODS`."""
 
@@ -185,6 +192,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
             extra_args=self.extra_args,
+            overlay=self.overlay,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             driver=self._driver,
@@ -202,6 +210,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         chrome_sandbox: bool = True,
         user_data_dir: str | None = None,
         extra_args: list[str] | None = None,
+        overlay: bool | None = None,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -217,6 +226,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             chrome_sandbox=chrome_sandbox,
             user_data_dir=user_data_dir,
             extra_args=() if extra_args is None else extra_args,
+            overlay=overlay,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
