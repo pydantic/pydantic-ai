@@ -816,7 +816,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     summarizer. `None`, the default, renders them whole.
 
     Facts that only a tool result carries reach the summary only if the summarizer sees them. Set a cap
-    when `model` is a summarizer with a smaller context window than the run's model."""
+    to bound summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a
+    summarizer whose context window is unknown."""
 
     preserve_loaded_capabilities: bool = field(default=True, kw_only=True)
     """When `True`, a deferred capability loaded in the summarized messages stays loaded.
