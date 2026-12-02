@@ -344,7 +344,9 @@ def _write_index(directory: Path, entries: dict[str, _IndexEntry]) -> None:
     """
     temporary = directory / f'{_INDEX}.{uuid4().hex}.tmp'
     try:
-        temporary.write_bytes(_INDEX_ADAPTER.dump_json(_Index(version=_INDEX_VERSION, tasks=entries)))
+        payload = _INDEX_ADAPTER.dump_json(_Index(version=_INDEX_VERSION, tasks=entries))
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as file:
+            file.write(payload)
         temporary.replace(directory / _INDEX)
     except OSError:
         logging.getLogger(__name__).warning('Could not save the delegation task index in %r', str(directory))

@@ -3,12 +3,14 @@
 import asyncio
 import json
 import os
+import sys
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from stat import S_IMODE
+from typing import TypedDict
 
 import anyio
 import pytest
@@ -1038,11 +1040,35 @@ async def test_a_task_saved_running_since_indexed_loads_with_its_history(tmp_pat
         )
 
 
-def other_version(index: dict[str, Any]) -> bytes:
-    return json.dumps(index | {'version': '0:id'}).encode()
+class IndexEntryJson(TypedDict):
+    size: int
+    mtime_ns: int
+    inode: int
+    task: dict[str, object]
 
 
-def other_identity(index: dict[str, Any]) -> bytes:
+class IndexJson(TypedDict):
+    version: str
+    tasks: dict[str, IndexEntryJson]
+
+
+INDEX_JSON = TypeAdapter(IndexJson)
+
+
+def missing_index(_: IndexJson) -> bytes | None:
+    return None
+
+
+def invalid_index(_: IndexJson) -> bytes:
+    return b'{"version": '
+
+
+def other_version(index: IndexJson) -> bytes:
+    index['version'] = '0:id'
+    return json.dumps(index).encode()
+
+
+def other_identity(index: IndexJson) -> bytes:
     index['tasks']['a' * 32]['task']['id'] = 'b' * 32
     return json.dumps(index).encode()
 
@@ -1050,20 +1076,20 @@ def other_identity(index: dict[str, Any]) -> bytes:
 @pytest.mark.parametrize(
     'damage',
     [
-        pytest.param(lambda index: None, id='missing'),
-        pytest.param(lambda index: b'{"version": ', id='invalid'),
+        pytest.param(missing_index, id='missing'),
+        pytest.param(invalid_index, id='invalid'),
         pytest.param(other_version, id='other-version'),
         pytest.param(other_identity, id='other-identity'),
     ],
 )
 async def test_a_damaged_index_is_rebuilt_from_the_task_files(
-    tmp_path: Path, damage: Callable[[dict[str, Any]], bytes | None]
+    tmp_path: Path, damage: Callable[[IndexJson], bytes | None]
 ) -> None:
     path = write_task(tmp_path, settled_task('a' * 32))
     async with DelegationTasks(directory=tmp_path).opened() as first:
         pass
     index = tmp_path / '.index'
-    data = json.loads(index.read_bytes())
+    data = INDEX_JSON.validate_json(index.read_bytes())
     # Set apart from the file, to tell an entry that was used from a file that was read.
     data['tasks']['a' * 32]['task']['output'] = 'from the damaged index'
     damaged = damage(data)
@@ -1076,6 +1102,14 @@ async def test_a_damaged_index_is_rebuilt_from_the_task_files(
     blank(path)
     async with DelegationTasks(directory=tmp_path).opened() as indexed:
         assert (indexed.problems, indexed.records) == ([], first.records)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
+async def test_the_task_index_is_created_owner_only(tmp_path: Path) -> None:
+    write_task(tmp_path, settled_task('a' * 32))
+    async with DelegationTasks(directory=tmp_path).opened():
+        pass
+    assert S_IMODE((tmp_path / '.index').stat().st_mode) == 0o600
 
 
 async def test_a_task_an_owner_saves_is_indexed(tmp_path: Path) -> None:
