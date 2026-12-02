@@ -104,6 +104,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `builtin_plugins/compaction.py` | the built-in `compaction` plugin: harness `FallbackCompaction([SummarizingCompaction, SlidingWindowCompaction])`, led by `RelevanceCompaction` while `run.decision_model` is set, `/compact`, `/auto-compact`, the context alert, its settings menu |
 | `builtin_plugins/system_one.py` | the built-in `system_one` plugin: while `run.decision_model` is set, the `system_one` tool (probabilities for a yes/no question or a choice) and harness `SmartSearch` judged by it |
 | `builtin_plugins/refinement.py` | the built-in `refinement` plugin: `/refine`, which submits harness `DEFAULT_REFINE_OUTPUT_INSTRUCTIONS` and any focus as the next prompt |
+| `builtin_plugins/detect_loops.py` | the built-in `detect_loops` plugin: harness `DetectLoops(action='nudge')`, checking only thinking for a passage repeated within a response |
 | `commands.py` | `Command` (with `menu`, the settings menu its bare form opens), the registry (`Commands.get`), completion, and the `pax config`/`pax plugins` subcommands, which refuse a change that could let the agent do more (`refuse_widening`) |
 | `ui/rendering/history.py` | `/resume` and `--resume` replay: the last turns of restored history as synthetic stream events through a non-smoothing `StreamRenderer` |
 | `ui/rendering/usage_report.py` | `/usage`, `/cost`, and the footer cost, derived from `Session.messages` |
