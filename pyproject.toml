@@ -128,7 +128,10 @@ default-groups = ["dev", "lint"]
 # - Python < 3.11.5: no patched `soupsieve` (>= 4.0.0, see the floor below) supports it.
 # - emscripten: wheel-only dependencies such as `psycopg-binary` ship no emscripten wheels, so a
 #   lock that forks on `sys_platform == 'emscripten'` has no solution.
-environments = ["python_full_version >= '3.11.5' and sys_platform != 'emscripten'"]
+# - Python implementations other than CPython: wheel-only dependencies such as `smolmachines` and
+#   `pywin32` ship only CPython wheels, so a lock that forks on `platform_python_implementation`
+#   (as `cryptography` 51's `cffi` requirement does) has no solution.
+environments = ["python_full_version >= '3.11.5' and sys_platform != 'emscripten' and platform_python_implementation == 'CPython'"]
 exclude-newer = "7 days"
 constraint-dependencies = [
     "ray>=2.55.0",
