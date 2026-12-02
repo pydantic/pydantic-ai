@@ -572,9 +572,8 @@ class DurableUnsupportedRunWorkflow:
                 capabilities=[*simple_durable_agent.root_capability.capabilities, DurableUnsupportedCapability()]
             ):
                 return (await simple_durable_agent.run('Hello')).output  # pragma: no cover
-        return (
-            await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
-        ).output  # pragma: no cover
+        result = await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+        return result.output  # pragma: no cover
 
 
 @pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
