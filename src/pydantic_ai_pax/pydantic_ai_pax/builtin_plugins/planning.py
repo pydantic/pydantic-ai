@@ -8,21 +8,21 @@ fork start without one. It is off by default, since its tools and guidance go wi
 import os
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from anyio import to_thread
 from rich.console import Group, RenderableType
 from rich.text import Text
 
-from pydantic_ai import AgentStreamEvent, FunctionToolResultEvent, RunContext
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai import AgentRunResult, AgentStreamEvent, FunctionToolResultEvent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
     PlanCreatedEvent,
     PlanDeletedEvent,
     PlanItem,
     Planning,
-    PlanningToolset,
     PlanStore,
     PlanUpdatedEvent,
     SqlitePlanStore,
@@ -34,9 +34,6 @@ from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 PLAN_DATABASE = 'plan.db'
 """The plans' database, in the folder that holds the settings database and `sessions.db`."""
-
-_CHANGES = (PlanCreatedEvent, PlanUpdatedEvent, PlanDeletedEvent)
-"""Every change a plan tool makes emits one of these; a status change is an update first."""
 
 _MARKS = {
     TaskStatus.pending: ('◻', ''),
@@ -57,6 +54,46 @@ class _ShownPlanStore(SqlitePlanStore):
         # Every plan tool reads the plan back after its last change, before it reports the change.
         self.shown = await super().get_items()
         return self.shown
+
+
+@dataclass
+class _TrackedRun:
+    """A shown conversation's active run: its store and the plan-changing tool calls queued to render."""
+
+    store: _ShownPlanStore
+    call_ids: set[str] = field(default_factory=set[str])
+
+
+@dataclass
+class _PlanPanels(AbstractCapability[DepsT]):
+    """Bind each shown-conversation plan change to its tool call id, and drop state when the run ends."""
+
+    _runs: dict[str | None, _TrackedRun] = field(default_factory=dict[str | None, _TrackedRun], init=False, repr=False)
+    _panels: dict[str, Sequence[PlanItem]] = field(
+        default_factory=dict[str, Sequence[PlanItem]], init=False, repr=False
+    )
+
+    def track(self, run_id: str | None, store: _ShownPlanStore) -> None:
+        self._runs[run_id] = _TrackedRun(store)
+
+    async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        finally:
+            if (tracked := self._runs.pop(ctx.run_id, None)) is not None:
+                for call_id in tracked.call_ids:
+                    self._panels.pop(call_id, None)
+
+    @on_event(PlanCreatedEvent, PlanUpdatedEvent, PlanDeletedEvent)
+    async def _changed(
+        self, ctx: RunContext[DepsT], event: PlanCreatedEvent | PlanUpdatedEvent | PlanDeletedEvent
+    ) -> None:
+        if event.tool_call_id is not None and (tracked := self._runs.get(ctx.run_id)) is not None:
+            self._panels[event.tool_call_id] = tracked.store.shown
+            tracked.call_ids.add(event.tool_call_id)
+
+    def take(self, tool_call_id: str) -> Sequence[PlanItem] | None:
+        return self._panels.pop(tool_call_id, None)
 
 
 def render_plan_panel(items: Sequence[PlanItem]) -> Group:
@@ -89,14 +126,10 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         database = host.settings_database
         self._database = None if database is None else database.with_name(PLAN_DATABASE)
         self._planning = Planning[DepsT](store_resolver=self._store)
-        toolset = self._planning.get_toolset()
-        assert isinstance(toolset, PlanningToolset)
-        self._tools = frozenset(toolset.tools)
-        self._shown: _ShownPlanStore | None = None
-        self._changed = False
+        self._panels = _PlanPanels[DepsT]()
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (self._planning,)
+        return (self._planning, self._panels)
 
     async def on_session_start(self, event: SessionStart) -> None:
         del event
@@ -108,19 +141,14 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         conversation_id = self.host.conversation.conversation_id
         if self._database is None or ctx.conversation_id != conversation_id:
             return InMemoryPlanStore()
-        self._shown = _ShownPlanStore(str(self._database), session=conversation_id)
-        return self._shown
+        store = _ShownPlanStore(str(self._database), session=conversation_id)
+        self._panels.track(ctx.run_id, store)
+        return store
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
-        if isinstance(event, _CHANGES):
-            self._changed = True
-            return None
         if (
             isinstance(event, FunctionToolResultEvent)
-            and event.part.tool_name in self._tools
-            and self._changed
-            and self._shown is not None
+            and (items := self._panels.take(event.part.tool_call_id)) is not None
         ):
-            self._changed = False
-            return render_plan_panel(self._shown.shown)
+            return render_plan_panel(items)
         return None

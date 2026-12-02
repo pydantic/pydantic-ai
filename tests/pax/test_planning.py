@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.planning import PlanCreatedEvent, PlanItem, Planning, SqlitePlanStore, TaskStatus
+from pydantic_ai_harness.planning import PlanItem, Planning, SqlitePlanStore, TaskStatus
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, render_plan_panel
@@ -169,14 +169,50 @@ async def test_each_change_draws_the_plan_once(tmp_path: Path) -> None:
 
 
 async def test_only_the_plan_tools_draw_the_plan(tmp_path: Path) -> None:
-    """Another tool's result arriving between a plan change and its tool's result, as in parallel calls, keeps its own display."""
+    """Another tool's result arriving alongside a plan change, as in parallel calls, keeps its own display."""
+    rendered: list[tuple[str, bool]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('write_plan', {'items': PLAN}, tool_call_id='plan-call'),
+                    ToolCallPart('other_tool', {}, tool_call_id='other-call'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        parts = respond(messages, info).parts
+        if isinstance(parts[0], TextPart):
+            yield parts[0].content
+        else:
+            yield {
+                index: DeltaToolCall(
+                    name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id
+                )
+                for index, part in enumerate(parts)
+                if isinstance(part, ToolCallPart)
+            }
+
     shell = Shell(tmp_path, Script(), settings_database=tmp_path / 'config.db')
+    agent: Agent[None, str] = Agent(FunctionModel(respond, stream_function=stream))
+
+    @agent.tool_plain
+    def other_tool() -> str:
+        return 'text'
+
+    async def observe(event: AgentStreamEvent) -> None:
+        renderable = shell.plugin.plugin.render(event)
+        if isinstance(event, FunctionToolResultEvent):
+            rendered.append((event.part.tool_name, renderable is not None))
+        if renderable is not None:
+            shell.console.print(renderable)
+
+    shell.session.agent = agent
+    shell.session.on_stream_event = observe
     await shell.session.prompt('plan')
-    plugin = shell.plugin.plugin
-    [item, *_] = await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session=shell.session.conversation_id).get_items()
-    assert plugin.render(PlanCreatedEvent(item=item)) is None
-    assert plugin.render(FunctionToolResultEvent(part=ToolReturnPart('read_file', 'text'))) is None
-    assert plugin.render(FunctionToolResultEvent(part=ToolReturnPart('add_task', 'added'))) is not None
+    assert sorted(rendered) == [('other_tool', False), ('write_plan', True)]
 
 
 def test_the_panel_marks_every_status() -> None:
@@ -257,13 +293,69 @@ async def test_other_conversations_plan_in_memory(tmp_path: Path) -> None:
         async for event in events:
             await shell.draw(event)
 
+    # Even after the main conversation has a plan, another conversation's plan changes draw nothing
+    # and do not leak stale state into the next read on the main conversation.
+    await shell.session.prompt('plan')
+    main_drawn = shell.drawn()
+    assert main_drawn != ''
+
     await script.agent().run(
-        'plan', capabilities=shell.plugin.capabilities, conversation_id='delegated', event_stream_handler=draw
+        'add', capabilities=shell.plugin.capabilities, conversation_id='delegated', event_stream_handler=draw
     )
-    assert script.results[-1].startswith('Plan updated: 3 step(s).')
-    for conversation_id in ('delegated', shell.session.conversation_id):
-        assert await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session=conversation_id).get_items() == []
-    assert shell.drawn() == ''
+    assert script.results[-1].startswith("Added step 'Ship it'")
+    assert await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session='delegated').get_items() == []
+    main_items = await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session=shell.session.conversation_id).get_items()
+    assert len(main_items) == len(PLAN)
+    assert shell.drawn() == main_drawn
+
+    await shell.session.prompt('read')
+    assert shell.drawn() == main_drawn
+
+
+async def test_nested_other_conversation_does_not_clear_active_run_panel(tmp_path: Path) -> None:
+    """A delegated run starting mid-turn leaves the parent run's tracked plan store intact."""
+    script = Script()
+    shell = Shell(tmp_path, script, settings_database=tmp_path / 'config.db')
+    turn_step = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(parts=[ToolCallPart('run_delegated', {})])
+        if turn_step == 2:
+            return ModelResponse(parts=[ToolCallPart('write_plan', {'items': PLAN})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        [part] = respond(messages, info).parts
+        if isinstance(part, TextPart):
+            yield part.content
+        else:
+            assert isinstance(part, ToolCallPart)
+            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+
+    agent: Agent[None, str] = Agent(FunctionModel(respond, stream_function=stream))
+
+    @agent.tool_plain
+    async def run_delegated() -> str:
+        async def draw(_ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in events:
+                await shell.draw(event)
+
+        await script.agent().run(
+            'plan', capabilities=shell.plugin.capabilities, conversation_id='delegated', event_stream_handler=draw
+        )
+        return 'delegated ok'
+
+    shell.session.agent = agent
+    await shell.session.prompt('go')
+    assert await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session='delegated').get_items() == []
+    assert shell.drawn() == snapshot("""\
+  ✓ Add the migration
+  ◼ Adding the endpoint
+  ◻ Write the tests
+""")
 
 
 async def test_a_host_without_a_settings_database_plans_in_memory(tmp_path: Path) -> None:
