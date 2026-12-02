@@ -4,6 +4,8 @@
 developer voice. `ROLE_SITES` lists them with the reason each is safe. A new site fails
 `test_every_role_site_is_listed` until it is listed with a reason, which a reviewer checks. See "Voice and
 authority" in `agent_docs/capability-conformance.md`.
+
+These are unit tests: the scan reads the library's source, so no provider request and no VCR cassette is involved.
 """
 
 from __future__ import annotations
