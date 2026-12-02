@@ -8,7 +8,7 @@ import subprocess
 import sys
 import textwrap
 import warnings
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -5244,7 +5244,7 @@ async def test_compatible_api_with_tool_calls_without_id(allow_model_requests: N
 
 
 @asynccontextmanager
-async def _model_returning_tool_call(tool_call: object) -> AsyncIterator[OpenAIChatModel]:
+async def _model_returning_tool_call(tool_call: object) -> AsyncGenerator[OpenAIChatModel]:
     """An `OpenAIChatModel` whose API answers with a completion holding `tool_call`.
 
     No provider leaves out a tool call's `type` on demand, so a mock transport stands in for a cassette. It sends the
