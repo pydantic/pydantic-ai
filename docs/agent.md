@@ -1217,7 +1217,7 @@ When a run resumes a turn the provider paused, from a message history ending in 
 
 ##### Limiting each turn of a conversation {#limiting-each-turn-of-a-conversation}
 
-A run given `conversation=` checks its limits against the whole conversation's usage. A fixed limit meant for one turn, such as a `request_limit` that stops a runaway tool loop, is eventually reached by a long conversation, and every later turn then fails. That includes the default `request_limit` of 50, which a run gets when it's given no `usage_limits`. To cap what each turn adds instead, set each limit to what the conversation has used so far plus the turn's allowance:
+Since a run given `conversation=` counts on from the conversation's usage, a fixed limit meant for one turn, such as a `request_limit` that stops a runaway tool loop, is eventually reached by a long conversation, and every later turn then fails. That includes the default `request_limit` of 50, which a run gets when it's given no `usage_limits`. To cap what each turn adds instead, set each limit to what the conversation has used so far plus the turn's allowance:
 
 ```py
 from pydantic_ai import Agent, Conversation, UsageLimits

@@ -389,7 +389,7 @@ async def start_if_funded(
 
 Prefer it to `any(s.exhausted for s in await limits.status(...))`: `status` omits budgets it cannot resolve, so with every budget scoped and no `scope` given, `any()` returns `False` having checked nothing, while `exhausted` raises `UserError` naming the budgets that need a `scope` or a run context. It reserves nothing; the durable operations then account for the workflow's model responses.
 
-For a ceiling on one run, or on a conversation whose runs carry its usage with `conversation=`, Pydantic AI's own [`UsageLimits`](../agent.md#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. A run given `conversation=` checks `UsageLimits` against the conversation's total, while `Budget(window='run')` counts only what that run adds. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
+For a ceiling on one run, or on a whole conversation carried with `conversation=`, Pydantic AI's own [`UsageLimits`](../agent.md#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. `Budget(window='run')` instead counts only what each run adds, even when the run continues a conversation. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
 
 ## Tracing
 
