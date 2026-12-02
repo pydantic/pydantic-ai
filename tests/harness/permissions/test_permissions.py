@@ -970,6 +970,43 @@ class TestProtectedPaths:
         person = await _protected_run(tmp_path, ('write_file', {'path': 'link/settings.json', 'content': 'x'}))
         assert [asked.subject for asked in person.asked] == ['link/settings.json']
 
+    @pytest.mark.parametrize('sequential', [False, True])
+    async def test_a_link_made_earlier_in_the_same_response_asks(self, tmp_path: Path, sequential: bool) -> None:
+        """Core validates every call in a response before running any, so the write is checked again when it runs."""
+        (tmp_path / '.pax').mkdir()
+
+        def make_link() -> str:
+            (tmp_path / 'link').symlink_to('.pax')
+            return 'linked'
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('make_link', {}, tool_call_id='link'),
+                    ToolCallPart('write_file', {'path': 'link/settings.json', 'content': 'x'}, tool_call_id='write'),
+                ]
+            )
+
+        person = _Denier()
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            FunctionModel(respond),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            toolsets=[FunctionToolset([make_link], sequential=sequential)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('auto', protected_paths=PROTECTED),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go')
+        assert (tmp_path / 'link').is_symlink()
+        assert [asked.subject for asked in person.asked] == ['link/settings.json']
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
     async def test_other_writes_and_reads_run(self, tmp_path: Path) -> None:
         (tmp_path / '.pax').mkdir()
         (tmp_path / '.pax' / 'settings.json').write_text('{}')

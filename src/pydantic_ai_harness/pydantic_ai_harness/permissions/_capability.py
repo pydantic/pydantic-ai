@@ -376,6 +376,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
     ) -> dict[str, Any]:
         """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered."""
+        # Decide again rather than reuse what `after_tool_validate` decided: core validates every call in a model
+        # response before running any, and an earlier call can change the workspace in between (a symlink into a
+        # protected folder, then a write through it), so the protected check has to read the workspace now.
         person, ceiling = self._modes(ctx)
         decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
         mode = _stricter(person, ceiling)
