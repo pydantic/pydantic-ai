@@ -4,7 +4,7 @@ import functools
 import itertools
 import time
 import warnings
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, assert_never
@@ -100,6 +100,7 @@ class InstrumentationSettings:
     include_model_request_parameters: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
+    span_metadata_keys: Sequence[str] = ()
 
     def __init__(
         self,
@@ -111,6 +112,7 @@ class InstrumentationSettings:
         include_model_request_parameters: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ):
         """Create instrumentation options.
 
@@ -164,6 +166,15 @@ class InstrumentationSettings:
                 attributes across parent and child spans.
                 Note: `gen_ai.aggregated_usage.*` is a custom namespace, not part of the OpenTelemetry
                 Semantic Conventions. It may be updated if OTel introduces an official convention.
+            span_metadata_keys: Keys of the agent run's metadata to record on every span the run creates, as
+                `pydantic_ai.run.metadata.<key>` attributes set when the span starts: the run span and each of
+                its model request and tool execution spans. This lets you filter or group model and tool
+                calls by, for example, a tenant ID without joining on the run span. Only top-level keys of
+                dictionary metadata are read, and keys the run's metadata doesn't have are left out. Strings,
+                numbers and booleans are recorded as-is, other values as JSON. Defaults to no keys. You choose
+                which keys are safe to record on every span: they are recorded regardless of `include_content`.
+                Only spans of an agent run have run metadata, so this has no effect on an
+                `InstrumentedModel` used outside one.
         """
         from pydantic_ai import __version__
 
@@ -188,6 +199,7 @@ class InstrumentationSettings:
             )
         self.version = version
         self.use_aggregated_usage_attribute_names = use_aggregated_usage_attribute_names
+        self.span_metadata_keys = span_metadata_keys
 
         # As specified in the OpenTelemetry GenAI metrics spec:
         # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage
