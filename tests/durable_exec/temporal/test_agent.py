@@ -122,6 +122,7 @@ from ...workspace_fakes import (
     RecordingWorkspaceBackend,
 )
 from ...wrapped_retry_toolsets import call_probe_once, snapshot_probe_toolset
+from ..durable_unsupported_capability import DurableUnsupportedCapability
 from ..span_utils import drop_fastmcp_client_spans
 
 try:
@@ -3182,10 +3183,6 @@ async def test_temporal_agent_rejects_a_workspace_inside_a_workflow(client: Clie
 async def test_temporal_agent_still_takes_a_workspace_outside_a_workflow() -> None:
     result = await temporal_agent_workspace_wrapper.run('Use the workspace probe.', workspace=FakeWorkspace('live'))
     assert result.output == '{"probe_workspace":"connected"}'
-
-
-class DurableUnsupportedCapability(AbstractCapability[Any]):
-    _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
 
 
 @workflow.defn

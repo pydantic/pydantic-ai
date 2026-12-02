@@ -131,6 +131,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ..conftest import IsDatetime, IsNow, IsStr
@@ -421,10 +422,6 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         UserError, match='Workspaces are not supported inside a DBOS workflow through the deprecated wrapper agent'
     ):
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
-
-
-class DurableUnsupportedCapability(AbstractCapability[Any]):
-    _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
 
 
 async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:

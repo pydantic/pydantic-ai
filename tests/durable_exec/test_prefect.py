@@ -171,6 +171,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
@@ -555,10 +556,6 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         UserError, match='Workspaces are not supported inside a Prefect flow through the deprecated wrapper agent'
     ):
         await run_agent()
-
-
-class DurableUnsupportedCapability(AbstractCapability[Any]):
-    _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
 
 
 async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
