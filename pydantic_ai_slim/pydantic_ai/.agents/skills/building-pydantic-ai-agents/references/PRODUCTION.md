@@ -94,9 +94,7 @@ polling and transaction setup then produce most of your spans. Pass the app's ow
 (`logfire.instrument_sqlalchemy(engine=app_engine)`), so the system database engine, which DBOS creates unless
 you give it one with `system_database_engine`, stays uninstrumented.
 
-To use Logfire for local development without a deployment exporting to it, call
-`logfire.configure(send_to_logfire='if-token-present')`, so only a machine with a token sends spans. See
-[Use Logfire for local development](https://pydantic.dev/docs/ai/integrations/logfire/#local-development).
+To use Logfire for local development without a deployment exporting to it, see the **Local development** bullet in `SKILL.md`.
 
 ## Test and evaluate changes
 
