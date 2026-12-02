@@ -648,16 +648,36 @@ The reset keeps, in order:
    reaches back to the latest response that names a workspace (its `workspace_ref`) when only
    requests follow it, as the other strategies' tails do.
 
-Everything else leaves the history. The work log holds the tool calls and replies among it: it is for
+Everything else leaves the history. The work log holds the tool calls and replies among it that `WorkLog` recorded: it is for
 results that are expensive to get again and for what the model already did, not for a file's current
 contents, which the model reads again before it edits. With `keep_user_prompts=False` only the first
 request and the tail keep the user's words, and the log doesn't hold the rest. An earlier notice and its `restate` text in the kept tail
 are removed, so each reset replaces the last notice rather than adding one.
 
+Before it clears them, the reset checks the log for each tool call it clears that has its result in
+the history, matching the run the result came in, the tool call ID and the tool name, as `WorkLog`
+[records them](../work_log/README.md#what-it-records). When the log never recorded one, such as a
+call in history the run was given that this store never saw, or an external call's result passed
+back in `DeferredToolResults`, the reset sets `ResetNotice.work_log_incomplete`, and the default
+notice then says that some of the cleared calls are not in the log, so a call the model can't find
+there may still have run. The work log's own `search_work_log` and `read_work_log` calls, and calls
+that were denied and never ran, are left out. A call that core skipped because a final result was
+already processed sets it too, though it never ran, because its result part doesn't mark it as
+skipped ([#13390](https://github.com/pydantic/pydantic-ai/issues/13390)): with the default
+`end_strategy='graceful'`, an output tool call after the one that produced the result in the same
+response; with `'early'`, also every function tool call in that response. The check reads the whole
+log once, through `WorkLog`'s `count_unlogged` durable operation, and only when the reset clears a
+tool call. When the log can't be read, any cleared call sets it: when no conversation ID is known,
+or when `compact_now` runs with a `WorkspaceWorkLogStore` that keeps logs in the run's workspace,
+since there is no run. Each notice records it, and once it is set, later resets keep it set without
+reading the log: a call an earlier reset cleared is gone from the history but still missing from the
+log, so a later reset that clears only logged calls still says some are missing. Like the number, it
+starts over when no notice is in the history the run gets.
+
 The notice is a `ResetNoticePart`, an instruction
 [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) in the application's voice, like a [receipt](#compaction-receipts): the model gets it as a mid-conversation system message, and a later compaction or summary doesn't take it for the user's words. Its
-typed fields `number`, `work_log` (the log's handle) and `kept_responses` are never sent to the
-model; find notices in history by the type. The default text tells the model that the conversation before this point was cleared and it is continuing the same task, how many times this conversation has been cleared, that the work log holds its earlier tool calls and replies (the replies only when `WorkLog.record_text` is on), how to pick up where it left off with the tools that search and read the log (under the names the model sees), to read a file again before editing it, since a log entry can be out of date, and what the reset kept. Its mentions of calls made inside code and of calling the tools from code apply when [Code Mode](../code_mode/) is on the agent. That wording was measured live across providers. The handle is what the [store](../work_log/README.md#stores)'s `locate` returns: a file path or a workspace directory, and none for the in-memory store or a store given its own `workspace=`, whose log the agent can reach only through the tools.
+typed fields `number`, `work_log` (the log's handle), `kept_responses` and `work_log_incomplete` are never sent to the
+model; find notices in history by the type. The default text tells the model that the conversation before this point was cleared and it is continuing the same task, how many times this conversation has been cleared, that the work log holds its earlier tool calls and replies (the replies only when `WorkLog.record_text` is on), how to pick up where it left off with the tools that search and read the log (under the names the model sees), to read a file again before editing it, since a log entry can be out of date, and what the reset kept. When the log lacks some of the cleared calls, it adds that a call missing from the log may still have run. Its mentions of calls made inside code and of calling the tools from code apply when [Code Mode](../code_mode/) is on the agent. That wording, without the sentence about missing calls, was measured live across providers. The handle is what the [store](../work_log/README.md#stores)'s `locate` returns: a file path or a workspace directory, and none for the in-memory store or a store given its own `workspace=`, whose log the agent can reach only through the tools.
 
 To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 
@@ -672,6 +692,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 | `kept_user_prompts` | User prompts after the first kept ahead of the tail |
 | `kept_messages` | Messages kept in the tail |
 | `kept_tool_calls` | Tool calls kept with their results in the tail |
+| `work_log_incomplete` | Whether the work log lacks a tool call this conversation's resets cleared, this one included |
 
 `default_reset_notice` renders the default text from the same facts.
 
