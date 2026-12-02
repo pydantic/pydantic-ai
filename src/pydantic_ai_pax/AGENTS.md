@@ -421,9 +421,10 @@ colours. On a dark or unknown background it is unchanged.
 (or the palette's own text contrast); `test_theme_preview.py` checks both for every palette.
 
 Echo the user's own text through `rendering.prompt_line`, which paints it on
-`theme.prompt_background()`: under a palette, its background moved towards its text, on a truecolor
-terminal only (`theme.truecolor()`, as `theme.sgr` decides). The default theme has no tint, on a light
-terminal background as on a dark one.
+`theme.prompt_background()`: under a palette, its background moved towards its text, and under `default`,
+the terminal's OSC 11 reported background moved towards white on dark terminals or black on light ones, on
+a truecolor terminal only (`theme.truecolor()`, as `theme.sgr` decides). A `COLORFGBG` guess or unanswered
+query keeps bold text alone.
 
 ## Source layout
 
@@ -453,7 +454,11 @@ which older builds sharing the database still import. The `clai2-bleeding` relea
 name so existing installs keep updating. The keyring service is `pydantic-ai-pax`: `credential_store` copies an
 encryption key saved under `pydantic-clai2` and keeps the old entry for older builds, and older per-entry logins are
 still read from `pydantic-clai2`. The config and state folders moved to `pydantic-ai-pax`: `paths.py` moves a
-`pydantic-clai2` folder on first use and leaves a symlink, so older builds still share it.
+`pydantic-clai2` folder on first use and leaves a symlink, so older builds still share it. `/update` in a
+`pydantic-clai2` `uv tool` environment installs `pydantic-ai-pax` as its own tool, at the running version when
+nothing is newer, and restarts as `pax`, leaving the old environment and its `clai2` command in place, so the shim
+needs no release after V1. Where another `clai2` session already moved, so that environment's metadata names the same
+build, it restarts into that `pax` without installing.
 
 ## File map
 
