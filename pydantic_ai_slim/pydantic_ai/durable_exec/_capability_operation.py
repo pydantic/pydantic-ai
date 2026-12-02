@@ -259,7 +259,7 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
         if isinstance(value, RunContext):
             ctx = cast(RunContext[Any], value)
             break
-    return ctx is not None and durable_operation_dispatch(ctx, capability.id, marker.name) is not None
+    return ctx is not None and durable_operation_dispatch(ctx, capability, marker.name) is not None
 
 
 def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
