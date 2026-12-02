@@ -342,8 +342,9 @@ async def test_claude_codes_stderr_is_logged_at_debug(caplog: pytest.LogCaptureF
     assert stderr is not None
     with caplog.at_level(logging.DEBUG, logger='pydantic_ai'):
         stderr('Something went wrong')
-    assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
-        ('pydantic_ai', logging.DEBUG, 'Claude Code: Something went wrong')
+    # Only this logger's records: other loggers, such as OpenTelemetry's, can log in the same worker.
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == 'pydantic_ai'] == [
+        (logging.DEBUG, 'Claude Code: Something went wrong')
     ]
 
 
