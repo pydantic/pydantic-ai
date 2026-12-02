@@ -75,7 +75,8 @@ def _sent_texts(capabilities: list[AbstractCapability[None]], prompt: str) -> li
         record(messages)
         yield 'Done.'
 
-    Agent(FunctionModel(respond, stream_function=stream), capabilities=capabilities).run_sync(prompt)
+    agent: Agent[None, str] = Agent(FunctionModel(respond, stream_function=stream), capabilities=capabilities)
+    agent.run_sync(prompt)
     return sent
 
 
