@@ -364,8 +364,8 @@ def tool_result_otel_value(value: Any, settings: InstrumentationSettings) -> obj
     messages renders it here too. The part honors `include_binary_content` itself, so the result needs no
     separate redaction.
 
-    Walked to the depth `redact_binary_content` walks: containers, `ToolReturn` and tool return parts, not a user's
-    own model.
+    Walked to the depth `redact_binary_content` walks: containers and `ToolReturn`, not a user's own model. A tool
+    return part is walked only when binary content is excluded, so it otherwise keeps its own serialization.
     """
     from pydantic_ai.messages import multi_modal_otel_part
 
@@ -441,11 +441,14 @@ def _replace_binary_content(
                 }
             case BaseToolReturnPart():
                 # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
-                # `ToolReturn.metadata`, MCP Apps records included.
+                # `ToolReturn.metadata`, MCP Apps records included. With binary content included, a part
+                # keeps its own serialization.
+                if not redact:
+                    return value  # pyright: ignore[reportUnknownVariableType]
                 return replace(  # pyright: ignore[reportUnknownVariableType]
                     value,  # pyright: ignore[reportUnknownArgumentType]
                     content=walk(value.content),
-                    metadata=walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
+                    metadata=walk(redact_mcp_app_binary(value.metadata)),
                 )
             case DeferredToolRequests():
                 # Carries the metadata a deferring tool attached, so the run's own output has to drop
