@@ -1,4 +1,4 @@
-"""`AbstractCapability.durable_unsupported_reason`, checked when a durability capability binds and when a durable run starts.
+"""`AbstractCapability.durable_unsupported_reason`, checked before a durable agent's capabilities bind and per durable run.
 
 Runs on an in-process journal engine. The Temporal and deprecated wrapper cases live in each engine's own test module,
 with the shared capability and run forms in `durable_unsupported_cases`.
@@ -157,7 +157,7 @@ def test_the_message_names_the_capability_and_the_engine() -> None:
     ],
 )
 def test_binding_refuses_a_capability_anywhere_in_the_tree(capability: AbstractCapability[Any]) -> None:
-    """The durability capability binds after every sibling, deferred ones included, and names the one that refuses."""
+    """Checked before anything binds, deferred capabilities included, naming the one that refuses."""
     with pytest.raises(UserError) as exc_info:
         Agent(TestModel(), name='refused', capabilities=[capability, JournalDurability()])
     assert str(exc_info.value) == MESSAGE
@@ -172,6 +172,19 @@ async def test_a_refused_capability_is_never_bound() -> None:
     with pytest.raises(UserError):
         await agent.run('hi', capabilities=[capability])
     assert capability.joined == []
+
+
+async def test_an_engine_added_later_refuses_the_agent_capabilities() -> None:
+    """A durability capability a run or an override adds checks the agent's own capabilities before it binds."""
+    agent = Agent(TestModel(), name='late_engine', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi', capabilities=[JournalDurability(in_container=False)])
+    assert str(exc_info.value) == MESSAGE
+
+    with pytest.raises(UserError) as exc_info:
+        with agent.override(capabilities=[*agent.root_capability.capabilities, JournalDurability(in_container=False)]):
+            pass  # pragma: no cover
+    assert str(exc_info.value) == MESSAGE
 
 
 def test_a_wrapper_answers_for_what_it_wraps() -> None:

@@ -1281,10 +1281,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `self.toolsets`). The flip side is that `innermost` capabilities can't
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
-        # Before anything binds, so a capability with side effects in `for_agent`, such as joining a peer network,
-        # isn't bound to an agent that's then refused.
-        if (durability := find_durability(self._root_capability)) is not None:
-            reject_durable_unsupported([self._root_capability], durability.engine_spec)
+        _reject_under_a_new_engine([self._root_capability], unbound=[self._root_capability])
         self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
         cap_toolset = self._root_capability.get_toolset()
         if cap_toolset is not None:
@@ -3966,6 +3963,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _inject_auto_capabilities(override_caps)
         _reject_second_of_a_kind(override_caps)
         configured = {id(capability) for capability in self._root_capability.capabilities}
+        _reject_under_a_new_engine(
+            override_caps, unbound=[capability for capability in override_caps if id(capability) not in configured]
+        )
         # Private on `AbstractCapability` for the same reason as `_validate_runtime_capabilities`.
         self._root_capability._validate_override_capabilities(  # pyright: ignore[reportPrivateUsage]
             [
@@ -4009,6 +4009,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
         root = self._effective_root_capability()
         _reject_second_of_a_kind([root, *extra_capabilities])
+        _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
         # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
         if (spec := durable_container_spec([root, *extra_capabilities])) is not None:
             reject_durable_unsupported(extra_capabilities, spec, where='run')
@@ -5981,6 +5982,20 @@ def _innermost_capability(capability: AbstractCapability[AgentDepsT]) -> Abstrac
     while isinstance(capability, WrapperCapability):
         capability = capability.wrapped
     return capability
+
+
+def _reject_under_a_new_engine(
+    capabilities: Sequence[AbstractCapability[Any]], *, unbound: Sequence[AbstractCapability[Any]]
+) -> None:
+    """Refuse a capability in `capabilities` that can't run under the durable engine one of `unbound` brings, if any.
+
+    Called before `unbound` binds, so a refused capability's `for_agent`, which can have side effects such as
+    joining a peer network, never runs.
+    """
+    for capability in unbound:
+        if (durability := find_durability(capability)) is not None:
+            reject_durable_unsupported(capabilities, durability.engine_spec)
+            return
 
 
 def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) -> None:
