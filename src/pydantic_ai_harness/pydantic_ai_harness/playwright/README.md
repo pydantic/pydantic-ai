@@ -301,8 +301,9 @@ ignored and do not count toward the eight-tab limit; if an adopted tab moves to
 one while attached, the session stops using it and returns a tool error. Extensions such as password managers inject
 their UI as a non-web frame, so use a profile whose extensions do not. A frame
 injected during a call (such as an extension's autofill menu) can still be
-captured by that call's `snapshot` or `screenshot_on_navigate` before the next
-call drops the tab.
+captured by that call's `snapshot` or `screenshot_on_navigate`, but in the
+default CDP context is left out of the page text a tool returns; the next call
+drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
 the browser's download and emulation settings unchanged. Playwright routes
@@ -414,6 +415,10 @@ three places:
   from (`f1e4` rather than `e4`). Passing such a ref to `click`, `type_text`,
   `hover` or `get_text` resolves inside that frame, which is the one handle that
   reaches embedded content.
+
+With `cdp_context='default'`, page text and the child-frame waits of `wait_for`
+leave out a frame outside the web, as
+[Reusing the default context](#reusing-the-default-context) describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.

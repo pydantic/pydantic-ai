@@ -216,6 +216,9 @@ The check runs on every tool call, so the wait is kept short: a frame still load
 costs each call at most this long before the call is refused as one to retry.
 """
 
+_WAIT_FRAME_CHECK_MS: int = 100
+"""How often `wait_for` checks whether the session withholds a child frame it waits on."""
+
 _DOCUMENT_CHECK_DEADLINE_MS: int = 5_000
 """Bound on one call's check of the default context's loaded documents, all frames together.
 
@@ -305,6 +308,9 @@ of a `BinaryContent` that would fail the next model request and abort the run.
 
 _WaitState = Literal['attached', 'detached', 'hidden', 'visible']
 """The `wait_for_selector` states the toolset asks for."""
+
+_VisibilityState = Literal['hidden', 'visible']
+"""The `wait_for_selector` states `wait_for` asks for."""
 
 
 class _Locator(Protocol):
@@ -880,7 +886,7 @@ class PlaywrightBrowserSession:
         self._storage_state = storage_state
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
         self._cdp_url = cdp_url if isinstance(cdp_url, str) else None
-        self._cdp_context = cdp_context
+        self._cdp_context: CdpContextMode = cdp_context
         self._auto_install_chromium = auto_install_chromium
         self._chromium_sandbox = chromium_sandbox
         self._launch_timeout_ms = launch_timeout_ms
@@ -1228,9 +1234,25 @@ class PlaywrightBrowserSession:
         `snapshot` would read along with the page.
         """
         for index, frame in enumerate(page.frames):
-            if self._is_off_web(frame.url) and (index == 0 or not frame.url.startswith(_INLINE_SUBFRAME_PREFIXES)):
+            withheld = self._is_off_web(frame.url) if index == 0 else self.withholds_subframe(frame.url)
+            if withheld:
                 return frame.url
         return None
+
+    @property
+    def cdp_context(self) -> CdpContextMode:
+        """Which browser context the session uses."""
+        return self._cdp_context
+
+    def withholds_subframe(self, url: str) -> bool:
+        """Whether the session keeps a subframe showing `url` from the agent.
+
+        In the default context that is a subframe showing a document outside the web other than
+        an inline one; a tab holding it is left out too. Other contexts withhold no subframe.
+        """
+        return (
+            self._cdp_context == 'default' and self._is_off_web(url) and not url.startswith(_INLINE_SUBFRAME_PREFIXES)
+        )
 
     @staticmethod
     def _is_off_web(url: str) -> bool:
@@ -1621,8 +1643,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
     `async with` when driving the toolset directly.
 
     Page text is extracted with Playwright itself (`inner_text`), across the main
-    frame and any child frames, and every textual result is truncated to
-    `max_content_tokens`; no HTML-to-Markdown dependency is pulled in. `screenshot`
+    frame and the child frames the session does not withhold, and every textual
+    result is truncated to `max_content_tokens`; no HTML-to-Markdown dependency is pulled in. `screenshot`
     returns a `ToolReturn` carrying `BinaryContent` so vision models see the image
     natively instead of a base64 string bloating the text context.
 
@@ -1687,17 +1709,21 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         gap for every tool that returns page text.
 
         Failures are skipped rather than raised: a frame can detach mid-read, and
-        a missing embed should not turn a successful action into an error.
+        a missing embed should not turn a successful action into an error. A frame
+        the session withholds is skipped too.
         """
         texts: list[str] = []
 
         async def sweep() -> None:
             for frame in page.frames[1:]:
+                if self._session.withholds_subframe(frame.url):
+                    continue
                 try:
                     text = await frame.inner_text('body', timeout=budget_ms)
                 except PlaywrightError:
                     continue
-                if text.strip():
+                # Checked again because the frame can navigate while it is read.
+                if text.strip() and not self._session.withholds_subframe(frame.url):
                     texts.append(f'[frame {_without_credentials(frame.url)}]\n{text}')
 
         try:
@@ -2410,7 +2436,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         return await self._in_operation('wait_for', timeout_ms, _wait_for)
 
     async def _wait_in_any_frame(self, page: _Page, query: str, timeout_ms: int, *, gone: bool) -> None:
-        """Wait until `query` matches in the main page or in any child frame, or matches nowhere.
+        """Wait until `query` matches in the main page or a child frame the session shows, or matches nowhere.
 
         `page.wait_for_selector` matches the main frame only, so content arriving
         inside an embed would never satisfy a wait even though the model can see
@@ -2424,9 +2450,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         contained the element reports it hidden immediately, and a race would
         settle on that frame before the one that does contain it has let go.
         """
-        state: _WaitState = 'hidden' if gone else 'visible'
+        state: _VisibilityState = 'hidden' if gone else 'visible'
         waits = [page.wait_for_selector(query, timeout=timeout_ms, state=state)]
-        waits.extend(frame.wait_for_selector(query, timeout=timeout_ms, state=state) for frame in page.frames[1:])
+        if self._session.cdp_context == 'default':
+            waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
+        else:
+            waits.extend(frame.wait_for_selector(query, timeout=timeout_ms, state=state) for frame in page.frames[1:])
         tasks = [asyncio.ensure_future(wait) for wait in waits]
         if gone:
             try:
@@ -2448,6 +2477,25 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             for task in tasks:
                 task.cancel()
         raise failure
+
+    async def _wait_in_child_frame(self, frame: _Frame, query: str, timeout_ms: int, state: _VisibilityState) -> None:
+        """Wait for `query` in `frame` for as long as the session does not withhold the frame.
+
+        A withheld frame holds no match: a wait for one to appear fails, and a wait for one
+        to go is done. The frame can navigate during the wait, so its URL is checked throughout.
+        """
+        wait = asyncio.ensure_future(frame.wait_for_selector(query, timeout=timeout_ms, state=state))
+        try:
+            while not self._session.withholds_subframe(frame.url):
+                if wait.done():
+                    wait.result()
+                    return
+                await asyncio.wait([wait], timeout=_WAIT_FRAME_CHECK_MS / 1000)
+        finally:
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+        if state == 'visible':
+            raise PlaywrightTimeoutError(f'Timeout {timeout_ms}ms exceeded.')
 
     @staticmethod
     def _finished_waits_failure(done: Iterable[asyncio.Task[object]], failure: BaseException) -> BaseException | None:
