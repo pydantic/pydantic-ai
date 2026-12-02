@@ -1183,6 +1183,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         with (
             self._durable_run_context_scope(run_context) as ctx,
+            # The unit may run outside the run's own context, so a request it makes (say, through a
+            # Gateway-backed model) reads the run's `user_id` from the serialized run context.
+            _run_user.bind_user_id(ctx.user_id),
             self._request_policy_scope(ctx),
             durable_unit_scope(),
         ):
