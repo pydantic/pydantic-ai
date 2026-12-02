@@ -493,7 +493,8 @@ def _answer_at_step_budget(
     )
     attempt.step_budget_turn = True
     # OpenCode 2.2.5 replaces the caller's output rule with a summary request on the step that reaches `steps`, and
-    # offers no tool that a `*` deny covers. With two steps and no tools, the turn's only step answers before that limit.
+    # offers no tool that a `*` deny covers. With two steps and no tools, the turn's only step answers before that
+    # limit.
     config.write_text(json.dumps(read_only_config(agent=agent, provider=provider, steps=2, tools=())), encoding='utf-8')
     try:
         return correct([*command, '--session', session], env, stream, result, rejection)
@@ -578,9 +579,10 @@ def run_with_fallback(
     `steps`, and `validate` checks its result. Every link, the last included, passes the result of a run that reached
     `steps` to `validate_at_step_budget` first. When it raises `AnswerInvalid` and `correct` is set, the link continues
     the session once the same way, with no tools, before `validate` checks the result. A turn whose process fails keeps
-    the run's own result. The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus `matrix_index`, the run's place in its job matrix, rotates each run of
-    consecutive links on one model, so such links take turns being tried first. `launch` runs the command in the
-    environment it is given and writes the event stream to the stream it is given, which `output` holds after each run.
+    the run's own result. The next link runs the run from scratch, and each link runs it at most once. The workflow's
+    run number plus `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one
+    model, so such links take turns being tried first. `launch` runs the command in the environment it is given and
+    writes the event stream to the stream it is given, which `output` holds after each run.
     Each run gets a config that allows only its provider, and an environment whose only provider key is that account's.
     A run whose process fails prints its model, OpenCode error type, status and provider code, and for a
     `provider.go-limit` the Go usage window and its retry-after. Each run appends an `Attempt` to `attempts`, so a

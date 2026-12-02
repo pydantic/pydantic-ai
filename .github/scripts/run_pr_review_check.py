@@ -381,9 +381,9 @@ def main() -> None:
             ),
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
-            # At the step budget, OpenCode 2.2.5 asks for a prose summary in place of the JSON object. An answer that fails
-            # the schema there gets one turn without tools on every link; under the budget, one correction turn on its
-            # own link in the rest of the budget. Both turns send the correction below.
+            # At the step budget, OpenCode 2.2.5 asks for a prose summary in place of the JSON object. An answer that
+            # fails the schema there gets one turn without tools on every link; under the budget, one correction turn on
+            # its own link in the rest of the budget. Both turns send the correction below.
             validate_at_step_budget=lambda served: parse_answer(stream),
             correct=lambda command, opencode_env, log, served, rejection: (
                 served
