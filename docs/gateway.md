@@ -159,7 +159,7 @@ The first known use of "hello, world" was in a 1974 textbook about the C program
 
 #### End user
 
-When a run has a [`user_id`](agent.md#run-user-id), every request it sends to the gateway carries it in the `X-Pydantic-End-User-Id` header, so the gateway can attribute spend to the end user.
+When a run has a [`user_id`](agent.md#run-user-id), every request it sends to the gateway carries it in the `X-Pydantic-End-User-Id` header, so the gateway can attribute spend to the end user. An ID with non-ASCII or control characters isn't sent.
 
 #### Request cost
 

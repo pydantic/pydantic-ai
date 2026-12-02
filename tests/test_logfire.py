@@ -6141,5 +6141,10 @@ async def test_gateway_requests_carry_the_runs_end_user() -> None:
         with _run_user.bind_user_id('user-1'):
             await http_client.get('https://gateway.example.com/proxy/openai/models')
             await http_client.get('https://other.example.com/')
+        with _run_user.bind_user_id('jürgen'):
+            await http_client.get('https://gateway.example.com/proxy/openai/models')
+        with _run_user.bind_user_id('user-1\r\nX-Injected: 1'):
+            await http_client.get('https://gateway.example.com/proxy/openai/models')
 
-    assert [r.headers.get('X-Pydantic-End-User-Id') for r in requests] == [None, 'user-1', None]
+    assert [r.headers.get('X-Pydantic-End-User-Id') for r in requests] == [None, 'user-1', None, None, None]
+    assert all('X-Injected' not in r.headers for r in requests)

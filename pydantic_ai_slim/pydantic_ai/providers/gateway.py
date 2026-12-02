@@ -352,8 +352,10 @@ class _GatewayRequestHook:
         inject(headers)
         request.headers.update(headers)
 
-        # Read per request, so a client shared across runs sends each run's own end user.
-        if (user_id := _run_user.resolve_user_id(None)) is not None:
+        # Read per request, so a client shared across runs sends each run's own end user. A value that
+        # can't be a header value as-is (non-ASCII or control characters) is left out rather than failing the request.
+        user_id = _run_user.resolve_user_id(None)
+        if user_id is not None and user_id.isascii() and user_id.isprintable():
             request.headers['X-Pydantic-End-User-Id'] = user_id
 
         if 'Authorization' not in request.headers:
