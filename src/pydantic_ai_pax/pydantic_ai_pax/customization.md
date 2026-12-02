@@ -178,24 +178,14 @@ delete its source file yourself to remove it from disk.
 
 ### Repository instruction boundaries
 
-The built-in repo_context plugin's `walk_up` option, on by default, loads ancestor
-instructions. List the inclusive stops with
-`/set repo_context.walk_up_roots '["~", "/srv/projects"]'` (default `["~"]`,
-home): roots are resolved, following symlinks, and the walk stops at the nearest
-one containing the workspace, or at the repository root when none does.
-Authorize shared instruction targets with
-`/set repo_context.autoload_symlink_roots '["~/agent-context"]'` (default `[]`).
-Configure user-global instruction files loaded before repository instructions with
-`/set repo_context.global_file_paths '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'`
-(default; use `[]` or `{"global_files": false}` on `repo_context` to turn them off).
+Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.clai/settings.json`; effective next run) configure `repo_context`:
 
-Use absolute paths, `~`, or `~/...`, and single-quote the whole JSON list,
-which also covers paths containing spaces. Keep these user-only settings out of
-plugin JSON and `.clai/settings.json`; changes apply next run. Choose a directory
-containing only trusted instructions, not `/` or all of home. See the user
-reference's Repository instructions section for setup and path rules, and
-[Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
-for loading and backend requirements.
+- `repo_context.walk_up_roots` (default `["~"]`): inclusive stops for `walk_up` (resolved through symlinks; nearest containing the workspace, else repo root).
+- `repo_context.autoload_symlink_roots` (default `[]`): authorized external symlink target directories (trusted instruction dirs only, not `/` or all of home).
+- `repo_context.global_file_paths` (default `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`): user-global files loaded before repo instructions (`[]` or `{"global_files": false}` turns them off).
+
+See the user reference's Repository instructions section and
+[Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks).
 
 ### Git plugins
 
