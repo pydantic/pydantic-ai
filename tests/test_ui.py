@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
-from collections.abc import AsyncIterator, Awaitable, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
@@ -447,6 +447,34 @@ async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
     assert finalized_in == [asyncio.current_task()]
 
 
+async def _stream_until_callback_event(
+    callback_name: Literal['on_complete', 'on_cancel'],
+    callback: Callable[[Any], AsyncIterator[str]],
+    *,
+    with_store: bool = False,
+) -> AsyncIterator[str]:
+    """A `DummyUIAdapter` run that calls `callback` as its `callback_name`, consumed up to the callback's `'<callback>'` event."""
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        if callback_name == 'on_cancel':
+            ctx.cancel()
+        return 'done'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request, conversation_store=InMemoryConversationStore() if with_store else None)
+    stream = (
+        adapter.run_stream(conversation_id='chat', on_complete=callback)
+        if callback_name == 'on_complete'
+        else adapter.run_stream(on_cancel=callback)
+    )
+    async for event in stream:  # pragma: no branch
+        if event == '<callback>':
+            break
+    return stream
+
+
 @pytest.mark.parametrize(
     ('callback_name', 'returns_generator', 'with_store'),
     [
@@ -472,28 +500,31 @@ async def test_run_stream_close_finalizes_callback_in_the_closing_task(
     def returning_events(arg: Any) -> AsyncIterator[str]:
         return events(arg)
 
-    agent = Agent(model=TestModel())
-
-    @agent.tool
-    async def tool(ctx: RunContext, query: str) -> str:
-        if callback_name == 'on_cancel':
-            ctx.cancel()
-        return 'done'
-
-    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
-    adapter = DummyUIAdapter(agent, request, conversation_store=InMemoryConversationStore() if with_store else None)
-    callback = returning_events if returns_generator else events
-    stream = (
-        adapter.run_stream(conversation_id='chat', on_complete=callback)
-        if callback_name == 'on_complete'
-        else adapter.run_stream(on_cancel=callback)
+    stream = await _stream_until_callback_event(
+        callback_name, returning_events if returns_generator else events, with_store=with_store
     )
-    async for event in stream:  # pragma: no branch
-        if event == '<callback>':
-            break
     await _utils.aclose_if_supported(stream)
 
     assert finalized_in == [asyncio.current_task()]
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_propagates_callback_cleanup_error(callback_name: Literal['on_complete', 'on_cancel']):
+    """An error an `on_complete` or `on_cancel` generator's cleanup raises when the consumer closes the stream propagates from `aclose()`.
+
+    The consumer is gone, so the error can't be sent to it as `on_error`'s events instead.
+    """
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            raise ValueError('Could not save the conversation')
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with pytest.raises(ValueError, match='Could not save the conversation'):
+        await _utils.aclose_if_supported(stream)
 
 
 async def test_event_stream_error_closes_open_text():
