@@ -114,6 +114,30 @@ A run that fails can still be stored, so the user can see what it did before it 
 
 Pass `scope=` to `save` to record whose conversation it is, such as a user ID, and [`list_conversations`][pydantic_ai.conversation_store.ConversationStore.list_conversations] by it, most recently saved first, with `limit=` for the newest few. Pass the same `scope=` to `load` and the other methods that read or change a conversation, to keep it to its owner: one saved with another scope is treated as one the store doesn't have, so a guessed `conversation_id` doesn't reach it.
 
+[`fork`][pydantic_ai.conversation_store.ConversationStore.fork] is the exception: its `scope=` is the scope of the new conversation, and it forks a conversation saved with any scope unless you also pass the owner's scope as `source_scope=`:
+
+```python {title="conversation_store_fork.py"}
+from pydantic_ai import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelRequest
+
+
+async def main():
+    store = InMemoryConversationStore()
+    conversation = Conversation(conversation_id='support-42', messages=[ModelRequest.user_text_prompt('Hello!')])
+    await store.save(conversation, scope='alice')
+
+    fork = await store.fork('support-42', scope='alice', source_scope='alice')
+    print(len(fork.messages))
+    #> 1
+    try:
+        await store.fork('support-42', scope='bob', source_scope='bob')
+    except UserError as e:
+        print(e)
+        #> Conversation 'support-42' is not in the store.
+```
+
 A conversation's record also has a [`title`][pydantic_ai.conversation_store.ConversationRecord.title], for a list of conversations to show, and [`metadata`][pydantic_ai.conversation_store.ConversationRecord.metadata] for anything else the app keeps about it. Set them with [`update`][pydantic_ai.conversation_store.ConversationStore.update]. An update doesn't change the conversation's revision, so it never makes the next save conflict, and a save never undoes it. `metadata` is replaced whole, and of two updates at once the last one written wins, so keep a value that several writers change at once in a field of its own.
 
 An agent that titles a conversation after its first turn passes `expected_title=None`, so the title is written only while the conversation has none, and a title the user set is never replaced:
