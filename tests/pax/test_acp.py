@@ -632,6 +632,7 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     store = SettingsStore(tmp_path / 'config.db')
     default_instructions = await prompt_acp(store)
     assert 'Global ACP rule.' in default_instructions
+    assert 'path="~/.claude/CLAUDE.md"' in default_instructions
     assert 'Custom ACP rule.' not in default_instructions
     assert 'Untrusted repo rule.' not in default_instructions
 
@@ -639,6 +640,7 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     store.set('repo_context.global_file_paths', ['~/dotfiles/AGENTS.md'])
     custom_instructions = await prompt_acp(store)
     assert 'Custom ACP rule.' in custom_instructions
+    assert 'path="~/dotfiles/AGENTS.md"' in custom_instructions
     assert 'Global ACP rule.' not in custom_instructions
     assert 'Untrusted repo rule.' not in custom_instructions
 

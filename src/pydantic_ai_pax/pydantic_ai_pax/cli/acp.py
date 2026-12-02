@@ -18,12 +18,12 @@ from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
 from pydantic_ai_harness.permissions import Permissions
-from pydantic_ai_pax.app import _open_stock_agent  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.runtime.session import global_files_authority, local_workspace
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
@@ -138,11 +138,11 @@ async def open_acp_agent(
     models = await _advertised_models(model, store=store)
     global_file_paths = tuple((await to_thread.run_sync(store.load)).repo_context_global_file_paths)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
-    async with _open_stock_agent(
+    async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
         capabilities=[Permissions[None]('read-only')],
-        plugin_settings={'coder': {'sub_agents': False}},
+        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': True}},
         setting=acp_settings.__getitem__,
     ) as agent:
         yield PaxACPAgent(

@@ -641,8 +641,10 @@ delegates carry the same global instructions with `repo_context`. While the
 `'operator'` authority on Pax's local workspace even in untrusted folders
 (skipping any entry that resolves to the workspace or one of its ancestors). Set
 `repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
-`repo_context` plugin to turn them off; `pax acp` reads
-`repo_context.global_file_paths` on startup and honors both custom lists and `[]`.
+`repo_context` plugin to turn them off. `pax acp` reads
+`repo_context.global_file_paths` on startup and honors both custom lists and `[]`;
+`open_stock_agent` defaults `repo_context.global_files` off (pass
+`plugin_settings={'repo_context': {'global_files': True}}` to opt in).
 
 These settings are user-only, not plugin JSON options; `.clai/settings.json`
 rejects their fields. Use absolute paths, `~`, or `~/...`, not relative paths,

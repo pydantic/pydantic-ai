@@ -121,7 +121,7 @@ agent = Agent(
         RepoContext(
             walk_up='repo_root',
             extra_sources=(
-                home / '.claude' / 'CLAUDE.md',
+                ContextSource(home / '.claude' / 'CLAUDE.md', label='~/.claude/CLAUDE.md'),
                 ContextSource('packages/app', position='after'),
             ),
         ),
@@ -129,12 +129,13 @@ agent = Agent(
 )
 ```
 
-Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, position='before' | 'after')`:
+Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, position='before' | 'after', label=None)`:
 
 - A file path loads that exact file under its resolved path. A file outside the working directory follows symlinks (for example dotfiles links); a file inside the working directory whose symlink leaves it is skipped unless its target is beneath `autoload_symlink_roots`.
 - A directory path loads the first of `filenames` in that directory (with no walk-up), using the same symlink rules as the walk-up, and Strategy 3 does not repeat that directory.
 - Missing paths are skipped, and files are deduped by resolved target and content hash across extra sources and the walk-up (at the same authority level).
-- Plain paths default to `position='before'` so repository instructions appear after them and take precedence where they conflict; `position='after'` loads after the walk-up so sub-repositories override a parent workspace root's file.
+- Plain paths default to `position='before'`, framed as global instructions that apply across all workspaces with repository instructions below taking precedence where they conflict; `position='after'` loads after the walk-up as additional workspace instructions that override earlier ones.
+- Pass `label` (such as `'~/.claude/CLAUDE.md'`) for a stable display label in `<context-file path="...">` and `loaded_files`; when omitted, paths under `home_dir` use `~/...` and other external paths use `<parent>/<name>` so host usernames and directory layouts stay out of the prompt.
 
 ### 2. Asset inventory (off by default)
 

@@ -35,9 +35,18 @@ class ContextSource:
     position: Literal['before', 'after'] = 'before'
     """Load `'before'` the walk-up (lower precedence, as for user-global files) or `'after'` it (higher precedence, as for sub-repositories)."""
 
+    label: str | None = None
+    """Optional display label shown in `<context-file path="...">` and `AgentContextInventory.loaded_files`.
+
+    When omitted, files inside the working directory or its ancestors use relative paths, files beneath
+    `RepoContext.home_dir` use `~/...`, and other external files use `<parent>/<name>`.
+    """
+
     def __post_init__(self) -> None:
         if self.position not in ('before', 'after'):
             raise UserError(f"`ContextSource.position` must be 'before' or 'after', not {self.position!r}.")
+        if self.label is not None and not self.label.strip():
+            raise UserError('`ContextSource.label` must be a non-empty string when provided.')
 
 
 @dataclass(frozen=True)
@@ -56,11 +65,12 @@ class ContextFile:
 
 @dataclass(frozen=True)
 class LoadedContextFile:
-    """An autoloaded instruction file paired with its resolved authority and whether it came from the walk-up."""
+    """An autoloaded instruction file paired with its resolved authority, source section, and display label."""
 
     file: ContextFile
     authority: Authority
-    from_walk_up: bool
+    source: Literal['before', 'walk_up', 'after']
+    label: str
 
 
 def coerce_context_source(source: object) -> ContextSource:
@@ -69,7 +79,12 @@ def coerce_context_source(source: object) -> ContextSource:
         return source
     if isinstance(source, (str, Path)):
         return ContextSource(source)
-    if is_str_dict(source) and set(source) <= {'path', 'position'} and isinstance(source.get('path'), (str, Path)):
+    if (
+        is_str_dict(source)
+        and set(source) <= {'path', 'position', 'label'}
+        and isinstance(source.get('path'), (str, Path))
+        and (source.get('label') is None or isinstance(source.get('label'), str))
+    ):
         return ContextSource(**source)
     raise UserError(f'`RepoContext.extra_sources` entries must be paths or `ContextSource`s, not {source!r}.')
 
@@ -157,6 +172,7 @@ class ResolvedExtraSource:
     source_path: Path
     position: Literal['before', 'after']
     is_dir_source: bool
+    display_label: str | None = None
     requires_operator_authority: bool = False
 
 
@@ -171,6 +187,29 @@ def _is_authorized_extra_file_target(
     if target.parent == real_parent:
         return target.name == resolved.name or target.name in filenames or target.name in _INSTRUCTION_NAMES
     return any(target.is_relative_to(root) for root in autoload_symlink_roots)
+
+
+async def _resolve_dir_extra_source(
+    workspace: Workspace,
+    resolved: Path,
+    source: ContextSource,
+    filenames: Sequence[str],
+    autoload_symlink_roots: Sequence[Path],
+) -> ResolvedExtraSource | None:
+    candidate = await _dir_context_file(workspace, resolved, filenames, autoload_symlink_roots)
+    if candidate is None:
+        return None
+    target, label = candidate
+    dir_display_label = f'{source.label.rstrip("/")}/{label.name}' if source.label is not None else None
+    return ResolvedExtraSource(
+        target=target,
+        label=label,
+        directory=resolved,
+        source_path=resolved,
+        position=source.position,
+        is_dir_source=True,
+        display_label=dir_display_label,
+    )
 
 
 async def resolve_extra_sources(
@@ -193,20 +232,11 @@ async def resolve_extra_sources(
         if entry is None:
             continue
         if entry.is_dir:
-            candidate = await _dir_context_file(workspace, resolved, filenames, autoload_symlink_roots)
-            if candidate is None:
-                continue
-            target, label = candidate
-            resolved_sources.append(
-                ResolvedExtraSource(
-                    target=target,
-                    label=label,
-                    directory=resolved,
-                    source_path=resolved,
-                    position=source.position,
-                    is_dir_source=True,
-                )
+            resolved_dir = await _resolve_dir_extra_source(
+                workspace, resolved, source, filenames, autoload_symlink_roots
             )
+            if resolved_dir is not None:
+                resolved_sources.append(resolved_dir)
             continue
         target = Path(await workspace.realpath(str(resolved)))
         if real_working_dir is None:
@@ -228,6 +258,7 @@ async def resolve_extra_sources(
                 source_path=resolved,
                 position=source.position,
                 is_dir_source=False,
+                display_label=source.label,
                 requires_operator_authority=requires_operator_authority,
             )
         )
@@ -240,7 +271,8 @@ async def _record_candidate(
     label: Path,
     directory: Path,
     *,
-    from_walk_up: bool,
+    source: Literal['before', 'walk_up', 'after'],
+    display_label: str,
     level: Authority,
     seen_paths: set[tuple[Authority, Path]],
     seen_hashes: set[tuple[Authority, str]],
@@ -258,16 +290,31 @@ async def _record_candidate(
         LoadedContextFile(
             file=ContextFile(directory=directory, path=label, content=content),
             authority=level,
-            from_walk_up=from_walk_up,
+            source=source,
+            label=display_label,
         )
     )
 
 
+def _extra_source_label(extra: ResolvedExtraSource, working_dir: Path, home_dir: Path | None) -> str:
+    """Stable display label for an extra source that avoids leaking host usernames or directory layouts."""
+    if extra.display_label is not None:
+        return extra.display_label
+    path = extra.label
+    if path.is_relative_to(working_dir) or working_dir.is_relative_to(path.parent):
+        return context_file_label(path, working_dir)
+    if home_dir is not None and path.is_relative_to(home_dir):
+        return f'~/{path.relative_to(home_dir).as_posix()}'
+    return f'{path.parent.name}/{path.name}' if path.parent.name else path.name
+
+
 async def _collect_resolved_extras(
     workspace: Workspace,
+    working_dir: Path,
     resolved_extras: Sequence[ResolvedExtraSource],
     position: Literal['before', 'after'],
     *,
+    label_home_dir: Path | None,
     authority_of: Callable[[Path], Awaitable[Authority]] | None,
     seen_paths: set[tuple[Authority, Path]],
     seen_hashes: set[tuple[Authority, str]],
@@ -282,12 +329,14 @@ async def _collect_resolved_extras(
             continue
         if extra.is_dir_source:
             loaded_extra_dirs.add(str(extra.directory))
+        display_label = _extra_source_label(extra, working_dir, label_home_dir)
         await _record_candidate(
             workspace,
             extra.target,
             extra.label,
             extra.directory,
-            from_walk_up=False,
+            source=position,
+            display_label=display_label,
             level=level,
             seen_paths=seen_paths,
             seen_hashes=seen_hashes,
@@ -302,6 +351,7 @@ async def discover_autoload_files(
     filenames: Sequence[str],
     *,
     resolved_extras: Sequence[ResolvedExtraSource] = (),
+    label_home_dir: Path | None = None,
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
 ) -> tuple[list[LoadedContextFile], set[str]]:
@@ -316,8 +366,10 @@ async def discover_autoload_files(
     loaded_extra_dirs: set[str] = set()
     await _collect_resolved_extras(
         workspace,
+        working_dir,
         resolved_extras,
         'before',
+        label_home_dir=label_home_dir,
         authority_of=authority_of,
         seen_paths=seen_paths,
         seen_hashes=seen_hashes,
@@ -335,7 +387,8 @@ async def discover_autoload_files(
             target,
             label,
             directory,
-            from_walk_up=True,
+            source='walk_up',
+            display_label=context_file_label(label, working_dir),
             level=level,
             seen_paths=seen_paths,
             seen_hashes=seen_hashes,
@@ -343,8 +396,10 @@ async def discover_autoload_files(
         )
     await _collect_resolved_extras(
         workspace,
+        working_dir,
         resolved_extras,
         'after',
+        label_home_dir=label_home_dir,
         authority_of=authority_of,
         seen_paths=seen_paths,
         seen_hashes=seen_hashes,

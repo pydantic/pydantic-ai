@@ -1786,7 +1786,33 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         if isinstance(part, ToolReturnPart)
     )
     assert isinstance(tool_return.content, AgentContextInventory)
-    assert tool_return.content.loaded_files == [claude_file.as_posix(), agents_file.as_posix(), 'AGENTS.md']
+    assert tool_return.content.loaded_files == ['~/.claude/CLAUDE.md', '~/.agents/AGENTS.md', 'AGENTS.md']
+    assert str(home) not in text
+
+    # An outside-home absolute path uses `<parent>/<name>` without leaking its full host path.
+    outside = tmp_path / 'shared' / 'AGENTS.md'
+    outside.parent.mkdir(parents=True)
+    outside.write_text('Outside shared rule.\n')
+    store.set('repo_context.global_file_paths', [str(outside)])
+    model_outside = TestModel(call_tools=['inventory_agent_context'])
+    outside_result = await Agent(model_outside, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe outside', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_outside.last_model_request_parameters is not None
+    text_outside = '\n'.join(
+        part.content for part in model_outside.last_model_request_parameters.instruction_parts or []
+    )
+    assert 'Outside shared rule.' in text_outside
+    assert str(tmp_path) not in text_outside
+    outside_return = next(
+        part
+        for msg in outside_result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert isinstance(outside_return.content, AgentContextInventory)
+    assert outside_return.content.loaded_files == ['shared/AGENTS.md', 'AGENTS.md']
 
     # Clearing `repo_context.global_file_paths` turns them off on the next run.
     store.set('repo_context.global_file_paths', [])

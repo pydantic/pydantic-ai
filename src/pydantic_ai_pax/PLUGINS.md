@@ -1412,7 +1412,7 @@ workspace and its default filenames: one instruction file per directory,
 | `inventory_tool` | `false` | give the agent `inventory_agent_context`, which maps the repo's `.claude`, `.agents`, `.codex`, and `.grok` assets |
 | `nested_traversal` | `true` | when the agent reads, lists, writes or edits in a directory, tell it about the instruction files of that directory and of every directory between it and the workspace |
 | `nested_inject` | `"contents"` | what nested traversal adds: `"contents"` (the file itself) or `"pointer"` (one line naming the file) |
-| `global_files` | `true` | also load user-global instruction files from `repo_context.global_file_paths` before repository instructions |
+| `global_files` | `true` | also load user-global instruction files from `repo_context.global_file_paths` before repository instructions (`open_stock_agent` defaults this off; pass `plugin_settings={'repo_context': {'global_files': True}}` to opt in) |
 
 After a turn that sent the model a changed instruction file, `repo_context` adds
 `AGENTS.md updated` to the status row's `plugins` group until the next prompt; see

@@ -339,7 +339,7 @@ async def test_approval_gated_host_configuration(tmp_path: Path, monkeypatch: py
 
 
 async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_path: Path) -> None:
-    """User-global instruction files reach the stock agent and its `self` delegate without duplicating."""
+    """`open_stock_agent` defaults host user-global files off; opting in loads them on the agent and `self` once."""
     claude = Path.home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text('Global rule: skip heavy local runs.\n')
@@ -348,6 +348,18 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
     workspace.mkdir()
     (workspace / 'AGENTS.md').write_text('Repo rule: use uv.\n')
 
+    # By default, `open_stock_agent` does not read host user-global instruction files.
+    default_model = TestModel(call_tools=[], custom_output_text='done')
+    async with open_stock_agent(workspace=workspace, model=default_model) as agent:
+        await agent.run('hello')
+    assert default_model.last_model_request_parameters is not None
+    default_text = '\n'.join(
+        part.content for part in default_model.last_model_request_parameters.instruction_parts or ()
+    )
+    assert 'Global rule: skip heavy local runs.' not in default_text
+    assert 'Repo rule: use uv.' in default_text
+
+    # Opting in loads user-global files before repository instructions on both the agent and its `self` delegate.
     seen_parent: list[str] = []
     seen_self: list[str] = []
 
@@ -373,20 +385,14 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
             ),
         }
 
-    async with open_stock_agent(workspace=workspace, model=FunctionModel(stream_function=stream)) as agent:
+    async with open_stock_agent(
+        workspace=workspace,
+        model=FunctionModel(stream_function=stream),
+        plugin_settings={'repo_context': {'global_files': True}},
+    ) as agent:
         await agent.run('start')
 
     assert seen_parent[0].index('Global rule: skip heavy local runs.') < seen_parent[0].index('Repo rule: use uv.')
+    assert 'path="~/.claude/CLAUDE.md"' in seen_parent[0]
     assert seen_self[0].count('Global rule: skip heavy local runs.') == 1
     assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')
-
-    # Opting out via `plugin_settings` leaves global files out.
-    model = TestModel(call_tools=[], custom_output_text='done')
-    async with open_stock_agent(
-        workspace=workspace, model=model, plugin_settings={'repo_context': {'global_files': False}}
-    ) as agent:
-        await agent.run('hello')
-    assert model.last_model_request_parameters is not None
-    text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or ())
-    assert 'Global rule: skip heavy local runs.' not in text
-    assert 'Repo rule: use uv.' in text

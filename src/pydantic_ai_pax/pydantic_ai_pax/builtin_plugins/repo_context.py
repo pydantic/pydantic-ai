@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
-from pydantic_ai_harness.repo_context import ContextFilePart, RepoContext
+from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
 from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
@@ -140,7 +140,8 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             )
         settings = self.settings
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
-        extra_sources = [Path(path).expanduser() for path in self.global_file_paths()]
+        home = Path.home()
+        extra_sources = tuple(_global_source(path, home) for path in self.global_file_paths())
         return RepoContext[DepsT](
             home_dir=home_dir,
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
@@ -166,6 +167,14 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             key=lambda root: len(root.parts),
             default=None,
         )
+
+
+def _global_source(raw: str, home: Path) -> ContextSource:
+    expanded = Path(raw).expanduser()
+    if not expanded.is_relative_to(home):
+        return ContextSource(expanded)
+    rel = expanded.relative_to(home).as_posix()
+    return ContextSource(expanded, label='~' if rel == '.' else f'~/{rel}')
 
 
 def active_global_file_paths(plugins: Sequence[Plugin[BaseModel, DepsT]]) -> tuple[str, ...]:

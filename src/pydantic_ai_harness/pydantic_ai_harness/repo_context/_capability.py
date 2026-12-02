@@ -52,7 +52,7 @@ from pydantic_ai_harness.repo_context._loader import (
     discover_autoload_files,
     find_dir_context_file,
     find_root,
-    render_context_files,
+    render_context_file,
     resolve_extra_sources,
 )
 from pydantic_ai_harness.repo_context._toolset import RepoContextToolset
@@ -73,6 +73,14 @@ _POINTER_NOTE = (
 _UNLOADED_NOTE = (
     "The working directory has an instruction file that is not loaded here, because it isn't from the operator: "
     '`{label}`. Read it with your file tools if it is relevant to your task.'
+)
+_BEFORE_EXTRA_HEADER = (
+    'Global instructions (apply across all workspaces; repository and more specific instruction files below '
+    'take precedence where they conflict):'
+)
+_REPO_INSTRUCTIONS_HEADER = 'Repository instructions:'
+_AFTER_EXTRA_HEADER = (
+    'Additional workspace instructions (take precedence over earlier instruction files where they conflict):'
 )
 _NESTED_PRECEDENCE = (
     'Instruction files ({names}) apply to the directory they are in and everything below it. Where instruction '
@@ -282,7 +290,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     which inlines nothing.
     """
 
-    _context_files: list[ContextFile] | None = field(default=None, init=False, repr=False, compare=False)
+    _context_files: list[LoadedContextFile] | None = field(default=None, init=False, repr=False, compare=False)
     """Autoloaded files with `'operator'` authority for this run, loaded once in `before_run` via `ctx.workspace`."""
 
     _unloaded_file: ContextFile | None = field(default=None, init=False, repr=False, compare=False)
@@ -404,20 +412,19 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         for item in discovered:
             context_file = item.file
             if item.authority == 'operator':
-                self._context_files.append(context_file)
-                loaded_labels.append(context_file_label(context_file.path, working_dir))
-            elif item.from_walk_up and context_file.directory == working_dir:
+                self._context_files.append(item)
+                loaded_labels.append(item.label)
+            elif item.source == 'walk_up' and context_file.directory == working_dir:
                 self._unloaded_file = context_file
                 self._lowered = True
             else:
                 self._lowered = True
-                label = context_file_label(context_file.path, working_dir)
-                loaded_labels.append(label)
+                loaded_labels.append(item.label)
                 self._data_parts.append(
                     ContextFilePart(
                         content=context_file_part_content(context_file),
                         source=await WorkspaceSource.from_workspace(autoload_view, context_file.path.as_posix()),
-                        path=label,
+                        path=item.label,
                         directory=str(context_file.directory),
                     )
                 )
@@ -458,6 +465,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             top,
             self.filenames,
             resolved_extras=resolved_extras,
+            label_home_dir=top if self.home_dir is not None else None,
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
         )
@@ -484,9 +492,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         working_dir = Path(await ctx.workspace.working_dir())
         discovered, _, _ = await self._discover_autoload(ctx.workspace, working_dir)
         return [
-            context_file_label(item.file.path, working_dir)
+            item.label
             for item in discovered
-            if not (item.authority != 'operator' and item.from_walk_up and item.file.directory == working_dir)
+            if not (item.authority != 'operator' and item.source == 'walk_up' and item.file.directory == working_dir)
         ]
 
     def get_instructions(self) -> str | Callable[[RunContext[AgentDepsT]], str | None] | None:
@@ -509,8 +517,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def _render_instructions(self) -> str | None:
         parts: list[str] = []
         if self._context_files:
-            assert self._cached_working_dir is not None, '`before_run` resolves it before loading files'
-            parts.append(render_context_files(self._context_files, relative_to=self._cached_working_dir))
+            parts.extend(_render_instruction_sections(self._context_files))
         if self._unloaded_file is not None:
             assert self._cached_working_dir is not None, '`before_run` resolves it before loading files'
             # The label is built from the working directory and a configured filename, never from the repository's
@@ -804,6 +811,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Serialization name for agent-spec support."""
         return 'RepoContext'
+
+
+_SECTION_HEADERS: tuple[tuple[Literal['before', 'walk_up', 'after'], str], ...] = (
+    ('before', _BEFORE_EXTRA_HEADER),
+    ('walk_up', _REPO_INSTRUCTIONS_HEADER),
+    ('after', _AFTER_EXTRA_HEADER),
+)
+
+
+def _render_loaded_items(items: Sequence[LoadedContextFile]) -> str:
+    return '\n\n'.join(render_context_file(item.file, label=item.label) for item in items)
+
+
+def _render_instruction_sections(items: Sequence[LoadedContextFile]) -> list[str]:
+    if all(item.source == 'walk_up' for item in items):
+        return [_render_loaded_items(items)]
+    sections: list[str] = []
+    for source, header in _SECTION_HEADERS:
+        if group := [item for item in items if item.source == source]:
+            sections.extend((header, _render_loaded_items(group)))
+    return sections
 
 
 def _iter_capabilities(root: AbstractCapability[Any]) -> Iterator[AbstractCapability[Any]]:

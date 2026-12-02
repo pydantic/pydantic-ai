@@ -54,7 +54,6 @@ from pydantic_ai_harness.repo_context import (
 )
 from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
-    coerce_context_source,
     discover_autoload_files,
     find_dir_context_file,
     render_context_files,
@@ -2404,28 +2403,28 @@ class TestExtraSources:
     def test_validation_and_coercion(self) -> None:
         with pytest.raises(UserError, match='position'):
             ContextSource('x', position='invalid')  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='label'):
+            ContextSource('x', label='   ')
         with pytest.raises(UserError, match='sequence of paths'):
             RepoContext(extra_sources='AGENTS.md')  # str is a Sequence[str], rejected at runtime
         with pytest.raises(UserError, match='sequence of paths'):
             RepoContext(extra_sources=Path('AGENTS.md'))  # type: ignore[arg-type]
         with pytest.raises(UserError, match='sequence of paths'):
             RepoContext(extra_sources=ContextSource('AGENTS.md'))  # type: ignore[arg-type]
-        assert coerce_context_source({'path': 'repo-a', 'position': 'after'}) == ContextSource(
-            'repo-a', position='after'
-        )
-        assert coerce_context_source({'path': 'repo-a'}) == ContextSource('repo-a', position='before')
-        with pytest.raises(UserError, match='position'):
-            coerce_context_source({'path': 'repo-a', 'position': 'middle'})
-        with pytest.raises(UserError, match='entries must be paths'):
-            coerce_context_source({'path': 'repo-a', 'extra': True})
-        with pytest.raises(UserError, match='entries must be paths'):
-            coerce_context_source(42)
 
         spec_agent = Agent.from_spec(
             {
                 'model': 'test',
                 'capabilities': [
-                    {'RepoContext': {'extra_sources': ['global.md', {'path': 'repo-a', 'position': 'after'}]}}
+                    {
+                        'RepoContext': {
+                            'extra_sources': [
+                                'global.md',
+                                {'path': 'repo-a', 'position': 'after', 'label': 'repo-a'},
+                                {'path': 'repo-b'},
+                            ]
+                        }
+                    }
                 ],
             },
             custom_capability_types=[RepoContext],
@@ -2435,7 +2434,142 @@ class TestExtraSources:
         repo_cap = next(cap for cap in caps if isinstance(cap, RepoContext))
         assert repo_cap.extra_sources == (
             ContextSource('global.md', position='before'),
-            ContextSource('repo-a', position='after'),
+            ContextSource('repo-a', position='after', label='repo-a'),
+            ContextSource('repo-b', position='before'),
+        )
+
+        for bad_entry, pattern in (
+            ({'path': 'repo-a', 'position': 'middle'}, 'position'),
+            ({'path': 'repo-a', 'label': ''}, 'label'),
+            ({'path': 'repo-a', 'label': 123}, 'entries must be paths'),
+            ({'path': 'repo-a', 'extra': True}, 'entries must be paths'),
+            (42, 'entries must be paths'),
+        ):
+            with pytest.raises(ValueError, match=pattern):
+                Agent.from_spec(
+                    {
+                        'model': 'test',
+                        'capabilities': [{'RepoContext': {'extra_sources': [bad_entry]}}],
+                    },
+                    custom_capability_types=[RepoContext],
+                )
+
+    async def test_rendered_instructions_framing_and_labels(self, tmp_path: Path) -> None:
+        home = tmp_path / 'home'
+        global_file = _write(home / '.claude' / 'CLAUDE.md', 'Always use uv.')
+        repo = home / 'work' / 'repo'
+        _write(repo / 'AGENTS.md', 'Run pytest with -q.')
+        _write(repo / 'packages' / 'app' / 'AGENTS.md', 'App-specific rule.')
+
+        # Global `'before'` file next to a repo `AGENTS.md`: explicit framing, stable `~` label, no host path leak.
+        model = TestModel(call_tools=[])
+        await Agent(
+            model,
+            capabilities=[
+                RepoContext[object](
+                    extra_sources=(ContextSource(global_file, label='~/.claude/CLAUDE.md'),),
+                    nested_traversal=True,
+                )
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+        assert model.last_model_request_parameters is not None
+        rendered = '\n\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or ())
+        assert str(tmp_path) not in rendered
+        assert rendered == snapshot(
+            """\
+<pyai:context id="capability:repo_context">
+Global instructions (apply across all workspaces; repository and more specific instruction files below take precedence where they conflict):
+
+<context-file path="~/.claude/CLAUDE.md">
+Always use uv.
+</context-file>
+
+Repository instructions:
+
+<context-file path="AGENTS.md">
+Run pytest with -q.
+</context-file>
+
+Instruction files (`AGENTS.md`, `CLAUDE.md`) apply to the directory they are in and everything below it. Where instruction files conflict, the more deeply nested one takes precedence, and the user's direct instructions take precedence over all of them.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+"""
+        )
+
+        # With `home_dir=home`, an unlabeled extra file under `home` still renders as `~/.claude/CLAUDE.md`,
+        # and a directory extra source with `label` prefixes the chosen filename.
+        model_home = TestModel(call_tools=[])
+        await Agent(
+            model_home,
+            capabilities=[
+                RepoContext[object](
+                    home_dir=home,
+                    extra_sources=(
+                        global_file,
+                        ContextSource('packages/app', position='after', label='app'),
+                    ),
+                    nested_traversal=False,
+                )
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+        assert model_home.last_model_request_parameters is not None
+        rendered_home = '\n\n'.join(
+            part.content for part in model_home.last_model_request_parameters.instruction_parts or ()
+        )
+        assert str(tmp_path) not in rendered_home
+        assert rendered_home == snapshot(
+            """\
+<pyai:context id="capability:repo_context">
+Global instructions (apply across all workspaces; repository and more specific instruction files below take precedence where they conflict):
+
+<context-file path="~/.claude/CLAUDE.md">
+Always use uv.
+</context-file>
+
+Repository instructions:
+
+<context-file path="AGENTS.md">
+Run pytest with -q.
+</context-file>
+
+Additional workspace instructions (take precedence over earlier instruction files where they conflict):
+
+<context-file path="app/AGENTS.md">
+App-specific rule.
+</context-file>
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+"""
+        )
+
+        # Only an `'after'` extra source (no `'before'` or walk-up file) renders just the additional section.
+        bare = tmp_path / 'bare'
+        _write(bare / 'sub' / 'AGENTS.md', 'Sub only.')
+        model_after = TestModel(call_tools=[])
+        await Agent(
+            model_after,
+            capabilities=[
+                RepoContext[object](
+                    extra_sources=(ContextSource('sub', position='after'),),
+                    nested_traversal=False,
+                )
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=bare))
+        assert model_after.last_model_request_parameters is not None
+        rendered_after = '\n\n'.join(
+            part.content for part in model_after.last_model_request_parameters.instruction_parts or ()
+        )
+        assert rendered_after == snapshot(
+            """\
+<pyai:context id="capability:repo_context">
+Additional workspace instructions (take precedence over earlier instruction files where they conflict):
+
+<context-file path="sub/AGENTS.md">
+Sub only.
+</context-file>
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+"""
         )
 
     async def test_before_and_after_precedence_and_dedup(self, tmp_path: Path) -> None:
@@ -2530,8 +2664,9 @@ class TestExtraSources:
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert text.count('DOTFILES GLOBAL') == 1
-        assert claude_link.as_posix() in text
-        assert codex_link.as_posix() not in text
+        assert 'path=".claude/CLAUDE.md"' in text
+        assert '.codex/AGENTS.md' not in text
+        assert str(tmp_path) not in text
         assert 'SECRET' not in text
         assert 'AUTHORIZED LINK' in text
         assert 'LOCAL FILE' in text
@@ -2575,8 +2710,8 @@ class TestExtraSources:
         assert 'SHARED A1' not in seen_instructions[0]
         assert 'SHARED B1' not in seen_instructions[0]
         assert data_parts(first.all_messages()) == [
-            (other_a.as_posix(), 'SHARED A1', 'none'),
-            (other_b.as_posix(), 'SHARED B1', 'none'),
+            ('shared/a.md', 'SHARED A1', 'none'),
+            ('shared/b.md', 'SHARED B1', 'none'),
         ]
 
         # Re-running with unchanged files does not duplicate either same-directory data part.
@@ -2587,7 +2722,7 @@ class TestExtraSources:
         _write(other_a, 'SHARED A2')
         third = await agent.run('turn 3', message_history=second.all_messages(), workspace=workspace)
         third_parts = data_parts(third.all_messages())
-        assert third_parts[-1] == (other_a.as_posix(), 'SHARED A2', 'none')
+        assert third_parts[-1] == ('shared/a.md', 'SHARED A2', 'none')
         assert len(third_parts) == 3
 
     async def test_inventory_lists_loaded_files(self, tmp_path: Path) -> None:
@@ -2614,7 +2749,7 @@ class TestExtraSources:
             if isinstance(part, ToolReturnPart)
         )
         assert isinstance(tool_return.content, AgentContextInventory)
-        assert tool_return.content.loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+        assert tool_return.content.loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         # With autoload off, `loaded_files` is empty.
         off_cap = RepoContext[object](autoload_instructions=False, expose_inventory_tool=True)
@@ -2647,7 +2782,7 @@ class TestExtraSources:
             if isinstance(part, ToolReturnPart)
         )
         assert isinstance(untrusted_return.content, AgentContextInventory)
-        assert untrusted_return.content.loaded_files == [global_file.as_posix(), '../AGENTS.md']
+        assert untrusted_return.content.loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md']
 
         def inventory_from(run_result: AgentRunResult[str]) -> AgentContextInventory:
             part = next(
@@ -2677,19 +2812,19 @@ class TestExtraSources:
             'inventory_agent_context', {}, bare_ctx, bare_tools['inventory_agent_context']
         )
         assert isinstance(bare_inv, AgentContextInventory)
-        assert bare_inv.loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+        assert bare_inv.loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         fallback_result = await Agent(TestModel(call_tools=['inventory_agent_context']), toolsets=[cap_toolset]).run(
             'go', workspace=LocalWorkspaceBackend(working_dir=sub)
         )
-        assert inventory_from(fallback_result).loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+        assert inventory_from(fallback_result).loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         unrelated_result = await Agent(
             TestModel(call_tools=['inventory_agent_context']),
             capabilities=[RepoContext[object]()],
             toolsets=[cap_toolset],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
-        assert inventory_from(unrelated_result).loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+        assert inventory_from(unrelated_result).loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         off_toolset = off_cap.get_toolset()
         assert off_toolset is not None
@@ -2733,7 +2868,7 @@ class TestExtraSources:
             ],
         )
         await wrapped_agent.run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
-        assert mid_run_inventory[0] == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+        assert mid_run_inventory[0] == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
     async def test_untrusted_extra_file_symlinks_are_blocked_before_reading(self, tmp_path: Path) -> None:
