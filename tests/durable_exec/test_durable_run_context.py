@@ -20,6 +20,7 @@ from pydantic import (
     SecretStr,
     TypeAdapter,
     ValidationError,
+    computed_field,
 )
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
@@ -458,9 +459,19 @@ class Creds(BaseModel):
     key: SecretBytes = Field(alias='apiKey')
 
 
+class Sealed(BaseModel):
+    token: SecretStr
+
+
 class Grant(BaseModel):
     token: SecretStr
     scopes: Json[list[str]]
+    sealed: Json[Sealed]
+
+    @computed_field
+    @property
+    def scope_count(self) -> int:
+        return len(self.scopes)
 
 
 @dataclass
@@ -470,10 +481,6 @@ class Vault:
 
 class Note(TypedDict):
     text: SecretStr | None
-
-
-class Sealed(BaseModel):
-    token: SecretStr
 
 
 def login(
@@ -514,9 +521,9 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     Pydantic dumps `SecretStr`, `SecretBytes` and `Secret[T]` as the mask in JSON mode, and the worker would validate
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
     value: at the top level, nested in a model with an aliased field, in a list, a dict, a dataclass and a `TypedDict`,
-    next to a `Json` field, and taken by `**kwargs`. A secret inside a `Json` value is part of a JSON string by then,
-    so it stays masked, as before. Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`.
-    Not a VCR test: no model request is involved.
+    next to `Json` fields and a computed field, and taken by `**kwargs`. A secret inside a `Json` value is part of a
+    JSON string by then, so it stays masked, as before. Engines dump with `by_alias=True`, and Azure Durable Task with
+    `round_trip=True`, which leaves the computed field out. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([login])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -531,7 +538,7 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
             'keys': {'primary': 'k5y'},
             'vault': {'pin': 5678},
             'note': {'text': 'memo'},
-            'grant': {'token': 'g0', 'scopes': '["read"]'},
+            'grant': {'token': 'g0', 'scopes': '["read"]', 'sealed': '{"token": "s3aled"}'},
             'sealed': '{"token": "s3aled"}',
             'label': 'work',
             'otp': '000111',
@@ -539,8 +546,13 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     )
 
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+    shown = dumped
+    if round_trip:
+        # `round_trip=True` leaves the computed field out.
+        assert 'scope_count' not in dumped['grant']
+        shown = dumped | {'grant': dumped['grant'] | {'scope_count': 1}}
 
-    assert dumped == snapshot(
+    assert shown == snapshot(
         {
             'token': 'hunter2',
             'creds': {'token': 'hunter2', 'apiKey': b'k3y'},
@@ -549,7 +561,7 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
             'keys': {'primary': b'k5y'},
             'vault': {'pin': 5678},
             'note': {'text': 'memo'},
-            'grant': {'token': 'g0', 'scopes': '["read"]'},
+            'grant': {'token': 'g0', 'scopes': '["read"]', 'sealed': '{"token":"**********"}', 'scope_count': 1},
             'sealed': '{"token":"**********"}',
             'label': 'work',
             'otp': '000111',
@@ -560,7 +572,9 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
     params = ToolsetCallToolParams('login', tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
-    assert _revealed(revalidated) == _revealed(validated) | {'sealed': {'token': '**********'}}
+    masked = {'token': '**********'}
+    expected = _revealed(validated)
+    assert _revealed(revalidated) == expected | {'grant': expected['grant'] | {'sealed': masked}, 'sealed': masked}
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():

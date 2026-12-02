@@ -184,7 +184,9 @@ class FunctionSchema:
         dump_round_trip = round_trip or json_serializer is not None
         dumped = serializer.to_python(value, mode='json', by_alias=by_alias, round_trip=dump_round_trip, warnings=False)
         if secret_serializer is not None:
-            kept = serializer.to_python(value, by_alias=by_alias, round_trip=dump_round_trip, warnings=False)
+            # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
+            # JSON string in `dumped`, so the secrets inside one stay masked.
+            kept = serializer.to_python(value, by_alias=by_alias, warnings=False)
             dumped = _with_revealed_secrets(dumped, kept)
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
@@ -455,12 +457,15 @@ def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
         return kept.get_secret_value()
-    # A dict's keys are strings in `dumped` only, which is why the two are paired by position.
-    if is_str_dict(dumped) and is_str_dict(kept) and len(dumped) == len(kept):
-        return {
-            key: _with_revealed_secrets(value, kept_value)
-            for (key, value), kept_value in zip(dumped.items(), kept.values())
-        }
+    if is_str_dict(dumped) and is_str_dict(kept):
+        if len(dumped) == len(kept):
+            # By position, as a dict's keys are strings in `dumped` only.
+            return {
+                key: _with_revealed_secrets(value, kept_value)
+                for (key, value), kept_value in zip(dumped.items(), kept.values())
+            }
+        # `round_trip` left a model's computed fields out of `dumped`, and the fields it kept have the same names.
+        return {key: _with_revealed_secrets(value, kept.get(key)) for key, value in dumped.items()}
     if (
         is_list(dumped)
         and isinstance(kept, list | tuple)
@@ -474,8 +479,6 @@ def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
-_SECRET_SERIALIZERS = (_serialize_secret, _serialize_secret_field)
-
 
 def _takes_json(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
     """Whether `schema` validates a `Json` value anywhere, including in the `definitions` it refers to."""
@@ -483,14 +486,8 @@ def _takes_json(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> 
 
 
 def _takes_secret(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
-    """Whether `schema` validates a secret anywhere, but not inside a `Json` value.
-
-    By the time a `Json` value is dumped, it is a JSON string with its secrets masked. Pydantic can't dump a secret
-    inside one in Python mode either, so a parameter with one keeps its masked dump.
-    """
-    return _contains_schema(schema, _is_secret_schema, definitions, set()) and not _contains_schema(
-        schema, partial(_is_json_schema_with_secret, definitions=definitions), definitions, set()
-    )
+    """Whether `schema` validates a `SecretStr`, `SecretBytes` or `Secret[T]` anywhere, including in the `definitions` it refers to."""
+    return _contains_schema(schema, _is_secret_schema, definitions, set())
 
 
 def _is_json_schema(schema: dict[str, Any]) -> bool:
@@ -500,11 +497,7 @@ def _is_json_schema(schema: dict[str, Any]) -> bool:
 def _is_secret_schema(schema: dict[str, Any]) -> bool:
     """Whether `schema` is that of a `SecretStr`, `SecretBytes` or `Secret[T]`, or a subclass, which JSON mode masks."""
     serialization = schema.get('serialization')
-    return is_str_dict(serialization) and serialization.get('function') in _SECRET_SERIALIZERS
-
-
-def _is_json_schema_with_secret(schema: dict[str, Any], *, definitions: dict[str, Any]) -> bool:
-    return _is_json_schema(schema) and _contains_schema(schema.get('schema'), _is_secret_schema, definitions, set())
+    return is_str_dict(serialization) and serialization.get('function') in (_serialize_secret, _serialize_secret_field)
 
 
 def _argument_serializers(
