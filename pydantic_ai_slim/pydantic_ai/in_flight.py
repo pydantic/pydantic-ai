@@ -465,7 +465,8 @@ class InFlightRegistry:
     def settle(self, work: InFlightWork[None], *, error: BaseException | None = None) -> None:
         """Record that [registered][pydantic_ai.in_flight.InFlightRegistry.register] work has finished.
 
-        Settling work that has already settled, for example because it was cancelled, does nothing.
+        Settling work that has already settled, for example because it was cancelled, does nothing. Once the run
+        has ended, only `'detach'` work is left, and it can be settled from anywhere, like a later run's event loop.
 
         Args:
             work: The handle `register()` returned.
@@ -473,11 +474,13 @@ class InFlightRegistry:
 
         Raises:
             UserError: If `work` was started with `start()`, which settles it when its coroutine finishes, or this
-                isn't called from the event loop running the agent. From another thread, schedule the call on that
-                loop: capture it with `asyncio.get_running_loop()` where you registered the work, and call
-                `loop.call_soon_threadsafe(ctx.in_flight.settle, work)`.
+                isn't called from the event loop running the agent while the run is going. From another thread,
+                schedule the call on that loop: capture it with `asyncio.get_running_loop()` where you registered
+                the work, and call `loop.call_soon_threadsafe(ctx.in_flight.settle, work)`.
         """
-        _check_on_loop('settle', self._loop)
+        if not self._closed:
+            # Once the run has ended, its loop may be gone, and nothing else touches the registry.
+            _check_on_loop('settle', self._loop)
         if work in self._started:
             raise UserError(
                 f'In-flight work {work.id!r} was started with `start()`, so it settles when its coroutine finishes.'

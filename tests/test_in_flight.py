@@ -626,6 +626,7 @@ async def test_drain_span_records_a_failure_without_content(emitted: _Emitted):
 async def test_registered_work_handles_and_waiting_for_idle():
     """Registered work settles when its producer says so, an error it settles with doesn't end the run, and detached work isn't waited for."""
     handles: dict[str, InFlightWork[None]] = {}
+    registries: list[InFlightRegistry] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -637,6 +638,7 @@ async def test_registered_work_handles_and_waiting_for_idle():
     @agent.tool
     async def use_registry(ctx: RunContext) -> str:
         registry = ctx.in_flight
+        registries.append(registry)
         job = registry.register(kind='job', name='job', id='job', on_end='drain')
         handles['server'] = registry.register(kind='job', name='server', id='server')
         assert handles['server'].on_end == 'detach'
@@ -710,6 +712,13 @@ async def test_registered_work_handles_and_waiting_for_idle():
 
     assert result.output == 'done'
     assert handles['server'].state == 'running'
+
+    async def settle_on_another_loop() -> None:
+        registries[0].settle(handles['server'])
+
+    # Detached work outlives the run, so once the run has ended it can settle from wherever its resource finishes.
+    await anyio.to_thread.run_sync(asyncio.run, settle_on_another_loop())
+    assert handles['server'].state == 'succeeded'
 
 
 @pytest.mark.parametrize('method', ['start', 'register'])
