@@ -305,8 +305,9 @@ CALLS: Mapping[str, Calls] = {
     'SummarizingCompaction': Calls(
         _ECHO, build=_with_echo(lambda: SummarizingCompaction(max_messages=2, keep_messages=1))
     ),
+    # The reminder fires on the run's second request, after the call, and on no request a route adds past it.
     'SystemReminders': Calls(
-        _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', tag=None)]))
+        _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', interval=2, tag=None)]))
     ),
     'ToolBridge': Calls(
         # The model finds `echo` behind the bridge, reads its schema, and calls it.
