@@ -356,7 +356,8 @@ def test_build_run_input_accepts_raw_input_and_input_encoding_on_input_streaming
 
     The AI SDK sends the part back this way when the user stopped the turn while the call's arguments were still
     streaming. It sets `inputEncoding` only when the server's stream declared one, which Pydantic AI's never does, so
-    the real-client round trip in `tests/ui_roundtrip` covers `rawInput` alone.
+    the real-client round trip in `tests/ui_roundtrip` covers `rawInput` alone. Not a VCR test: request validation
+    makes no model request.
     """
     part: dict[str, object] = {
         'type': 'dynamic-tool' if dynamic else 'tool-lookup',
@@ -380,7 +381,10 @@ def test_build_run_input_accepts_raw_input_and_input_encoding_on_input_streaming
 
 @pytest.mark.parametrize('dynamic', [False, True])
 def test_submit_message_still_rejects_non_spec_keys_on_input_streaming_parts(dynamic: bool):
-    """`extra='forbid'` still rejects keys the AI SDK never defined on the part, for both part families."""
+    """`extra='forbid'` still rejects keys the AI SDK never defined on the part, for both part families.
+
+    Not a VCR test: request validation makes no model request.
+    """
     part: dict[str, object] = {
         'type': 'dynamic-tool' if dynamic else 'tool-lookup',
         'toolCallId': 'call_1',
