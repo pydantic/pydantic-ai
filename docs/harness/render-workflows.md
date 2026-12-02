@@ -447,13 +447,14 @@ class Room(BaseModel):
 A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
 the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in
 the task run's state in plaintext, as it already stores the model response that requested the call, for the [retention
-period](#execution-limits). A secret a hook adds to the arguments is stored there too. Give the tool secrets your
-application owns, such as API keys, from the worker's environment rather than as tool arguments or dependencies, which
-Render stores as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state,
-pass a value that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its
-input, so its retries still get `'**********'`. Where a secret's value can't be sent, as for one inside a `Json` value,
-the tool gets the mask, and a warning says so: see [Secrets in tool
-arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
+period](#execution-limits). A secret that isn't in the model response, because a hook added it to the arguments or a
+validator built it, say from a reference the model passed, is stored there too. Give the tool secrets your application
+owns, such as API keys, from the worker's environment rather than as tool arguments or dependencies, which Render stores
+as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state, pass a value
+that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
+retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
+the Python form, as for one inside a `Json` value or a set, the tool gets the mask, and a warning says so: see [Secrets
+in tool arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 
 ## Execution limits
 

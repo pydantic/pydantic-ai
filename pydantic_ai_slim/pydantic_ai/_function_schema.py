@@ -26,7 +26,7 @@ from pydantic.types import (
     _serialize_secret,  # pyright: ignore[reportPrivateUsage]
     _serialize_secret_field,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_jsonable_python
+from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 
 from ._griffe import doc_descriptions
@@ -476,12 +476,8 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str])
     reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
-        # Only where Pydantic's mask is what was dumped: a serializer that writes the secret its own way, like as a
-        # reference to it, keeps that form.
-        if dumped != to_jsonable_python(kept):
-            return dumped
         # `isinstance` leaves `Secret`'s type parameter unknown.
-        return cast(Secret[Any] | SecretStr | SecretBytes, kept).get_secret_value()
+        return _revealed_secret(dumped, cast(Secret[Any] | SecretStr | SecretBytes, kept), path, masked)
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
         return {
             key: _with_revealed_secrets(value, kept_value, f'{path}.{key}', masked)
@@ -498,6 +494,20 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str])
             for index, (item, kept_item) in enumerate(zip(dumped, kept_items))
         ]
     if _holds_secret(kept):
+        masked.append(path)
+    return dumped
+
+
+def _revealed_secret(dumped: Any, secret: Secret[Any] | SecretStr | SecretBytes, path: str, masked: list[str]) -> Any:
+    """`secret`'s value where `dumped` is Pydantic's mask for it, for `_with_revealed_secrets`.
+
+    A serializer that writes the secret its own way, like as a reference to it, keeps that form. A `Json` value holds
+    the mask as a JSON string, so it stays masked, and the `path` to it is added to `masked`.
+    """
+    mask = to_jsonable_python(secret)
+    if dumped == mask:
+        return secret.get_secret_value()
+    if dumped == to_json(mask).decode():
         masked.append(path)
     return dumped
 

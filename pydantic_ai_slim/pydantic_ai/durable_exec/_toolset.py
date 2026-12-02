@@ -691,7 +691,8 @@ def dump_json_function_args(
     A `SecretStr`, `SecretBytes` or `Secret[T]` dumps in JSON mode as `'**********'`, which the tool
     would get as the secret. So each argument whose parameter takes one is dumped by its schema in
     JSON mode, with each secret replaced by its value: the secret is sent to the durable unit and
-    lands in the engine's history, as the model response it came from already does.
+    lands in the engine's history, as the model response that requested the call already does,
+    including a secret a hook added or a validator built, which that response doesn't hold.
 
     Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
     argument dumps as it did. Every other argument is returned as it is, so what the engine journals

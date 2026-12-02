@@ -594,7 +594,15 @@ class Renamed(BaseModel):
         return {'note': dumped['note'], 'access_token': dumped['token']}
 
 
+class Pinned(BaseModel):
+    pin: Json[SecretStr]
+
+
 def unseal(mixed: Mixed, label: str) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def unlock(key: Json[SecretStr], pinned: Pinned) -> str:
     return 'ok'  # pragma: no cover
 
 
@@ -626,6 +634,19 @@ MASKED_CASES = [
     ),
     pytest.param(
         MaskedCase(
+            unlock,
+            {'key': '"hunter2"', 'pinned': {'pin': '"1234"'}},
+            snapshot({'key': '"**********"', 'pinned': {'pin': '"**********"'}}),
+            snapshot(
+                "Tool 'unlock' will receive `'**********'` in place of the secret at `key`, `pinned.pin` in its "
+                "arguments, as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='json-secret',
+    ),
+    pytest.param(
+        MaskedCase(
             save,
             {'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'},
             snapshot({'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}),
@@ -646,9 +667,9 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(
 ):
     """A secret whose place in the JSON-mode dump can't be found is sent masked, and a warning says so, once per tool.
 
-    A secret inside a `Json` value is part of a JSON string by then; the secret next to it is still sent. A serializer
-    that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by position, `note`
-    would get the secret. Not a VCR test: no model request is involved.
+    A secret inside a `Json` value, or that is one, is part of a JSON string by then; the secret next to it is still
+    sent. A serializer that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by
+    position, `note` would get the secret. Not a VCR test: no model request is involved.
     """
     monkeypatch.setattr(_function_schema, '_tools_warned_of_masked_secrets', set[str]())
     toolset = FunctionToolset[None]([case.function])
