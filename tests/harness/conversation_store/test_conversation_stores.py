@@ -20,6 +20,7 @@ from pydantic_ai import BinaryImage, Conversation, ModelRequest, UserPromptPart
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationRecord
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.media import PostgresConnection
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._postgres_sqlite import SqliteConnection, SqlitePool
 from tests.harness.conversation_store._contract import Backend, ConversationStoreContract
 
@@ -462,6 +463,53 @@ async def test_postgres_concurrent_calls_on_a_caller_connection_take_turns() -> 
             tg.start_soon(store.load, conversation.conversation_id)
 
     assert [await store.load(c.conversation_id) for c in conversations] == conversations
+    pool.close()
+
+
+class _StallsOnARead(_OneStatementAtATime):
+    """Stalls the first read of a record until it's cancelled, after setting `stalled`."""
+
+    def __init__(self, connection: PostgresConnection) -> None:
+        super().__init__(connection)
+        self.stalled = anyio.Event()
+
+    async def fetch(self, query: str, *args: object) -> Sequence[Sequence[object]]:
+        if query.startswith('SELECT record') and not self.stalled.is_set():
+            self.stalled.set()
+            await anyio.sleep_forever()
+        return await super().fetch(query, *args)
+
+
+async def test_postgres_a_cancelled_call_on_a_caller_connection_hands_it_to_the_next() -> None:
+    """A call cancelled by an outer scope while it holds the connection releases it to the call waiting behind it."""
+    pool = SqlitePool()
+    connection = _StallsOnARead(SqliteConnection(pool.db, pool.statements))
+    store = PostgresConversationStore(connection=connection, media_store=None)
+    conversation = Conversation(messages=[_prompt('waiting')])
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as waiting:
+            async with anyio.create_task_group() as stalled:
+                stalled.start_soon(store.read_record, 'stalled')
+                await connection.stalled.wait()
+                waiting.start_soon(store.save, conversation)
+                await anyio.wait_all_tasks_blocked()
+                stalled.cancel_scope.cancel()
+
+    assert await store.load(conversation.conversation_id) == conversation
+    pool.close()
+
+
+async def test_postgres_on_a_caller_connection_refuses_a_transaction_a_begin_statement_started() -> None:
+    """As asyncpg does, and the docs warn, a save can't open its savepoint in a transaction a `BEGIN` statement started."""
+    pool = SqlitePool()
+    connection = SqliteConnection(pool.db, pool.statements)
+    store = PostgresConversationStore(connection=connection, media_store=None)
+    assert await store.read_record('unknown') is None
+    await connection.execute('BEGIN')
+    with pytest.raises(sqlite3.InterfaceError, match='manually started transaction'):
+        await store.save(Conversation(messages=[_prompt('one')]))
+    await connection.execute('ROLLBACK')
     pool.close()
 
 
