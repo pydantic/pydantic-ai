@@ -766,6 +766,111 @@ async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_low
     ]
 
 
+async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authority():
+    @dataclass
+    class PerKey(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {
+                'own': 'operator text',
+                'client': StatePart(key='client', content='client text', source=UserSource()),
+                'above': StatePart(key='above', content='above text', source=OperatorSource()),
+            }
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[PerKey(id='per_key')],
+    )
+    result = await agent.run('One')
+    authorities = {
+        part.key: (part.source.authority, type(part.source).__name__) for part in records(result.all_messages())
+    }
+    # A user source under an operator capability is kept.
+    assert authorities['client'] == ('user', 'UserSource')
+    assert authorities['own'] == ('operator', 'OperatorSource')
+    texts = received.texts(0)
+    assert any(text == '<state key="client">client text</state>' for text in texts)
+    assert any(text.startswith('<pyai:context id="state:own">') for text in texts)
+
+    # A source above the ceiling is capped, as `ctx.enqueue` caps a part.
+    capped_agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[PerKey(id='per_key').with_authority('user')],
+    )
+    capped = await capped_agent.run('One')
+    by_key = {part.key: part.source for part in records(capped.all_messages())}
+    assert by_key['above'] == CapabilitySource('per_key', authority='user')
+    assert by_key['own'].authority == 'user'
+    assert by_key['client'] == UserSource()
+
+    @dataclass
+    class WrongKey(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {'a': StatePart(key='b', content='x', source=UserSource())}
+
+    with pytest.raises(UserError, match="has the key 'b'"):
+        await Agent(FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), capabilities=[WrongKey()]).run(
+            'x'
+        )
+
+
+@dataclass(kw_only=True)
+class CartPart(StatePart, namespace='shop', tag='cart_state', note="The accompanying {frame} is the shopper's cart."):
+    """A kind of state with its own frame tag and note."""
+
+
+async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_key_apart():
+    @dataclass
+    class TwoKinds(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {
+                'cart': ctx.deps.state,
+            }
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        deps_type=Deps,
+        capabilities=[TwoKinds(id='two_kinds').with_authority('user')],
+    )
+    deps = Deps(CartPart(key='cart', content=StructuredContent(value=cart()), source=UserSource()))
+    first = await agent.run('One', deps=deps)
+    assert received.texts(0)[1].startswith(
+        'The accompanying <cart_state key="cart"> is the shopper\'s cart. It\'s from the user'
+    )
+    assert received.texts(0)[2].startswith('<cart_state key="cart">{"items"')
+    assert [part.kind for part in records(first.all_messages())] == ['shop.cart']
+
+    # The same key of the core kind is its own stream: it isn't a change to the other kind's, and each reads back apart.
+    history = first.all_messages()
+    history.append(ModelRequest(parts=[StatePart(key='cart', content='core cart', source=UserSource())]))
+    assert StatePart.current(history, 'cart').content == 'core cart'  # type: ignore[union-attr]
+    shop = CartPart.current(history, 'cart')
+    assert shop is not None and isinstance(shop.content, StructuredContent)
+
+    # A change to the subclass's value is recorded as one, in the subclass's frame, whatever the other kind says.
+    deps.state = CartPart(key='cart', content=StructuredContent(value=cart(qty=30)), source=UserSource())
+    second = await agent.run('Two', deps=deps, message_history=history)
+    change = records(second.all_messages())[-1]
+    assert isinstance(change, CartPart) and change.change == '[{"op":"replace","path":"/items/3/qty","value":30}]'
+    assert '<cart_state key="cart" change="json-patch">' in received.texts(1)[-1]
+
+    # Withdrawing it leaves the other kind's statement alone.
+    deps.state = CartPart(key='cart', content=None, source=UserSource())
+    third = await agent.run('Three', deps=deps, message_history=second.all_messages())
+    assert CartPart.current(third.all_messages(), 'cart') is None
+    assert StatePart.current(third.all_messages(), 'cart') is not None
+
+
 # --- Rendering without a request ---------------------------------------------------------------------------------
 
 

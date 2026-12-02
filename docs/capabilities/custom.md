@@ -561,7 +561,7 @@ print(current.text)
 #> {"milk":1,"eggs":12}
 ```
 
-1. State from the user's client belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` defaults to `'operator'`, which sends the value as a mid-conversation system message, so keep that for state your own code produces.
+1. State from the user's client belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` defaults to `'operator'`, like every capability, which sends the value as a mid-conversation system message, so keep that for state your own code produces.
 2. Nothing changed, so nothing is added to the history.
 3. Every statement stores the full value, so reading it back is looking up the last one.
 
@@ -628,6 +628,10 @@ print(
 _(This example is complete, it can be run "as is")_
 
 Code that learns a value in the middle of a step, such as a tool, can instead [enqueue](#capability-parts) a [`StatePart`][pydantic_ai.messages.StatePart] with `ctx.enqueue`; it's recorded the same way, so a copy of a value the model already has is dropped. A key stays live until something withdraws it or a compaction would restate it, so a capability that enqueues state decides when to withdraw it.
+
+A key can carry its own source: return a [`StatePart`][pydantic_ai.messages.StatePart] as its value, such as `{'ui_state': StatePart(key='ui_state', content=..., source=UserSource())}`, and the key is stated with that source, capped by the capability's authority as [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue] caps a part, so a capability can state one key as the user's and another as its own. Subclass `StatePart` with the class arguments of a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] (`namespace`, `name`, `tag`, `note`) for a kind with its own frame tag and note; statements are tracked per kind and key, so two kinds can use one key, and everything above works the same for each.
+
+This is the part of three kinds of state that the model sees. State a capability only needs while a run lasts (counters, resolved clients) is working memory of the run, never sent to the model and never recorded: it has no API yet. State a capability must keep across runs without showing it to the model is persisted state, which will be the same record as this with rendering off ([#13110](https://github.com/pydantic/pydantic-ai/issues/13110)). `get_state()` is where the other two become what the model sees: it reads them and returns the value to state.
 
 A few things to keep in mind:
 

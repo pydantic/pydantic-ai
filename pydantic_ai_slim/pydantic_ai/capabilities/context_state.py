@@ -9,6 +9,14 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability
 
+_CONTEXT_STATE_DEFAULT_AUTHORITY: Authority = 'operator'
+"""The default `ContextState.authority`.
+
+Provisional (461 A): `'operator'` like every capability's default. The code that carries client state passes `'user'`
+itself, as the AG-UI adapter will, and so does the documentation's client-state example. This is the one place to change
+the default, and the `authority` field's docstring says what it is.
+"""
+
 
 @dataclass
 class ContextState(AbstractCapability[AgentDepsT]):
@@ -65,8 +73,8 @@ class ContextState(AbstractCapability[AgentDepsT]):
 
     _: KW_ONLY
 
-    authority: Authority = 'operator'
-    """The [authority][pydantic_ai.messages.Authority] the state is stated with.
+    authority: Authority = _CONTEXT_STATE_DEFAULT_AUTHORITY
+    """The [authority][pydantic_ai.messages.Authority] the state is stated with, `'operator'` unless you say otherwise.
 
     State that comes from the user's client, such as a UI's, should be `'user'`: the model then reads it as data the
     application attached on the user's behalf, never as the application's own words. Use `'none'` for state a server or

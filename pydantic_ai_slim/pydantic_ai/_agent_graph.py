@@ -142,7 +142,13 @@ from ._run_context import (
     set_current_request_attempt,
     set_current_run_context,
 )
-from ._state_parts import StateStatement, record_state, record_state_after_compaction, statement_content
+from ._state_parts import (
+    StateKey,
+    StateStatement,
+    capability_statements,
+    record_state,
+    record_state_after_compaction,
+)
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
 from .exceptions import ToolRetryError
@@ -2255,7 +2261,7 @@ def _get_state(
     authority; one that defers loading states it once it's loaded. `record_state` records what changed after the hooks,
     naming each capability as `lowered_block_id` does, so a later run knows whose a key was.
     """
-    statements: dict[str, StateStatement] = {}
+    statements: dict[StateKey, StateStatement] = {}
     producers: set[str] = set()
     for source in ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
@@ -2265,14 +2271,13 @@ def _get_state(
         # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
         capability_id = lowered_block_id(capability)
         producers.add(capability_id)
-        for key, value in source.state.items():
-            statements[key] = StateStatement(
-                key=key,
-                content=statement_content(value),
-                authority=source.authority,
-                capability_id=capability_id,
-                on_change=capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
-            )
+        for statement in capability_statements(
+            source.state,
+            authority=source.authority,
+            capability_id=capability_id,
+            on_change=capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
+        ):
+            statements[statement.state_key] = statement
     return list(statements.values()), producers
 
 

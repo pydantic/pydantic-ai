@@ -5725,7 +5725,12 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     `'operator'` as a mid-conversation system message, below it as framed data on the user channel behind a note saying
     where it came from, never in the application's voice.
 
-    Not meant to be subclassed.
+    Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
+    (`namespace`, `name`, `tag` and `note`), for a kind of state with its own frame tag and note. Statements are tracked
+    per kind and key, so two kinds can use the same key, and the recording, changes, withdrawal and restatement work for
+    every kind the same way. A subclass's `note` is written in the application's voice and names its frame with
+    `{frame}`, as a data part's does; it's sent with a full statement, and the framework's wording describes a change
+    or a withdrawal.
     """
 
     key: str
@@ -5775,15 +5780,16 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
 
     @classmethod
     def current(cls, messages: Sequence[ModelMessage], key: str) -> StatePart | None:
-        """The latest statement of `key` in `messages`, or `None` if there is none or it was withdrawn.
+        """The latest statement of `key` of this kind in `messages`, or `None` if there is none or it was withdrawn.
 
         Reads the last statement, whatever the model has seen of the earlier ones: every statement stores the full value.
+        Called on a subclass, it reads that kind's statements; on `StatePart`, the core kind's.
         """
         latest: StatePart | None = None
         for message in messages:
             if isinstance(message, ModelRequest):
                 for part in message.parts:
-                    if isinstance(part, StatePart) and part.key == key:
+                    if isinstance(part, StatePart) and part.key == key and part.kind == cls._registered_kind:
                         latest = part
         return latest if latest is not None and latest.content is not None else None
 

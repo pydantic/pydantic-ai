@@ -19,7 +19,7 @@ bytes on every request, for every model that serves it.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -28,6 +28,9 @@ import pydantic_core
 from . import _state
 from ._capability_parts import check_operator_text, effective_authority, render_capability_part
 from ._instructions import loaded_window_parts
+from ._utils import now_utc
+from ._uuid import uuid7
+from .exceptions import UserError
 from .messages import (
     Authority,
     CapabilitySource,
@@ -40,11 +43,19 @@ from .messages import (
     SystemPromptPart,
     TextContent,
     UserPromptPart,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
 )
 
 ChangeFormat = Literal['diff', 'json-patch']
+
+StateKey = tuple[str, str]
+"""What identifies one stream of statements: the kind of the part and its `key`, so two kinds can use one key."""
+
+
+def state_key(part: StatePart) -> StateKey:
+    return part.kind, part.key
 
 
 @dataclass(frozen=True)
@@ -57,10 +68,22 @@ class StateStatement:
     authority: Authority
     capability_id: str
     on_change: Literal['append', 'rewrite']
+    template: StatePart | None = None
+    """The part the capability returned for the key, if it returned one: its class and its source, which `authority` caps."""
+
+    @property
+    def state_key(self) -> StateKey:
+        return (self.template.kind, self.key) if self.template is not None else (_BASE_KIND, self.key)
+
+
+_BASE_KIND = StatePart._registered_kind  # pyright: ignore[reportPrivateUsage]
+assert _BASE_KIND is not None
 
 
 def statement_content(value: Any) -> str | StructuredContent | None:
     """A value a capability returned for a state key, as the content of a statement: text, structured content or none."""
+    if isinstance(value, StatePart):
+        return value.content
     if value is None or isinstance(value, str | StructuredContent):
         return value
     # The JSON form of the value, copied: the statement is stored, and the capability may change its value in place.
@@ -68,14 +91,40 @@ def statement_content(value: Any) -> str | StructuredContent | None:
     return StructuredContent(value=value, content=_state.json_text(value))
 
 
+def capability_statements(
+    state: Mapping[str, Any], *, authority: Authority, capability_id: str, on_change: Literal['append', 'rewrite']
+) -> list[StateStatement]:
+    """What a capability's `get_state()` mapping says, at the capability's `authority` or less.
+
+    A value may be a `StatePart`, which gives its key its own source and class: its authority is the lower of its
+    source's and the capability's, so a key can be stated with less authority than the capability, never more.
+    """
+    statements: list[StateStatement] = []
+    for key, value in state.items():
+        template = value if isinstance(value, StatePart) else None
+        if template is not None and template.key != key:
+            raise UserError(f'The `StatePart` returned for {key!r} by `get_state()` has the key {template.key!r}.')
+        statements.append(
+            StateStatement(
+                key=key,
+                content=statement_content(value),
+                authority=authority if template is None else _lower_authority(template.source.authority, authority),
+                capability_id=capability_id,
+                on_change=on_change if template is None else template.on_change,
+                template=template,
+            )
+        )
+    return statements
+
+
 @dataclass
 class StateFold:
     """The last statement of each state key over a window of history, with how long its run of changes is."""
 
-    values: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str])
-    parts: dict[str, StatePart] = field(default_factory=dict[str, StatePart])
+    values: _state.KeyedValues[StateKey] = field(default_factory=_state.KeyedValues[StateKey])
+    parts: dict[StateKey, StatePart] = field(default_factory=dict[StateKey, StatePart])
     """The part that made each key's last statement."""
-    runs: dict[str, int] = field(default_factory=dict[str, int])
+    runs: dict[StateKey, int] = field(default_factory=dict[StateKey, int])
     """How many statements in a row, up to each key's last, were sent as a change."""
 
     @classmethod
@@ -93,9 +142,10 @@ class StateFold:
 
     def apply(self, part: StatePart) -> _state.Statement | None:
         """Fold in a statement, returning the one it replaces."""
-        previous = self.values.apply(part.key, part.text, effective_authority(part))
-        self.parts[part.key] = part
-        self.runs[part.key] = self.runs.get(part.key, 0) + 1 if part.change is not None else 0
+        key = state_key(part)
+        previous = self.values.apply(key, part.text, effective_authority(part))
+        self.parts[key] = part
+        self.runs[key] = self.runs.get(key, 0) + 1 if part.change is not None else 0
         return previous
 
 
@@ -149,10 +199,10 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
         or previous is None
         or previous.text is None
         or previous.authority != effective_authority(wanted)
-        or fold.runs[wanted.key] >= _state.RESTATE_AFTER
+        or fold.runs[state_key(wanted)] >= _state.RESTATE_AFTER
     ):
         return replace(wanted, base_hash=None, change=None)
-    candidate = replace(wanted, base_hash=previous.hash, change=_change(fold.parts[wanted.key], wanted.content))
+    candidate = replace(wanted, base_hash=previous.hash, change=_change(fold.parts[state_key(wanted)], wanted.content))
     shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
     if _rendered_length(shown) < _rendered_length(wanted):
         return candidate
@@ -229,21 +279,33 @@ def record_state_after_compaction(
     record_state(sent, history, targets, statements, producers)
 
 
-def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[str, StatePart]:
+def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[StateKey, StatePart]:
     """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise."""
-    wanted = {
-        statement.key: StatePart(
+    wanted = {statement.state_key: _statement_part(statement) for statement in statements}
+    for part in enqueued:
+        wanted.setdefault(state_key(part), part)
+    return wanted
+
+
+def _statement_part(statement: StateStatement) -> StatePart:
+    """The part recording `statement`: of the class the capability returned, if it returned one, from its source.
+
+    The part's own source is kept when it has no more authority than the capability's ceiling, and replaced by the
+    capability's when it has more, as `ctx.enqueue` caps a part.
+    """
+    template = statement.template
+    source = _state_source(statement.authority, statement.capability_id)
+    if template is not None and template.source.authority == statement.authority:
+        source = template.source
+    if template is None:
+        return StatePart(
             key=statement.key,
             content=statement.content,
-            source=_state_source(statement.authority, statement.capability_id),
+            source=source,
             capability_id=statement.capability_id,
             on_change=statement.on_change,
         )
-        for statement in statements
-    }
-    for part in enqueued:
-        wanted.setdefault(part.key, part)
-    return wanted
+    return replace(template, source=source, capability_id=statement.capability_id, base_hash=None, change=None)
 
 
 def _needs_statement(part: StatePart, previous: _state.Statement | None, *, live: bool) -> bool:
@@ -261,26 +323,25 @@ def _needs_statement(part: StatePart, previous: _state.Statement | None, *, live
 
 
 def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> StatePart:
-    """A new statement of `part`'s key with `content`, from the same source and capability, with no change."""
-    return StatePart(
-        key=part.key,
+    """A new statement of `part`'s key with `content`, of its class, from the same source and capability, with no change."""
+    return replace(
+        part,
         content=content,
-        source=part.source,
-        scope=part.scope,
-        capability_id=part.capability_id,
-        metadata=part.metadata,
-        on_change=part.on_change,
+        base_hash=None,
+        change=None,
+        timestamp=now_utc(),
+        record_id=str(uuid7()),
     )
 
 
 def _take_enqueued(targets: Sequence[ModelRequest]) -> list[StatePart]:
     """Take the `StatePart`s out of `targets`, which they were enqueued onto, to be recorded again as they're judged."""
-    taken: dict[str, StatePart] = {}
+    taken: dict[StateKey, StatePart] = {}
     for target in targets:
         kept: list[ModelRequestPart] = []
         for part in target.parts:
             if isinstance(part, StatePart):
-                taken[part.key] = part
+                taken[state_key(part)] = part
             else:
                 kept.append(part)
         target.parts = kept
@@ -309,10 +370,10 @@ def project_state(messages: list[ModelMessage], *, inline_system: bool) -> list[
     if not has_state_parts(messages):
         return messages
     start = _post_compaction_window_start(messages)
-    last: dict[str, StatePart] = {}
+    last: dict[StateKey, StatePart] = {}
     for _, part in loaded_window_parts(messages):
         if isinstance(part, StatePart):
-            last[part.key] = part
+            last[state_key(part)] = part
     fold = StateFold()
     projected: list[ModelMessage] = []
     for index, message in enumerate(messages):
@@ -332,11 +393,11 @@ def project_state(messages: list[ModelMessage], *, inline_system: bool) -> list[
 
 
 def _projected(
-    part: StatePart, last: dict[str, StatePart], fold: StateFold, *, inline_system: bool
+    part: StatePart, last: dict[StateKey, StatePart], fold: StateFold, *, inline_system: bool
 ) -> StatePart | None:
     """What `part` is sent as after the statements `fold` holds, or `None` to leave it out."""
-    if part.on_change == 'rewrite' or last[part.key].on_change == 'rewrite':
-        if part is not last[part.key] or part.content is None:
+    if part.on_change == 'rewrite' or last[state_key(part)].on_change == 'rewrite':
+        if part is not last[state_key(part)] or part.content is None:
             return None
         fold.apply(part)
         return _RenderedStatePart.of(part, form='full', inline_system=inline_system)
