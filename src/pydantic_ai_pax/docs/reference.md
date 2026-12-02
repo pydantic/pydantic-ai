@@ -758,7 +758,8 @@ depends on your account. Unknown prices and context limits are not inferred.
 
 The model catalog combines genai-prices' catalog
 filtered to providers Pydantic AI can run, plus core's own model list, plus
-whatever you have set now. The left side shows model names and marks the current
+whatever you have set now. Cloudflare suggestions use a representative verified set of native
+chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
 prices, and any settings you have saved for that model. Type to filter. Enter
 saves it in your model list and makes it the model for the next prompt. `Ctrl+S` opens that model's settings:
@@ -4124,7 +4125,8 @@ A string output prints as it is; any other output, such as an agent's
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
-session ID; the browser cannot open. `--continue`, `--session-id`, and `--fork-session` work as
+session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
+the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 
 `-m` is the short form of `--model`. It overrides the saved, project, and
@@ -4213,6 +4215,9 @@ What it serves:
   and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
   `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
   `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
+  The model you launched with stays the session default. The session also offers your saved
+  non-chain models through ACP's `model` config option; a saved model that depends on
+  `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
   Skills in that folder are too, but those in the folders above it, up to the repository root, still
