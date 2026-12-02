@@ -139,9 +139,9 @@ async def test_claude_drives_the_screen_after_loading_a_deferred_computer(
 
     assert provider.actions == [Click(x=100, y=200), TypeText(text='hello')]
     first, second, *_ = bodies = request_capture.bodies('/v1/messages')
-    # Before it is loaded, `computer` is a deferred function tool. After, it is Claude's toolset, which the history
-    # can't name.
-    assert {'name': 'computer', 'defer_loading': True}.items() <= _tools(first)[-1].items()
+    # Before it is loaded, `computer` isn't declared: the capability's toolset is entered at the load. After, it is
+    # Claude's toolset, which the history can't name.
+    assert 'computer' not in [tool.get('name') for tool in _tools(first)]
     assert {'type': 'computer_toolset_20260801'} in _tools(second)
     for body in bodies:
         assert content_blocks(body, 'tool_addition') == []

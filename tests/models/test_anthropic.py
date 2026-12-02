@@ -15301,7 +15301,6 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 True,
                 'Placeholder that lets deferred tools be added later; never callable.',
             ),
-            ('lookup_refund_policy', True, ''),
         ]
     )
     assert request_capture.body()['system'] == snapshot(
@@ -15391,7 +15390,6 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 True,
                 'Placeholder that lets deferred tools be added later; never callable.',
             ),
-            ('lookup_refund_policy', True, ''),
         ]
     )
     expected_system: list[dict[str, Any]] = [
