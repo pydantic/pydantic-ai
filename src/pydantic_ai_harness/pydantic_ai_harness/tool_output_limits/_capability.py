@@ -413,15 +413,18 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return original
 
         metadata: object
+        tools: list[str] | None
         if isinstance(result, ToolReturn):
             return_value: ToolReturnContent = result.return_value
             content = result.content
             metadata = result.metadata
+            tools = result.tools
             wrapped = True
         else:
             return_value = result
             content = None
             metadata = None
+            tools = None
             wrapped = False
 
         if isinstance(return_value, BaseException):
@@ -445,6 +448,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return_value=return_value,
             content=content,
             metadata=metadata,
+            tools=tools,
             new_value=new_value,
             value_handle=value_handle,
             value_bytes=value_bytes,
@@ -484,6 +488,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return_value: ToolReturnContent,
         content: str | Sequence[UserContent] | None,
         metadata: object,
+        tools: list[str] | None,
         new_value: object | None,
         value_handle: str | None,
         value_bytes: int,
@@ -499,6 +504,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value if new_value is not None else return_value,
                 content=content_text if content_text is not None else content,
                 metadata=new_metadata,
+                # The deferred tools this call revealed: dropping them would hide those tools from the model.
+                tools=tools,
             )
             return wrapped_out
 

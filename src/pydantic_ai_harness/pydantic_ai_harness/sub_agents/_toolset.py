@@ -646,21 +646,21 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Run-scoped delegation counts, keyed by run_id then sub-agent name.
         # Shared with the capability, which clears each run's entry in wrap_run.
         self._call_counts = call_counts
-        # A delegation to the running agent alone, on its own model or a menu option, runs the child on
-        # the same durable agent, so under Temporal it runs in the workflow, where the child's model
-        # requests and tools become activities; a tool activity cannot run it on the parent run's model
-        # (`ctx.model` is unavailable there). Any other delegate would make its model requests in
-        # workflow code, so it stays an activity. With `dynamic_agents`, the roster and the tools that read it
-        # stay in the workflow, and a delegation to any other agent runs in the `delegate` operation's activity,
-        # which carries the parent run's model across. With `task_control`, the tasks and the tools that read them
-        # stay in the workflow too.
+        # A delegation to the running agent alone, on its own model or a menu option, runs the child on the same
+        # durable agent, so on every engine it runs outside a durable unit, in the workflow, where the child's model
+        # requests and tools become units of their own. Inside a unit, the child would have no parent run's model
+        # (`ctx.model` is unavailable there), and its units would nest in the delegation's, which Lambda refuses and
+        # Absurd and pgtask replay out of order. Any other delegate would make its model requests in workflow code,
+        # so it stays in a unit. With `dynamic_agents`, the roster and the tools that read it stay in the workflow,
+        # and a delegation to any other agent runs in the `delegate` operation's activity, which carries the parent
+        # run's model across. With `task_control`, the tasks and the tools that read them stay in the workflow too.
         in_workflow = (include_self and not self._agents) or dynamic_agents is not None or task_control is not None
         self.add_function(
             self.delegate_task,
             name=tool_name,
             retries=tool_retries,
             prepare=self._prepare_delegate,
-            metadata={'temporal': False} if in_workflow else None,
+            durable=False if in_workflow else None,
         )
         if task_control is not None:
             self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})
