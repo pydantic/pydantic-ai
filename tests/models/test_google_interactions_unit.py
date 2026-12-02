@@ -525,14 +525,33 @@ async def test_incomplete_tool_return_with_fallback_files_gets_one_note(
     pdf = BinaryContent(b'pdf', media_type='application/pdf')
     part = ToolReturnPart('get_file', ['found', pdf], tool_call_id='call', complete=False)
     await model_request(model, [ModelRequest(parts=[part])])
-    assert mock_google.requests[-1]['input'][0]['result'] == snapshot(
+    assert mock_google.requests[-1]['input'] == snapshot(
         [
-            {'type': 'text', 'text': 'found'},
             {
-                'type': 'text',
-                'text': "[This result is incomplete: it doesn't contain all the data the tool could return.]",
+                'type': 'function_result',
+                'name': 'get_file',
+                'call_id': part.tool_call_id,
+                'is_error': False,
+                'result': [
+                    {'type': 'text', 'text': 'found'},
+                    {
+                        'type': 'text',
+                        'text': "[This result is incomplete: it doesn't contain all the data the tool could return.]",
+                    },
+                    {'type': 'text', 'text': '["See file ce9f44."]'},
+                ],
             },
-            {'type': 'text', 'text': '["See file ce9f44."]'},
+            {
+                'type': 'user_input',
+                'content': [
+                    {
+                        'type': 'text',
+                        'text': '<pyai:tool_result tool_name="get_file" tool_call_id="call" file_id="ce9f44">',
+                    },
+                    {'data': 'cGRm', 'mime_type': 'application/pdf', 'type': 'document'},
+                    {'type': 'text', 'text': '</pyai:tool_result>'},
+                ],
+            },
         ]
     )
 
