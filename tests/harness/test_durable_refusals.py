@@ -32,11 +32,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
-from pydantic_ai_harness.playwright import PlaywrightBrowser
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+with try_import() as playwright_installed:
+    from pydantic_ai_harness.playwright import PlaywrightBrowser
 
 # The SDK each engine needs, which the durability capability's module imports.
 _SDKS = {
@@ -102,14 +104,29 @@ ENGINES = [pytest.param(engine, marks=_needs_sdk(engine)) for engine in _SDKS]
 
 # Each bound capability, and the start of its `UserError` message (the rest names a per-capability reason).
 _BINDING_REFUSALS: dict[str, tuple[Callable[[], AbstractCapability[None]], str]] = {
-    'PlaywrightBrowser': (PlaywrightBrowser, 'PlaywrightBrowser does not support durable execution (e.g. Temporal'),
+    'PlaywrightBrowser': (
+        lambda: PlaywrightBrowser(),
+        'PlaywrightBrowser does not support durable execution (e.g. Temporal',
+    ),
     'CDPBrowser': (CDPBrowser, 'CDPBrowser does not support durable execution (e.g. Temporal'),
     'Peers': (lambda: Peers(InMemoryPeerNetwork()), 'Peers does not support durable execution: inbox reads'),
 }
 
 
+# `PlaywrightBrowser` needs the `playwright` extra, which some lanes install the harness without.
+_BOUND = [
+    pytest.param(
+        name,
+        marks=pytest.mark.skipif(
+            name == 'PlaywrightBrowser' and not playwright_installed(), reason='playwright not installed'
+        ),
+    )
+    for name in _BINDING_REFUSALS
+]
+
+
 @pytest.mark.parametrize('engine', ENGINES)
-@pytest.mark.parametrize('capability', _BINDING_REFUSALS)
+@pytest.mark.parametrize('capability', _BOUND)
 def test_binding_to_a_durable_agent_is_refused(engine: str, capability: str) -> None:
     durability = _durability(engine)
     build, message = _BINDING_REFUSALS[capability]
