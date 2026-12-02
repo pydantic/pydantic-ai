@@ -3299,7 +3299,7 @@ worker.
 
 ```text
 /set sessions.naming false
-/set sessions.naming_model openai:gpt-5-mini
+/set sessions.naming_model openai:gpt-6.1-terra
 /set sessions.naming_model null
 ```
 
