@@ -95,7 +95,10 @@ with try_import() as imports_successful:
     )
     from cohere.core.api_error import ApiError
 
-    from pydantic_ai.models.cohere import CohereModel, _CohereJsonSchemaTransformer
+    from pydantic_ai.models.cohere import (
+        CohereModel,
+        _CohereJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.providers.cohere import CohereProvider
 
     MockChatResponse = ChatResponse | Exception

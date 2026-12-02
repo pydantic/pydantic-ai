@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import EllipsisType
-from typing import Any, Literal, assert_never, cast, overload
+from typing import Any, Literal, assert_never, overload
 
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -96,7 +96,6 @@ try:
     )
     from cohere.core.api_error import ApiError
     from cohere.core.request_options import RequestOptions
-    from cohere.types.response_format_v2 import ResponseFormatV2
     from cohere.v2.client import OMIT
 except ImportError as _import_error:
     raise ImportError(
@@ -221,10 +220,10 @@ class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
         if (
             isinstance(all_of, list)
             and len(all_of) == 1
-            and isinstance(all_of[0], dict)
-            and schema.keys().isdisjoint(all_of[0].keys() - {'description'})
+            and _is_str_dict(only := all_of[0])
+            and schema.keys().isdisjoint(only.keys() - {'description'})
         ):
-            inlined: JsonSchema = dict(all_of[0])
+            inlined: JsonSchema = dict(only)
             schema.pop('allOf')
             desc = inlined.pop('description', None)
             schema.update(inlined)
@@ -405,6 +404,8 @@ class CohereModel(Model[AsyncClientV2]):
         with _map_api_errors(self.model_name):
             chat = self.client.chat_stream if stream else self.client.chat
             response_format = _cohere_response_format(model_request_parameters)
+            # Only pass `response_format` when set: the SDK's experimental-kwarg check can't handle an explicit `OMIT`.
+            optional_kwargs: dict[str, Any] = {'response_format': response_format} if response_format else {}
             response = chat(
                 model=self._model_name,
                 messages=cohere_messages,
@@ -424,8 +425,7 @@ class CohereModel(Model[AsyncClientV2]):
                     if (max_retries := model_settings.get('max_retries')) is None
                     else RequestOptions(max_retries=max_retries)
                 ),
-                # Only pass `response_format` when set: the SDK's experimental-kwarg check can't handle an explicit `OMIT`.
-                **({'response_format': cast('ResponseFormatV2', response_format)} if response_format else {}),
+                **optional_kwargs,
             )
             if isinstance(response, AsyncIterator):
                 return response
