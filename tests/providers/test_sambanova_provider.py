@@ -153,6 +153,11 @@ def test_json_output_profile_flags():
 
 
 async def test_native_output_omits_strict(allow_model_requests: None):
+    """`NativeOutput` sends a `json_schema` `response_format` without `strict`, which SambaNova doesn't enforce.
+
+    A unit test, not VCR: the claim is about the request body Pydantic AI builds, which the mocked client captures,
+    and SambaNova's best-effort JSON output gives a recorded response nothing further to pin.
+    """
     mock_client = MockOpenAI.create_mock(
         completion_message(
             openai_chat.ChatCompletionMessage(content='{"city": "Paris", "country": "France"}', role='assistant')
@@ -168,6 +173,10 @@ async def test_native_output_omits_strict(allow_model_requests: None):
 
 
 async def test_prompted_output_uses_json_object(allow_model_requests: None):
+    """`PromptedOutput` asks SambaNova for JSON with a `json_object` `response_format`.
+
+    A unit test, not VCR: like the `NativeOutput` test, it asserts on the request body Pydantic AI builds.
+    """
     mock_client = MockOpenAI.create_mock(
         completion_message(
             openai_chat.ChatCompletionMessage(content='{"city": "Paris", "country": "France"}', role='assistant')
