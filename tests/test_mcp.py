@@ -790,6 +790,70 @@ class TestMCPToolsetIntegration:
         with pytest.raises(ValueError, match='called more times than'):
             await toolset.__aexit__(None, None, None)
 
+    async def test_exit_in_cancelled_scope_closes_session(self, fastmcp_server: FastMCP[None]):
+        """A toolset whose exit runs inside a cancelled scope still closes its session, and a later entry reconnects."""
+        toolset = MCPToolset(fastmcp_server)
+
+        with anyio.CancelScope() as scope:
+            async with toolset:
+                assert toolset.client.is_connected()
+                scope.cancel()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+        async with toolset:
+            assert toolset.client.is_connected()
+            assert await toolset.list_tools()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+    async def test_run_cancelled_by_scope_closes_session(self, fastmcp_server: FastMCP[None]):
+        """A plain run that a cancelled scope ends still closes its toolset's session, and a later run reconnects."""
+        toolset = MCPToolset(fastmcp_server)
+        scope = anyio.CancelScope()
+        connected_during_run: list[bool] = []
+
+        async def cancel_first_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            connected_during_run.append(toolset.client.is_connected())
+            if not scope.cancel_called:
+                scope.cancel()
+                await anyio.sleep_forever()
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(cancel_first_run), toolsets=[toolset])
+
+        with scope:
+            await agent.run('Hello')
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+        assert (await agent.run('Hello')).output == 'done'
+        assert connected_during_run == [True, True]
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+    async def test_agent_exit_in_cancelled_scope_cuts_hung_toolset_and_closes_session(
+        self, fastmcp_server: FastMCP[None]
+    ):
+        """A cancelled scope cuts a toolset exit that hangs, and the MCP session beside it still closes.
+
+        Without the cancellation, the agent's exit would wait for the hung toolset for good.
+        """
+
+        class HungExitToolset(FunctionToolset[object]):
+            async def __aexit__(self, *args: object) -> None:
+                await anyio.sleep_forever()
+
+        mcp_toolset = MCPToolset(fastmcp_server)
+        agent = Agent(TestModel(), toolsets=[mcp_toolset, HungExitToolset()])
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            with anyio.CancelScope() as scope:
+                async with agent:
+                    assert mcp_toolset.is_running
+                    scope.cancel()
+        assert not mcp_toolset.is_running
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     @pytest.mark.parametrize('entered', [True, False], ids=['entered', 'plain'])
     async def test_stdio_server_stops_once_agent_and_toolset_are_dropped(self, entered: bool):

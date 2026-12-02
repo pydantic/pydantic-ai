@@ -152,6 +152,7 @@ with try_import() as imports_successful:
         Message,
         RunAgentInput,
         RunErrorEvent,
+        RunStartedEvent,
         StateSnapshotEvent,
         SystemMessage,
         TextInputContent,
@@ -7010,7 +7011,8 @@ async def test_tool_return_deeply_nested_json_string_stays_string(content: str) 
 def test_tool_return_unparseable_json_string_stays_string(content: str) -> None:
     """A tool return `pydantic_core.from_json` rejects loads as the string, like any other plain-text return.
 
-    A str holding a lone surrogate reaches it when `build_run_input` re-reads the body with `json.loads`.
+    A str holding a lone surrogate reaches it from a `ToolMessage` built in Python: `build_run_input` rejects a body
+    holding one.
     """
     loaded = AGUIAdapter.load_messages(
         [
@@ -7991,6 +7993,29 @@ def test_load_messages_file_part_ignores_non_dict_vendor_metadata() -> None:
     assert file_parts[0].content.vendor_metadata is None
 
 
+@requires_ag_ui('0.1.11')
+def test_load_messages_ignores_non_dict_provider_details() -> None:
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    data_uri = BinaryImage(data=b'generated file content', media_type='image/png').data_uri
+    forged: dict[str, Any] = {'provider_name': 'openai', 'provider_details': 'not-a-dict'}
+
+    reloaded = AGUIAdapter.load_messages(
+        [
+            ReasoningMessage(id='r-1', content='Thinking...', encrypted_value=json.dumps(forged)),
+            ActivityMessage(id='activity-1', activity_type='pydantic_ai_file', content={'url': data_uri, **forged}),
+        ],
+        preserve_file_data=True,
+    )
+    response = reloaded[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [('ThinkingPart', None), ('FilePart', None)]
+    )
+
+
 # endregion
 
 
@@ -8937,10 +8962,13 @@ def test_build_run_input_skips_unknown_content_type() -> None:
 
 
 def test_build_run_input_skips_unknown_message_role() -> None:
-    """A message role from a newer protocol version is skipped while the rest of the history loads."""
+    """A message role from a newer protocol version is skipped while the rest of the history loads.
+
+    The loaded text holds non-ASCII and a valid surrogate pair, which the re-read's lone-surrogate check must let through.
+    """
     body = build_run_input_body(
         {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
-        {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+        {'id': 'msg-2', 'role': 'user', 'content': 'spoken café 😀'},
     )
 
     with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
@@ -8949,7 +8977,7 @@ def test_build_run_input_skips_unknown_message_role() -> None:
     assert AGUIAdapter.load_messages(run_input.messages) == snapshot(
         [
             ModelRequest(
-                parts=[UserPromptPart(content='spoken', timestamp=IsDatetime())],
+                parts=[UserPromptPart(content='spoken café 😀', timestamp=IsDatetime())],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-2'}},
             )
         ]
@@ -9047,6 +9075,53 @@ def test_build_run_input_reports_every_unknown_tag_once() -> None:
         # neither failure mode is a `JSONDecodeError`, so an unguarded re-read turns a 422 into a 500.
         pytest.param(b'{"threadId": "\xff\xfe"}', id='not-utf8'),
         pytest.param(b'{"messages": ' + b'[' * 100_000 + b']' * 100_000 + b'}', id='nested-past-recursion-limit'),
+        # `json.dumps` writes a lone surrogate as an escape such as `\udce9`, which the primary parse
+        # rejects as invalid JSON but `json.loads` decodes, so skipping must not let it in.
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-text',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {
+                    'id': 'msg-2',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'call-1',
+                            'type': 'function',
+                            'function': {'name': 'search', 'arguments': '{"q": "\udce9"}'},
+                        }
+                    ],
+                },
+            ),
+            id='lone-surrogate-in-tool-call-arguments',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'call-1', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-tool-return',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken', 'metadata': {'caf\udce9': 'extra'}},
+            ),
+            id='lone-surrogate-in-a-key',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'caf\udce9'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+            ),
+            id='lone-surrogate-in-the-skipped-message',
+        ),
     ],
 )
 def test_build_run_input_still_rejects_malformed_bodies(body: bytes) -> None:
@@ -9073,33 +9148,39 @@ def test_build_run_input_reports_remaining_errors_after_skipping() -> None:
     )
 
 
-def test_build_run_input_lone_surrogates_load_as_malformed_json() -> None:
-    """A `\\udce9` escape that skipping decodes into a lone surrogate loads like any other malformed JSON.
+def test_lone_surrogates_load_as_malformed_json() -> None:
+    """A tool call's args or a tool return holding a lone surrogate loads like any other malformed JSON.
 
-    Skipping re-reads the body with `json.loads`, which decodes the escape where the body parse would reject it.
-    The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed typed return stays a plain part.
+    `build_run_input` rejects a body holding a `\\udce9` escape, so a lone surrogate arrives only in a
+    `RunAgentInput` built in Python. The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed
+    typed return stays a plain part.
     """
     args = '{"id": "\udce9"}'
-    body = build_run_input_body(
-        {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+    run_input = RunAgentInput.model_validate(
         {
-            'id': 'msg-2',
-            'role': 'assistant',
-            'toolCalls': [
+            'threadId': uuid_str(),
+            'runId': uuid_str(),
+            'state': {},
+            'messages': [
                 {
-                    'id': 'load-foobar',
-                    'type': 'function',
-                    'function': {'name': 'load_capability', 'arguments': args},
-                    'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
-                }
+                    'id': 'msg-1',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'load-foobar',
+                            'type': 'function',
+                            'function': {'name': 'load_capability', 'arguments': args},
+                            'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
+                        }
+                    ],
+                },
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
             ],
-        },
-        {'id': 'msg-3', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
+            'tools': [],
+            'context': [],
+            'forwardedProps': None,
+        }
     )
-    assert b'caf\\udce9' in body
-
-    with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
-        run_input = AGUIAdapter.build_run_input(body)
     loaded = AGUIAdapter.load_messages(run_input.messages)
 
     assert message_part(loaded, ToolCallPart).args_as_dict() == {'INVALID_JSON': args}
@@ -10401,6 +10482,17 @@ def test_retired_binary_part_in_a_tool_message_is_rejected() -> None:
     }
     with pytest.raises(ValidationError, match='binary'):
         AGUIAdapter.build_run_input(build_run_input_body(tool_message))
+
+
+@requires_ag_ui('1.0.0')
+def test_retired_binary_part_beside_a_lone_surrogate_is_rejected() -> None:
+    """Translating a `binary` part re-reads the body, which must not admit a lone surrogate the primary parse rejects."""
+    content = [
+        {'type': 'text', 'text': 'caf\udce9'},
+        {'type': 'binary', 'mimeType': 'image/png', 'data': 'aGVsbG8='},
+    ]
+    with pytest.raises(ValidationError, match='surrogate'):
+        AGUIAdapter.build_run_input(build_run_input_body({'id': 'msg-1', 'role': 'user', 'content': content}))
 
 
 @requires_ag_ui('1.0.0')
@@ -13381,3 +13473,53 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
     tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
     assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
+
+
+async def _client_run_id_turn(
+    agent: Agent, store: InMemoryConversationStore, run_input: RunAgentInput
+) -> list[BaseEvent]:
+    """One stored turn that runs the agent with the request's `runId` as its `run_id`, as documented."""
+    body = run_input.model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    adapter = await AGUIAdapter.from_request(request, agent=agent, conversation_store=store)
+    return [event async for event in adapter.run_stream(run_id=adapter.run_input.run_id)]
+
+
+async def test_run_id_from_run_input_lines_up_stored_messages():
+    """Passing `run_id=adapter.run_input.run_id` makes the stored messages carry the `runId` the client saw on `RUN_STARTED`."""
+    agent = Agent(model=FunctionModel(stream_function=simple_stream))
+    store = InMemoryConversationStore()
+    first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
+    events = await _client_run_id_turn(agent, store, first)
+    second = create_input(
+        UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
+    ).model_copy(update={'run_id': 'run-2'})
+    await _client_run_id_turn(agent, store, second)
+
+    assert [event.run_id for event in events if isinstance(event, RunStartedEvent)] == ['run-1']
+    conversation = await store.load('thread')
+    assert conversation is not None
+    assert [message.run_id for message in conversation.messages] == ['run-1', 'run-1', 'run-2', 'run-2']
+
+
+async def test_resent_run_input_run_id_fails_the_run():
+    """A `runId` the stored history already has fails the run, as any repeated `run_id` does."""
+    agent = Agent(model=FunctionModel(stream_function=simple_stream))
+    store = InMemoryConversationStore()
+    first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
+    await _client_run_id_turn(agent, store, first)
+    resent = create_input(
+        UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
+    ).model_copy(update={'run_id': 'run-1'})
+
+    events = await _client_run_id_turn(agent, store, resent)
+
+    errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
+    assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]

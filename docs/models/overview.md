@@ -453,7 +453,7 @@ that OpenAI and Anthropic send to say whether retrying may help. A status a
 [retrying transport](../retries.md#error-handling) gave up on carries its body and headers too.
 
 When [OpenAI](openai.md), [Anthropic](anthropic.md), the [Google Gemini API](google.md),
-[Amazon Bedrock](bedrock.md), or [Groq](groq.md) reports that a requested model identifier is
+[Amazon Bedrock](bedrock.md), [Groq](groq.md), or [Mistral](mistral.md) reports that a requested model identifier is
 unavailable, Pydantic AI adds a close known match to the error message when one exists. The
 suggestion is also available as
 [`suggested_model_id`][pydantic_ai.exceptions.ModelHTTPError.suggested_model_id]. This is
