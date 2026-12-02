@@ -16458,11 +16458,11 @@ async def _call_tool_then_answer(messages: list[ModelMessage], info: AgentInfo) 
 
 
 @dataclass
-class _RejectToolCalls(AbstractCapability[Any]):
+class _RejectToolCalls(AbstractCapability[None]):
     """Asks the model again, from `after_model_request`, when a response calls a tool."""
 
     async def after_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         if response.tool_calls:
             raise ModelRetry('Answer without the map.')

@@ -1321,7 +1321,31 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 ),
             ),
             (
-                ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
+                ModelResponseEndEvent(
+                    origin=ANY,
+                    status='complete',
+                    response=ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name='final_result',
+                                args='{"city": "Paris", "country": "France"}',
+                                tool_call_id='c1',
+                                tool_kind='output',
+                            )
+                        ],
+                        usage=RequestUsage(input_tokens=3, output_tokens=3),
+                        model_name='gpt-4',
+                        model_id='mistral:mistral-large-latest',
+                        timestamp=IsDatetime(),
+                        provider_name='mistral',
+                        provider_url='https://api.mistral.ai',
+                        provider_details={'timestamp': IsDatetime(), 'finish_reason': 'tool_calls'},
+                        provider_response_id='x',
+                        finish_reason='tool_call',
+                        run_id=IsStr(),
+                        conversation_id=IsStr(),
+                    ),
+                ),
                 ModelResponse(
                     parts=[
                         ToolCallPart(
