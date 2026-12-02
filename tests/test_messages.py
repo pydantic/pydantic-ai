@@ -771,8 +771,20 @@ def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monk
     finally:
         monkeypatch.undo()
         importlib.reload(media_types_module)
-    with pytest.raises(ValueError, match='Could not infer media type from document URL'):
-        DocumentUrl('https://example.com/file.hostonly').media_type
+    # The stdlib's own table does learn the host entry here, so a call site still asking `mimetypes` would find it.
+    mimetypes.init(files=[str(host_file)])
+    try:
+        assert mimetypes.guess_type('file.hostonly')[0] == 'application/x-host-only'
+        with pytest.raises(ValueError, match='Could not infer media type from document URL'):
+            DocumentUrl('https://example.com/file.hostonly').media_type
+        assert UploadedFile(file_id='gs://bucket/file.hostonly', provider_name='google-gla').media_type != (
+            'application/x-host-only'
+        )
+        host_path = tmp_path / 'file.hostonly'
+        host_path.write_bytes(b'x')
+        assert BinaryContent.from_path(host_path).media_type == 'application/octet-stream'
+    finally:
+        mimetypes.init()
 
 
 def test_media_type_table_shape():
