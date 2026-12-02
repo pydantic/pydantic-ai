@@ -38,8 +38,9 @@ class ContextSource:
     label: str | None = None
     """Optional display label shown in `<context-file path="...">` and `AgentContextInventory.loaded_files`.
 
-    When omitted, files inside the working directory or its ancestors use relative paths, files beneath
-    `RepoContext.home_dir` use `~/...`, and other external files use `<parent>/<name>`.
+    When omitted, files inside the working directory or its ancestors use relative paths, and other
+    external files use `extra:<parent>/<name>` (or `extra:<name>` at the filesystem root) so host
+    usernames and layouts never leak and labels cannot be mistaken for workspace paths.
     """
 
     def __post_init__(self) -> None:
@@ -296,16 +297,15 @@ async def _record_candidate(
     )
 
 
-def _extra_source_label(extra: ResolvedExtraSource, working_dir: Path, home_dir: Path | None) -> str:
-    """Stable display label for an extra source that avoids leaking host usernames or directory layouts."""
+def _extra_source_label(extra: ResolvedExtraSource, working_dir: Path) -> str:
+    """Stable display label for an extra source that avoids leaking host paths or colliding with repo paths."""
     if extra.display_label is not None:
         return extra.display_label
     path = extra.label
     if path.is_relative_to(working_dir) or working_dir.is_relative_to(path.parent):
         return context_file_label(path, working_dir)
-    if home_dir is not None and path.is_relative_to(home_dir):
-        return f'~/{path.relative_to(home_dir).as_posix()}'
-    return f'{path.parent.name}/{path.name}' if path.parent.name else path.name
+    tail = f'{path.parent.name}/{path.name}' if path.parent.name else path.name
+    return f'extra:{tail}'
 
 
 async def _collect_resolved_extras(
@@ -314,7 +314,6 @@ async def _collect_resolved_extras(
     resolved_extras: Sequence[ResolvedExtraSource],
     position: Literal['before', 'after'],
     *,
-    label_home_dir: Path | None,
     authority_of: Callable[[Path], Awaitable[Authority]] | None,
     seen_paths: set[tuple[Authority, Path]],
     seen_hashes: set[tuple[Authority, str]],
@@ -329,7 +328,7 @@ async def _collect_resolved_extras(
             continue
         if extra.is_dir_source:
             loaded_extra_dirs.add(str(extra.directory))
-        display_label = _extra_source_label(extra, working_dir, label_home_dir)
+        display_label = _extra_source_label(extra, working_dir)
         await _record_candidate(
             workspace,
             extra.target,
@@ -351,7 +350,6 @@ async def discover_autoload_files(
     filenames: Sequence[str],
     *,
     resolved_extras: Sequence[ResolvedExtraSource] = (),
-    label_home_dir: Path | None = None,
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
 ) -> tuple[list[LoadedContextFile], set[str]]:
@@ -369,7 +367,6 @@ async def discover_autoload_files(
         working_dir,
         resolved_extras,
         'before',
-        label_home_dir=label_home_dir,
         authority_of=authority_of,
         seen_paths=seen_paths,
         seen_hashes=seen_hashes,
@@ -399,7 +396,6 @@ async def discover_autoload_files(
         working_dir,
         resolved_extras,
         'after',
-        label_home_dir=label_home_dir,
         authority_of=authority_of,
         seen_paths=seen_paths,
         seen_hashes=seen_hashes,
@@ -460,12 +456,6 @@ def context_file_part_content(file: ContextFile) -> str:
     looks like one of the application's frames, gets a note saying the file's author wrote it.
     """
     return file.content.rstrip('\r\n')
-
-
-def render_context_files(files: Sequence[ContextFile], *, relative_to: Path) -> str:
-    """Render discovered files as labeled blocks in precedence order."""
-    blocks = [render_context_file(file, label=context_file_label(file.path, relative_to)) for file in files]
-    return '\n\n'.join(blocks)
 
 
 def context_file_label(path: Path, relative_to: Path) -> str:

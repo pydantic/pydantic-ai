@@ -54,9 +54,10 @@ from pydantic_ai_harness.repo_context import (
 )
 from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
+    context_file_label,
     discover_autoload_files,
     find_dir_context_file,
-    render_context_files,
+    render_context_file,
 )
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
@@ -451,7 +452,7 @@ class TestRender:
     def test_label_outside_workspace_falls_back_to_posix(self, tmp_path: Path) -> None:
         outside = _write(tmp_path / 'outer' / 'CLAUDE.md', 'x')
         cf = ContextFile(directory=outside.parent, path=outside, content='x')
-        rendered = render_context_files([cf], relative_to=tmp_path / 'inner')
+        rendered = render_context_file(cf, label=context_file_label(cf.path, tmp_path / 'inner'))
         assert outside.as_posix() in rendered
 
     async def test_walk_up_labels_ancestor_files_relative_to_the_working_dir(self, tmp_path: Path) -> None:
@@ -480,7 +481,7 @@ foo package
         path = _write(tmp_path / 'CLAUDE.md', 'be nice  \n')
         cf = ContextFile(directory=path.parent, path=path, content=path.read_text(encoding='utf-8'))
         assert (
-            render_context_files([cf], relative_to=tmp_path)
+            render_context_file(cf, label=context_file_label(cf.path, tmp_path))
             == '<context-file path="CLAUDE.md">\nbe nice  \n</context-file>'
         )
 
@@ -2461,7 +2462,7 @@ class TestExtraSources:
         _write(repo / 'AGENTS.md', 'Run pytest with -q.')
         _write(repo / 'packages' / 'app' / 'AGENTS.md', 'App-specific rule.')
 
-        # Global `'before'` file next to a repo `AGENTS.md`: explicit framing, stable `~` label, no host path leak.
+        # `'before'` file next to a repo `AGENTS.md`: precedence framing, stable `~` label, no host path leak.
         model = TestModel(call_tools=[])
         await Agent(
             model,
@@ -2478,7 +2479,7 @@ class TestExtraSources:
         assert rendered == snapshot(
             """\
 <pyai:context id="capability:repo_context">
-Global instructions (apply across all workspaces; repository and more specific instruction files below take precedence where they conflict):
+Additional instructions (apply to this workspace; repository and more specific instruction files below take precedence where they conflict):
 
 <context-file path="~/.claude/CLAUDE.md">
 Always use uv.
@@ -2496,8 +2497,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 """
         )
 
-        # With `home_dir=home`, an unlabeled extra file under `home` still renders as `~/.claude/CLAUDE.md`,
-        # and a directory extra source with `label` prefixes the chosen filename.
+        # An unlabeled external extra file uses `extra:<parent>/<name>` (even with `home_dir` set, since `home_dir`
+        # is a walk-up stop, not `~`), and a directory extra source with `label` prefixes the chosen filename.
         model_home = TestModel(call_tools=[])
         await Agent(
             model_home,
@@ -2520,9 +2521,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert rendered_home == snapshot(
             """\
 <pyai:context id="capability:repo_context">
-Global instructions (apply across all workspaces; repository and more specific instruction files below take precedence where they conflict):
+Additional instructions (apply to this workspace; repository and more specific instruction files below take precedence where they conflict):
 
-<context-file path="~/.claude/CLAUDE.md">
+<context-file path="extra:.claude/CLAUDE.md">
 Always use uv.
 </context-file>
 
@@ -2647,15 +2648,26 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         secret = _write(tmp_path / 'secret.txt', 'SECRET')
         authorized_dir = tmp_path / 'shared'
         authorized = _write(authorized_dir / 'shared.md', 'AUTHORIZED LINK')
+        authorized_dir_agents = _write(authorized_dir / 'AGENTS.md', 'LINKED DIR RULE')
 
         repo = tmp_path / 'repo'
         repo.mkdir()
         (repo / 'escape.md').symlink_to(secret)
         (repo / 'allowed.md').symlink_to(authorized)
         _write(repo / 'local.md', 'LOCAL FILE')
+        linked_dir = repo / 'linked-dir'
+        linked_dir.mkdir()
+        (linked_dir / 'AGENTS.md').symlink_to(authorized_dir_agents)
 
         cap = RepoContext[object](
-            extra_sources=(claude_link, codex_link, 'escape.md', 'allowed.md', 'local.md'),
+            extra_sources=(
+                claude_link,
+                codex_link,
+                'escape.md',
+                'allowed.md',
+                'local.md',
+                ContextSource('linked-dir', position='after'),
+            ),
             autoload_symlink_roots=(authorized_dir,),
             nested_traversal=False,
         )
@@ -2664,12 +2676,29 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert text.count('DOTFILES GLOBAL') == 1
-        assert 'path=".claude/CLAUDE.md"' in text
+        assert 'path="extra:.claude/CLAUDE.md"' in text
         assert '.codex/AGENTS.md' not in text
         assert str(tmp_path) not in text
         assert 'SECRET' not in text
         assert 'AUTHORIZED LINK' in text
         assert 'LOCAL FILE' in text
+        assert 'LINKED DIR RULE' in text
+        assert 'path="linked-dir/AGENTS.md"' in text
+
+        # Without `autoload_symlink_roots`, the symlinked file inside the directory extra source is skipped.
+        cap_unauth = RepoContext[object](
+            extra_sources=(ContextSource('linked-dir', position='after'),),
+            nested_traversal=False,
+        )
+        model_unauth = TestModel(call_tools=[])
+        await Agent(model_unauth, capabilities=[cap_unauth]).run(
+            'go', workspace=LocalWorkspaceBackend(working_dir=repo)
+        )
+        assert model_unauth.last_model_request_parameters is not None
+        text_unauth = '\n'.join(
+            part.content for part in model_unauth.last_model_request_parameters.instruction_parts or []
+        )
+        assert 'LINKED DIR RULE' not in text_unauth
 
     async def test_authority_for_extra_sources_and_same_dir_data_parts(self, tmp_path: Path) -> None:
         home = tmp_path / 'home'
@@ -2694,24 +2723,27 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             seen_instructions.append(info.instructions or '')
             yield 'done'
 
-        def data_parts(messages: list[ModelMessage]) -> list[tuple[str, str, str]]:
+        def data_parts(messages: list[ModelMessage]) -> list[tuple[str, str, str, str]]:
             return [
-                (part.path, part.content, part.source.authority)
+                (part.path, part.source.path, part.content, part.source.authority)
                 for message in messages
                 if isinstance(message, ModelRequest)
                 for part in message.parts
-                if isinstance(part, ContextFilePart)
+                if isinstance(part, ContextFilePart) and isinstance(part.source, WorkspaceSource)
             ]
 
         agent = Agent(FunctionModel(stream_function=stream), capabilities=[cap])
         first = await agent.run('turn 1', workspace=workspace)
         assert 'GLOBAL OPERATOR' in seen_instructions[0]
+        assert 'Additional instructions (apply to this workspace):' in seen_instructions[0]
+        assert 'take precedence' not in seen_instructions[0]
+        assert str(tmp_path) not in seen_instructions[0]
         assert 'UNTRUSTED REPO' not in seen_instructions[0]
         assert 'SHARED A1' not in seen_instructions[0]
         assert 'SHARED B1' not in seen_instructions[0]
         assert data_parts(first.all_messages()) == [
-            ('shared/a.md', 'SHARED A1', 'none'),
-            ('shared/b.md', 'SHARED B1', 'none'),
+            ('extra:shared/a.md', 'extra:shared/a.md', 'SHARED A1', 'none'),
+            ('extra:shared/b.md', 'extra:shared/b.md', 'SHARED B1', 'none'),
         ]
 
         # Re-running with unchanged files does not duplicate either same-directory data part.
@@ -2722,7 +2754,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         _write(other_a, 'SHARED A2')
         third = await agent.run('turn 3', message_history=second.all_messages(), workspace=workspace)
         third_parts = data_parts(third.all_messages())
-        assert third_parts[-1] == ('shared/a.md', 'SHARED A2', 'none')
+        assert third_parts[-1] == ('extra:shared/a.md', 'extra:shared/a.md', 'SHARED A2', 'none')
         assert len(third_parts) == 3
 
     async def test_inventory_lists_loaded_files(self, tmp_path: Path) -> None:
@@ -2749,7 +2781,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             if isinstance(part, ToolReturnPart)
         )
         assert isinstance(tool_return.content, AgentContextInventory)
-        assert tool_return.content.loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
+        assert tool_return.content.loaded_files == ['extra:.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         # With autoload off, `loaded_files` is empty.
         off_cap = RepoContext[object](autoload_instructions=False, expose_inventory_tool=True)
@@ -2782,7 +2814,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             if isinstance(part, ToolReturnPart)
         )
         assert isinstance(untrusted_return.content, AgentContextInventory)
-        assert untrusted_return.content.loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md']
+        assert untrusted_return.content.loaded_files == ['extra:.claude/CLAUDE.md', '../AGENTS.md']
 
         def inventory_from(run_result: AgentRunResult[str]) -> AgentContextInventory:
             part = next(
@@ -2812,19 +2844,23 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             'inventory_agent_context', {}, bare_ctx, bare_tools['inventory_agent_context']
         )
         assert isinstance(bare_inv, AgentContextInventory)
-        assert bare_inv.loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
+        assert bare_inv.loaded_files == ['extra:.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         fallback_result = await Agent(TestModel(call_tools=['inventory_agent_context']), toolsets=[cap_toolset]).run(
             'go', workspace=LocalWorkspaceBackend(working_dir=sub)
         )
-        assert inventory_from(fallback_result).loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
+        assert inventory_from(fallback_result).loaded_files == ['extra:.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         unrelated_result = await Agent(
             TestModel(call_tools=['inventory_agent_context']),
             capabilities=[RepoContext[object]()],
             toolsets=[cap_toolset],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
-        assert inventory_from(unrelated_result).loaded_files == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
+        assert inventory_from(unrelated_result).loaded_files == [
+            'extra:.claude/CLAUDE.md',
+            '../AGENTS.md',
+            'AGENTS.md',
+        ]
 
         off_toolset = off_cap.get_toolset()
         assert off_toolset is not None
@@ -2868,7 +2904,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             ],
         )
         await wrapped_agent.run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
-        assert mid_run_inventory[0] == ['.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
+        assert mid_run_inventory[0] == ['extra:.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
     async def test_untrusted_extra_file_symlinks_are_blocked_before_reading(self, tmp_path: Path) -> None:

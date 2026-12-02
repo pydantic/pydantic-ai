@@ -1812,7 +1812,28 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         if isinstance(part, ToolReturnPart)
     )
     assert isinstance(outside_return.content, AgentContextInventory)
-    assert outside_return.content.loaded_files == ['shared/AGENTS.md', 'AGENTS.md']
+    assert outside_return.content.loaded_files == ['extra:shared/AGENTS.md', 'AGENTS.md']
+
+    # Setting `repo_context.global_file_paths = ['~']` loads `~/CLAUDE.md` with `~` label prefix.
+    (home / 'CLAUDE.md').write_text('Home root rule.\n')
+    store.set('repo_context.global_file_paths', ['~'])
+    model_home = TestModel(call_tools=['inventory_agent_context'])
+    home_result = await Agent(model_home, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe home', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_home.last_model_request_parameters is not None
+    text_home = '\n'.join(part.content for part in model_home.last_model_request_parameters.instruction_parts or [])
+    assert 'path="~/CLAUDE.md"' in text_home
+    assert 'Home root rule.' in text_home
+    home_return = next(
+        part
+        for msg in home_result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert isinstance(home_return.content, AgentContextInventory)
+    assert home_return.content.loaded_files == ['~/CLAUDE.md', 'AGENTS.md']
 
     # Clearing `repo_context.global_file_paths` turns them off on the next run.
     store.set('repo_context.global_file_paths', [])

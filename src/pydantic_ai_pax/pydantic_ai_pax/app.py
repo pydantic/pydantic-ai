@@ -103,7 +103,6 @@ async def open_stock_agent(
         model=model,
         capabilities=capabilities,
         plugin_settings=plugin_settings,
-        stock_plugins=STOCK_PLUGINS,
     ) as agent:
         yield agent
 

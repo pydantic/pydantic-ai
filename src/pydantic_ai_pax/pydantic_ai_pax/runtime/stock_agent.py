@@ -15,7 +15,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -41,12 +41,11 @@ async def open_configured_stock_agent(
     capabilities: Sequence[AgentCapability[None]] = (),
     plugin_settings: Mapping[str, Mapping[str, JsonValue]] | None = None,
     setting: Callable[[str], JsonValue] | None = None,
-    stock_plugins: Sequence[PluginSettings] = STOCK_PLUGINS,
 ) -> AsyncGenerator[Agent[None, str]]:
     """Open Pax's stock coding agent with an optional host-setting reader for internal callers such as `pax acp`."""
     from pydantic_ai_pax.models.model_settings import default_model_settings
 
-    stock = {plugin.id: plugin for plugin in stock_plugins if plugin.id in ('coder', 'repo_context', 'compaction')}
+    stock = {plugin.id: plugin for plugin in STOCK_PLUGINS if plugin.id in ('coder', 'repo_context', 'compaction')}
     # Task control and host user-global instruction files are opt-in outside the CLI.
     defaults: Mapping[str, Mapping[str, JsonValue]] = {
         'coder': {'task_control': False},

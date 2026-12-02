@@ -720,9 +720,9 @@ ancestor or out-of-workspace extra source: its `path_authority` entry's level, e
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
 (again when it changes).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
-(from `pydantic_ai_harness.repo_context`) to load global instruction files before the walk-up (default
-`position='before'`, framed so repository files below override them) or sub-repository directories after it
-(`position='after'`, not repeated by nested traversal); `AgentContextInventory.loaded_files` reports the autoloaded
+(from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
+`position='before'`, framed so repository files below override them when trusted) or sub-repository directories after
+it (`position='after'`, not repeated by nested traversal); `AgentContextInventory.loaded_files` reports the autoloaded
 display labels.
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and

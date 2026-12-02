@@ -75,9 +75,10 @@ _UNLOADED_NOTE = (
     '`{label}`. Read it with your file tools if it is relevant to your task.'
 )
 _BEFORE_EXTRA_HEADER = (
-    'Global instructions (apply across all workspaces; repository and more specific instruction files below '
-    'take precedence where they conflict):'
+    'Additional instructions (apply to this workspace; '
+    'repository and more specific instruction files below take precedence where they conflict):'
 )
+_BEFORE_EXTRA_HEADER_LOWERED = 'Additional instructions (apply to this workspace):'
 _REPO_INSTRUCTIONS_HEADER = 'Repository instructions:'
 _AFTER_EXTRA_HEADER = (
     'Additional workspace instructions (take precedence over earlier instruction files where they conflict):'
@@ -423,7 +424,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 self._data_parts.append(
                     ContextFilePart(
                         content=context_file_part_content(context_file),
-                        source=await WorkspaceSource.from_workspace(autoload_view, context_file.path.as_posix()),
+                        source=await WorkspaceSource.from_workspace(
+                            autoload_view, context_file.path.as_posix(), label=item.label
+                        ),
                         path=item.label,
                         directory=str(context_file.directory),
                     )
@@ -465,7 +468,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             top,
             self.filenames,
             resolved_extras=resolved_extras,
-            label_home_dir=top if self.home_dir is not None else None,
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
         )
@@ -517,7 +519,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def _render_instructions(self) -> str | None:
         parts: list[str] = []
         if self._context_files:
-            parts.extend(_render_instruction_sections(self._context_files))
+            parts.extend(_render_instruction_sections(self._context_files, lowered=self._lowered))
         if self._unloaded_file is not None:
             assert self._cached_working_dir is not None, '`before_run` resolves it before loading files'
             # The label is built from the working directory and a configured filename, never from the repository's
@@ -813,22 +815,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return 'RepoContext'
 
 
-_SECTION_HEADERS: tuple[tuple[Literal['before', 'walk_up', 'after'], str], ...] = (
-    ('before', _BEFORE_EXTRA_HEADER),
-    ('walk_up', _REPO_INSTRUCTIONS_HEADER),
-    ('after', _AFTER_EXTRA_HEADER),
-)
-
-
 def _render_loaded_items(items: Sequence[LoadedContextFile]) -> str:
     return '\n\n'.join(render_context_file(item.file, label=item.label) for item in items)
 
 
-def _render_instruction_sections(items: Sequence[LoadedContextFile]) -> list[str]:
+def _render_instruction_sections(items: Sequence[LoadedContextFile], *, lowered: bool = False) -> list[str]:
     if all(item.source == 'walk_up' for item in items):
         return [_render_loaded_items(items)]
+    before_header = _BEFORE_EXTRA_HEADER_LOWERED if lowered else _BEFORE_EXTRA_HEADER
+    headers: tuple[tuple[Literal['before', 'walk_up', 'after'], str], ...] = (
+        ('before', before_header),
+        ('walk_up', _REPO_INSTRUCTIONS_HEADER),
+        ('after', _AFTER_EXTRA_HEADER),
+    )
     sections: list[str] = []
-    for source, header in _SECTION_HEADERS:
+    for source, header in headers:
         if group := [item for item in items if item.source == source]:
             sections.extend((header, _render_loaded_items(group)))
     return sections
