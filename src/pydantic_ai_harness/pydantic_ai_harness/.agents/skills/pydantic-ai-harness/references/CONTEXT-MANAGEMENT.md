@@ -599,7 +599,7 @@ capabilities = [
 ]
 ```
 
-Put `ConvertFiles` before `FileUnderstanding`: a converted image is readable, so it is not described. Converted
+`ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
 images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
 conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
 `target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.

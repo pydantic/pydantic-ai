@@ -9,7 +9,9 @@ from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, TypeVar
 
+import anyio
 import anyio.to_thread
+from anyio.lowlevel import RunVar
 
 try:
     from PIL import Image, ImageOps, UnidentifiedImageError
@@ -21,7 +23,7 @@ except ImportError as _import_error:
 
 from pydantic_ai import BinaryContent, RunContext
 from pydantic_ai._utils import gather
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, FileUnderstanding, durable_operation
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.tools import AgentDepsT
 
@@ -40,6 +42,10 @@ as EPS, which runs Ghostscript on it."""
 
 _JPEG_QUALITY = 90
 _PNG_MODES = frozenset({'1', 'L', 'LA', 'I', 'P', 'RGB', 'RGBA'})
+# Bound concurrent Pillow decodes per event loop, keeping decoded pixel buffers bounded and
+# leaving AnyIO's shared worker threads available for other work.
+_MAX_CONCURRENT_CONVERSIONS = 2
+_CONVERSION_LIMITER: RunVar[anyio.CapacityLimiter] = RunVar('_CONVERSION_LIMITER')
 
 _T = TypeVar('_T')
 
@@ -86,6 +92,10 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
 
     _cache: OrderedDict[_Key, bytes] = field(default_factory=OrderedDict[_Key, bytes], init=False, repr=False)
     _cached_bytes: int = field(default=0, init=False, repr=False)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Convert before `FileUnderstanding` judges the same profile, so a convertible image isn't described instead."""
+        return CapabilityOrdering(wraps=[FileUnderstanding])
 
     async def prepare_model_request(
         self,
@@ -184,7 +194,9 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
         original. Decoding runs in a worker thread so it never blocks the event loop.
         """
         try:
-            data = await anyio.to_thread.run_sync(_converted, item.data, target, self.max_pixels)
+            data = await anyio.to_thread.run_sync(
+                _converted, item.data, target, self.max_pixels, limiter=_conversion_limiter()
+            )
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as e:
             return f'{type(e).__name__}: {e}'
         return BinaryContent(data=data, media_type=target, identifier=item.identifier)
@@ -273,6 +285,14 @@ def _converted(data: bytes, target: str, max_pixels: int) -> bytes:
                 # An animated GIF keeps its first frame; a mode PNG can't hold, such as a CMYK TIFF, becomes RGBA.
                 (oriented if oriented.mode in _PNG_MODES else oriented.convert('RGBA')).save(output, format='PNG')
             return output.getvalue()
+
+
+def _conversion_limiter() -> anyio.CapacityLimiter:
+    limiter = _CONVERSION_LIMITER.get(None)
+    if limiter is None:
+        limiter = anyio.CapacityLimiter(_MAX_CONCURRENT_CONVERSIONS)
+        _CONVERSION_LIMITER.set(limiter)
+    return limiter
 
 
 def _to_rgb(image: Image.Image) -> Image.Image:

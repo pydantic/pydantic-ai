@@ -95,7 +95,7 @@ Only raster formats are decoded: HEIF, AVIF, BMP, TIFF, GIF, JPEG, PNG, and WebP
 
 ## Composition
 
-With `FileUnderstanding`, put `ConvertFiles` first in `capabilities=[...]`:
+With `FileUnderstanding`, `ConvertFiles` declares its ordering ahead of `FileUnderstanding`, so images are converted first regardless of which order you list them in `capabilities=[...]`:
 
 ```python
 from pydantic_ai import Agent
@@ -108,7 +108,7 @@ agent = Agent(
 )
 ```
 
-A converted image is one the model can read, so `FileUnderstanding` sees nothing to describe. In the other order, `FileUnderstanding` judges the original HEIC against the same profile, finds it unreadable, and replaces it with a text description before `ConvertFiles` runs.
+A converted image is one the model can read, so `FileUnderstanding` leaves it alone instead of replacing it with a text description, while still handling non-image files and images that fail to convert.
 
 With `ModelFallback`, each candidate is judged on its own profile, so one that reads HEIC receives the original and one that doesn't receives a conversion. A `FallbackModel` has no profile of its own, because which of its models answers is not known when the request is prepared, so `ConvertFiles` leaves its requests alone. Use `ModelFallback` to get per-candidate conversion.
 

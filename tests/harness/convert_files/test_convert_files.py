@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import io
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import anyio
+import anyio.from_thread
+import anyio.lowlevel
 import pytest
 
 pytest.importorskip('pillow_heif')
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.capabilities import FileUnderstanding, Instrumentation
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -27,6 +31,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness import ConvertFiles
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 if TYPE_CHECKING:
     from logfire.testing import CaptureLogfire
@@ -493,3 +498,70 @@ class TestConvertFiles:
             (first.identifier, None),
             ('other', {'detail': 'low'}),
         ]
+
+    async def test_orders_before_file_understanding_regardless_of_list_order(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        described = False
+
+        def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal described
+            described = True
+            return ModelResponse(parts=[TextPart('a description')])
+
+        agent = Agent(
+            recorder.model,
+            capabilities=[
+                FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+                ConvertFiles(),
+            ],
+        )
+
+        await agent.run(['What is this?', _heic()])
+
+        assert not described
+        (sent,) = _images(recorder.requests[0])
+        assert sent.media_type == 'image/jpeg'
+        assert _format(sent) == 'JPEG'
+
+    async def test_concurrent_conversions_are_bounded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        active = 0
+        max_active = 0
+        entered = 0
+        lock = threading.Lock()
+        pair_ready = anyio.Event()
+        release = threading.Event()
+        original = ImageOps.exif_transpose
+
+        def tracked_transpose(image: Image.Image) -> Image.Image:
+            nonlocal active, max_active, entered
+            with lock:
+                active += 1
+                entered += 1
+                max_active = max(max_active, active)
+                should_signal = entered == 2
+            try:
+                if should_signal:
+                    anyio.from_thread.run_sync(pair_ready.set)
+                release.wait(READINESS_WAIT_TIMEOUT)
+                return original(image)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(ImageOps, 'exif_transpose', tracked_transpose)
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        images = [_heic((i * 50, 30, 30)) for i in range(4)]
+
+        async def release_once_pair_active() -> None:
+            await pair_ready.wait()
+            # Yield back to the event loop so any un-throttled tasks enter worker threads before releasing.
+            for _ in range(20):
+                await anyio.lowlevel.checkpoint()
+            release.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(release_once_pair_active)
+            await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', *images])
+
+        assert max_active == 2
+        assert len(_images(recorder.requests[0])) == 4
