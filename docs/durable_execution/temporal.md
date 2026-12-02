@@ -317,7 +317,9 @@ the folders at run start adds a toolset at run time, which Temporal refuses, so 
 #### Command timeouts {#harness-command-timeouts}
 
 An activity has 60 seconds by default. `run_command` and `shell` get 300 seconds, which covers the `shell`
-tool's 270-second foreground wait. A `run_command` given a longer timeout, through
+tool's 270-second foreground wait. Inside an activity, that wait is read from the clock and ends early enough
+for the call to return the command's handles before the activity times out, on a slow workspace or under a
+shorter timeout too. A `run_command` given a longer timeout, through
 `Shell(default_timeout=...)` or the model's `timeout_seconds`, needs a longer activity. Set it with
 `SetToolMetadata` in the agent's capabilities:
 
