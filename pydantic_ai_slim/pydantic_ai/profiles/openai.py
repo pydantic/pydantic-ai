@@ -822,9 +822,15 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     if reasoning.efforts is not None:
         profile['openai_reasoning_efforts'] = reasoning.efforts
     if model_name.startswith('gpt-oss'):
-        # Hosts that serve gpt-oss without a mid-conversation system role, such as OpenRouter and Bedrock Converse,
-        # render `<system>` blocks, and gpt-oss keeps to its system prompt more reliably once told what they mean, so
-        # it gets the announcement from the first request (see the field's docstring). Here rather than in
+        # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
+        # that pass one through as a native system turn, a user message written to look like an application frame
+        # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
+        # That's a fact about the model, not OpenAI's API (which the `True` above describes), so gpt-oss gets the
+        # blocks whatever the host offers. A provider whose route measures otherwise sets the flag in its own
+        # `model_profile`, which merges after this one.
+        profile['supports_inline_system_prompts'] = False
+        # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
+        # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
     elif model_name.startswith('gpt-'):

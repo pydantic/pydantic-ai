@@ -194,6 +194,10 @@ with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
+with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.providers.openai import OpenAIProvider
+
 with try_import():
     # `ReasoningMessage` was added in ag-ui-protocol 0.1.11 (`ENCRYPTED_VALUE_VERSION`), which also
     # added the `encrypted_value` field that carries our `tool_kind`/`outcome` claims.
@@ -914,6 +918,33 @@ async def test_on_cancel_run_error_ends_stream() -> None:
             EventType.TOOL_CALL_END,
             EventType.TOOL_CALL_RESULT,
             EventType.RUN_ERROR,
+        ]
+    )
+
+
+async def test_on_complete_run_error_ends_stream() -> None:
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_complete` callback yields on a run that succeeded. See #15801.
+
+    What the callback yields after it is still forwarded, as #15399 forwards an `on_error` override's events.
+
+    `TestModel`, not a recording: the callback's event, not the provider's response, decides how the stream ends.
+    """
+
+    async def on_complete(result: AgentRunResult[Any]) -> AsyncIterator[BaseEvent]:
+        yield RunErrorEvent(message='Could not save the conversation')
+        yield CustomEvent(name='saved', value=False)
+
+    agent = Agent(TestModel(custom_output_text='hello'))
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Hello')))
+    assert [event.type async for event in adapter.run_stream(on_complete=on_complete)] == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_ERROR,
+            EventType.CUSTOM,
         ]
     )
 
@@ -2741,6 +2772,62 @@ async def test_thinking_consecutive_signatures() -> None:
             {'type': 'RUN_FINISHED', 'timestamp': IsInt(), 'threadId': thread_id, 'runId': run_id},
         ]
     )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize(
+    'deltas,content',
+    [
+        pytest.param([DeltaThinkingPart(signature='sig')], None, id='signature-only'),
+        pytest.param(
+            [DeltaThinkingPart(content=''), DeltaThinkingPart(signature='sig')], None, id='empty-text-then-signature'
+        ),
+        pytest.param(
+            [DeltaThinkingPart(signature='sig'), DeltaThinkingPart(content='Hmm')], 'Hmm', id='signature-then-text'
+        ),
+        pytest.param(
+            [DeltaThinkingPart(content='Hmm'), DeltaThinkingPart(signature='sig')], 'Hmm', id='text-then-signature'
+        ),
+    ],
+)
+async def test_thinking_signature_delta_order(deltas: list[DeltaThinkingPart], content: str | None) -> None:
+    """The encrypted value follows a complete reasoning message, whichever of signature and text comes first, if any."""
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaThinkingCalls | str]:
+        for delta in deltas:
+            yield {0: delta}
+        yield 'Here is my response'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+    run_input = create_input(UserMessage(id='msg_1', content='Think about something'))
+
+    events = await run_and_collect_events(agent, run_input, ag_ui_version='0.1.11')
+
+    reasoning_id = IsSameStr()
+    content_events = [
+        {'type': 'REASONING_MESSAGE_CONTENT', 'timestamp': IsInt(), 'messageId': reasoning_id, 'delta': content}
+    ]
+    assert [e for e in events if e['type'].startswith('REASONING_')] == [
+        {'type': 'REASONING_START', 'timestamp': IsInt(), 'messageId': reasoning_id},
+        {
+            'type': 'REASONING_MESSAGE_START',
+            'timestamp': IsInt(),
+            'messageId': reasoning_id,
+            'role': REASONING_MESSAGE_ROLE,
+        },
+        *(content_events if content else []),
+        {'type': 'REASONING_MESSAGE_END', 'timestamp': IsInt(), 'messageId': reasoning_id},
+        {
+            'type': 'REASONING_ENCRYPTED_VALUE',
+            'timestamp': IsInt(),
+            'subtype': 'message',
+            'entityId': reasoning_id,
+            'encryptedValue': '{"signature": "sig", "provider_name": "function"}',
+        },
+        {'type': 'REASONING_END', 'timestamp': IsInt(), 'messageId': reasoning_id},
+    ]
 
 
 @requires_ag_ui('0.1.11')
@@ -4685,14 +4772,16 @@ async def test_reasoning_events_empty_content_with_metadata() -> None:
 
     assert [e.model_dump(exclude_none=True) for e in events] == snapshot(
         [
-            {'type': 'REASONING_START', 'message_id': IsStr()},
+            {'type': 'REASONING_START', 'message_id': (reasoning_id := IsSameStr())},
+            {'type': 'REASONING_MESSAGE_START', 'message_id': reasoning_id, 'role': REASONING_MESSAGE_ROLE},
+            {'type': 'REASONING_MESSAGE_END', 'message_id': reasoning_id},
             {
                 'type': 'REASONING_ENCRYPTED_VALUE',
                 'subtype': 'message',
-                'entity_id': IsStr(),
+                'entity_id': reasoning_id,
                 'encrypted_value': '{"id": "think_redacted", "signature": "sig_redacted"}',
             },
-            {'type': 'REASONING_END', 'message_id': IsStr()},
+            {'type': 'REASONING_END', 'message_id': reasoning_id},
         ]
     )
 
@@ -4733,6 +4822,86 @@ They just want the simple sum, 1+1 equals 2, so I'll answer "Two."
                 ],
                 timestamp=IsDatetime(),
             ),
+        ]
+    )
+
+
+@pytest.mark.vcr()
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@requires_ag_ui('0.1.11')
+async def test_thinking_without_text_openai_responses(allow_model_requests: None, openai_api_key: str) -> None:
+    """OpenAI reasoning without a summary streams an empty reasoning message, which its encrypted value names."""
+    model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
+    settings: OpenAIResponsesModelSettings = {'openai_reasoning_effort': 'medium'}
+    agent = Agent(model, model_settings=settings)
+    run_input = create_input(
+        UserMessage(
+            id='msg_1',
+            content='How many positive integers below 1000 have digits summing to 10? Reply with the number only.',
+        )
+    )
+
+    events = await run_and_collect_events(agent, run_input, ag_ui_version='0.1.11')
+
+    thread_id = IsSameStr()
+    run_id = IsSameStr()
+    reasoning_id = IsSameStr()
+    message_id = IsSameStr()
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+            },
+            {
+                'type': 'REASONING_START',
+                'timestamp': IsInt(),
+                'messageId': reasoning_id,
+            },
+            {
+                'type': 'REASONING_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': reasoning_id,
+                'role': REASONING_MESSAGE_ROLE,
+            },
+            {
+                'type': 'REASONING_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': reasoning_id,
+            },
+            {
+                'type': 'REASONING_ENCRYPTED_VALUE',
+                'timestamp': IsInt(),
+                'subtype': 'message',
+                'entityId': reasoning_id,
+                'encryptedValue': '{"id": "rs_07763a33c08af0ef006b1020945ee487d28d9ad429d25306d2", "signature": "gAAAAABrECCUgD6JUPYHszvPqGGnf4zPfWgnW6fE2zmmiuNz9x3UKMnIvBLfkdTc_L-AwflKRyMONESlUPBS10EpgydIgRclTSDPPSgvA9sydjoNjilkMa46bThBTKSWMZCFnhqLQkJ9stLaFMNij6IuryXcNLuivNbYjnfSMkAZuYPuN40uS_HrvMYYOMqlSMj11aDTx_htdLmsbYIMHmnFLwe52D6m4ESzIkqHPZIvAFQOgvBDu3ut3F6nKYhtSJs3d4XrXyv0wdaWmf-9jsTY_YVN2vP834ocw8lT7QCbwHJFA7q_r4bR27X3diYWnGKdlhIxTBqxxugbOwRW8YpUVmiYiprx_a7uxvBZza_1Mxli9sPJPlld4T3K9_x4N2K85ZBsVMDNmk6-vaPPHxpo6loOMZrqGLJ4RzwsSF87WfFcTUXRW4TZ7hkHNya2XpIwM4jK7jx4y6PIfexl33KFGkN7shUSbd0I9XkeCjzQdMSyzEzgnU1Zl76anNLJ4CnGXCZmgqd9CcluNupwyGdmbBHdzTCTfVMWh5lFskcqpusP_-Dx9Y_vCSu0E_L77wuR0pvyjUDCcIiLbVvTTIPHJNC-dNLc1uTyMXb4DpSCQ6w39TgZpgjBbVC5_s9rqY7esYRpAu-ccjIPP1JnBl7wJJ41idPTJcRnDEQk2m0wPjidUi2_8UqlOJtWkzBR7HGyYVhNfRCDnNyYv1wBitvgqBDbFD3EvPgcNcf5ty5uMZh2Ijqzz87JmhQPt1Fr1nWIdeplFQmVY8mSV_5i5nfN3xCFRnFhAkM0hniIBMlCD8jSx7VpxPgBZ-k1Q5jMt4fTPTU57SB5dAGarDHXWWKnlD-zQIu6bNh57V6SYw_xsljFe4ouTIxc0mgCrbU9JVvxOpDzpx3isdCORzteBgZjQKOPJp9z-GvvRMFYnDbYfXi1YWuqjvGlIT0BlOB2tpiAZKmnWJI6rYAM4Gd1c-IYI38G0j2mn_T7-hZ8pWQjWPWg5setvupCBOz3s7dY4yCjDCmq1Edeqo5yefoF-swbOTREyjS65aMST0XIlkDKl2u6-xkUawkoTP2lmi7DmXNGV5Jjd_NSVy_0dUWFXiHRvONVEa2pfhUPcBEQIWtSKiN_TIkfzCZBnIlHg4qVLeM_96DzpiAtRel-QrPDxTfGfbimhPOZDRPFB5G76C1ACZmxa3Njk4E1y08bHL15nSOnjDqD8bS1F7RS4hrPB0Tk3JssPSxr69zNdjsuTEk0IJZPgRvUm3VsLynLIcyZKhVBMZ83_PqlnL1iTOvLqvMfnScfMYNAUDvNxj_npsE3kuBLtWkWFx1EFElgwDs0MZ96iEfB29tDXONA9ACbJN033tm2J3D6XSHAIVfbknLDRog7oSM_0JiZMdtrtDhMyhjvYBkAqOSEEWq9bR7_r3A5IPvVagMPXeKpsWAj-hkejIi9qXHeZtL5gamr1-s68jktYGEhmtToORulP1p8iZ07JtCPY3niojDsmQ6Mmll3Yth73fCs1Yx2WgrpvNdmQbxsQSSI9wYjyjU9ZfzjJ7UYbfcXRVQe8AAktJAm60nbTaN0MfNOinR6Mee-QHLduwy-nB75yl3F4-OrfICyK0MvzrZNwdSGelfaeZDeMTXqoUsbAwQ9X14Eo-YGccPRSO3aB0be0U6DjFLYt51xBW_lmp3JHueeNsf1pcJvlIq3isNlbFNRDZJwudPwL7t6cfaJFLQ16Z7s7o9BgDHUejt3qhfIcweInvb1wNR9vTfxqcwdNNVu0Nfzpv_8gXRVM9XPdZ4Uz4FN2Gs9qSHxtykT_Ni2yTO8skQM6R3M1kl4BHVEABtMJgnuM4ncfFHQEd_a8Bzttq0KwSpDtKUGYaGfiUcExXJXmxm0-MNXvgrw93g8UKarhlEYf-RJrXC-LNsurfjdFytjLQe6OLFkI0-NOSl4-fbXCmCrLzesZEAXLZFEntPhtjYSCoT9B5FsYG747-DhpyiMSQ1qCYMBJLsl3sirJFPxXy9ldVsQAa8_mzhwdbna5VmAsa2XKR0WGdfue06vGyDo8sM-y2ZBUp8zxgzBtOYR-eR2Mk1NS-luN-hlbArc5leYfaxMWMed3Tp1LTZQvzgmA57hkywvblPcpB-m1qfYeDKXQegV-DzDWwI5t9vU2jmQw9ps1vvc10kBmdstSv7g_4xLc7o4LBrgkaGFUmISZdpNCKp6NOqvtE05nBj3_Uz3K8A8B-GeHKGo6NQAvb0-MwS01qbXny2c2IzgSZQLWfloo4mhU9p_FdeWyoKCLOBsAUDv7BfxGVmqSFzgu4Sq1GSFQg7_zN1EeFpr1IVmhlIWJKx06I8_mnunngQ9NzvzlQFGTxRHxWnPy8hUr7Mg53Jo1_uzz-1g6Uzye9YLRdoauNbMLmtqXIV8_2sqxk4PohzKbgoqIrfPcjN6gVEGIbg3ZuhCZ_TDRpvFnPRaO9FTP0TYG9A171Cvg6pz8zG0pkhNI4KEYppsnOfwkUVSkkj3fdBshP-phlrjOHoipMl5jXMw5DxO9OzIvdlsoJIPJelUoSFY9n0ZWf9lPo9Krh4o8eTFK1CwQwLkrNyiyF-5I71VK7qEb-cYnAO8zU4ldfb5NkLIfXFRW2I1u4F9szruJyywJqdeLH_2IJ48Ifw3-x6UtwKRUj72c1lT5md3Z9lmUPgjpfsWeDvwtZvRTGcw3KZ2DjF7m60LJDmZ5m9qHIAn-P5wxTueHHPLkDyfO7lsZvyjGq9_Wh71LysAj5kxtTNzQcogAHFrYW456ACZ6iGQyTRk_CYXAJP3eyY=", "provider_name": "openai", "canonical_system": "openai"}',
+            },
+            {'type': 'REASONING_END', 'timestamp': IsInt(), 'messageId': reasoning_id},
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': '63',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+            },
         ]
     )
 
@@ -11669,6 +11838,126 @@ async def test_resume_unmatched_prefixed_id_fails_the_whole_run() -> None:
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert 'Tool call results need to be provided for all deferred tool calls' in events[-1]['message']
     assert executed == [], 'the run must fail before the sibling approval executes its tool'
+
+
+def _repeated_resume_input(*payloads: dict[str, Any]) -> RunAgentInput:
+    """A resume turn that answers the one pending `delete_file` call once per payload."""
+    first, *repeats = [ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload=p) for p in payloads]
+    run_input = _resume_input(first)
+    # `_resume_input` adds a history tool call per entry, so the repeats go in afterwards.
+    run_input.resume = [first, *repeats]
+    return run_input
+
+
+@pytestmark_interrupts
+@pytest.mark.parametrize(
+    'payloads',
+    [
+        pytest.param([{'approved': False}, {'approved': True}], id='denied-then-approved'),
+        pytest.param([{'approved': True}, {'approved': False}], id='approved-then-denied'),
+    ],
+)
+async def test_resume_conflicting_answers_for_one_interrupt_fail_the_whole_run(
+    payloads: list[dict[str, Any]],
+) -> None:
+    """An `interruptId` answered twice with different answers ends the run, in either order.
+
+    Neither entry can stand for the user's answer: keeping the last would run the tool after a
+    denial, keeping the first would drop an approval.
+    """
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:  # pragma: no cover
+        # Body never runs: the run errors before the agent resumes.
+        executed.append(path)
+        return f'deleted {path}'
+
+    events = await _collect_adapter_events(agent, _repeated_resume_input(*payloads))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': IsStr(),
+                'runId': IsStr(),
+            },
+            {
+                'type': 'RUN_ERROR',
+                'timestamp': IsInt(),
+                'message': "ResumeEntry.interrupt_id 'int-tc-001' appears more than once in `resume` with "
+                'different answers; each interrupt takes one answer.',
+            },
+        ]
+    )
+    assert executed == [], 'a conflicting answer must not execute the tool'
+
+
+@pytestmark_interrupts
+async def test_resume_repeated_identical_answer_resumes_the_run() -> None:
+    """An `interruptId` repeated with the same answer resumes the run, and the tool runs once."""
+    executed: list[str] = []
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        yield 'acknowledged'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        executed.append(path)
+        return f'deleted {path}'
+
+    events = await _collect_adapter_events(agent, _repeated_resume_input({'approved': True}, {'approved': True}))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': (thread_id := IsSameStr()),
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'timestamp': IsInt(),
+                'messageId': IsStr(),
+                'toolCallId': 'tc-001',
+                'content': 'deleted .env',
+                'role': 'tool',
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': 'acknowledged',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+                'outcome': {'type': 'success'},
+            },
+        ]
+    )
+    assert executed == ['.env']
 
 
 @pytestmark_interrupts
