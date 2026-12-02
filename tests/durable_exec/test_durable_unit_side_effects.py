@@ -36,7 +36,7 @@ from pydantic_ai.durable_exec._toolset import (
     ToolConfig,
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityEvent,
     CapabilityPart,
@@ -297,6 +297,44 @@ async def test_recovery_after_a_crash_keeps_the_enqueued_message_exactly_once():
         ('user-prompt', 'Sync finished. Summarize the diff for the user.'),
     ]
     assert _event_shape(events).count((2, 2, 'call-1')) == 1
+
+
+async def test_tool_that_enqueues_then_asks_for_a_retry_delivers_its_message_on_first_run_and_replay():
+    """The unit's recorded result carries the message along with the retry, so neither run drops or repeats it."""
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('check_lockfile', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('checked')])
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        agent = Agent(FunctionModel(model), name='retry', deps_type=type(None), capabilities=[*durability])
+
+        @agent.tool
+        async def check_lockfile(ctx: RunContext[None]) -> str:
+            tool_runs.append('check_lockfile')
+            ctx.enqueue('The lockfile is stale.')
+            raise ModelRetry('Regenerate the lockfile first.')
+
+        return agent
+
+    plain = await build().run('Check the lockfile')
+    first = await build(JournalDurability(journal)).run('Check the lockfile')
+    assert tool_runs == ['check_lockfile', 'check_lockfile']
+    replayed = await build(JournalDurability(journal)).run('Check the lockfile')
+
+    # The body ran once durably; the replay delivered the message from the recorded result, as in a plain run.
+    assert tool_runs == ['check_lockfile', 'check_lockfile']
+    assert _shape(plain.all_messages()) == [
+        [('user-prompt', 'Check the lockfile')],
+        [('tool-call', None)],
+        [('tool-return', 'Regenerate the lockfile first.'), ('user-prompt', 'The lockfile is stale.')],
+        [('text', 'checked')],
+    ]
+    assert _shape(first.all_messages()) == _shape(plain.all_messages())
+    assert _shape(replayed.all_messages()) == _shape(plain.all_messages())
 
 
 class _HouseStyleNote(AbstractCapability[Any]):
