@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -154,25 +154,9 @@ class DelegationTask:
     usage: RunUsage | None = None
     """What the task's runs used, saved when it settled so reading it doesn't need the saved history.
 
-    `None` while it runs, and in a task saved by an older version; `DelegationTasks.usage` reads either from the history.
+    `None` while it runs, on a task not saved to a directory, and in a task saved by an older version;
+    `DelegationTasks.usage` reads it from `messages` or the saved history in those cases.
     """
-
-    def history_usage(self) -> RunUsage:
-        """What the runs in `messages` used, counting tool calls as a run counts them.
-
-        This is empty for a settled task whose history is in its file only; `usage` holds it then.
-        """
-        usage = RunUsage()
-        for message in self.messages:
-            if isinstance(message, ModelResponse):
-                usage.incr(message.usage)
-                usage.requests += 1
-            else:
-                # As a run counts them: the calls that returned, not those retried or still waiting.
-                usage.tool_calls += sum(
-                    isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in message.parts
-                )
-        return usage
 
     def report(self) -> TaskOutputPart:
         """The settled task's report: the child's output, as `<task_output>` data on the user channel.
@@ -189,6 +173,21 @@ class DelegationTask:
             outcome=self.outcome or 'ok',
             generation=self.generation,
         )
+
+
+def _history_usage(messages: Sequence[ModelMessage]) -> RunUsage:
+    """What the runs in `messages` used, counting tool calls as a run counts them."""
+    usage = RunUsage()
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            usage.incr(message.usage)
+            usage.requests += 1
+        else:
+            # As a run counts them: the calls that returned, not those retried or still waiting.
+            usage.tool_calls += sum(
+                isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in message.parts
+            )
+    return usage
 
 
 def _run_responses(record: DelegationTask) -> list[ModelResponse]:
@@ -543,6 +542,7 @@ class DelegationTasks:
         )
         record.pending_question = None
         record.finished_at = time.time()
+        record.usage = _history_usage(record.messages)
 
     def persistence_capabilities(self) -> list[AbstractCapability[object]]:
         """Capture child steps using the application's existing persistence store."""
@@ -634,7 +634,7 @@ class DelegationTasks:
                     record.messages = (await _read(anyio.Path(saved))).messages
                 self._history_on_disk.pop(record.id, None)
                 record.owner_pid = os.getpid() if record.status == 'running' else None
-                record.usage = record.history_usage() if record.status == 'finished' else None
+                record.usage = _history_usage(record.messages) if record.status == 'finished' else None
                 await temporary.write_bytes(_ADAPTER.dump_json(record))
                 await temporary.replace(destination)
 
@@ -966,10 +966,10 @@ class DelegationTasks:
         """
         record = self.records[task_id]
         if record.messages:
-            return record.history_usage()
+            return _history_usage(record.messages)
         if record.status == 'finished' and record.usage is not None:
-            return record.usage
-        return replace(record, messages=self.history(task_id)).history_usage()
+            return copy.deepcopy(record.usage)
+        return _history_usage(self.history(task_id))
 
     def _saved_history(self, record: DelegationTask) -> Path | None:
         """The file holding `record`'s history when the owner doesn't hold it, as after a settled task was saved.

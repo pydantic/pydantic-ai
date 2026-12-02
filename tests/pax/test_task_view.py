@@ -19,7 +19,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.menus.task_view import Action, TaskView, perform, task_rows, transcript_blocks
@@ -49,7 +49,6 @@ def task(
     )
     if outcome is not None:
         record.status, record.outcome, record.finished_at = 'finished', outcome, time.time()
-        record.usage = RunUsage()
     return record
 
 
@@ -113,7 +112,7 @@ def test_selection_stays_on_its_task_as_the_tasks_change() -> None:
     first, second = task('a'), task('b')
     driver = Driver(first, second)
     driver.ui.owner.records = {record.id: record for record in (task('0'), first, second)}
-    second.status, second.outcome, second.finished_at, second.usage = 'finished', 'ok', time.time(), RunUsage()
+    second.status, second.outcome, second.finished_at = 'finished', 'ok', time.time()
     screen = driver.screen(refresh=True)
     assert '✓ worker bbbbbbbb' in marked(screen)
     assert screen.count('bbbbbbbb is now ok.') == 2, 'over the input and in the activity log'

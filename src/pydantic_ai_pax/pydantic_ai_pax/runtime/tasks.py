@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
+from pydantic import ValidationError
 from rich.console import Console
 from rich.text import Text
 
@@ -343,7 +344,7 @@ class Tasks:
         self._settled_usage: dict[tuple[str, int], RunUsage] = {}
         """Each settled task's usage by ID and generation, counted once from the history its owner keeps on disk."""
         self._usage_reads: dict[tuple[str, int], asyncio.Task[None]] = {}
-        """The reads of a saved history for usage under way or done, so a task's is read once."""
+        """In-flight reads of a saved history for usage, so a task's is read once."""
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
 
@@ -589,28 +590,46 @@ class Tasks:
     def _usage(self, record: DelegationTask) -> RunUsage:
         """What `record`'s runs used, never parsing a saved history on the event loop.
 
-        A task saved by this version carries its usage, and one still holding its history counts it. Only a settled
-        task saved by an earlier version has neither: it reads empty until a worker thread has parsed its saved file,
-        once, and then the next call returns it.
+        A task saved by this version carries its usage, and one still holding its history counts it inline.
+        Only a settled task saved by an earlier version, whose history is on disk only, reads empty until a
+        worker thread has parsed its saved file, once, and then the next call returns it.
         """
         key = (record.id, record.generation)
         if (usage := self._settled_usage.get(key)) is not None:
             return usage
-        if record.status == 'running' or record.messages or record.usage is not None:
-            usage = record.history_usage() if record.messages or record.usage is None else record.usage
-            if record.status == 'finished':
-                self._settled_usage[key] = usage
-            return usage
-        if key not in self._usage_reads:
-            self._usage_reads[key] = asyncio.create_task(self._read_usage(key), name=f'pax-task-usage-{record.id}')
-        return RunUsage()
+        stored = self.owner.records.get(record.id)
+        if record.status == 'running':
+            return self.owner.usage(record.id) if stored is not None and stored.messages else RunUsage()
+        if stored is not None and stored.messages:
+            usage = self.owner.usage(record.id)
+        elif record.usage is not None:
+            usage = copy.deepcopy(record.usage)
+        elif self.owner.directory is None or stored is None:
+            usage = RunUsage()
+        else:
+            if key not in self._usage_reads:
+                self._usage_reads[key] = asyncio.create_task(self._read_usage(key), name=f'pax-task-usage-{record.id}')
+            return RunUsage()
+        self._settled_usage[key] = usage
+        return usage
 
     async def _read_usage(self, key: tuple[str, int]) -> None:
         try:
             self._settled_usage[key] = await anyio.to_thread.run_sync(self.owner.usage, key[0])
+        except ValidationError as exc:
+            reasons = '; '.join(
+                dict.fromkeys(
+                    ': '.join((*map(str, error['loc'][:1]), error['type']))
+                    for error in exc.errors(include_url=False, include_context=False, include_input=False)
+                )
+            )
+            logging.getLogger(__name__).warning('Reading task %s usage failed: %s', key[0], reasons)
+            self._settled_usage[key] = RunUsage()
         except Exception:
             logging.getLogger(__name__).exception('Reading task %s usage failed', key[0])
             self._settled_usage[key] = RunUsage()
+        finally:
+            self._usage_reads.pop(key, None)
 
     def listing(self) -> list[TaskInfo]:
         return [self.info(record) for _, record in task_tree(self.records())]

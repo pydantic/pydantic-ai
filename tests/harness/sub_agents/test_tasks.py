@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -1850,12 +1851,13 @@ async def test_a_settled_task_carries_its_usage_so_reading_it_needs_no_history(
         await owner.save(record)
 
     async with DelegationTasks(directory=tmp_path).opened() as reopened:
-
-        def unreadable(task_id: str) -> list[ModelMessage]:
-            raise AssertionError('the history was read')
-
-        monkeypatch.setattr(reopened, 'history', unreadable)
+        assert reopened.records[task_id].messages == []
         assert reopened.records[task_id].usage == EXPECTED_USAGE
+        monkeypatch.setattr(reopened, 'history', Mock(side_effect=AssertionError('the history was read')))
+        read = reopened.usage(task_id)
+        assert read == EXPECTED_USAGE
+        # Mutating the returned `RunUsage` doesn't corrupt the record's stored usage.
+        read.input_tokens = 0
         assert reopened.usage(task_id) == EXPECTED_USAGE
 
 

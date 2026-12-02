@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import re
 import threading
 import time
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -97,7 +99,7 @@ def test_task_rows_are_this_conversations_tree_with_streaming_text() -> None:
     parent, child = task(), task(task_id='b' * 32, parent_id='a' * 32)
     elsewhere = task(task_id='c' * 32, conversation_id='other')
     done = task(task_id='d' * 32)
-    done.status, done.outcome, done.finished_at, done.usage = 'finished', 'ok', time.time(), RunUsage()
+    done.status, done.outcome, done.finished_at = 'finished', 'ok', time.time()
     ui.owner.records = {record.id: record for record in (done, child, elsewhere, parent)}
     ui.partial[child.id] = 'reading the registry'
     ui.progress[child.id] = Status(activity='running grep', model='test')
@@ -1192,18 +1194,32 @@ async def test_a_settled_tasks_usage_comes_from_its_record_not_its_history(
     task_id = await saved_task(tmp_path)
     ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
     async with ui.owner.opened():
-
-        def unreadable(task_id: str) -> list[ModelMessage]:
-            raise AssertionError('the history was read')
-
-        monkeypatch.setattr(ui.owner, 'history', unreadable)
+        assert ui.owner.records[task_id].messages == []
+        monkeypatch.setattr(ui.owner, 'history', Mock(side_effect=AssertionError('the history was read')))
         assert ui.info(ui.owner.records[task_id]).usage == SAVED_USAGE
         assert [info.usage for info in ui.listing()] == [SAVED_USAGE]
 
+        # A finished task not in `owner.records` returns empty usage inline instead of scheduling a read.
+        detached = task(task_id='b' * 32)
+        detached.status, detached.outcome = 'finished', 'ok'
+        assert ui.info(detached).usage == RunUsage()
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
 
-@pytest.mark.parametrize('failing', [False, True])
+        # A finished task still holding its history in memory counts it inline without reading the file.
+        in_memory = task(task_id='c' * 32)
+        in_memory.status, in_memory.outcome = 'finished', 'ok'
+        in_memory.messages = [ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=5))]
+        ui.owner.records[in_memory.id] = in_memory
+        assert ui.info(in_memory).usage == RunUsage(input_tokens=5, requests=1)
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize('mode', ['ok', 'oserror', 'corrupt'])
 async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: Literal['ok', 'oserror', 'corrupt'],
 ) -> None:
     task_id = await saved_task(tmp_path)
     path = tmp_path / f'{task_id}.json'
@@ -1213,21 +1229,30 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
 
     ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
     async with ui.owner.opened():
+        if mode == 'corrupt':
+            path.write_text(json.dumps(data | {'messages': [{'secret_key': 'top-secret-value'}]}))
         record = ui.owner.records[task_id]
         threads: list[threading.Thread] = []
         read = ui.owner.history
 
         def counted(task_id: str) -> list[ModelMessage]:
             threads.append(threading.current_thread())
-            if failing:
+            if mode == 'oserror':
                 raise OSError('unreadable')
             return read(task_id)
 
         monkeypatch.setattr(ui.owner, 'history', counted)
         assert ui.info(record).usage == RunUsage()
         assert ui.info(record).usage == RunUsage()
-        await asyncio.gather(*ui._usage_reads.values())  # pyright: ignore[reportPrivateUsage]
-        assert ui.info(record).usage == (RunUsage() if failing else SAVED_USAGE)
-        assert ui.listing()[0].usage == (RunUsage() if failing else SAVED_USAGE)
+        with caplog.at_level(logging.WARNING, logger='pydantic_ai_pax.runtime.tasks'):
+            await asyncio.gather(*ui._usage_reads.values())  # pyright: ignore[reportPrivateUsage]
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
+        expected = SAVED_USAGE if mode == 'ok' else RunUsage()
+        assert ui.info(record).usage == expected
+        assert ui.listing()[0].usage == expected
         assert len(threads) == 1
         assert threads[0] is not threading.main_thread()
+        if mode == 'corrupt':
+            assert 'top-secret-value' not in caplog.text
+            assert 'secret_key' not in caplog.text
+            assert 'messages:' in caplog.text
