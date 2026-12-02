@@ -45,8 +45,8 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/compact [FOCUS]` | Summarise older messages now (from the built-in `compaction` plugin) |
 | `/auto-compact [TOKENS\|PERCENT\|reset]` | Choose when compaction runs automatically in the compaction settings, or set it directly, such as `70%` or `150k` (from the built-in `compaction` plugin) |
 | `/refine [FOCUS]` | Have the model review and revise its last answer (from the built-in `refinement` plugin) |
-| `/usage` | Tokens and cost per turn |
-| `/cost` | The retained history's total cost and tokens |
+| `/usage` | Tokens and cost per turn and auxiliary source |
+| `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [@MODEL] PROMPT` | Run a copy of the conversation in the background; `/fork cancel N` stops one |
@@ -1313,11 +1313,17 @@ alter an already running request or revoke credentials at the provider.
 
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
-output tokens, and cost, followed by a totals row. `/cost` prints the retained
-history's total on one line. Both are derived from the retained messages, so
-`/new` resets them, and a cancelled turn's partial responses are counted.
-Compaction drops older responses from these totals; summary requests are not
-included. These are not lifetime spending totals or a billing ledger.
+output tokens, and cost, followed by rows for recorded auxiliary sources (such as
+`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
+the combined total on one line, naming each auxiliary source with its request
+count and cost. Turns are derived from retained messages and auxiliary usage is
+stored per conversation beside the saved history (so the model's history stays
+unchanged). `/new` resets them, and a cancelled turn's partial responses are
+counted. Compaction drops older foreground responses from retained history while
+recording its own summary and relevance-judgement requests as auxiliary usage.
+Conversations named by an earlier Pax version have no `naming` cost breakdown;
+`/usage` still notes their recorded naming tokens. These are not lifetime
+spending totals or a billing ledger.
 
 Prices come from core's genai-prices data for the response's model and provider.
 When there is no price data (a local model, `openrouter` and `vllm` models it
@@ -1330,8 +1336,8 @@ for that.
 When a provider response omits usage information, `/usage` and `/cost` mark the
 known token and cost totals as lower bounds. The response count is still
 included in the request total, and it is not listed as missing price data. The
-footer prefixes a known retained-history cost with `>=` while any retained
-response has omitted usage information.
+footer prefixes a known cost with `>=` while any retained or auxiliary response
+has omitted usage information.
 
 ## The prompt
 
@@ -3271,8 +3277,9 @@ untitled or stale session, from any workspace, sending it and its siblings'
 titles to the naming model. It has no tools and does not
 inherit coding plugins. Missing credentials, timeouts, invalid output, or stale
 results leave the existing name usable and do not interrupt foreground work.
-`/usage` and the browser preview show persisted naming token counts separately;
-`/cost` remains retained foreground-history cost.
+Background naming requests are recorded as auxiliary usage (`naming`) per
+conversation and included in `/cost`, `/usage`, and the footer cost; the browser
+preview also shows the saved naming token count.
 
 #### Storage and recovery limits
 

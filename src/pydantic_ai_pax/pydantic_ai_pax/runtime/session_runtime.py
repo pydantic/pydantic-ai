@@ -148,7 +148,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.usage_report import cost_line, session_usage
+from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
@@ -561,8 +561,8 @@ def create_shell(
     commands.register(
         Command(
             name='cost',
-            description='Show retained history cost and tokens',
-            handler=lambda _: cost_line(session_usage(session.messages)),
+            description='Show retained history and auxiliary cost and tokens',
+            handler=lambda _: sessions.cost(),
             during_turn=True,
         )
     )
@@ -632,7 +632,11 @@ def create_shell(
         forks=lambda: shell.forks.listing(),
     )
     session.on_change = _ConversationFooter(
-        status=status, fire=loader.fire, shown=session.conversation_id, history=lambda: session.messages
+        status=status,
+        fire=loader.fire,
+        shown=session.conversation_id,
+        history=lambda: session.messages,
+        refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     ).changed
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
@@ -798,6 +802,13 @@ def web_serving(loader: SessionPlugins[DepsT]) -> WebHandoff | None:
     return serving(loader)
 
 
+def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], session: Session[DepsT, OutputT]) -> None:
+    """Update `status`'s cost fields from `messages` plus `session`'s recorded auxiliary usage."""
+    total = session_usage(messages, auxiliary=session.auxiliary_usage).total
+    status.cost = total.cost
+    status.cost_is_lower_bound = bool(total.unmeasured_requests)
+
+
 @dataclass(kw_only=True)
 class _ConversationFooter:
     """Tells plugins about a conversation change, starting the footer afresh when the ID changed."""
@@ -806,6 +817,7 @@ class _ConversationFooter:
     fire: Callable[[ConversationChanged], Awaitable[None]]
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
+    refresh_cost: Callable[[], None] = lambda: None
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
@@ -813,6 +825,7 @@ class _ConversationFooter:
             self.shown = event.conversation_id
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
+            self.refresh_cost()
         await self.fire(event)
 
 
@@ -1084,7 +1097,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
+        self.session.on_usage_changed = self.refresh_cost
+        self.refresh_cost()
         self.permissions = session_permissions(lambda: self.context.settings.permissions)
+
+    def refresh_cost(self) -> None:
+        """Update the footer cost from the retained history and recorded auxiliary usage."""
+        _refresh_status_cost(self.status, self.session.messages, self.session)
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
@@ -2029,13 +2048,17 @@ async def _run_prompt(
         if status.context_window is None:
             status.context_window = window
 
-    def usage(messages: Sequence[ModelMessage]) -> None:
-        total = session_usage(messages).total
-        status.cost = total.cost
-        status.cost_is_lower_bound = bool(total.unmeasured_requests)
+    active_messages: Sequence[ModelMessage] = session.messages
 
+    def usage(messages: Sequence[ModelMessage]) -> None:
+        nonlocal active_messages
+        active_messages = messages
+        _refresh_status_cost(status, messages, session)
+
+    previous_usage_changed = session.on_usage_changed
     session.on_context_usage = context_usage
     session.on_usage = usage
+    session.on_usage_changed = lambda: usage(active_messages)
     session.on_context_window = context_window
 
     session.on_stream_event = _run_events(observe, tasks)
@@ -2083,5 +2106,6 @@ async def _run_prompt(
         usage(session.messages)
         session.on_context_usage = None
         session.on_usage = None
+        session.on_usage_changed = previous_usage_changed
         session.on_context_window = None
         await renderer.finish()

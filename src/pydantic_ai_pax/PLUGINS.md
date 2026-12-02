@@ -3713,7 +3713,13 @@ again. Services with Dynamic Client Registration need none of this: add them as
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
-`await commit_messages(...)` persists and swaps it between turns, and `resolved_model()` is the
+`auxiliary_usage` returns a tuple of `AuxiliaryUsage` entries (exported from
+`pydantic_ai_pax.plugins`, with `source: str`, `usage: RunUsage`, and
+`unpriced: tuple[str, ...]` naming models whose responses had no price data),
+`await record_usage(source, messages, *, conversation_id=None)` aggregates usage and
+unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
+`result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
+modifying `messages`, `await commit_messages(...)` persists and swaps history between turns, and `resolved_model()` is the
 model Pax or the user selected for the next prompt. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
@@ -3770,8 +3776,8 @@ selected model has run in the conversation, a `None` `context_window` shows
 conversation reads `0`, and a resumed one its last response's context. A host built
 outside the shell gets an in-memory `Transcript` and a detached `Status`, so
 tests need no special case. The status row itself is Pax's; a plugin adds to it
-with `get_status_segments`. `cost` is the retained-history cost; when retained
-responses omitted usage information, the shell sets `cost_is_lower_bound` and the
+with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
+or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a subagent, the row
 shows that subagent's figures instead. These fields keep the main conversation's
 values meanwhile and show again when it settles. Plugin fragments stay with the

@@ -45,7 +45,7 @@ from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_h
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
-from pydantic_ai_pax.ui.rendering.usage_report import usage_command
+from pydantic_ai_pax.ui.rendering.usage_report import cost_line, session_usage, usage_command
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -97,13 +97,16 @@ class Sessions(Generic[DepsT, OutputT]):
         """Shows in the terminal another live session holding a conversation, with the notice; `None` when none does."""
 
     def join(self) -> None:
-        """Hear the titles `namer` announces; again once a closed session is live again, as after a failed `/reload`."""
+        """Hear the titles and usage `namer` announces; again once a closed session is live again, as after a failed `/reload`."""
         if self.named not in self.namer.listeners:
             self.namer.listeners.append(self.named)
+        if self.usage_recorded not in self.namer.usage_listeners:
+            self.namer.usage_listeners.append(self.usage_recorded)
 
     def close(self) -> None:
-        """Stop hearing the titles `namer` announces, so nothing the process shares keeps this session alive."""
+        """Stop hearing the titles and usage `namer` announces, so nothing the process shares keeps this session alive."""
         self.namer.listeners.remove(self.named)
+        self.namer.usage_listeners.remove(self.usage_recorded)
 
     @property
     def follows_workspace(self) -> bool:
@@ -215,13 +218,30 @@ class Sessions(Generic[DepsT, OutputT]):
         # fork of one, which leads its tags with the source and whose model is unknown.
         return summary.model is not None or not (summary.tags and import_source(summary.tags[0]))
 
+    async def usage_recorded(self, conversation_id: str) -> None:
+        """Refresh the current conversation's auxiliary usage after background naming records a request."""
+        if conversation_id == self.session.conversation_id:
+            await self.session.refresh_auxiliary_usage()
+
+    async def cost(self) -> str:
+        """Report retained-history and auxiliary cost and tokens for the current conversation."""
+        auxiliary = await self.session.refresh_auxiliary_usage()
+        return cost_line(session_usage(self.session.messages, auxiliary=auxiliary))
+
     async def usage(self, *, console: Console) -> str:
-        """Report auxiliary tokens separately from retained foreground-history cost."""
-        report = usage_command(self.session.messages, console=console)
-        if self.session.summary.revision:
-            saved = await self.store.get(conversation_id=self.session.summary.id)
-            report += f'\nBackground naming: {saved.summary.naming_tokens:,} tokens (outside retained-history cost).'
+        """Report retained-history and auxiliary tokens and cost for the current conversation."""
+        auxiliary = await self.session.refresh_auxiliary_usage()
+        report = usage_command(self.session.messages, auxiliary=auxiliary, console=console)
+        if not any(entry.source == 'naming' for entry in auxiliary) and (tokens := await self._legacy_naming_tokens()):
+            return f'{report}\nBackground naming: {tokens:,} tokens (from an earlier Pax version; cost not recorded).'
         return report
+
+    async def _legacy_naming_tokens(self) -> int:
+        try:
+            saved = await self.store.get(conversation_id=self.session.conversation_id)
+        except LookupError:
+            return 0
+        return saved.summary.naming_tokens
 
     async def start(
         self,
@@ -484,9 +504,10 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then the `run_code` REPL code mode kept for it; one another live session holds is refused."""
+        """Delete a saved session, then its auxiliary usage and `run_code` REPL; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
+        await self.namer.auxiliary_usage.delete(source.id)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
 
