@@ -8035,7 +8035,7 @@ async def test_openai_responses_continues_after_cut_off_reasoning(
     agent = Agent(model)
 
     async def stop_mid_summary(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
-        async for event in events:
+        async for event in events:  # pragma: no branch
             if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
                 raise RuntimeError('stopped')
 
