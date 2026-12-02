@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -358,6 +359,28 @@ class TestCDPDriver:
         )
         result = await agent.run('go')
         assert 'status: done' in _drive_report(result)
+
+    async def test_user_data_dir_persists_across_launches(self, chrome: FakeChrome, tmp_path: Path) -> None:
+        profile_dir = tmp_path / 'persistent-profile'
+        profile_dir.mkdir()
+        marker = profile_dir / 'Cookies'
+        marker.write_text('keep')
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            return (
+                _base_snapshot()
+                if op == 'snapshot'
+                else {'url': 'https://example.com/', 'title': 'Example', 'text': 'ok'}
+            )
+
+        chrome.driver_op_handler = handle_op
+        agent = Agent(
+            _outer_agent_model('Finish'),
+            capabilities=[CDPBrowser(user_data_dir=profile_dir, driver=_choice_model(['done']))],
+        )
+        await agent.run('go')
+        assert marker.exists()
+        assert any(f'--user-data-dir={profile_dir}' in args for args in chrome.launches)
 
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:

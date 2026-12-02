@@ -25,6 +25,7 @@ from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.models.decision_model import decision_model
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
@@ -52,6 +53,13 @@ class CDPBrowserSettings(BaseModel):
         default=True,
         description='Run Chrome with its renderer sandbox. Turn off only where the sandbox cannot start.',
     )
+    user_data_dir: str | None = Field(
+        default=None,
+        description=(
+            "Chrome profile directory reused across sessions; leave blank to use Pax's persistent profile "
+            'under its state directory.'
+        ),
+    )
     allowed_domains: list[str] | None = Field(
         default=None,
         description='Domains the browser may reach; `None` allows every public host.',
@@ -61,14 +69,14 @@ class CDPBrowserSettings(BaseModel):
         description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
     )
 
-    @field_validator('chrome_path')
+    @field_validator('chrome_path', 'user_data_dir')
     @classmethod
     def _non_blank_path(cls, value: str | None) -> str | None:
         if value is None:
             return None
         stripped = value.strip()
         if not stripped:
-            raise ValueError('Enter a path to Chrome or Chromium, or reset to auto-detect.')
+            raise ValueError('Enter a path, or reset to use the default.')
         return stripped
 
     @field_validator('allowed_domains')
@@ -161,6 +169,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
+        profile_dir = settings.user_data_dir if settings.user_data_dir is not None else state_dir() / 'chrome-profile'
         return (
             CDPBrowser[DepsT](
                 id=CAPABILITY_ID,
@@ -169,6 +178,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 headless=settings.headless,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
+                user_data_dir=profile_dir,
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
                 driver=self.driver_model,
@@ -212,6 +222,12 @@ _ROWS: tuple[FieldRow, ...] = (
         allow_custom=False,
     ),
     FieldRow(
+        key='user_data_dir',
+        label='Profile directory',
+        description="Chrome profile directory reused across sessions. Reset to use Pax's default profile.",
+        default='',
+    ),
+    FieldRow(
         key='allowed_domains',
         label='Allowed domains',
         description='Comma-separated domains the browser may reach. Reset to allow every public host.',
@@ -249,6 +265,8 @@ class CDPBrowserSource(Generic[DepsT]):
         settings = self.settings
         if row.key == 'chrome_path':
             return settings.chrome_path or ''
+        if row.key == 'user_data_dir':
+            return settings.user_data_dir or ''
         if row.key == 'allowed_domains':
             return ', '.join(settings.allowed_domains) if settings.allowed_domains is not None else ''
         return str(getattr(settings, row.key)).lower()

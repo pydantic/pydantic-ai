@@ -345,9 +345,17 @@ async def test_settings_forwarded_to_cdp_browser() -> None:
     assert browser.headless is False
     assert browser.chrome_path == '/opt/chrome'
     assert browser.chrome_sandbox is False
+    assert browser.user_data_dir is not None and str(browser.user_data_dir).endswith('chrome-profile')
     assert browser.allowed_domains == ['example.com']
     assert browser.block_private_addresses is False
     assert browser.driver is None
+
+
+async def test_custom_user_data_dir_forwarded_to_cdp_browser() -> None:
+    loaded = await _load(_host({'user_data_dir': '/tmp/my-chrome-profile'}))
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.user_data_dir == '/tmp/my-chrome-profile'
 
 
 async def test_decision_model_enables_browser_driver() -> None:
@@ -398,7 +406,14 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     source = menu.source
     assert isinstance(source, CDPBrowserSource)
     rows = {row.key: row for row in source.rows()}
-    assert list(rows) == ['headless', 'chrome_path', 'chrome_sandbox', 'allowed_domains', 'block_private_addresses']
+    assert list(rows) == [
+        'headless',
+        'chrome_path',
+        'chrome_sandbox',
+        'user_data_dir',
+        'allowed_domains',
+        'block_private_addresses',
+    ]
 
     assert source.current(rows['headless']) == 'true'
     assert source.current(rows['chrome_path']) == ''

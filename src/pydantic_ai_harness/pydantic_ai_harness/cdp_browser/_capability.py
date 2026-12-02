@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -75,6 +76,13 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     page compromises from reaching the host. Set `False` where the sandbox cannot start, such as a container without
     the kernel privileges it needs, or a Linux host that restricts unprivileged user namespaces for a Chromium build
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
+    """
+
+    user_data_dir: str | Path | None = None
+    """Persistent Chrome profile directory reused across launches (`--user-data-dir`).
+
+    When `None` (default), each run uses a throwaway profile that is deleted on exit. Set to a directory path to
+    preserve cookies, logins, and local storage across runs.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
@@ -171,6 +179,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=self.user_data_dir,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             driver=self._driver,
@@ -186,6 +195,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
+        user_data_dir: str | None = None,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -199,6 +209,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             headless=headless,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
+            user_data_dir=user_data_dir,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,

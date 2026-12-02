@@ -76,21 +76,38 @@ class CDPError(RuntimeError):
 
 @asynccontextmanager
 async def launch_chrome(
-    *, extra_args: Sequence[str] = (), headless: bool = True, chrome_path: str | None = None, sandbox: bool = True
+    *,
+    extra_args: Sequence[str] = (),
+    headless: bool = True,
+    chrome_path: str | None = None,
+    sandbox: bool = True,
+    user_data_dir: str | Path | None = None,
 ) -> AsyncGenerator[CDPClient]:
-    """Start Chrome with a throwaway profile and yield a `CDPClient` connected to it.
+    """Start Chrome and yield a `CDPClient` connected to it.
+
+    When `user_data_dir` is `None`, Chrome starts with a throwaway profile that is deleted on exit. When a
+    `user_data_dir` is provided, Chrome reuses that directory across launches (preserving cookies, logins, and storage)
+    and it is kept on exit; any stale `DevToolsActivePort` file is cleared before launch.
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
-    whole process group is killed, and only then is the profile removed: removing it while a child process is still
-    writing fails with "Directory not empty".
+    whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
+    still writing fails with "Directory not empty".
     """
     # The search stats candidate paths, so it runs off the event loop.
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
-    profile = await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-'))
+    ephemeral = user_data_dir is None
+    if user_data_dir is None:
+        profile_path = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-')))
+    else:
+        profile_path = Path(user_data_dir).expanduser()
+        await anyio.to_thread.run_sync(partial(profile_path.mkdir, parents=True, exist_ok=True))
+        # Clear any stale port file left by a prior crash so `read_devtools_url` waits for this launch.
+        with suppress(FileNotFoundError):
+            await anyio.Path(profile_path / 'DevToolsActivePort').unlink()
     try:
         args = [
             executable,
-            f'--user-data-dir={profile}',
+            f'--user-data-dir={profile_path}',
             '--remote-debugging-port=0',
             '--no-first-run',
             '--no-default-browser-check',
@@ -103,7 +120,7 @@ async def launch_chrome(
             args.insert(1, '--no-sandbox')
         process = await start_process(args)
         try:
-            ws_url = await read_devtools_url(Path(profile), process)
+            ws_url = await read_devtools_url(profile_path, process)
             async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
                 client = CDPClient(ws)
                 async with client.run():
@@ -115,7 +132,8 @@ async def launch_chrome(
         finally:
             await kill_process_group(process)
     finally:
-        await remove_profile(Path(profile))
+        if ephemeral:
+            await remove_profile(profile_path)
 
 
 def find_chrome() -> str:

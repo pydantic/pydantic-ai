@@ -7,6 +7,7 @@ import base64
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Self
 from urllib.parse import urlparse
 
@@ -162,6 +163,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
+        user_data_dir: str | Path | None = None,
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         driver: CDPDriver | None = None,
@@ -173,6 +175,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.headless = headless
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
+        self.user_data_dir = user_data_dir
         self.allowed_methods = frozenset(allowed_methods)
         self.driver = driver
         self._lazy = False
@@ -202,6 +205,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=self.user_data_dir,
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
             driver=self.driver,
@@ -220,6 +224,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,
+                    user_data_dir=self.user_data_dir,
                 )
             )
             self._tab = await self._open_tab(self._client)
