@@ -164,12 +164,13 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   `UsageLimitExceeded` (a `delegate_task` child shares the parent's budget, so reaching a limit inside a
   delegation still raises on the parent). Neither adds anything to a request until it acts.
   `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)` leave one out; pass an instance
-  (`detect_loops=DetectLoops(action='error')`) to configure it rather than binding a second copy next to
-  `Coder`. `ReportRemainingBudget` is not bundled, since it adds a status to every request.
+  (`detect_loops=DetectLoops(action='error')`) to configure it (`DetectLoops` has no default `id`, so a second copy next
+  to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
+  the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. When binding a compaction that makes model requests before a turn (such
-  as `SummarizingCompaction`) after `Coder`, pass `Coder(wrap_up_at_limits=False)` and list
-  `WrapUpAtLimits()` after it so it decides after the summary request is counted. List your
+  clash), each at its own trigger. When binding a capability that spends from the run's usage before a request (such
+  as `SummarizingCompaction`) after `Coder`, list `WrapUpAtLimits()` after it (with `Coder(wrap_up_at_limits=False)` or
+  combined) so it decides after that request is counted. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
   result. For `shell`, bands must sit under ~16,000 chars.
 

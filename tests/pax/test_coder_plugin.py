@@ -26,7 +26,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import SubAgents
-from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
@@ -278,3 +278,44 @@ async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penulti
     assert summarized
     assert result.output == 'wrapped up after compaction'
     assert wrapped_up_by(result.new_messages()) == 'request_limit'
+
+
+async def test_coder_plugin_combines_with_plain_wrap_up_at_limits(tmp_path: Path) -> None:
+    coder_plugin = CoderPlugin[None].from_host(
+        PluginHost[None](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'sub_agents': False, 'skill_folders': []},
+        )
+    )
+    await coder_plugin.prepare()
+    capabilities = [
+        *collect(coder_plugin).capabilities,
+        WrapUpAtLimits[None](prompt='Custom wrap up.'),
+        LocalWorkspace(tmp_path),
+    ]
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=capabilities)
+
+    combined = await agent.run('go', usage_limits=UsageLimits(request_limit=1))
+    combined_parts = [
+        part
+        for msg in combined.new_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, WrapUpPart)
+    ]
+    assert [(part.content, part.limit) for part in combined_parts] == [('Custom wrap up.', 'request_limit')]
+
+    overridden = await agent.run(
+        'go',
+        capabilities=[WrapUpAtLimits[None](prompt='Run override.')],
+        usage_limits=UsageLimits(request_limit=1),
+    )
+    overridden_parts = [
+        part
+        for msg in overridden.new_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, WrapUpPart)
+    ]
+    assert [(part.content, part.limit) for part in overridden_parts] == [('Run override.', 'request_limit')]

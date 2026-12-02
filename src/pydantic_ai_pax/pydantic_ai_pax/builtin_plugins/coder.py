@@ -404,8 +404,13 @@ class _ProjectSkills(WrapperCapability[DepsT]):
 
 
 @dataclass
-class _WrapUpAfterCompaction(WrapUpAtLimits[DepsT]):
-    """`WrapUpAtLimits` ordered after history compaction, so summary requests count before it decides."""
+class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
+    """Order `WrapUpAtLimits` after history compaction so summary requests count before it decides.
+
+    The `WrapUpAtLimits` sits in a group rather than a subclass, so core still sees a plain
+    `WrapUpAtLimits` and combines it with another `WrapUpAtLimits` bound on the agent instead of
+    rejecting a class-crossing `id`.
+    """
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(
@@ -555,9 +560,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if sub_agents is True and settings.task_control else None,
             detect_loops=False,
-            wrap_up_at_limits=_WrapUpAfterCompaction[DepsT](),
+            wrap_up_at_limits=False,
         )
-        capabilities: list[AgentCapability[DepsT]] = [coder]
+        capabilities: list[AgentCapability[DepsT]] = [
+            coder,
+            _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
+        ]
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)

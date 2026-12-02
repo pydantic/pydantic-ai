@@ -385,10 +385,12 @@ trigger them sends the same requests it would send without them.
   ended a run early. Because `Coder`'s `delegate_task` child shares the parent's usage budget, reaching a limit
   inside a delegation still raises `UsageLimitExceeded` on the parent once the child spends the last request.
 
-Pass your own instance to configure either, or `False` to leave it out, for example when the agent binds its own.
-When you bind a capability after `Coder` that spends from the run's usage before a request (such as
-`SummarizingCompaction`), pass `wrap_up_at_limits=False` and list your own `WrapUpAtLimits()` after it so it
-decides after that request is counted:
+Pass your own instance to configure either, or `False` to leave it out. `WrapUpAtLimits` has a default `id`, so a
+second `WrapUpAtLimits()` listed after `Coder` [combines into one](wrap-up-at-limits.md#usage) at the later position
+(keeping the later custom `prompt` and the larger `timeout_margin`; pass `Coder(wrap_up_at_limits=...)` or
+`wrap_up_at_limits=False` to turn off timeout wrap-up with `timeout_margin=None`). When you bind a capability after
+`Coder` that spends from the run's usage before a request (such as `SummarizingCompaction`), list `WrapUpAtLimits()`
+after it (with `wrap_up_at_limits=False` or combined) so it decides after that request is counted:
 
 ```python
 from pydantic_ai import Agent
@@ -427,7 +429,7 @@ Recent releases changed these `Coder` defaults. Removed arguments still emit a `
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which creates the sandbox before the model's first request.
 - **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
-- **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` or `WrapUpAtLimits` next to `Coder`, move your instance into `Coder(detect_loops=..., wrap_up_at_limits=...)` or pass `False` so both copies don't run and enqueue duplicate prompts.
+- **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` next to `Coder`, move your instance into `Coder(detect_loops=...)` or pass `detect_loops=False` so both copies don't run and enqueue duplicate reminders. Two `WrapUpAtLimits` on one agent [combine into one](wrap-up-at-limits.md#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `wrap_up_at_limits=False` if you set `timeout_margin=None`, since combining with `Coder`'s default `0.0` keeps timeout wrap-up on.
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
 - **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](../workspace.md#durable-execution) section.
 
