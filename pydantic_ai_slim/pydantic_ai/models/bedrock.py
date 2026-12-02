@@ -555,6 +555,8 @@ LatestBedrockModelNames = Literal[
     'global.anthropic.claude-sonnet-4-6',
     'global.anthropic.claude-haiku-4-5-20251001-v1:0',
     # OpenAI
+    'global.openai.gpt-6.2-sol',
+    'global.openai.gpt-6.2-astra',
     'global.openai.gpt-6.1-sol',
     'global.openai.gpt-6.1-terra',
     'global.openai.gpt-6-luna',
@@ -3000,9 +3002,9 @@ def _thinking_rejects_tool_forcing(
     """Whether this request's thinking rejects the forced tool choice Tool Output relies on.
 
     Extended thinking and thinking on the non-Anthropic variants do, except two. xAI Grok always reasons, and Converse
-    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6, GPT-6
-    and GPT-6.1 accept output tools while they think, forced where their profile enables forcing. Z.AI GLM is not
-    exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in text instead.
+    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6, GPT-6,
+    GPT-6.1 and GPT-6.2 accept output tools while they think, forced where their profile enables forcing. Z.AI GLM is
+    not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in text instead.
     """
     return thinking_type == 'enabled' and profile.get('bedrock_thinking_variant') not in ('xai', 'openai_responses')
 

@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic_core import to_json
@@ -43,8 +43,9 @@ from ...messages import (
     ToolReturnPart,
 )
 from ...output import OutputDataT
+from ...run import AgentRunResult
 from ...tools import AgentDepsT, DeferredToolRequests
-from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, UIEventStream
+from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, OnCompleteFunc, UIEventStream
 from .._adapter import (
     capability_load_delta_payload,
     compaction_payload,
@@ -326,12 +327,24 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
                 return RunFinishedSuccessOutcome(pending_tool_call_ids=[call.tool_call_id for call in output.calls])
         return RunFinishedSuccessOutcome()
 
-    async def _closing_events(
+    def _closing_events(
         self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[BaseEvent] | None
     ) -> AsyncGenerator[BaseEvent, None]:
-        async with aclosing(super()._closing_events(exc, cancelled, on_cancel)) as events:
+        return self._mark_run_error(super()._closing_events(exc, cancelled, on_cancel))
+
+    def _dispatch_on_complete(
+        self, on_complete: OnCompleteFunc[BaseEvent] | None, result: AgentRunResult[Any]
+    ) -> AsyncGenerator[BaseEvent, None]:
+        return self._mark_run_error(super()._dispatch_on_complete(on_complete, result))
+
+    async def _mark_run_error(self, events: AsyncGenerator[BaseEvent, None]) -> AsyncGenerator[BaseEvent, None]:
+        """Forward `events`, marking the run errored when one is a `RUN_ERROR`, so no `RUN_FINISHED` follows it.
+
+        `RUN_ERROR` is terminal whoever emits it, such as an `on_error` override that doesn't call `super()`, or an
+        `on_complete` callback on a run that succeeded.
+        """
+        async with aclosing(events):
             async for event in events:
-                # `RUN_ERROR` is terminal whoever emits it, such as an `on_error` override that doesn't call `super()`.
                 if event.type == EventType.RUN_ERROR:
                     self._error = True
                 yield event
