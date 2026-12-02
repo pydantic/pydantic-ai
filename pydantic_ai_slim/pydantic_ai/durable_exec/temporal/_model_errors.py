@@ -44,7 +44,7 @@ from ...exceptions import (
 )
 from ...messages import ModelResponse
 from .._retry_after import model_error_retry_after
-from .._utils import mark_streamed_before_failing, streamed_before_failing
+from .._utils import ResolvedOutputModeResult, mark_streamed_before_failing, streamed_before_failing
 
 _DETAILS_KEY = 'pydantic_ai_model_error'
 """Marks the `ApplicationError` detail that holds an encoded model error."""
@@ -52,7 +52,9 @@ _DETAILS_KEY = 'pydantic_ai_model_error'
 _STREAMED_KEY = 'pydantic_ai_streamed_before_failing'
 """The detail that holds what a streamed request produced before the error ended it; see `mark_streamed_before_failing`."""
 
-_response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
+_streamed_adapter: TypeAdapter[ModelResponse | ResolvedOutputModeResult] = TypeAdapter(
+    ModelResponse | ResolvedOutputModeResult
+)
 
 _RETRY_MODEL_REQUEST_KEY = 'pydantic_ai_retry_model_request'
 """Marks the `ApplicationError` detail that holds a `RetryModelRequest`'s model name."""
@@ -195,7 +197,7 @@ def _crossing_details(error: ModelAPIError) -> tuple[dict[str, Any], ...]:
         return ()
     detail: dict[str, Any] = {_DETAILS_KEY: encoded}
     if (streamed := streamed_before_failing(error)) is not None:
-        detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
+        detail[_STREAMED_KEY] = _streamed_adapter.dump_python(streamed, mode='json')
     return (detail,)
 
 
@@ -298,7 +300,7 @@ def _rebuild(application_error: ApplicationError) -> ModelAPIError | Unsupported
         return None
     error = _decode(cast(dict[str, Any], encoded))
     if error is not None and (streamed := detail.get(_STREAMED_KEY)) is not None:
-        mark_streamed_before_failing(error, _response_adapter.validate_python(streamed))
+        mark_streamed_before_failing(error, _streamed_adapter.validate_python(streamed))
     return error
 
 

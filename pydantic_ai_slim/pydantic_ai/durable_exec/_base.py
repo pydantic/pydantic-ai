@@ -264,6 +264,25 @@ def _framework_metadata(request: ModelRequest) -> dict[str, Any]:
     return namespace if is_str_dict(namespace) else {}
 
 
+def _with_resolved_output_mode(
+    params: ModelRequestParams, model: Model, streamed: StreamedResponse, response: ModelResponse
+) -> ModelResponse | ResolvedOutputModeResult:
+    """What a streamed model request's unit hands the run: `response`, with the output mode `'auto'` resolved to if needed.
+
+    The run replays the response against the parameters it prepares again, in which the model resolves `'auto'`. A
+    model that answers through others, like a `FallbackModel` through its candidates, leaves that to the one that
+    answers, so the mode it resolved to is handed over with the response, whether the stream completed or failed
+    partway through.
+    """
+    if (
+        params.model_request_parameters.output_mode == 'auto'
+        and not unwrap_model(model)._answers_requests_itself  # pyright: ignore[reportPrivateUsage]
+        and (output_mode := streamed.model_request_parameters.output_mode) in ('tool', 'native', 'prompted')
+    ):
+        return ResolvedOutputModeResult(response=response, output_mode=output_mode)
+    return response
+
+
 class _ResolvedRequestModel(NamedTuple):
     model_ref: ReferenceType[Model]
     model_id: str | None
@@ -2078,6 +2097,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _model_request_stream_operation(
         self, params: ModelRequestParams
     ) -> ModelResponse | ResolvedOutputModeResult:
+        model: Model | None = None
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
         produced_output = False
@@ -2123,22 +2143,19 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 with suppress(Exception):
                     response = streamed.get()
             await self._withdraw_unreturned_response(params, response)
-            if produced_output and response is not None and isinstance(error, Exception):
+            if (
+                produced_output
+                and model is not None
+                and streamed is not None
+                and response is not None
+                and isinstance(error, Exception)
+            ):
                 # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall
                 # back from it as from a stream that failed to open, and should count the usage of what it produced.
-                mark_streamed_before_failing(error, response)
+                mark_streamed_before_failing(error, _with_resolved_output_mode(params, model, streamed, response))
             raise
         self._stamp_response(response, params.messages)
-        # The run replays the response against the parameters it prepares again, in which the model resolves `'auto'`.
-        # A model that answers through others, like a `FallbackModel` through its candidates, leaves that to the one
-        # that answers, so the mode it resolved to is returned with the response.
-        if (
-            params.model_request_parameters.output_mode == 'auto'
-            and not unwrap_model(model)._answers_requests_itself  # pyright: ignore[reportPrivateUsage]
-            and (output_mode := streamed.model_request_parameters.output_mode) in ('tool', 'native', 'prompted')
-        ):
-            return ResolvedOutputModeResult(response=response, output_mode=output_mode)
-        return response
+        return _with_resolved_output_mode(params, model, streamed, response)
 
     async def _withdraw_unreturned_response(self, params: ModelRequestParams, response: ModelResponse | None) -> None:
         """Withdraw a pending batch request whose unit failed after the request returned it, once it was sent.

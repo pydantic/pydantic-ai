@@ -159,21 +159,23 @@ class CountTokensResult:
 _STREAMED_BEFORE_FAILING = '_pydantic_ai_streamed_before_failing'
 
 
-def mark_streamed_before_failing(error: BaseException, response: ModelResponse) -> None:
+def mark_streamed_before_failing(error: BaseException, streamed: ModelResponse | ResolvedOutputModeResult) -> None:
     """Mark `error` as having ended a model stream in a durable unit after it produced output, with that output.
 
     The unit consumes the stream, delivering its events to any in-boundary event handler, before the run sees any
     of it. A failure partway through therefore reaches the run before the stream it opened, where it would read as
     a failure to open one: something to retry or fall back from, with no response to count the usage of. The mark
-    lets the run treat it as the failure of a stream that had started, as it does outside durable execution.
+    lets the run treat it as the failure of a stream that had started, as it does outside durable execution. Like a
+    completed stream's result, the output comes with the output mode `'auto'` resolved to when the unit's model
+    answers through others.
     """
-    setattr(error, _STREAMED_BEFORE_FAILING, response)
+    setattr(error, _STREAMED_BEFORE_FAILING, streamed)
 
 
-def streamed_before_failing(error: BaseException) -> ModelResponse | None:
+def streamed_before_failing(error: BaseException) -> ModelResponse | ResolvedOutputModeResult | None:
     """What a durable unit's model stream produced before `error` ended it, if `mark_streamed_before_failing` marked it."""
-    response = getattr(error, _STREAMED_BEFORE_FAILING, None)
-    return response if isinstance(response, ModelResponse) else None
+    streamed = getattr(error, _STREAMED_BEFORE_FAILING, None)
+    return streamed if isinstance(streamed, ModelResponse | ResolvedOutputModeResult) else None
 
 
 def _completed_stream(
@@ -288,9 +290,10 @@ class DurableModel(WrapperModel):
         def replay_request_parameters(output_mode: StructuredOutputMode | None = None) -> ModelRequestParameters:
             # The replay classifies each part against the parameters the unit's model sent, such as the output mode
             # `'auto'` resolves to. They're prepared once the unit returns, so a request the model rejects still fails
-            # inside the unit; the unit's model already warned about the settings it ignores. A completed stream from
-            # a model that answers through others, like a `FallbackModel`, comes with the mode the answering model
-            # resolved `'auto'` to, as preparing the request again here wouldn't resolve it.
+            # inside the unit; the unit's model already warned about the settings it ignores. A stream from a model
+            # that answers through others, like a `FallbackModel`, comes with the mode the answering model resolved
+            # `'auto'` to, whether it completed or failed partway through, as preparing the request again here
+            # wouldn't resolve it.
             parameters = model_request_parameters
             if output_mode is not None:
                 parameters = parameters.with_default_output_mode(output_mode)
@@ -307,8 +310,13 @@ class DurableModel(WrapperModel):
                 raise
             # The stream failed after it produced output, so it's handed over as a stream that fails partway
             # through rather than one that failed to open.
+            response, output_mode = (
+                (partial.response, partial.output_mode)
+                if isinstance(partial, ResolvedOutputModeResult)
+                else (partial, None)
+            )
             stream: CompletedStreamedResponse = _StreamedThenFailed(
-                partial, model_request_parameters=replay_request_parameters(), error=error
+                response, model_request_parameters=replay_request_parameters(output_mode), error=error
             )
         else:
             stream = _completed_stream(result, replay_request_parameters)
