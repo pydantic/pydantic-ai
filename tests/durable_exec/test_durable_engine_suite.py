@@ -38,6 +38,7 @@ from pydantic_ai.durable_exec.conformance import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
@@ -46,13 +47,15 @@ RAISED = f'the run raised UserError: {REFUSAL}'
 
 
 class _Config:
+    """Never asked: the stand-in's agents run outside any durable context, so no operation is dispatched."""
+
     def base(self, role: OperationConfigRole, *, operation_id: DurableOperationId) -> None:
-        return None
+        raise NotImplementedError
 
     def for_tool(
         self, role: OperationConfigRole, *, operation_id: DurableOperationId, tool: object | None, tool_name: str
     ) -> None:
-        return None
+        raise NotImplementedError
 
 
 class _Backend(CallableOperationBackend[None]):
@@ -65,7 +68,7 @@ class _Backend(CallableOperationBackend[None]):
         cache_key: tuple[object, ...],
         config: None,
     ) -> object:
-        return await body()
+        raise NotImplementedError
 
 
 class _Durability(BaseDurabilityCapability[None]):
@@ -155,7 +158,7 @@ def _counted(*counts: dict[str, int]) -> Callable[[], Mapping[str, int]]:
     return lambda: remaining.pop(0)
 
 
-def _suite(support: dict[str, Support] | None = None, **attributes: object) -> DurableEngineSuite:
+def _suite(support: dict[str, Support] | None = None, /, **attributes: object) -> DurableEngineSuite:
     suite_type = type('Suite', (DurableEngineSuite,), {'support': support or {}, **attributes})
     return suite_type()
 
@@ -179,10 +182,10 @@ async def _breaks(
     directory: Path,
     script: Calls | None = None,
     can_fork_mid_run: bool = True,
-    **attributes: object,
+    overrides: Mapping[str, object] | None = None,
 ) -> list[str]:
     """How the run and its recovery break a `supported` cell: what its failure message lists, or nothing."""
-    suite = _suite(cases={'case': script or _script()}, **attributes)
+    suite = _suite(cases={'case': script or _script()}, **(overrides or {}))
     try:
         await _judge(suite, engine, *counts, directory=directory, can_fork_mid_run=can_fork_mid_run)
     except AssertionError as error:
@@ -288,16 +291,18 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
     pinned = {'model_request_unit': model_request_unit, 'expected_units': expected_units}
     run = EngineRun('', 'other', ['model', 'tool', 'model'])
     searched = {'search': 2}
-    assert await _breaks(_Engine([run, run, run]), searched, searched, searched, directory=tmp_path, **pinned) == [
+    assert await _breaks(
+        _Engine([run, run, run]), searched, searched, searched, directory=tmp_path, overrides=pinned
+    ) == [
         f"the run returned 'other', not {ANSWER!r}",
         "a request was made more than once: {'search': 2}",
     ]
     followed = EngineRun('', ANSWER, ['model', 'tool', 'model', 'model'])
     engine = _Engine([followed, followed, followed])
-    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=_script(follow_ups=1), **pinned) == []
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=_script(follow_ups=1), overrides=pinned) == []
     assert engine.afters == [None, 2]
     drifted = EngineRun('', ANSWER, ['model', 'other'])
-    assert await _breaks(_Engine([drifted, drifted, drifted]), {}, {}, {}, directory=tmp_path, **pinned) == [
+    assert await _breaks(_Engine([drifted, drifted, drifted]), {}, {}, {}, directory=tmp_path, overrides=pinned) == [
         'the run recorded 1 `model` units, not one per call, one per follow-up and one to answer',
         "the calls record ('other',), not ('tool',). A recorded name is what a run from an earlier release recovers "
         'by: change it only with a compatibility note',
@@ -361,7 +366,12 @@ async def test_a_pinned_run_must_make_exactly_its_requests(tmp_path: Path) -> No
     async def breaks(made: dict[str, int]) -> list[str]:
         run = EngineRun('', ANSWER, ['model'])
         return await _breaks(
-            _Engine([run, run]), made, made, made, directory=tmp_path, expected_requests=expected_requests
+            _Engine([run, run]),
+            made,
+            made,
+            made,
+            directory=tmp_path,
+            overrides={'expected_requests': expected_requests},
         )
 
     assert await breaks({'store.write': 1}) == []
@@ -413,9 +423,11 @@ async def test_a_restarted_recovery_makes_each_request_once_more(tmp_path: Path)
     restart = Recovery('restart', 'reruns the entry task', issue=1)
     run = EngineRun('', ANSWER, ['tool'])
     engine = _Engine([run, EngineRun('', ANSWER, ['tool'])])
-    assert await _breaks(engine, {'a': 1}, {'a': 1}, {'a': 2}, directory=tmp_path, recovery=restart) == []
+    assert (
+        await _breaks(engine, {'a': 1}, {'a': 1}, {'a': 2}, directory=tmp_path, overrides={'recovery': restart}) == []
+    )
     engine = _Engine([run, EngineRun('', 'other', ['tool'])])
-    assert await _breaks(engine, {'a': 1}, {'a': 1}, {'a': 3}, directory=tmp_path, recovery=restart) == [
+    assert await _breaks(engine, {'a': 1}, {'a': 1}, {'a': 3}, directory=tmp_path, overrides={'recovery': restart}) == [
         "a restart made {'a': 2} again, not each of {'a': 1} once",
         f"recovery returned 'other', not {ANSWER!r}",
     ]
@@ -431,7 +443,7 @@ async def test_a_restarted_recovery_must_observe_the_same(tmp_path: Path) -> Non
     async def breaks(observed: list[str]) -> list[str]:
         run = EngineRun('', ANSWER, ['tool'], ['event:a'])
         engine = _Engine([run, EngineRun('', ANSWER, ['tool'], observed)])
-        return await _breaks(engine, {}, {}, {}, directory=tmp_path, recovery=restart)
+        return await _breaks(engine, {}, {}, {}, directory=tmp_path, overrides={'recovery': restart})
 
     assert await breaks(['event:a']) == []
     assert await breaks([]) == ["recovery lost ['event:a']"]
@@ -603,7 +615,7 @@ async def test_a_refusal_mid_run_may_repeat_requests_under_a_restarting_engine(t
     restart = Recovery('restart', 'reruns the entry task', issue=1)
     run = EngineRun('', REFUSAL, ['model'])
     engine = _Engine([run, EngineRun('', REFUSAL, ['model'])])
-    assert await _breaks(engine, {}, {'a': 1}, directory=tmp_path, recovery=restart) == [RAISED]
+    assert await _breaks(engine, {}, {'a': 1}, directory=tmp_path, overrides={'recovery': restart}) == [RAISED]
 
 
 @pytest.mark.parametrize('recovery', [Recovery('replay'), Recovery('restart', 'reruns the entry task', issue=1)])
@@ -616,7 +628,7 @@ async def test_a_refusal_mid_run_must_keep_what_it_observed(recovery: Recovery, 
     async def breaks(observed: list[str]) -> list[str]:
         run = EngineRun('', REFUSAL, ['model'], ['event:a', 'enqueued:b'])
         engine = _Engine([run, EngineRun('', REFUSAL, ['model'], observed)])
-        return await _breaks(engine, {}, {}, directory=tmp_path, recovery=recovery)
+        return await _breaks(engine, {}, {}, directory=tmp_path, overrides={'recovery': recovery})
 
     assert await breaks(['enqueued:b', 'event:a']) == [RAISED]
     assert await breaks(['event:a', 'event:a']) == [
@@ -633,6 +645,7 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
     """
 
     async def ask(ctx: RunContext[None]) -> None:
+        assert isinstance(ctx.model, Model)
         assert (await Agent(ctx.model).run('nested')).output == ANSWER
 
     nested = {'model.unprompted_request': 1}
@@ -644,9 +657,9 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
 
     pinned = {'expected_requests': expected_requests}
     engine = _Engine([run, run], executes=True)
-    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, **pinned) == []
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []
     engine = _Engine([run, run], executes=True, reruns=True)
-    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, **pinned) == [
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == [
         "recovery made a request again: {'model.unprompted_request': 1} became {'model.unprompted_request': 2}"
     ]
 
