@@ -128,9 +128,8 @@ class Search(Plugin):
 ```
 
 Restart Pax to discover the drop-in, or use /plugins enable search while running.
-The agent has the search tools on the next prompt and /greet Ada prints Hello Ada.
-Use /plugins reload search after editing. Alternatively install an importable
-Python package in Pax's Python environment and run /plugins add search
+/greet Ada prints Hello Ada. Use /plugins reload search after editing. Or
+install a package in Pax's Python environment and run /plugins add search
 my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability
 class. For a bare capability class, the optional JSON supplies constructor
@@ -179,21 +178,14 @@ delete its source file yourself to remove it from disk.
 
 ### Repository instruction boundaries
 
-The built-in repo_context plugin's `walk_up` option, on by default, loads ancestor
-instructions. List the inclusive stops with
-`/set repo_context.walk_up_roots '["~", "/srv/projects"]'` (default `["~"]`,
-home): roots are resolved, following symlinks, and the walk stops at the nearest
-one containing the workspace, or at the repository root when none does.
-Authorize shared instruction targets with
-`/set repo_context.autoload_symlink_roots '["~/agent-context"]'` (default `[]`).
+Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.clai/settings.json`; effective next run) configure `repo_context`:
 
-Use absolute paths, `~`, or `~/...`, and single-quote the whole JSON list,
-which also covers paths containing spaces. Keep these user-only settings out of
-plugin JSON and `.clai/settings.json`; changes apply next run. Choose a directory
-containing only trusted instructions, not `/` or all of home. See the user
-reference's Repository instructions section for setup and path rules, and
-[Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
-for loading and backend requirements.
+- `repo_context.walk_up_roots` (default `["~"]`): inclusive stops for `walk_up` (resolved through symlinks; nearest containing the workspace, else repo root).
+- `repo_context.autoload_symlink_roots` (default `[]`): authorized external symlink target directories (trusted instruction dirs only, not `/` or all of home).
+- `repo_context.global_file_paths` (default `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`): user-global files loaded before repo instructions (`[]` or `{"global_files": false}` turns them off).
+
+See the user reference's Repository instructions section and
+[Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks).
 
 ### Git plugins
 
@@ -209,12 +201,29 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. The conversation remains visible, and the question stays pinned
-above its choices while output streams. Enter or a number selects;
-for multiple selections it toggles, then Done submits. /plugins disable ask_user removes the tool. To answer the
+ask_user_question. /plugins disable ask_user removes the tool. To answer the
 questions somewhere other than the terminal, declare ask_user again with a
 module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
 own async answerer; see PLUGINS.md.
+
+With input.questions set to composer, pending questions and approvals instead leave
+composer focus, cursor, undo history, draft and attachments intact. F2 explicitly focuses
+the question's choices; F2 returns to the composer. Sending a draft while a question waits
+then offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
+resets it. Each later question in a batch requires review or an explicit routing
+choice. Generic send, steering, queued prompts, custom text and this preference
+never approve tools. Approvals require explicit F2 focus before choosing an
+approval option. The live composer uses one input reader for all these controls;
+standalone answerers keep their exclusive picker handoff.
+
+/input configures send, steer and newline bindings and Mac/PC/neutral labels.
+Labels do not detect key transport or recover modifiers lost over SSH. /input test
+explicitly shows decoded keys/actions without submitting, interrupting, or
+showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
+fallback in the composer and custom answers, never question confirmation, except
+on Windows, where Ctrl+Enter and Ctrl+J steer.
+F4 shows the queue's Edit, Remove and Steer actions. See the reference's
+Keyboard setup and Prompt area sections for the complete controls.
 
 The inline `ask_user_question` picker also offers `Other (type answer)`.
 Choose it to type your own answer instead of the suggested options, including for
@@ -243,7 +252,7 @@ settings with:
 Traces carry Pax's own version as service.version; LOGFIRE_SERVICE_VERSION
 and OTEL_SERVICE_VERSION do not change it.
 
-Other options are service_name (default pydantic-clai2), send_to_logfire
+Other options are service_name (default pydantic-ai-pax), send_to_logfire
 (default "if-token-present", or false), token (the name of a /keys entry
 holding a Logfire write token, as {"name": "CLAI2_LOGFIRE_TOKEN"}, whose project
 then receives the telemetry), variables_key (the name of a /keys entry holding a
@@ -350,6 +359,7 @@ return a replacement string or a boolean to decide a host action.
 from collections.abc import Sequence
 
 from pydantic import BaseModel
+from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Capability
 from pydantic_ai_pax.plugins import Plugin, TurnStart
 
@@ -363,14 +373,26 @@ class Concise(Plugin[Options]):
         event.text = self.settings.prefix + event.text
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        tools = Capability[None](instructions='Use word_count for exact counts.')
+        tools = Capability[None](instructions='Use word_count and line_count.')
 
         @tools.tool_plain
         def word_count(*, text: str) -> int:
             return len(text.split())
 
+        @tools.tool
+        async def line_count(ctx: RunContext[None], path: str) -> int:
+            try:
+                return len((await ctx.workspace.read_text(path)).splitlines())
+            except FileNotFoundError:
+                raise ModelRetry(f'{path} does not exist.')
+
         return (tools,)
 ```
+
+A tool that takes `ctx: RunContext[None]` first gets the run's context:
+`ctx.workspace`, `ctx.messages`, and `ctx.deps` (None in Pax). Read files through
+the workspace, as `line_count` does, not `Path` or `open()`, which read Pax's own
+machine. The workspace follows the agent into a sandbox and respects read-only limits.
 
 Pass options as JSON with /plugins add NAME module '{"prefix": "..."}'. Settings
 are validated when the plugin loads; a plugin without a type parameter takes none.
@@ -691,7 +713,7 @@ Choose one source of coding tools, never both: either keep Coder() in
 capabilities as above, or drop it from capabilities and call chat(agent,
 deps=None, builtin_plugins=DEFAULT_PLUGINS) with DEFAULT_PLUGINS from
 pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
-/plugins manage them. Passing both loads two sets of coding tools. A fully custom protocol belongs in a Pydantic AI Model and
+/plugins manage them. A fully custom protocol belongs in a Pydantic AI Model and
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
 classes for required methods. Supply that Model instance to Agent as above.
@@ -818,9 +840,12 @@ than monkeypatching a private global registry.
 from a local browser UI instead; the built-in `web` plugin is a worked example of
 `host.send_input`, `host.complete`, `host.sessions`, `host.plugins`, and `on_command_end`.
 
-`pax -p "PROMPT" -m PROVIDER:NAME` runs one saved turn and prints only the final
-answer. Prompt text is required as an argument; stdin is not read. Use
-`--resume SESSION-ID` to continue saved history without opening the browser.
+`pax PROMPT` or `pax -p "PROMPT"` (with `-m PROVIDER:NAME` if needed) runs one saved
+turn and prints only the final answer. Words after `--` are always prompt text.
+`-p` with no text, or the prompt `-`, reads the prompt from stdin. A string output
+prints as it is and any other output as JSON; `--output-format json` prints a JSON
+object with an `output` key. Use `--resume SESSION-ID` to continue saved history
+without opening the browser.
 The `ask_user` plugin is skipped without changing saved preferences. Full-screen
 requests fail, stream renderers are not called, and host console output is
 suppressed. Plugins must not read input or print directly to stdout. Errors go

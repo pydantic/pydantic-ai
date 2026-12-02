@@ -1,87 +1,132 @@
-"""Lifecycle events for history compaction.
-
-One event family shared by everything that compacts history client-side: the provider-native
-[`OpenAICompaction`][pydantic_ai.models.openai.OpenAICompaction] capability in stateless mode, and the
-model-agnostic [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/compaction/) strategies.
-Subscribers use one vocabulary regardless of which mechanism is doing the compacting.
-
-The events are only emitted where the compacting code runs client-side and can observe (or decide)
-the compaction. Server-side compaction — Anthropic's `context_management`, OpenAI's stateful mode —
-happens inside the model response itself, surfacing as a
-[`CompactionPart`][pydantic_ai.messages.CompactionPart] in the stream instead.
-"""
+"""The types the [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] capability hook takes and returns."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import CapabilityEvent
+from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage
+from pydantic_ai.usage import RequestUsage
 
-COMPACTION_EVENT_NAMESPACE = 'compaction'
-"""The [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] namespace of the compaction event family."""
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model, ModelRequestParameters
+    from pydantic_ai.settings import ModelSettings
+
+__all__ = ('CompactionModelRequest', 'CompactionRequest', 'CompactionResult')
 
 
-@dataclass(repr=False, kw_only=True)
-class CompactionStartEvent(CapabilityEvent, namespace=COMPACTION_EVENT_NAMESPACE, name='start', dispatch='immediate'):
-    """Emitted before history is compacted; listeners may [`cancel()`][pydantic_ai.capabilities.CompactionStartEvent.cancel] the attempt.
+@dataclass(frozen=True, kw_only=True)
+class CompactionModelRequest:
+    """The request the conversation would send the model, for a handler that compacts with it.
 
-    Dispatched immediately: the emitter awaits the listener chain before proceeding and honors
-    [`cancelled`][pydantic_ai.capabilities.CompactionStartEvent.cancelled], so a
-    capability (or app code via `hooks.on.event`) can hold compaction while it's mid-activity.
-    Cancelling skips this attempt only — the compacting capability re-attempts the next time its
-    trigger condition is met.
+    Core builds it, for each attempt, from the request as the
+    [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] hooks left it.
     """
 
-    strategy: str
-    """A stable identifier for the compacting mechanism, e.g. `'openai'` or `'summarizing'`.
+    model: Model
+    """The model that will serve the request the compacted history is sent with.
 
-    Emitters must pick an explicit identifier that is safe to persist and branch on — never a
-    Python class name, which a refactor could silently change under dashboards and stored records.
+    Under [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] this is the candidate the attempt is for,
+    not the step's model in [`RunContext.model`][pydantic_ai.tools.RunContext.model]. Under durable execution
+    it's the model durability wrapped, so a request made through it runs as a durable model operation, like
+    [`compact_messages`][pydantic_ai.models.Model.compact_messages].
     """
 
-    messages_before: int
-    """The number of messages subject to this compaction attempt.
+    settings: ModelSettings | None
+    """The settings the conversation's request will be sent with."""
 
-    Emitters that compact a slice of the history (e.g. everything except the current request)
-    count that slice, not the full message list.
+    parameters: ModelRequestParameters
+    """The tools, output schema and other parameters the conversation's request will be sent with."""
+
+
+@dataclass(kw_only=True)
+class CompactionRequest:
+    """What a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook is asked to compact, and for which model."""
+
+    reason: CompactionReason
+    """Why compaction was requested.
+
+    The reason passed to [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction], or
+    `'context_overflow'` when the model rejected the attempt for exceeding its context window.
     """
 
-    tokens_before: int | None = None
-    """The emitter's (typically estimated) token size of the history being compacted, when it has one."""
+    messages: list[ModelMessage]
+    """The run's history, ending with the request being answered, as this request shows it.
 
-    cancelled: bool = False
-    """Whether a listener cancelled this compaction attempt."""
+    The model request hooks' substitutions for this request are applied, like a file described for a model that can't
+    read it, and what they only add for this request, like a reminder, or leave out of it is left out: see
+    [request-only changes and compaction](../capabilities/custom.md#request-only-changes-and-compaction). The history
+    gets the persistent originals of the messages you keep, and the request sent after the compaction gets this
+    request's additions again. A [request-scoped][pydantic_ai.messages.SystemPromptPart.scope] prompt is here with its
+    `scope`: keep it out of a summary as standing content, since it only applies to its own request.
+    """
 
-    cancel_reason: str | None = None
-    """The reason given by the cancelling listener, if any."""
+    conversation_request: CompactionModelRequest
+    """The model, settings and parameters the conversation's own request will be sent with. Core builds it.
 
-    def cancel(self, reason: str | None = None) -> None:
-        """Cancel this compaction attempt.
+    An expert input, for a handler that compacts *with the conversation's own request*: the serving model's native
+    compaction, or a summary sent with the same settings and tools so it reads the provider's prompt cache. A
+    handler with a summarizer model of its own ignores it and uses its own settings. Its
+    [`model`][pydantic_ai.capabilities.CompactionModelRequest.model] is the model the compacted history is for.
+    """
 
-        Args:
-            reason: Optional human-readable reason, stored on
-                [`cancel_reason`][pydantic_ai.capabilities.CompactionStartEvent.cancel_reason].
-        """
-        self.cancelled = True
-        self.cancel_reason = reason
+    focus: str | None = None
+    """What the compaction should keep, if the request said, like the argument to a `/compact` command."""
 
 
-@dataclass(repr=False, kw_only=True)
-class CompactionEndEvent(CapabilityEvent, namespace=COMPACTION_EVENT_NAMESPACE, name='end'):
-    """Emitted after history was actually compacted (not when an attempt was cancelled or a no-op)."""
+@dataclass(kw_only=True)
+class CompactionResult:
+    """The history a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook compacted."""
 
-    strategy: str
-    """Identifies the compaction mechanism, matching
-    [`CompactionStartEvent.strategy`][pydantic_ai.capabilities.CompactionStartEvent.strategy]."""
+    messages: list[ModelMessage]
+    """The history that replaces [`CompactionRequest.messages`][pydantic_ai.capabilities.CompactionRequest.messages].
 
-    messages_before: int
-    """The number of messages the compaction operated on."""
+    It has to contain `part` and end with the request being answered, and it can keep any other messages, like
+    the most recent turns or, for OpenAI, the user messages the provider kept next to its compaction item. When
+    `part` is in a `ModelRequest`, the standing system prompt the given history opens with, its leading
+    `SystemPromptPart`s, has to stay first, ahead of `part`, so it's still sent as the system prompt.
+    """
 
-    messages_after: int
-    """The number of messages that replaced them."""
+    part: CompactionPart
+    """The part in `messages` that marks where the compacted history starts.
 
-    tokens_before: int | None = None
-    """The history's token size before compaction, when the emitter knows it."""
+    A provider's compaction part goes in the [`ModelResponse`][pydantic_ai.messages.ModelResponse] it arrived
+    in, and a summary you wrote in a [`ModelRequest`][pydantic_ai.messages.ModelRequest], without `provider_name`.
+    It needs a summary in `content`, or a provider's encrypted content, so the history it replaces isn't lost.
+    """
 
-    tokens_after: int | None = None
-    """The history's token size after compaction, when the emitter knows it."""
+    handler: str
+    """A stable identifier for what compacted, like `'openai'` or `'summarizing'`.
+
+    It's reported on [`CompactionRecord.handler`][pydantic_ai.messages.CompactionRecord.handler], on the run result
+    and in the [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]'s record. Pick an identifier that is
+    safe to persist and branch on, never a Python class name.
+    """
+
+    usage: RequestUsage = field(default_factory=RequestUsage)
+    """What the compaction cost, for compaction that made model requests.
+
+    It's counted in the run's usage, and checked against its usage limits. Without a `cost`, it's priced as a
+    request to [`CompactionModelRequest.model`][pydantic_ai.capabilities.CompactionModelRequest.model].
+    """
+
+    kept_from: int | None = None
+    """The index in `messages` where the messages kept as they were start.
+
+    The messages from this index on have to be the last messages of
+    [`CompactionRequest.messages`][pydantic_ai.capabilities.CompactionRequest.messages], unchanged; everything
+    before it, `part` included, stands in for the rest of that history. A store that keeps the full conversation
+    uses it to tell which of the original messages were summarized; see
+    [`CompactionRecord`][pydantic_ai.messages.CompactionRecord].
+
+    Set it to where your handler's kept tail starts: after the summary when you keep the latest turns as they
+    were, or at the request being answered, the last message, when you keep nothing else. When it's `None`, core
+    uses the longest tail after the message holding `part` that matches the end of the history it was given.
+    """
+
+    metadata: dict[str, Any] | None = None
+    """Additional data about the compaction, reported on [`CompactionRecord.metadata`][pydantic_ai.messages.CompactionRecord.metadata].
+
+    For example what a later request needs to know about the compaction, like the provider-side state it relies on.
+    It's serialized with the run result, so keep it to JSON-compatible values.
+    """

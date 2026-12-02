@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -44,6 +45,7 @@ _logger = logging.getLogger(__name__)
 _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
 
 
+@positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
 class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
@@ -87,6 +89,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     tiers: Sequence[CompactionStrategy[AgentDepsT]]
     """Strategies to apply in order, cheap-to-expensive.  The last is typically a summarizer."""
 
+    _: KW_ONLY
     target_tokens: int | None = None
     """Stop escalating once the estimated token count is at or below this value.
 
@@ -128,9 +131,9 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Exceptions that skip a failing tier on this capability's own trigger, rather than failing the run.
 
     Defaults to model failures, so programming errors and usage limits propagate. Pass `()` to
-    propagate every exception. Unlike `FallbackCompaction.fallback_on`, this includes
-    `UnexpectedModelBehavior`, which a summary tier raises when it exhausts its retries: the next
-    tier can still shrink the history without that tier's model.
+    propagate every exception. Includes `UnexpectedModelBehavior`, which a summary tier raises when
+    it exhausts its retries, so the next tier can still shrink the history without that tier's
+    model; `FallbackCompaction.fallback_on` uses the same selection.
     """
 
     def __post_init__(self) -> None:

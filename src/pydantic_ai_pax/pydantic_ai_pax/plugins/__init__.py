@@ -26,6 +26,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
 from pydantic_ai_harness.sub_agents import DelegationOutcome
@@ -34,6 +35,12 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
 from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.runtime.auxiliary_usage import (
+    AuxiliaryUsage as AuxiliaryUsage,
+    has_recorded_usage,
+    merge_auxiliary_usage,
+    usage_from_messages,
+)
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
 
@@ -68,6 +75,21 @@ class Conversation(Protocol):
     @property
     def messages(self) -> list[ModelMessage]:
         """A snapshot of the retained messages."""
+        ...
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Auxiliary model usage (such as compaction summaries or naming) recorded for this conversation."""
+        ...
+
+    async def record_usage(
+        self,
+        source: str,
+        messages: Sequence[ModelMessage],
+        *,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record usage from the `ModelResponse`s in `messages` under `source` without altering retained history."""
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -193,7 +215,7 @@ class SidePanel:
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
 """Where a plugin's declaration came from, as `/plugins` labels it."""
 PluginStatus = Literal['on', 'off', 'idle', 'failed', 'included']
-"""Loaded; turned off; on but not loaded; on but failed to load; kept off because another loaded plugin includes it."""
+"""Loaded; turned off; on but not loaded; on, or named by `pax -x` for this launch, but failed to load; kept off because another loaded plugin includes it."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -578,6 +600,7 @@ class Transcript:
         Without a `conversation_id`, a new random one identifies the transcript.
         """
         self._messages = list(messages)
+        self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self.step_store: StepStore | None = None
         self.model = model
         self.conversation_id = conversation_id or str(uuid4())
@@ -587,6 +610,28 @@ class Transcript:
     def messages(self) -> list[ModelMessage]:
         """A snapshot of the retained messages, like `Session.messages`; edit through `replace_messages`."""
         return list(self._messages)
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Auxiliary model usage recorded for this transcript."""
+        return tuple(self._auxiliary_usage.values())
+
+    async def record_usage(
+        self,
+        source: str,
+        messages: Sequence[ModelMessage],
+        *,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record auxiliary usage from `messages` in memory for this transcript."""
+        if conversation_id is not None and conversation_id != self.conversation_id:
+            return
+        usage, unpriced = usage_from_messages(messages)
+        if not has_recorded_usage(usage):
+            return
+        self._auxiliary_usage[source] = merge_auxiliary_usage(
+            self._auxiliary_usage.get(source), source, usage, unpriced
+        )
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Swap the retained history."""
@@ -701,7 +746,8 @@ class InstallProgress:
 
     `installing` comes first, then `output` for each line uv prints, then one of `failed` when uv fails,
     `installed` when Pax must be started again by hand, or `restarting` when Pax is about to exit and
-    start the new build in its place.
+    start the new build in its place. A `clai2` moving to a `pax` another session already installed
+    skips straight to `installed` or `restarting`.
     """
 
     stage: UpdateStage
@@ -912,6 +958,14 @@ async def bare_screen() -> AsyncGenerator[None]:
     yield
 
 
+class ComposerAnswerer(Protocol):
+    """Put a question to a session's terminal composer; see `PluginHost.ask_in_composer`."""
+
+    async def __call__(
+        self, request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+    ) -> AskUserResponse | None: ...
+
+
 class PluginHost(Generic[DepsT]):
     """What Pax gives a plugin to talk to: the terminal, the conversation, and its saved settings.
 
@@ -945,6 +999,7 @@ class PluginHost(Generic[DepsT]):
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
+        composer: ComposerAnswerer | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
@@ -957,7 +1012,7 @@ class PluginHost(Generic[DepsT]):
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
-        and `default_model_name` names it without building it.
+        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`.
 
         The shell passes its own `conversation` and `status`; a host built elsewhere gets a
         `Transcript` and a detached status row, so a plugin needs no special case for either.
@@ -994,14 +1049,15 @@ class PluginHost(Generic[DepsT]):
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
         self._model_settings = model_settings
+        self._composer = composer
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, and `interrupt` follow `live.current()`, the
-        session whose moment, command, or run is being handled, else the session that loaded it (once
-        that one has closed, the oldest live session). Its other attributes, such as `conversation` and
-        `status`, always name the session that loaded it.
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and `ask_in_composer` follow
+        `live.current()`, the session whose moment, command, or run is being handled, else the session that
+        loaded it (once that one has closed, the oldest live session). Its other attributes, such as
+        `conversation` and `status`, always name the session that loaded it.
         """
 
     async def resolve_model(self, name: str) -> Model | str:
@@ -1100,6 +1156,25 @@ class PluginHost(Generic[DepsT]):
             raise KeyError(key)
         return self._setting(key)
 
+    async def ask_in_composer(
+        self, request: AskUserRequest, /, *, approval: bool = False, preamble: RenderableType | None = None
+    ) -> AskUserResponse | None:
+        """Ask `request` in the session's terminal composer: it waits above the draft until it is answered.
+
+        It never takes the composer's focus: F2 does. With `approval`, the request asks whether a held tool call
+        may run, so only a choice made with that focus answers it; text sent from the composer never does.
+        `preamble` is printed in the session's transcript first, as `TerminalAnswerer` prints a held command.
+
+        A session the terminal does not show keeps the request until it is shown, never answered unseen, so race
+        it with another way to answer, as the web UI does, and cancel the call once that one answers. `None`
+        when no composer serves the session, as while the user keeps questions in the picker (`input.questions`,
+        the default), on a host built without one, before the editor opens, or in a Pax with no terminal or one
+        that reads lines: ask in a picker of your own then.
+        """
+        if self._composer is None:
+            return None
+        return await self._composer(request, approval=approval, preamble=preamble)
+
     def interrupt(self) -> bool:
         """Cancel the running turn or command, as Esc does; `False` when nothing was running.
 
@@ -1169,6 +1244,8 @@ class PluginHost(Generic[DepsT]):
 
     def save_settings(self, settings: BaseModel, /) -> None:
         """Remember new settings for this plugin, as `plugins add` would; they are stored in plaintext.
+
+        A plugin loaded for one launch with `pax -x` keeps its saved enabled flag as it was.
 
         Never save a secret: keep it in `/keys` and save a `KeyReference` naming it. A host built
         outside the loader keeps the change for this load only. Raises `ValueError`, saving nothing,

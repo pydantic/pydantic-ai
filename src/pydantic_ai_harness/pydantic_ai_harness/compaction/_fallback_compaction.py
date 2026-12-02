@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.trace import NoOpTracer
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UserError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -28,6 +28,7 @@ from pydantic_ai_harness.compaction._shared import (
     compact_with_span,
     context_for_request,
     estimate_context_tokens,
+    estimate_message_tokens,
     estimate_token_count,
     record_compaction_reclaim,
     resolve_token_trigger,
@@ -55,8 +56,9 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     """Try compaction strategies in order, falling back when one raises.
 
     Each attempt receives a fresh list containing the original message objects.
-    `fallback_on` defaults to model API errors, including an exhausted `FallbackModel`, so
-    programming errors pass through. The last matching exception is re-raised if every strategy
+    `fallback_on` defaults to model API errors, including an exhausted `FallbackModel`, and
+    `UnexpectedModelBehavior`, such as a summary that failed its retries, so programming errors
+    and usage limits pass through. The last matching exception is re-raised if every strategy
     fails. Entries must derive from `Exception`, so cancellation and other `BaseException`
     subclasses are never caught.
     """
@@ -64,7 +66,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     strategy_id = 'fallback'
 
     fallback_chain: Sequence[CompactionStrategy[AgentDepsT]]
-    fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup)
+    fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior)
 
     max_tokens: int | None = field(default=None, kw_only=True)
     """Trigger when estimated context tokens exceed this value. `None` disables."""
@@ -376,11 +378,32 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
             self.max_tokens, self.max_fraction, model, self.fallback_context_window, self.context_window
         )
         assert trigger is not None, 'a background compaction needs a trigger'
-        reclaimed = estimate_token_count(messages, self.tokenizer) - estimate_token_count(held, self.tokenizer)
+        reclaimed = _reclaimed_tokens(messages, held, self.tokenizer)
         tokens = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=parameters) - reclaimed
         if reclaimed <= 0 or tokens > trigger:
             return None, 'stale'
         return held, 'used'
+
+
+def _reclaimed_tokens(
+    messages: Sequence[ModelMessage], held: Sequence[ModelMessage], tokenizer: Callable[[str], int] | None
+) -> int:
+    """How many tokens swapping *held* in for *messages* takes off the anchored estimate of *messages*.
+
+    The tail the two share is left out, and what each has before it is measured with
+    `estimate_message_tokens`, so the region the compaction replaced is counted from the usage
+    reported within it, as the anchored estimate counted it, rather than from its text alone: the
+    text estimate prices content the provider bills heavily, such as an image, far below the anchor.
+    Usage spanning into the shared tail measures part of it, so it isn't credited, and neither is a
+    region's share of the request overhead the first usage measured. Those stay counted, as the text
+    estimate counted them.
+    """
+    shared = 0
+    while shared < min(len(messages), len(held)) and messages[-1 - shared] == held[-1 - shared]:
+        shared += 1
+    replaced = estimate_message_tokens(messages[: len(messages) - shared], tokenizer)
+    replacement = estimate_message_tokens(held[: len(held) - shared], tokenizer)
+    return sum(replaced) - sum(replacement)
 
 
 def _is_exception_type(value: object) -> bool:

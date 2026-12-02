@@ -15,7 +15,6 @@ import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from datetime import UTC, datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -23,6 +22,7 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -40,7 +40,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
-from pydantic_ai_harness.compaction._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -49,6 +48,7 @@ from pydantic_ai_harness.compaction._receipts import (
     format_receipt,
     is_receipt_message,
     make_receipt_part,
+    receipt_capability_id,
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
@@ -73,6 +73,7 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     extract_previous_summary,
     format_transcript,
     is_legacy_summary,
+    record_summary_calls,
     write_summary,
 )
 from pydantic_ai_harness.compaction._summary import WrittenSummary, is_summary_part, summary_request
@@ -258,6 +259,18 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     tokenizer: Callable[[str], int] | None = None
     """Optional token counter; defaults to the built-in text estimate."""
 
+    judge_capabilities: Sequence[AbstractCapability[None]] = ()
+    """Capabilities attached to the internal judge agent that scores each step.
+
+    The judge runs on its own `Agent`, so capabilities on the outer agent do not run on it.
+    Capabilities listed here do, with every hook of each judge request. Unlike
+    `SummarizingCompaction`, which builds its agent per call, the judge agent is constructed once
+    in `__post_init__`, so changing `judge_capabilities` after construction has no effect (calling
+    `with_focus` rebuilds it).
+
+    The judge agent has no `deps`, so these are `AbstractCapability[None]`.
+    """
+
     id: str | None = 'relevance_compaction'
     """Stable identity for durable operations; two on one agent merge into one."""
 
@@ -298,6 +311,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_JUDGE_INSTRUCTIONS,
             output_type=_StepRelevance,
+            capabilities=list(self.judge_capabilities),
         )
         # The judge's prompt carries the conversation, so it must not inherit global instrumentation that
         # could ignore the host agent's content settings.
@@ -527,6 +541,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # Without an anchor the earlier summary is summarized again, as `SummarizingCompaction` does.
             summarized = [ModelRequest(parts=earlier), *summarized]
         written = await self._summarize(ctx, summarized, previous)
+        record_summary_calls(written)
         # A result recorded before the write time was kept is a bare `str`, and its summary goes without one.
         text, created_at = (written, None) if isinstance(written, str) else (written.text, written.created_at)
         # The summarizer is reused as configured, including its cross-model bridge note.
@@ -555,7 +570,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             handle=handle,
             has_summary=has_summary,
         )
-        return ModelRequest(parts=[make_receipt_part(text)])
+        return ModelRequest(parts=[make_receipt_part(text, capability_id=receipt_capability_id(ctx, self))])
 
     @durable_operation('judge')
     async def _judge_steps(
@@ -637,9 +652,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         type keeps the `str` an earlier version recorded, so a durable run started before it replays.
         """
         assert self.summarizer is not None
-        text = await write_summary(self.summarizer, messages, ctx, previous_summary=previous_summary)
-        # The time is recorded with the text, so a replay restores the summary's metadata exactly.
-        return WrittenSummary(text, datetime.now(UTC))
+        # The time and request count are recorded with the text, so a replay restores the summary's metadata and span
+        # attributes exactly.
+        return await write_summary(self.summarizer, messages, ctx, previous_summary=previous_summary)
 
 
 def _split_steps(messages: Sequence[ModelMessage], counts: Sequence[int], start: int, end: int) -> list[_Step]:

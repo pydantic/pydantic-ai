@@ -1,7 +1,7 @@
 """`FallbackCompaction(background_start=...)`: summarize ahead of the trigger, swap the summary in when due."""
 
 import asyncio
-from collections.abc import AsyncIterator, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -12,8 +12,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, ModelHTTPError, RunContext, UserError
-from pydantic_ai.capabilities import AbstractCapability, CompactionStartEvent, on_event
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    BinaryContent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -21,6 +22,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -30,7 +32,6 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
-    TieredCompaction,
 )
 from pydantic_ai_harness.compaction._fallback_compaction import MAX_BACKGROUND_COMPACTIONS
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -510,46 +511,65 @@ def test_background_start_needs_a_trigger() -> None:
         FallbackCompaction(fallback_chain=[SlidingWindowCompaction(max_messages=1)], background_start=0.5)
 
 
-@dataclass
-class _RecordStarts(AbstractCapability[None]):
-    strategies: list[str] = field(default_factory=list[str])
+async def compact_image_history(summarizer: Summarizer, prompt: str) -> list[ModelMessage]:
+    """An image billed at 900 tokens, which the text estimate can't see, is summarized away, then `prompt` follows.
 
-    @on_event(CompactionStartEvent)
-    async def record(self, ctx: RunContext[None], event: CompactionStartEvent) -> None:
-        self.strategies.append(event.strategy)
-
-
-async def test_background_work_emits_no_compaction_events_from_a_composed_tier() -> None:
-    summarizer = Summarizer()
-    summarizer.release.set()
-    tiered = TieredCompaction[None](
-        tiers=[
-            SummarizingCompaction(
-                model=FunctionModel(summarizer, model_name='summarizer'),
-                keep_messages=1,
-                preserve_first_user_message=False,
-            )
-        ],
-        target_tokens=1,
-    )
-    compaction = FallbackCompaction[None](fallback_chain=[tiered], max_tokens=TRIGGER, background_start=0.5)
-    recorder = _RecordStarts()
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    # A listener on an immediately dispatched event streams the run, so the model streams too.
-    streaming = Agent(
-        FunctionModel(stream_function=stream, model_name='main'),
-        deps_type=type(None),
-        capabilities=[recorder, compaction],
-    )
-    first = await streaming.run('next', message_history=opening(1_100), conversation_id='c')
+    The overhead before the first response, instructions and tool definitions, is 200 tokens.
+    """
+    compaction = chain(summarizer)
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hi'),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=200)),
+        ModelRequest(parts=[UserPromptPart(['look', BinaryContent(b'\x89PNG', media_type='image/png')])]),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1_100)),
+    ]
+    first = await agent(Main([1_150]), compaction).run('next', message_history=history, conversation_id='c')
     await summarizer.wait_started()
-    # A streamed response reports a small estimate, so the prompt alone takes the request over the trigger.
-    second = await streaming.run(OVER * 3, message_history=first.all_messages(), conversation_id='c')
+    summarizer.release.set()
+    second = await agent(Main([500]), compaction).run(prompt, message_history=first.all_messages(), conversation_id='c')
+    assert 'c' not in compaction.background_conversations
+    return second.all_messages()
 
-    assert summaries(second.all_messages()) == ['summary 1']
-    assert summarizer.calls == 1, 'the background summary was used, not written again in the run'
-    # Only the run's own swap emits; the tiers the background work composed emitted nothing.
-    assert recorder.strategies == ['fallback']
+
+async def test_held_summary_of_content_the_text_estimate_underprices_is_used() -> None:
+    """About 1,200 tokens after the swap: the image's billed size, not its text estimate, is what the summary freed."""
+    summarizer = Summarizer()
+    messages = await compact_image_history(summarizer, OVER)
+    assert summaries(messages) == ['summary 1']
+    assert summarizer.calls == 1, 'no second summary: the held one was used'
+
+
+async def test_held_summary_of_content_the_text_estimate_underprices_still_goes_stale() -> None:
+    """About 2,300 tokens after the swap, over the trigger, so the chain summarizes again."""
+    summarizer = Summarizer()
+    messages = await compact_image_history(summarizer, 'more ' * 1_700)
+    assert summaries(messages) == ['summary 2']
+    assert summarizer.calls == 2
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'outcome'),
+    [
+        pytest.param(OVER, 'used', id='fits'),
+        pytest.param('more ' * 1_200, 'stale', id='over-the-trigger'),
+    ],
+)
+async def test_overhead_in_the_first_usage_is_not_credited_as_reclaimed(prompt: str, outcome: str) -> None:
+    """The first response's usage bills 600 tokens of tool definitions the text estimate can't see.
+
+    They stay in every request, so a summary that leaves the next one about 2,100 tokens is still stale.
+    """
+    summarizer = Summarizer()
+    compaction = chain(summarizer)
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('word ' * 400),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1_100)),
+    ]
+    first = await agent(Main([1_150]), compaction).run('next', message_history=history, conversation_id='c')
+    await summarizer.wait_started()
+    summarizer.release.set()
+    with traced() as spans:
+        await agent(Main([500]), compaction).run(prompt, message_history=first.all_messages(), conversation_id='c')
+    [compacted] = named(spans, 'compact_messages')
+    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == outcome
+    assert summarizer.calls == (1 if outcome == 'used' else 2)
