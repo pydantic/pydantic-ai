@@ -5,8 +5,8 @@ The first three refuse when they are bound to an agent that has a durability cap
 `UserError` surfaces at construction; none of that needs a browser, a peer or an engine server.
 `IPythonCodeMode` refuses when its run starts inside a durable context, so each engine is put in
 one: a real DBOS workflow, a real Prefect flow, the AWS Lambda and Azure Durable Task handlers
-driven in process, and, for the engines whose context needs a database or a hosted service, the
-context variable the engine reads, set the way its worker would. Temporal's needs a workflow
+driven in process, Render's `RecordingTaskContext`, and, for Absurd and pgtask, whose context needs a
+database, the context variable the engine reads, set the way its worker would. Temporal's needs a workflow
 running on a dev server, which no in-process test starts, so its refusal is not checked here. Each
 test is skipped, before its body runs, when its engine's SDK isn't installed.
 """
@@ -143,7 +143,7 @@ async def _refusal_from_started_run(
 ) -> str:
     """Like `_refusal`, but starting the run by hand: the agent's own `IPythonCodeMode` toolset gets a context.
 
-    A real `agent.run` in these engines' fake contexts fails in the engine's own run bookkeeping
+    A real `agent.run` in Absurd's and pgtask's fake contexts fails in the engine's own run bookkeeping
     (they have no real task to read a run ID from), before it reaches the toolset.
     """
     assert durability.in_durable_context
@@ -204,9 +204,8 @@ async def test_ipython_code_mode_is_refused_in_a_prefect_flow(prefect_test_serve
     _assert_refused(await run())
 
 
-# Absurd, pgtask and Render need a Postgres database or the hosted service for a real task, so their
-# tests set the context variable the engine reads, the way its worker would, and start the run by hand
-# (see `_refusal_from_started_run`).
+# Absurd and pgtask need a Postgres database for a real task, so their tests set the context variable
+# the engine reads, the way its worker would, and start the run by hand (see `_refusal_from_started_run`).
 
 
 @_ipython_tests
@@ -233,15 +232,14 @@ async def test_ipython_code_mode_is_refused_in_a_pgtask_task() -> None:
 @_ipython_tests
 @_needs_sdk('render')
 async def test_ipython_code_mode_is_refused_in_a_render_task() -> None:
-    from render.workflows import TaskContext
-
     from pydantic_ai_harness.render import RenderWorkflows
 
-    agent, durability, code_mode = _agent('render')
-    render = RenderWorkflows[None].from_agent(agent)
-    assert render is not None
-    with render.activate(TaskContext.__new__(TaskContext)):
-        _assert_refused(await _refusal_from_started_run(agent, durability, code_mode))
+    from .render.conftest import RecordingTaskContext
+
+    agent, durability, _ = _agent('render')
+    assert isinstance(durability, RenderWorkflows)
+    with durability.activate(RecordingTaskContext()):
+        _assert_refused(await _refusal(agent, durability))
 
 
 @_ipython_tests
