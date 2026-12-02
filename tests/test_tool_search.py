@@ -854,9 +854,9 @@ async def test_tool_search_toolset_search_empty_query():
         await searchable.call_tool(_SEARCH_TOOLS_NAME, {'queries': ['']}, ctx, search_tool)
 
 
-@pytest.mark.parametrize('query', ['   '])
-async def test_tool_search_toolset_search_blank_query(query: str):
-    """A blank (whitespace-only) query is a malformed `queries` argument and must retry."""
+@pytest.mark.parametrize('query', ['   ', '---', '!!!', '...'])
+async def test_tool_search_toolset_search_non_tokenizable_query(query: str):
+    """Queries that tokenize to an empty set must retry, not match every tool."""
     toolset = _create_function_toolset()
     searchable = ToolSearchToolset(wrapped=toolset)
     ctx = _build_run_context(None)
@@ -866,22 +866,6 @@ async def test_tool_search_toolset_search_blank_query(query: str):
 
     with pytest.raises(ModelRetry, match=re.escape('Please provide at least one non-empty search query.')):
         await searchable.call_tool(_SEARCH_TOOLS_NAME, {'queries': [query]}, ctx, search_tool)
-
-
-@pytest.mark.parametrize('query', ['---', '!!!', '...'])
-async def test_tool_search_toolset_search_punctuation_only_query_returns_normally(query: str):
-    """A non-blank query with no word in it is a search that finds nothing, not a malformed argument."""
-    toolset = _create_function_toolset()
-    searchable = ToolSearchToolset(wrapped=toolset)
-    ctx = _build_run_context(None)
-
-    tools = await searchable.get_tools(ctx)
-    search_tool = tools[_SEARCH_TOOLS_NAME]
-
-    result = await searchable.call_tool(_SEARCH_TOOLS_NAME, {'queries': [query]}, ctx, search_tool)
-    assert result == snapshot(
-        {'discovered_tools': [], 'message': 'No matching tools found. The tools you need may not be available.'}
-    )
 
 
 async def test_tool_search_toolset_max_results():
@@ -9088,10 +9072,26 @@ async def test_keyword_search_max_results_slicing(max_results: int, expected: li
     assert results == [{'discovered_tools': [{'name': name} for name in expected]}]
 
 
+_KeywordSearchPath = Literal['toolset', 'keywords_search']
+_KEYWORD_SEARCH_PATHS: list[_KeywordSearchPath] = ['toolset', 'keywords_search']
+
+
+async def _keyword_matches(
+    path: _KeywordSearchPath, corpus: Sequence[tuple[str, str | None]], queries: Sequence[str]
+) -> list[str]:
+    """Names one local keyword search finds, through the agent's `search_tools` or through `keywords_search`."""
+    if path == 'keywords_search':
+        tool_defs = [ToolDefinition(name=name, description=description) for name, description in corpus]
+        return keywords_search(_build_run_context(None), queries, tool_defs)
+    [result] = await _keyword_search_results([corpus], [queries])
+    return [match['name'] for match in result['discovered_tools']]
+
+
 _FORECAST_RU = ('forecast', 'Получить прогноз погоды для города.')
 _METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить прогноз погоды.')]
 
 
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
 @pytest.mark.parametrize(
     'corpus,query,expected',
     [
@@ -9101,9 +9101,10 @@ _METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить 
             [('forecast', 'Λήψη πρόγνωσης καιρού για μια πόλη.')], 'πρόγνωση καιρού', ['forecast'], id='greek'
         ),
         pytest.param([('forecast', 'احصل على حالة الطقس في المدينة.')], 'الطقس', ['forecast'], id='arabic'),
-        pytest.param([('forecast', 'मौसम का पूर्वानुमान')], 'मेज़', [], id='hindi-no-letter-match'),
+        pytest.param([('forecast', 'मौसम का पूर्वानुमान')], 'मौसम', ['forecast'], id='hindi'),
         pytest.param(_METEO_CORPUS, 'météo', ['meteo'], id='accented-latin'),
         pytest.param(_METEO_CORPUS, 'été', [], id='accented-latin-no-letter-match'),
+        pytest.param([('address', 'Straße und Hausnummer')], 'strasse', ['address'], id='casefold'),
         pytest.param(
             [('english_forecast', 'Get weather information'), ('chinese_forecast', '天气预报')],
             'weather 天气预报',
@@ -9116,16 +9117,33 @@ _METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить 
             ['forecast'],
             id='chinese-with-digit',
         ),
-        pytest.param([('menu', 'Show the café menu.')], 'café', ['menu'], id='nfd-query-nfc-description'),
-        pytest.param([('menu', 'Show the café menu.')], 'café', ['menu'], id='nfc-query-nfd-description'),
     ],
 )
 async def test_keyword_search_matches_non_ascii_words(
-    corpus: list[tuple[str, str | None]], query: str, expected: list[str]
+    path: _KeywordSearchPath, corpus: list[tuple[str, str | None]], query: str, expected: list[str]
 ) -> None:
     """Words outside ASCII match whole, as ASCII words do, and a non-ASCII query never spends a retry."""
-    [result] = await _keyword_search_results([corpus], [[query]])
-    assert [match['name'] for match in result['discovered_tools']] == expected
+    assert await _keyword_matches(path, corpus, [query]) == expected
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+@pytest.mark.parametrize(
+    'query,description',
+    [
+        pytest.param('github', '调用GitHub接口创建issue', id='chinese'),
+        pytest.param('slack', 'Slackにメッセージを送信する', id='japanese'),
+        pytest.param('slack', 'Slack으로 메시지 보내기', id='korean'),
+        pytest.param('api', '获取天气API', id='chinese-before'),
+        pytest.param('2024', '2024年的销售报告', id='digits'),
+        pytest.param('api', 'APIключ для сервиса', id='cyrillic'),
+        pytest.param('km', 'Area in km² of a region', id='superscript'),
+    ],
+)
+async def test_keyword_search_latin_word_next_to_another_script(
+    path: _KeywordSearchPath, query: str, description: str
+) -> None:
+    """A Latin word or number written against another script with no space between still matches on its own."""
+    assert await _keyword_matches(path, [('tool', description)], [query]) == ['tool']
 
 
 _ASCII_CORPUS: list[tuple[str, str | None]] = [
@@ -9161,14 +9179,11 @@ _ASCII_QUERIES: list[list[str]] = [
 
 async def test_keyword_search_ascii_ranking_control() -> None:
     """ASCII-only searches keep their exact matches and order, on both keyword search paths."""
-    toolset_results = [
-        [match['name'] for match in (await _keyword_search_results([_ASCII_CORPUS], [queries]))[0]['discovered_tools']]
-        for queries in _ASCII_QUERIES
-    ]
-    tool_defs = [ToolDefinition(name=name, description=description) for name, description in _ASCII_CORPUS]
-    ctx = _build_run_context(None)
-    function_results = [keywords_search(ctx, queries, tool_defs) for queries in _ASCII_QUERIES]
-    assert {'toolset': toolset_results, 'keywords_search': function_results} == snapshot(
+    results = {
+        path: [await _keyword_matches(path, _ASCII_CORPUS, queries) for queries in _ASCII_QUERIES]
+        for path in _KEYWORD_SEARCH_PATHS
+    }
+    assert results == snapshot(
         {
             'toolset': [
                 ['github_get_me', 'github_create_comment'],

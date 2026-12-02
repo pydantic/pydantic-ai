@@ -104,7 +104,10 @@ _LEGACY_METADATA_TA = TypeAdapter(_LegacyDiscoveryMetadata)
 
 
 _MAX_SEARCH_RESULTS = 10
-_SEARCH_TOKEN_RE = re.compile(r'[^\W_]+', re.UNICODE)
+# Latin letters are their own class so a Latin word written against another script with no space
+# between, like `GitHub` in `调用GitHub接口`, stays a word of its own. Digits stay with the run they follow.
+_LATIN_LETTERS = r'a-zÀ-ÖØ-öø-ʯḀ-ỿ'
+_SEARCH_TOKEN_RE = re.compile(rf'[{_LATIN_LETTERS}0-9]+|[^\W_{_LATIN_LETTERS}]+')
 
 
 def _tokenize(text: str) -> set[str]:
@@ -112,8 +115,8 @@ def _tokenize(text: str) -> set[str]:
 
     Used for both the query and the indexed terms (tool name + description) so
     matching is case-insensitive and word-bounded — `me` matches `get_me` but not
-    the substring inside `comment`. Word characters beyond ASCII are kept, so
-    `прогноз` and `météo` stay whole words.
+    the substring inside `comment`. Letters beyond ASCII are kept, so `прогноз` and
+    `météo` stay whole words.
     """
     return set(_SEARCH_TOKEN_RE.findall(text.casefold()))
 
@@ -461,13 +464,6 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             return await self._search_tools(tool_args, ctx, tool)
         return await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
-    @staticmethod
-    def _search_terms(name: str, description: str | None) -> set[str]:
-        search_terms = set(_SEARCH_TOKEN_RE.findall(name.casefold()))
-        if description:
-            search_terms.update(_SEARCH_TOKEN_RE.findall(description.casefold()))
-        return search_terms
-
     async def _search_tools(
         self, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], search_tool: _SearchTool[AgentDepsT]
     ) -> ToolSearchReturnContent:
@@ -491,17 +487,15 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         substrings inside longer words like `comment` for the query `me`. Tokens from all
         queries are unioned — the same token-overlap score applies across the set.
         """
-        terms = self._search_terms(' '.join(queries), None)
+        terms = _tokenize(' '.join(queries))
         if not terms:
-            # Blank queries already retried in `_search_tools`; reaching here with a non-blank
-            # query that yields no tokens (e.g. punctuation-only input) is a normal miss.
-            return self._empty_return()
+            raise ModelRetry('Please provide at least one non-empty search query.')
 
         corpus = tuple((tool.name, tool.description) for tool in search_tool.corpus)
         if corpus != self._keyword_corpus:
             postings: dict[str, list[int]] = {}
             for index, (name, description) in enumerate(corpus):
-                for term in self._search_terms(name, description):
+                for term in _tokenize(f'{name} {description or ""}'):
                     postings.setdefault(term, []).append(index)
             self._keyword_corpus = corpus
             self._keyword_postings = postings
