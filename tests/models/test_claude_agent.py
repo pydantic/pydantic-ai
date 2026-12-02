@@ -17,8 +17,9 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
+from pydantic import BaseModel
 
-from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, Tool, ToolReturn
+from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, NativeOutput, Tool, ToolReturn
 from pydantic_ai._genai_prices import lookup_context_window
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -52,7 +53,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
-    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, text, thinking, tool_use
+    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, structured_output, text, thinking, tool_use
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
@@ -88,7 +89,7 @@ def test_infer_model():
         profile.get('supported_native_tools'),
     ) == (
         False,
-        False,
+        True,
         frozenset(),
     )
 
@@ -373,6 +374,118 @@ async def test_a_task_budgets_remaining_warns():
         await Agent(model).run('Hi', model_settings=budget)
 
     assert fake.sessions[0].options.task_budget == {'total': 50_000}
+
+
+class Place(BaseModel):
+    name: str
+    country: str
+
+
+class Capital(BaseModel):
+    city: str
+
+
+async def test_native_output_is_the_json_of_claude_codes_structured_output_tool():
+    answer = {'name': 'Paris', 'country': 'France'}
+    model, fake = claude_agent(FakeResponse([structured_output('toolu_1', answer)], stop_reason='tool_use'))
+
+    result = await Agent(model, output_type=NativeOutput(Place)).run('Where is the Eiffel Tower?')
+
+    assert result.output == Place(name='Paris', country='France')
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Where is the Eiffel Tower?', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='{"name": "Paris", "country": "France"}')],
+                usage=RequestUsage(details={'input_tokens': 10, 'output_tokens': 5}, input_tokens=10, output_tokens=5),
+                model_name='claude-sonnet-5-5',
+                model_id='claude-agent:claude-sonnet-5-5',
+                timestamp=IsDatetime(),
+                provider_name='claude-agent',
+                provider_url='https://claude-agent.invalid',
+                canonical_system='anthropic',
+                provider_response_id='msg_fake',
+                provider_details={'finish_reason': 'end_turn'},
+                finish_reason='stop',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    [session] = fake.sessions
+    assert session.options.output_format == snapshot(
+        {
+            'type': 'json_schema',
+            'schema': {
+                'type': 'object',
+                'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
+                'additionalProperties': False,
+                'required': ['name', 'country'],
+            },
+        }
+    )
+
+
+async def test_a_different_native_output_schema_starts_a_new_claude_code_session():
+    model, fake = claude_agent(
+        FakeResponse([structured_output('toolu_1', {'name': 'Paris', 'country': 'France'})], stop_reason='tool_use'),
+        FakeResponse([structured_output('toolu_2', {'city': 'Paris'})], stop_reason='tool_use'),
+        FakeResponse([text('Ok.')]),
+    )
+
+    async with model:
+        first = await Agent(model, output_type=NativeOutput(Place)).run('Where is the Eiffel Tower?')
+        second = await Agent(model, output_type=NativeOutput(Capital)).run(
+            'What is the capital?', message_history=first.all_messages()
+        )
+        await Agent(model).run('Hi')
+
+    assert second.output == Capital(city='Paris')
+    assert [session.options.output_format for session in fake.sessions] == snapshot(
+        [
+            {
+                'type': 'json_schema',
+                'schema': {
+                    'type': 'object',
+                    'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['name', 'country'],
+                },
+            },
+            {
+                'type': 'json_schema',
+                'schema': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['city'],
+                },
+            },
+            None,
+        ]
+    )
+
+
+async def test_a_native_output_response_in_the_history_is_replayed_as_text():
+    model, fake = claude_agent(
+        FakeResponse([structured_output('toolu_1', {'name': 'Paris', 'country': 'France'})], stop_reason='tool_use'),
+        FakeResponse([structured_output('toolu_2', {'name': 'Lyon', 'country': 'France'})], stop_reason='tool_use'),
+    )
+    agent = Agent(model, output_type=NativeOutput(Place))
+
+    async with model:
+        first = await agent.run('Where is the Eiffel Tower?')
+        second = await agent.run('And another city?', message_history=first.all_messages())
+
+    assert second.output == Place(name='Lyon', country='France')
+    # Both runs answer through one session, which continues from the text it produced.
+    [session] = fake.sessions
+    assert frame_shape(session) == [('user', ['text'], True), ('user', ['text'], True)]
 
 
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():

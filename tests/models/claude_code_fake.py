@@ -64,6 +64,11 @@ def external_tool_use(tool_use_id: str, server: str, tool: str, arguments: dict[
     return {'type': 'tool_use', 'id': tool_use_id, 'name': f'mcp__{server}__{tool}', 'input': arguments}
 
 
+def structured_output(tool_use_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """The model's answer in the schema Claude Code was started with: a call of its own `StructuredOutput` tool."""
+    return {'type': 'tool_use', 'id': tool_use_id, 'name': 'StructuredOutput', 'input': arguments}
+
+
 NOTHING = '<nothing>'
 """An `external_results` value for a tool whose result has no content."""
 _NOTHING = NOTHING
@@ -204,8 +209,14 @@ class FakeSession(Transport):
         return {'subtype': 'success', 'request_id': request_id, 'response': response}
 
     @staticmethod
-    def _result(*, num_turns: int, is_error: bool = False, result: str | None = None) -> dict[str, Any]:
-        return {
+    def _result(
+        *,
+        num_turns: int,
+        is_error: bool = False,
+        result: str | None = None,
+        structured_output: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        message: dict[str, Any] = {
             'type': 'result',
             'subtype': 'error_during_execution' if is_error else 'success',
             'duration_ms': 1,
@@ -215,6 +226,9 @@ class FakeSession(Transport):
             'session_id': 'fake-session',
             'result': result,
         }
+        if structured_output is not None:
+            message['structured_output'] = structured_output
+        return message
 
     async def _request(self, request: dict[str, Any]) -> dict[str, Any]:
         self._counter += 1
@@ -267,6 +281,13 @@ class FakeSession(Transport):
                     self._send(self._result(num_turns=1, is_error=True, result='Connection error.'))
                 return
             self._stream(response)
+            if answer := next((b for b in response.blocks if b.get('name') == 'StructuredOutput'), None):
+                # Claude Code ends the turn once the model has called `StructuredOutput`: it runs no more API calls.
+                assert self.options.output_format is not None
+                self._send(
+                    self._result(num_turns=1, result=json.dumps(answer['input']), structured_output=answer['input'])
+                )
+                return
             if response.stop_reason != 'tool_use':
                 self._send(self._result(num_turns=1))
                 return

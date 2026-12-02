@@ -32,7 +32,7 @@ from typing import Literal, NotRequired, cast
 
 import anyio
 import httpx2
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from .. import __version__
@@ -199,11 +199,19 @@ class _TaskBudget(BaseModel):
     """Claude Code takes only the total; `ClaudeAgentModel` warns about a `remaining`."""
 
 
+class _OutputFormat(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    schema_: dict[str, JsonValue] = Field(alias='schema')
+
+
 class _OutputConfig(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
     effort: EffortLevel | None = None
     task_budget: _TaskBudget | None = None
+    format: _OutputFormat | None = None
+    """The JSON schema of native output, which Claude Code takes as a flag when it starts."""
 
 
 class _Message(BaseModel):
@@ -265,6 +273,11 @@ class _MessagesRequest(BaseModel):
     """`anthropic_betas`, from its header."""
 
     @property
+    def output_schema(self) -> dict[str, JsonValue] | None:
+        """The JSON schema of native output, if the request asks for it."""
+        return self.output_config.format.schema_ if self.output_config and self.output_config.format else None
+
+    @property
     def calls_tools(self) -> bool:
         """Whether the model may call tools: not when `tool_choice` says so, as Claude Code has no such setting."""
         return self.tool_choice is None or self.tool_choice.type != 'none'
@@ -309,6 +322,7 @@ class _SessionConfig:
     inherit_mcp_servers: str
     keep_transcripts: bool
     betas: tuple[str, ...]
+    output_schema: str | None
 
     @classmethod
     def of(cls, request: _MessagesRequest) -> _SessionConfig:
@@ -327,6 +341,7 @@ class _SessionConfig:
             inherit_mcp_servers=json.dumps(request.inherited_servers),
             keep_transcripts=request.keep_transcripts,
             betas=request.betas,
+            output_schema=json.dumps(request.output_schema, sort_keys=True) if request.output_schema else None,
         )
 
 
@@ -727,6 +742,7 @@ class ClaudeCodeSessions:
             thinking=request.thinking,
             effort=config.effort,
             task_budget={'total': config.task_budget} if config.task_budget is not None else None,
+            output_format={'type': 'json_schema', 'schema': request.output_schema} if request.output_schema else None,
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
@@ -900,6 +916,7 @@ class _TurnStream(httpx2.AsyncByteStream):
         self._turn = _Turn()
         self._done = False
         self._ended = False
+        self._structured = _StructuredOutput()
         self._events = ResponseEvents(
             own_prefix=_TOOL_PREFIX, server_names=session.server_names, external_calls=session.external_calls
         )
@@ -940,7 +957,7 @@ class _TurnStream(httpx2.AsyncByteStream):
             yield _stream_error(message.result or f'Claude Code ended with `{message.subtype}`.')
 
     def _event(self, event: dict[str, JsonValue]) -> Iterator[bytes]:
-        for out in self._events.stream_event(_with_pydantic_ai_tool_name(event)):
+        for out in self._events.stream_event(self._structured.as_text(_with_pydantic_ai_tool_name(event))):
             self._turn.record(out)
             if out.get('type') == 'message_stop':
                 self._finish()
@@ -962,6 +979,42 @@ class _TurnStream(httpx2.AsyncByteStream):
         # A response that didn't end leaves the session mid-turn.
         self._session.broken |= not self._done
         await self._sessions.release(self._session, kept=self._kept)
+
+
+_STRUCTURED_OUTPUT_TOOL = 'StructuredOutput'
+"""The tool Claude Code gives the model for the answer in the schema it was started with."""
+
+
+@dataclass(eq=False)
+class _StructuredOutput:
+    """Turns the model's call of Claude Code's `StructuredOutput` tool into the text of its JSON, as native output is.
+
+    Claude Code ends the turn once that tool is called, so the call has no result to wait for.
+    """
+
+    indexes: set[int] = field(default_factory=set[int])
+    """The blocks of the response being streamed that are such a call."""
+    other_tools: bool = False
+    """Whether the response also calls other tools, so it doesn't end the turn."""
+
+    def as_text(self, event: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        index = event.get('index')
+        delta, block = event.get('delta'), event.get('content_block')
+        match event.get('type'):
+            case 'message_start':
+                self.indexes, self.other_tools = set(), False
+            case 'content_block_start' if isinstance(block, dict) and block.get('type') == 'tool_use':
+                if block.get('name') != _STRUCTURED_OUTPUT_TOOL:
+                    self.other_tools = True
+                    return event
+                assert isinstance(index, int)
+                self.indexes.add(index)
+                return {**event, 'content_block': {'type': 'text', 'text': ''}}
+            case 'content_block_delta' if index in self.indexes and isinstance(delta, dict):
+                return {**event, 'delta': {'type': 'text_delta', 'text': delta.get('partial_json')}}
+            case 'message_delta' if self.indexes and not self.other_tools and isinstance(delta, dict):
+                return {**event, 'delta': {**delta, 'stop_reason': 'end_turn'}}
+        return event
 
 
 def _with_pydantic_ai_tool_name(event: dict[str, JsonValue]) -> dict[str, JsonValue]:

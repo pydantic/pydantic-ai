@@ -126,12 +126,18 @@ Compared with the same agent on the [`anthropic` provider](anthropic.md), a requ
 
 Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai` logger, each line prefixed with `Claude Code:`, which helps when it fails to start.
 
+## Structured output
+
+Both [tool output](../output.md#tool-output) and [native output](../output.md#native-output) work. Tool output is the default. With [`NativeOutput`][pydantic_ai.output.NativeOutput], Claude Code is started with your schema and gives the model a `StructuredOutput` tool to answer with. Its call comes back as the model's text response, which Pydantic AI validates as it does any native output, and Claude Code ends the turn there.
+
+The schema is fixed when Claude Code starts, so a run with a different output type than the conversation's last one gets a new Claude Code process, like one with different instructions or tools.
+
 ## Limitations
 
 - Claude Code sets up the request itself, so [`ClaudeAgentModel`][pydantic_ai.models.claude_agent.ClaudeAgentModel] ignores the sampling settings (`temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty` and `logit_bias`), as well as `stop_sequences`, `parallel_tool_calls=False`, `extra_headers`, `extra_body`, `service_tier` and `timeout`. `max_tokens`, `max_retries` (Pydantic AI retries a failed request, as Claude Code is set not to, but doesn't wait for a plan's usage limit to reset; a [durable execution](../durable_execution/overview.md) engine that retries the model request may still wait for it, until its `Retry-After`), [`thinking`][pydantic_ai.settings.ModelSettings.thinking], `tool_choice` (except values that force a tool call, which raise a `UserError`), `anthropic_thinking`, `anthropic_effort` and `anthropic_task_budget` apply.
 - Prompt caching is always on: Claude Code places its own cache breakpoints, so the unified [`cache`][pydantic_ai.settings.ModelSettings.cache] setting and [`CachePoint`][pydantic_ai.messages.CachePoint]s have no effect.
 - Of the `anthropic_*` settings, Claude Code takes `anthropic_thinking`, `anthropic_effort` and `anthropic_task_budget`, of which it uses the `total`: a `remaining` is ignored with an `UnsupportedSettingWarning`. `anthropic_betas` is passed to Claude Code as `ANTHROPIC_BETAS`, which works on a subscription. `anthropic_metadata` is ignored with an `UnsupportedSettingWarning`, since the request it shapes no longer carries it; the other tuning settings, such as the `anthropic_cache_*` ones, are ignored silently.
-- The model can't be forced to call a tool, so structured output uses [tool output](../output.md#tool-output), with a retry when the model answers in text. Native (JSON schema) output isn't available.
+- The model can't be forced to call a tool, so with [tool output](../output.md#tool-output), the default for structured output, a model that answers in text is retried.
 - Anthropic's server-side tools, such as web search and code execution, aren't available, and neither are uploaded files, batches, on-demand compaction, fast mode or [token counting](../agent.md#usage-limits) ahead of a request.
 - Documents and images in a user prompt reach the model, and so does [`citations`][pydantic_ai.settings.ModelSettings.citations] for documents. A tool's result reaches Claude Code over MCP, which carries text and images only, so a document a tool returns is replaced by a note.
 - Claude Code runs a conversation's tool calls one at a time, after the model's response ends.

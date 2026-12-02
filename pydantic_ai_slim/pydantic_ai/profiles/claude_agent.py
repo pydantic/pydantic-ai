@@ -9,10 +9,12 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
 
     Claude Code sends the Messages API request itself, from a system prompt, tool list and settings fixed when its
     session starts, so the request features it doesn't let a client control are turned off: cache breakpoints (it
-    places its own), mid-conversation and request-scoped system messages, forced tool choice, native JSON schema output,
-    Anthropic's server-side tools, file and container IDs, and Anthropic's batch, thread, compaction, inference geo,
-    fast mode and task budget features. Documents in a user prompt reach the model, but a tool's result reaches Claude Code
+    places its own), mid-conversation and request-scoped system messages, forced tool choice, Anthropic's server-side
+    tools, file and container IDs, and Anthropic's batch, thread, compaction, inference geo, fast mode and task budget
+    features. Documents in a user prompt reach the model, but a tool's result reaches Claude Code
     over MCP, which carries only text and images, so a document a tool returns is replaced by a note.
+
+    Native (JSON schema) output is turned on for every model: Claude Code answers it with its `StructuredOutput` tool.
 
     Claude Code turns thinking off with its own `--thinking disabled` flag, including on the models whose API takes
     `{'type': 'between_tools'}` for that instead.
@@ -28,7 +30,8 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
             supports_mid_conversation_effort=False,
             supports_forced_tool_choice=False,
             supports_forced_tool_choice_with_thinking=False,
-            supports_json_schema_output=False,
+            # Claude Code takes the schema as a flag when it starts, and whatever model it runs can follow it.
+            supports_json_schema_output=True,
             supports_document_input=False,
             supports_compaction_on_demand=False,
             supported_native_tools=frozenset(),
