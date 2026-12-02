@@ -190,6 +190,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     temperature: float
@@ -222,6 +223,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * System One
     """
 
@@ -255,6 +257,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     top_k: int
@@ -302,8 +305,10 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
     """
@@ -414,6 +419,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
     * Google Decisions
@@ -440,6 +446,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     tool_choice: ToolChoice
@@ -484,6 +491,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare (sent, but endpoint acceptance is unverified)
     """
 
     seed: int
@@ -507,6 +515,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     presence_penalty: float
@@ -530,6 +539,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     frequency_penalty: float
@@ -553,6 +563,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     logit_bias: dict[str, int]
@@ -571,6 +582,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     stop_sequences: list[str]
@@ -599,6 +611,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     extra_headers: dict[str, str]
@@ -623,8 +636,10 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
     """
@@ -801,6 +816,7 @@ class ModelSettings(TypedDict, total=False):
     * Z.AI
     * Bedrock Mantle
     * xAI (`'default'` and `'priority'` only; `'auto'` and `'flex'` are omitted)
+    * Cloudflare
 
     The OpenAI-derived model classes send the OpenAI value unchanged, so the OpenAI column of the
     mapping table applies to them.
@@ -827,8 +843,10 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
 
