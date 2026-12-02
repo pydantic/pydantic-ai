@@ -23,6 +23,7 @@ from ... import ExternalToolset, ToolDefinition
 from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict
 from ...conversation_store import ConversationEntry, ConversationStore
+from ...exceptions import UserError
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -40,6 +41,7 @@ from ...messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -95,6 +97,7 @@ from .._utils import (
     client_error_text,
     client_view,
     get_ui_message_id,
+    load_provider_details,
     mcp_app_ui_payload,
     set_ui_message_id,
 )
@@ -581,8 +584,13 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         The full mapping, including which payloads raise instead of denying, is documented under
         [Tool approval (interrupts)](../../ui/ag-ui.md#tool-approval-interrupts).
 
-        Raises `UserError` for a payload that fails validation, and for a `ResumeEntry.interrupt_id`
-        that carries no recognizable prefix. Both are resolved inside the run stream (see
+        An `interrupt_id` that appears more than once is accepted when every entry maps to the same
+        approval, so a client that repeats an answer still resumes the run.
+
+        Raises `UserError` for a payload that fails validation, for a `ResumeEntry.interrupt_id`
+        that carries no recognizable prefix, and for an `interrupt_id` whose entries map to
+        different approvals, since no single answer can be taken from them. All three are resolved
+        inside the run stream (see
         [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so they reach the client
         as a `RunErrorEvent` rather than escaping the streaming response.
 
@@ -594,9 +602,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         resume: list[ResumeEntry] | None = getattr(self.run_input, 'resume', None)
         if not resume:
             return None
-        approvals: dict[str, DeferredToolApprovalResult | bool] = {
-            interrupt_id_to_tool_call_id(entry.interrupt_id): resume_entry_to_approval(entry) for entry in resume
-        }
+        approvals: dict[str, DeferredToolApprovalResult | bool] = {}
+        for entry in resume:
+            tool_call_id = interrupt_id_to_tool_call_id(entry.interrupt_id)
+            approval = resume_entry_to_approval(entry)
+            if approvals.setdefault(tool_call_id, approval) != approval:
+                raise UserError(
+                    f'ResumeEntry.interrupt_id {entry.interrupt_id!r} appears more than once in `resume` with '
+                    'different answers; each interrupt takes one answer.'
+                )
         return DeferredToolResults(approvals=approvals)
 
     @classmethod
@@ -658,6 +672,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             set_ui_message_id(target, msg.id)
             if not isinstance(msg, ActivityMessage):
                 chat_message_target = target
+
+        for message in builder.messages:
+            if isinstance(message, ModelResponse):
+                message.parts = _native_returns_before_function_calls(message.parts)
 
         # Parts above are built as base `ToolCallPart`/`ToolReturnPart`/`NativeTool*Part` carrying a
         # `tool_kind` claim; promote them to their typed subclasses in one best-effort pass.
@@ -1088,6 +1106,27 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
         )
 
 
+def _native_returns_before_function_calls(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
+    """`parts` with each `NativeToolReturnPart` moved ahead of the function `ToolCallPart`s directly before it.
+
+    An `AssistantMessage` lists all of a response's tool calls before the `ToolMessage`s that answer
+    them, so a native tool return otherwise loads after a function call that followed its native call.
+    A function call ends the model's turn, and Anthropic rejects a server tool result after a `tool_use`.
+    """
+    ordered: list[ModelResponsePart] = []
+    function_calls: list[ModelResponsePart] = []
+    for part in parts:
+        if isinstance(part, ToolCallPart):
+            function_calls.append(part)
+        else:
+            if not isinstance(part, NativeToolReturnPart):
+                ordered.extend(function_calls)
+                function_calls.clear()
+            ordered.append(part)
+    ordered.extend(function_calls)
+    return ordered
+
+
 def _tool_return_content_from_parts(parts: list[UserContent]) -> ToolReturnContent:
     if len(parts) == 1 and isinstance(parts[0], str):
         return rehydrate_tool_return_content(parts[0])
@@ -1109,7 +1148,7 @@ def _load_reasoning_message(reasoning_msg: ReasoningMessage, builder: MessagesBu
             id=metadata.get('id'),
             signature=metadata.get('signature'),
             provider_name=metadata.get('provider_name'),
-            provider_details=metadata.get('provider_details'),
+            provider_details=load_provider_details(metadata.get('provider_details')),
         )
     )
     restore_canonical_system(builder, metadata.get('provider_name'), metadata.get('canonical_system'))
@@ -1154,7 +1193,7 @@ def _load_file_activity(activity_msg: ActivityMessage, builder: MessagesBuilder)
             content=binary_content,
             id=activity_content.get('id'),
             provider_name=activity_content.get('provider_name'),
-            provider_details=activity_content.get('provider_details'),
+            provider_details=load_provider_details(activity_content.get('provider_details')),
         )
     )
     restore_canonical_system(builder, activity_content.get('provider_name'), activity_content.get('canonical_system'))

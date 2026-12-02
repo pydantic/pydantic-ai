@@ -106,9 +106,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     Egress: by default the agent can reach any public host; `allowed_domains`
     bounds that, and `block_private_addresses` (on by default) refuses private,
     loopback, link-local and other reserved addresses even under open egress.
-    Neither is a general security boundary: an unanswered DNS lookup is refused
-    but Chromium resolves the name again before it connects, so rebinding is not
-    closed, and a proxy-based enforcement mode is tracked in
+    Each blocks what the docs say it blocks, and nothing more: an unanswered DNS
+    lookup is refused but Chromium resolves the name again before it connects, so
+    rebinding is not closed, and a proxy-based enforcement mode is tracked in
     https://github.com/pydantic/pydantic-ai/issues/9204. Set
     `allowed_domains` when the agent may act on untrusted input.
 
