@@ -113,6 +113,7 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 | `{name}__model.compact_messages` | a request asking the model to shorten the message history |
 | `{name}__model.count_tokens` | a token count ahead of a model request, with `count_tokens_before_request` |
 | `{name}__model.cancel_suspended_response` | cancelling a response the model provider is still working on in the background |
+| `{name}__sleep` | a wait before checking again on a response the model provider is still working on, such as a batch |
 | `{name}__capability__{capability_id}.{operation}` | work added by another capability |
 | `{name}__function_toolset__{id}.validate_args` | checking a tool's arguments with its `args_validator` |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
@@ -131,6 +132,12 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   `agent.run()` called twice, pgtask numbers them 0, 1, 2, and so on, in the order they happen.
   Finish one `agent.run()` before starting the next in the same task, so the numbers come out the
   same after a crash.
+- A run started without `run_id=` gets a default built from the task ID, the agent's `name`, and
+  how many runs that agent has started in the task so far, and its default `conversation_id` follows
+  from it, so after a crash each run gets the IDs it had before. Runs are numbered in the order they
+  start, like steps, so pass `run_id=` to runs of one agent that start at the same time. A run
+  started inside a step, such as a sub-agent called from a tool, gets a random ID, because the saved
+  step is used instead of running it again.
 - An async function tool with [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) gets no
   step: it runs in the task on every attempt, so keep it deterministic and free of I/O.
 - A `DynamicToolset` built with `per_run_step=False` is resolved once per run and held for its
@@ -156,10 +163,9 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   fine, and so is a `FunctionToolset` whose tools are all async and set `durable=False`.
 - Streaming inside a task isn't live: the whole model response is received and saved first, and
   then its events are sent to you.
-- Under [`BatchModelRequests`](../batch.md#durable-execution), submitting a request and each check on its batch are
-  saved steps, but the waits between checks are plain sleeps: the task has to keep running for as
-  long as the batch takes, within its timeout, and a recovered run sleeps again through the waits
-  it already did.
+- The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
+  pgtask sleeps: the task is suspended until a wait is over, so no worker holds it while a batch is
+  processed. When pgtask wakes the task, its run passes the waits it already did straight away.
 - A model request that fails with a model error that has a `retry_after` (read from a provider's
   `Retry-After` header, for example) is saved as a failed attempt. The task then sleeps that long
   with pgtask's durable `sleep_for` (the `{name}__model.request.retry_after` step), which suspends

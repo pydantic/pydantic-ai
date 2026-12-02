@@ -4,6 +4,24 @@ Cap how many times the model can call each tool, or any tool, in one run, and re
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_budgets/)
 
+```mermaid
+flowchart TB
+    accTitle: Tool Budgets: cap tool calls and refuse exact repeats
+    accDescr: The model makes a tool call to ToolBudgets, which checks refuse_repeats, per_tool, and total limits. If within budget, your tool is counted and run, and the tool result returns to the model. If the call is a repeat or over budget, a dotted edge leads to refused: the tool does not run, the model gets a ToolReturn naming the budget and usage, and the run continues.
+    model(["model"])
+    budgets{"ToolBudgets()<br/>repeat, per_tool,<br/>or total limit?"}:::capability
+    tool["your tool<br/>counted and run"]
+    refused["refused: tool does not run,<br/>model gets ToolReturn<br/>naming budget and usage"]:::blocked
+    model -->|"tool call"| budgets
+    budgets -->|"within budget"| tool
+    tool -->|"tool result"| model
+    budgets -.-x|"repeat or<br/>over budget"| refused
+    refused -->|"run continues"| model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 uv:

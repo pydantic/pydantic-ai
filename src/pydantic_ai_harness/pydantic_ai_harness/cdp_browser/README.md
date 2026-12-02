@@ -10,6 +10,30 @@ typed, one-action-per-call browsing, use [Playwright Browser](../playwright/) in
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/cdp_browser/)
 
+```mermaid
+flowchart TB
+    accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
+    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods, such as Browser.*, Target.*, Fetch.*, and Network.*, are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. Every HTTP request and WebSocket from Chrome passes through the egress guard (CDP Fetch interception and local WebSocket proxy), which lets allowed sites on the web through while refusing navigation and data requests to other domains (allowed_domains) and loopback, private, and metadata addresses (block_private_addresses).
+    model(["model<br/>directly or via CodeMode"])
+    tool["CDPBrowser()<br/>browser_cdp(method, params)"]:::capability
+    disallowed["Browser.*, Target.*,<br/>Fetch.*, Network.* and<br/>other commands"]:::blocked
+    chrome["Chrome tab<br/>throwaway profile,<br/>one per run"]:::external
+    guard["egress guard<br/>CDP Fetch +<br/>WebSocket proxy"]:::capability
+    web["allowed sites<br/>on the web"]:::external
+    offdomain["navigation and<br/>data requests<br/>to other domains"]:::blocked
+    private["loopback, private<br/>and metadata<br/>addresses"]:::blocked
+    model <-->|"CDP command,<br/>result or screenshot"| tool
+    tool -.-x|"allowed_methods"| disallowed
+    tool <-->|"allowed CDP<br/>commands"| chrome
+    chrome -->|"HTTP and<br/>WebSockets"| guard
+    guard --> web
+    guard -.-x|"allowed_domains"| offdomain
+    guard -.-x|"block_private_addresses"| private
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Installation
 
 The `cdp-browser` extra pulls in the websocket client. Chrome or Chromium is a separate install:

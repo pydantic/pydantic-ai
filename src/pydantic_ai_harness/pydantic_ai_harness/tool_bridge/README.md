@@ -2,6 +2,22 @@
 
 Keep the tool list the model sees fixed while the tools behind it are many or change during a run, so the tool definitions at the head of the prompt stay cached on every provider. Use it for large or dynamic tool populations, such as several MCP servers, on providers that have no cache-safe way to reveal a tool mid-run.
 
+```mermaid
+flowchart TB
+    accTitle: Tool Bridge: three fixed tools in front of many
+    accDescr: The model sees ToolBridge's three dispatcher tools, tool_search, tool_describe and tool_call, plus the tools it doesn't bridge. tool_search and tool_describe return the bridged tools' names, descriptions and schemas, and tool_call runs a bridged tool by name through the same validation and hooks as a direct call. Tools not bridged, such as tools the tools option doesn't select, tools that need approval, tools with a tool_kind and code-execution tools, are called directly.
+    model(["model"])
+    bridge["ToolBridge()<br/>tool_search, tool_describe,<br/>tool_call"]:::capability
+    bridged["bridged tools<br/>the agent's tools,<br/>MCP servers' tools"]
+    native["tools not bridged<br/>not selected, approval,<br/>tool_kind, code execution"]
+    model <-->|"tool call, result"| bridge
+    bridge -->|"tool_call(name, args_json)"| bridged
+    model <-->|"called directly"| native
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 ```python

@@ -5,7 +5,7 @@ description: "Load a repo's AGENTS.md and CLAUDE.md instruction files into a Pyd
 
 # Repo Context
 
-`RepoContext` discovers and loads a repo's accumulated coding-assistant context engineering (CE): the instruction files (`CLAUDE.md`/`AGENTS.md`) scattered across the tree and the assets under `.claude`/`.agents`/`.codex`/`.grok` (skills, sub-agents, hooks).
+Load a repository's coding-assistant instruction files (`AGENTS.md`/`CLAUDE.md`) and locate its skills, sub-agents, and hooks under `.claude`, `.agents`, `.codex`, and `.grok`. Add `RepoContext` when an agent works in a repo that already carries setup for tools like Claude Code or Codex.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/repo_context/)
 
@@ -33,13 +33,9 @@ flowchart TB
     classDef capability stroke:#E520E9,stroke-width:2px
 ```
 
-## The problem
+## Usage
 
-A repo accumulates CE for whatever coding assistant worked in it: instruction files (`CLAUDE.md`/`AGENTS.md`) scattered across the tree, and assets under `.claude`/`.agents`/`.codex`/`.grok` (skills, sub-agents, hooks). An agent that loads only the top-level instruction file misses the ancestor context and has no idea the rest of the setup exists, so it cannot honor all of it.
-
-## The solution
-
-`RepoContext` bundles three strategies, each independently toggleable. Construct it with `RepoContext(...)` in an `Agent`'s `capabilities`, with a workspace attached to the run:
+`RepoContext` bundles three independently toggleable strategies so an agent can pick up nested directory instructions and repo assets beyond the top-level instruction file, and, with `walk_up`, ancestor rules. Add it to an `Agent`'s `capabilities` alongside a workspace:
 
 ```python
 from pydantic_ai import Agent
@@ -55,7 +51,7 @@ result = agent.run_sync('Summarize the coding-assistant setup in this repo.')
 print(result.output)
 ```
 
-`RepoContext` reads from the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots` and `autoload_symlink_roots` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start.
+`RepoContext` reads from the run's [workspace](../workspace.md), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots` and `autoload_symlink_roots` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start.
 
 ### 1. Instruction autoload (on by default)
 
@@ -102,7 +98,7 @@ directories are skipped.
 
 ### 2. Asset inventory (off by default)
 
-Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's coding-assistant assets live -- the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each, the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it contains. It returns a structured `AgentContextInventory`; it locates assets and does not parse them.
+Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's coding-assistant assets live: the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each, the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it contains. It returns a structured `AgentContextInventory`; it locates assets and does not parse them.
 
 Rename the tool with `inventory_tool_name`, or scope which roots it scans with `asset_roots`.
 Skill discovery goes at most eight directories deep.
@@ -139,27 +135,18 @@ agent = Agent(
 result = agent.run_sync('List the source directory.')
 ```
 
-`nested_inject='contents'` (default) enqueues the file body; `'pointer'`
-enqueues a one-line note pointing at the file. A
-[9-model benchmark](https://github.com/pydantic/pydantic-ai/issues/11683#issuecomment-6510271135)
-found the rule in a nested file followed in 99% of runs with `'contents'`, 95%
-with `'pointer'`, and 39% with nested traversal off. Pass
-`nested_traversal=False` to turn it off. `nested_max_chars` (32,000 by default)
-caps the characters of file bodies `'contents'` inlines per conversation,
-counting every inlined note still in the history the model sees, so earlier
-runs count and a compaction frees room: a file that would go past it is
-surfaced as a pointer instead, and `None` removes the cap. The note reaches
-message history before the next model request. A directory counts as surfaced while its note
-is still in the conversation: a later run of the same conversation doesn't
-repeat it, and once compaction summarizes the note away, the next traversal
-surfaces it again. The working directory's files are not surfaced again when
-the walk-up already loaded them. A note is a `ContextFilePathPart` (pointer) or
-a `ContextFilePart` (contents), [capability parts](../capabilities/custom.md#capability-parts) whose `directory`
-field names the surfaced directory, which is how `RepoContext` recognizes it.
-Same-directory instruction symlinks are named after their targets, and load
-only when the target is itself an instruction file, as in the walk-up. Where the
-backend resolves symlinks, external instruction symlinks are skipped, even when
-`autoload_symlink_roots` authorizes their targets for autoload.
+`nested_inject='contents'` (default) enqueues the file body; `'pointer'` enqueues a one-line note pointing at the file. `'contents'` gets nested rules followed most reliably; `'pointer'` spends less context, but the model has to choose to read the file. Pass `nested_traversal=False` to turn nested traversal off.
+
+`nested_max_chars` (32,000 by default) caps the total characters of file bodies `'contents'` inlines per conversation. It counts every inlined note still present in the history the model sees, so earlier runs count and compaction frees room. A file that would exceed the cap is surfaced as a pointer instead; `None` removes the cap.
+
+Notes reach message history before the next model request, as a `ContextFilePart` (contents) or `ContextFilePathPart` (pointer). Both are [capability parts](../capabilities/custom.md#capability-parts) whose `directory` field names the surfaced directory, which is how `RepoContext` tracks what is already in history:
+
+- **Deduplication and compaction:** a directory counts as surfaced while its note remains in the conversation, so later runs don't repeat it. Once compaction summarizes the note away, the next traversal surfaces it again.
+- **Edits and deletes:** if a file changes after a note inlined it, the next run's first traversal of that directory reads the file again and surfaces the new text (or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room). A pointer isn't re-sent because following it reads the current file. A deleted file's note stays in history until compaction drops it.
+
+The working directory's files are not surfaced again when the walk-up already loaded them.
+
+Same-directory instruction symlinks are labeled with their target's name and load only when the target is itself an instruction file, matching the walk-up. Where the backend resolves symlinks, external instruction symlinks are skipped even when `autoload_symlink_roots` authorizes their targets for autoload.
 
 `nested_exclude` skips directories whose instruction files are written for
 someone else: by default `node_modules`, `.venv`, `venv` and `site-packages`,
@@ -252,9 +239,9 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 
 ```python {test="skip"}
 RepoContext(
-    walk_up=None,                   # None | 'repo_root' | 'all' -- how far above the working directory to look
+    walk_up=None,                   # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
-    home_dir=None,                  # str | Path | None -- walk up to this workspace dir, inclusive
+    home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
@@ -263,7 +250,7 @@ RepoContext(
     nested_traversal=True,          # Strategy 3
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages'),  # fnmatch patterns Strategy 3 skips
-    nested_max_chars=32_000,        # int | None -- cap on inlined nested contents per conversation
+    nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
     traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
     traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
@@ -274,13 +261,15 @@ RepoContext(
 
 ## Scope
 
-`RepoContext` locates and loads CE; it does not parse skill/sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
+`RepoContext` loads instruction files and locates assistant assets; it does not parse skill or sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
 
 ## Upgrading
 
 `RepoContext()` now loads one instruction file per directory, `AGENTS.md` first and `CLAUDE.md` as the fallback, and surfaces nested instruction files by default, inlining up to 32,000 characters of their contents per conversation before surfacing the rest as pointers (`nested_max_chars=None` removes the cap). To get close to the old behavior, pass `RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False)`. It only approximates it: no setting loads both files from one directory any more, so a directory holding both loads only `CLAUDE.md`. Durable runs started before the upgrade record fewer workspace calls than a new run makes, so let them finish or version the deployment first.
 
 Nested traversal no longer surfaces instruction files under `node_modules`, `.venv`, `venv` or `site-packages` below the working directory, nor anything beneath them; pass `nested_exclude=()` to surface them again. It also skips the workspace calls it used to make for those directories, so a durable run that read a file under one of them before the upgrade records more workspace calls than its replay makes: let such runs finish or version the deployment first.
+
+Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 ## Further reading
 

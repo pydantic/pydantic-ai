@@ -358,6 +358,21 @@ async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> Non
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@asynccontextmanager
+async def acquire_shielded(lock: anyio.Lock) -> AsyncGenerator[None]:
+    """Hold `lock` for the block, shielding only the acquire from `anyio` cancellation.
+
+    A cancelled scope can't stop an exit before it releases its entry, but it still cuts an `await` in the block
+    that doesn't shield itself.
+    """
+    with anyio.CancelScope(shield=True):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def in_cancelled_anyio_scope() -> bool:
     """Whether the current task is inside a cancelled `anyio` cancel scope that no shield stops."""
     # `anyio` reports a cancelled enclosing scope as a deadline of minus infinity.
@@ -710,8 +725,28 @@ def sync_anext(iterator: Iterator[T]) -> T:
         raise StopAsyncIteration() from e
 
 
+_now_utc_clock: ContextVar[Callable[[], datetime] | None] = ContextVar('pydantic_ai.now_utc_clock', default=None)
+"""A replay-safe clock a durable execution engine installs for `now_utc`, or `None` for the system clock."""
+
+
 def now_utc() -> datetime:
+    if (clock := _now_utc_clock.get()) is not None:
+        return clock()
     return datetime.now(tz=UTC)
+
+
+@contextmanager
+def override_now_utc(clock: Callable[[], datetime]) -> Generator[None]:
+    """Make `now_utc` read `clock` in this context, so a durable engine's replays stamp the same times.
+
+    Durable execution engines whose replay checks what a durable unit is called with install their
+    deterministic clock with this, the way Temporal's workflow sandbox makes `datetime.now` replay-safe.
+    """
+    token = _now_utc_clock.set(clock)
+    try:
+        yield
+    finally:
+        _now_utc_clock.reset(token)
 
 
 def fill_run_metadata(message: _messages.ModelMessage, *, run_id: str | None, conversation_id: str | None) -> None:
@@ -1113,14 +1148,17 @@ def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:
     return type_hints.get(first_param_name)
 
 
-def get_function_type_hints(func: Any, *, include_keys: set[str] | None = None) -> dict[str, Any]:
+def get_function_type_hints(
+    func: Any, *, include_keys: set[str] | None = None, globalns: dict[str, object] | None = None
+) -> dict[str, Any]:
     """Resolve type hints for a function, including forward references.
 
     Wraps `pydantic._internal._typing_extra.get_function_type_hints` so callers
     don't need to import Pydantic internals directly. With `include_keys`, only
-    those annotations are resolved.
+    those annotations are resolved. With `globalns`, names resolve in that namespace
+    instead of the function's module.
     """
-    return _typing_extra.get_function_type_hints(func, include_keys=include_keys)
+    return _typing_extra.get_function_type_hints(func, include_keys=include_keys, globalns=globalns)
 
 
 def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict[str, str]) -> None:
@@ -1224,15 +1262,21 @@ def _rename_shared_defs_with_renamed_refs(
 
 
 _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
 def strip_markdown_fences(text: str) -> str:
     if text.startswith('{'):
         return text
 
-    match = re.search(_MARKDOWN_FENCES_PATTERN, text)
-    if match:
-        return match.group(1)
+    # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
+    # takes quadratic time. Matching at the first opening alone is linear and finds the same: whether a `}` ends the
+    # JSON doesn't depend on the opening, so any `}` that ends a later opening's JSON ends the first one's too.
+    opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+    if opening:
+        match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
+        if match:
+            return match.group(1)
 
     return text
 

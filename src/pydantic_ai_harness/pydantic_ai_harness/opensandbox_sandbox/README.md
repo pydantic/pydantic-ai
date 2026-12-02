@@ -4,6 +4,29 @@ Run your agent's commands and file edits in a sandbox on your own [OpenSandbox](
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/opensandbox_sandbox/)
 
+```mermaid
+flowchart TB
+    accTitle: OpenSandbox: your agent's commands run in a sandbox on your OpenSandbox server
+    accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, OpenSandbox hands the run a sandbox created on first use on your OpenSandbox server, reached at OPEN_SANDBOX_DOMAIN. The server runs it as a Docker container or a Kubernetes pod, and the tools' commands and file operations run in it. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref, and destroy(ref) deletes the sandbox.
+    subgraph machine["Your machine"]
+        model(["model"])
+        tools["Coder, Shell or<br/>FileSystem tools,<br/>such as run_command"]
+        ref["WorkspaceRef<br/>in the message history,<br/>result.workspace.ref"]
+        capability["OpenSandbox(image=...)<br/>hands the run<br/>a sandbox"]:::capability
+    end
+    server["OpenSandbox server<br/>OPEN_SANDBOX_DOMAIN"]:::external
+    sandbox["sandbox: Docker container<br/>or Kubernetes pod,<br/>deleted by destroy(ref)"]:::external
+    model <-->|"tool call, result"| tools
+    tools -->|"ctx.workspace"| capability
+    ref -.->|"a later run reattaches"| capability
+    capability -->|"creates, attaches"| server
+    server -->|"runs"| sandbox
+    capability <-->|"commands, files"| sandbox
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Install
 
 uv:
@@ -296,8 +319,10 @@ Before you rely on it:
 
 A deleted sandbox takes its files with it. To keep a workspace's files after you delete its sandbox, pass `volumes` to `OpenSandboxBackend`: the SDK's own `Volume` objects, for a host directory, a named volume (a Kubernetes PVC or a Docker named volume) or an OSSFS bucket, passed to `Sandbox.create` unchanged. Mount the volume at the working directory and a later sandbox created with the same volume starts with the files the last one left:
 
-```python {test="skip"}
+```python {test="skip" names="defined"}
 from opensandbox.models.sandboxes import PVC, Volume
+
+from pydantic_ai_harness.opensandbox_sandbox import OpenSandboxBackend
 
 backend = OpenSandboxBackend(
     image='python:3.13-slim',

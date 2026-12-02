@@ -16,7 +16,7 @@ flowchart TB
     accTitle: Skills: load SKILL.md instructions on demand
     accDescr: At run start, the Skills capability reads the workspace files under .agents/skills/, here code-review/SKILL.md and release-notes/SKILL.md. It puts each skill's name and description in the model's instructions. When a skill is needed, the model calls load_capability and gets a heading, the skill directory and the SKILL.md body.
     subgraph workspace["Workspace"]
-        files[".agents/skills/<br/>code-review/SKILL.md<br/>release-notes/SKILL.md"]
+        files[".agents/skills/<br/>code-review/SKILL.md<br/>release-notes/SKILL.md"]:::external
     end
     skills["Skills()"]:::capability
     model(["model"])
@@ -25,6 +25,8 @@ flowchart TB
     skills -->|"instructions: each skill's<br/>name and description"| model
     model <-->|"when a skill is needed:<br/>heading, skill directory,<br/>SKILL.md body"| load
     classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## Installation
@@ -164,17 +166,21 @@ reads the instructions at run time.
 The model reads the catalog as your instructions, so a skill whose `SKILL.md` is
 below `'operator'`
 [authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority),
-such as one in a repository the operator doesn't control, stays out of it. The
-instructions point the model at two tools instead: it calls
-`list_skills` for their names and descriptions, with any `when_to_use` as the
-catalog shows it, and `load_skill` for one's instructions. Both reach it as
-tool output rather than as your instructions. With `read_files=True`,
-`read_skill_file` also reads the files of a skill `list_skills` lists, without
-loading it first, and they reach the model as tool output too.
-This costs a tool call when a task may need a skill. The tools offer the skills
-the run started with, read again on each call, and a skill skipped on that read,
-such as one an artifact scan now flags, is reported to the model in the tool's
-result rather than as a warning: the run warns about skips once, at its start.
+such as one in a repository the operator doesn't control, stays out of it.
+Instead, the instructions point the model at two tools whose results reach it as
+tool output rather than as your instructions:
+
+- `list_skills` returns those skills' names and descriptions, with any
+  `when_to_use` text.
+- `load_skill` returns one skill's instructions.
+
+With `read_files=True`, `read_skill_file` also reads the files of a skill
+`list_skills` lists, without loading it first. Each of these costs a tool call
+when a task may need a skill.
+
+The tools offer the skills the run started with, read again on each call. A
+skill skipped on that read, such as one an artifact scan now flags, is reported
+in the tool's result; the run warns about skips only once, at its start.
 
 Each skill takes the level of its own file, `Workspace.authority_of(path)`, in
 the workspace its library is read from. So with a run workspace at
@@ -285,23 +291,25 @@ byte-identical copy of its `SKILL.md`, counts once.
 
 Coding agents read skills from conventional locations that a project may not
 have, and let a project's skill take precedence over a personal one with the
-same name. Two options give `Skills` the same behavior:
+same name. `Skills` skips a missing location by default, and one more option
+gives it the same precedence:
 
 ```python {test="skip"}
 from pydantic_ai_harness import Skills
 
 skills = Skills(
     ['.agents/skills', '.claude/skills', '/home/me/.agents/skills', '/home/me/.claude/skills'],
-    missing_directories='skip',
     duplicate_names='keep_first',
 )
 ```
 
-- `missing_directories='skip'` leaves out a library directory that does not
-  exist, instead of failing the run. A path that is a file, or that holds a
-  `SKILL.md` itself (a skill package rather than a library of them), is left
-  out with a `UserWarning`, so one a model creates mid-session doesn't fail
-  every later run.
+- `missing_directories='skip'`, the default, leaves out a library directory
+  that does not exist, instead of failing the run. A path that is a file, or
+  that holds a `SKILL.md` itself (a skill package rather than a library of
+  them), is left out with a `UserWarning`, so one a model creates mid-session
+  doesn't fail every later run. So is a library directory the workspace raises
+  `PermissionError` for, such as a local one whose permissions changed
+  mid-session. Pass `missing_directories='error'` to fail the run instead.
 - `duplicate_names='keep_first'` keeps the skill from the earlier directory when
   two valid skills with different `SKILL.md` files share a name, and skips the
   other with a `UserWarning`. An invalid `SKILL.md` is skipped first, so it does
@@ -346,19 +354,21 @@ works for [skills shipped with your application](#ship-skills-with-your-applicat
 A read returns at most 50,000 characters, and says which `offset` to pass to
 read on. A file over 10 MiB is refused.
 
-The tool refuses a skill the model has neither loaded with `load_capability`
-nor seen in `list_skills`, an
-absolute path, a path that leads outside the skill's directory through `..` or
-a symlink, and a file that is not UTF-8 text. It does not read a skill with
-`disable-model-invocation: true`, even after a host sends its `render()` as a
-prompt. A host-rendered skill the model can load becomes readable once the
-model loads it. The tool reads nothing from a workspace whose backend
-implements neither `SupportsRealpath` nor `SupportsCommands`, since it cannot
-resolve symlinks. When two `Skills` combine, only the libraries of one with
-`read_files=True` are readable. With a `scanner`, the text a read returns is
-scanned first, along with 1,000 characters on each side, and withheld if
-flagged, with a zero-duration `artifact_scan flagged` span whose action is
-`withheld`.
+The tool refuses:
+
+- a skill the model has neither loaded with `load_capability` nor seen in
+  `list_skills`
+- a skill with `disable-model-invocation: true`, even after a host sends its
+  `render()` as a prompt; a host-rendered skill the model can load becomes
+  readable once the model loads it
+- an absolute path, or a path that leads outside the skill's directory through
+  `..` or a symlink
+- a file that is not UTF-8 text
+
+It reads nothing from a workspace that can't resolve symlinks, such as a custom
+backend that only stores files. When two `Skills` combine, only the libraries of
+one with `read_files=True` are readable. With a `scanner`, the text a read
+returns is scanned first and withheld if flagged.
 
 `Skills` reads the libraries itself: the model does not need `FileSystem` or
 `Shell` to load a skill, and adding either does not change which files `Skills`
@@ -385,7 +395,8 @@ disallowed-tools, effort, hooks, model, paths, shell, tools
 ```
 
 If a selected skill uses any of these fields, the run emits one aggregated
-`UserWarning` at its start. Fields such as `license`, `compatibility`, and `metadata` are
+`UserWarning` at its start, and `load` returns the same message in the catalog's
+`advice`. Fields such as `license`, `compatibility`, and `metadata` are
 accepted without changing runtime behavior. Other unknown, non-behavioral fields
 are also accepted.
 
@@ -421,7 +432,7 @@ the same catalog with `load` and renders the skill as a prompt:
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Skills
 
-skills = Skills('.agents/skills', missing_directories='skip')
+skills = Skills('.agents/skills')
 catalog = await skills.load(LocalWorkspaceBackend('.'))
 review = next(skill for skill in catalog.skills if skill.name == 'code-review')
 result = await agent.run(review.render('src/app.py'))
@@ -435,9 +446,18 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 |---|---|
 | `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name |
 | `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'` |
-| `'not_a_directory'` | A library path that is a file, with `missing_directories='skip'` |
-| `'skill_package'` | A library path that holds a `SKILL.md` itself, with `missing_directories='skip'` |
+| `'not_a_directory'` | A library path that is a file, unless `missing_directories='error'` |
+| `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |
+| `'unreadable'` | A skill directory or `SKILL.md` the workspace raises `PermissionError` for, or such a library directory, such as a local one without permission (the library unless `missing_directories='error'`) |
 | `'flagged'` | A skill whose description, `when_to_use` or body the `scanner` flagged; see [Scan skills before loading them](#scan-skills-before-loading-them) |
+
+A skipped library path leaves out every skill it holds, so `SkippedSkill`
+covers library paths as well as single `SKILL.md` files.
+
+The catalog's `advice` holds the other messages a run warns with, about skills
+that did load: descriptions over the 1,024-character limit, and frontmatter
+fields whose behavior isn't implemented. A host that hides warnings, such as a
+terminal client, can show them instead.
 
 Each `SkillDefinition` has the skill's `name`, `description`, `when_to_use`,
 `body`, `path`, `directory`, `in_run_workspace`, `model_invocable`, and
@@ -509,7 +529,7 @@ Skills(
     *,
     include: Collection[str] | None = None,
     exclude: Collection[str] | None = None,
-    missing_directories: Literal['error', 'skip'] = 'error',
+    missing_directories: Literal['error', 'skip'] = 'skip',
     duplicate_names: Literal['error', 'keep_first'] = 'error',
     unknown_names: Literal['error', 'skip'] = 'error',
     workspace: WorkspaceBackend | None = None,
@@ -519,7 +539,9 @@ Skills(
 ```
 
 Pass at least one library directory, not the path of an individual skill
-package. Malformed frontmatter, invalid UTF-8, and invalid or mismatched names warn and skip that skill. Unknown selections fail at run start, and so do duplicate selected names, missing libraries, and library paths that are files or skill packages, unless `duplicate_names`, `missing_directories`, or `unknown_names` say otherwise.
+package. `missing_directories`, `duplicate_names`, and `unknown_names` decide
+whether a missing library, a duplicate skill name, or an unknown `include` or
+`exclude` name fails the run at its start.
 
 Two `Skills` on one agent combine into one catalog.
 

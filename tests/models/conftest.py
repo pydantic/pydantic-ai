@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import httpx2
 import pytest
+from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pytest_mock import MockerFixture
 
@@ -17,6 +19,7 @@ if TYPE_CHECKING:
     from cassetter import Cassette
 
     from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from tests.cassette_utils import CassetteContext
@@ -187,6 +190,34 @@ def mock_downloads(
     monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client)
 
 
+def scale_download_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scale the file URL download limits down to 1 KiB per file and 10 KiB per model request."""
+    monkeypatch.setattr('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 1024)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 10 * 1024)
+
+
+def serve_text_files(monkeypatch: pytest.MonkeyPatch, sizes: dict[str, int]) -> list[int]:
+    """Serve a text file of `sizes[name]` bytes at `/<name>.txt`.
+
+    Returns how many downloads were in flight as each one arrived.
+    """
+    in_flight: list[int] = []
+    downloading = 0
+
+    async def handle_request(request: httpx2.Request) -> httpx2.Response:
+        nonlocal downloading
+        downloading += 1
+        in_flight.append(downloading)
+        # Lets any other download that has started reach the server before this one answers.
+        await checkpoint()
+        downloading -= 1
+        size = sizes[request.url.path.removeprefix('/').removesuffix('.txt')]
+        return httpx2.Response(200, content=b'x' * size, headers={'content-type': 'text/plain'}, request=request)
+
+    mock_downloads(monkeypatch, handle_request)
+    return in_flight
+
+
 class InfAsString(BaseModel):
     model_config = ConfigDict(ser_json_inf_nan='strings')
     value: float
@@ -232,6 +263,32 @@ def stream_bedrock_converse_mock(mocker: MockerFixture, client: Any) -> None:
         return {'stream': events(response), 'ResponseMetadata': response.get('ResponseMetadata', {})}
 
     mocker.patch.object(client, 'converse_stream', side_effect=converse_stream)
+
+
+@contextmanager
+def capture_bedrock_request_bodies(
+    model: BedrockConverseModel, operation: Literal['Converse', 'ConverseStream'] | None = None
+) -> Generator[list[dict[str, Any]]]:
+    """Record final request bodies of `operation`, or of either operation, unregistering after the request.
+
+    `request()` uses `ConverseStream` for a Claude model whose maximum output it sends as the default `maxTokens`.
+    """
+    captured: list[dict[str, Any]] = []
+
+    def capture(request: Any, **_: Any) -> None:
+        body = request.body.decode() if isinstance(request.body, bytes) else request.body
+        captured.append(json.loads(body))
+
+    events = [
+        f'before-send.bedrock-runtime.{op}' for op in ([operation] if operation else ['Converse', 'ConverseStream'])
+    ]
+    for event in events:
+        model.client.meta.events.register_last(event, capture)
+    try:
+        yield captured
+    finally:
+        for event in events:
+            model.client.meta.events.unregister(event, capture)
 
 
 @pytest.fixture(scope='function')
