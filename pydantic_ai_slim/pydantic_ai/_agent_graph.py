@@ -55,6 +55,7 @@ from pydantic_ai._instrumentation import (
     open_request_policy,
     record_exception,
     set_error_status,
+    set_provider_request_id,
 )
 from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
 from pydantic_ai._parts_manager import (
@@ -3754,6 +3755,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ):
             record_exception(policy.span, failure, include_content=policy.include_content, escaped=False)
             set_error_status(policy.span, failure, include_content=policy.include_content)
+            set_provider_request_id(policy.span, failure)
 
     def _commit_interrupted_response(
         self,

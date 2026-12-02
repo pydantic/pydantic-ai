@@ -2930,6 +2930,34 @@ async def test_instrumented_model_http_error_records_provider_request_id(
     assert 'gen_ai.response.id' not in span['attributes']
 
 
+@pytest.mark.parametrize('stream', [False, True])
+async def test_agent_http_error_records_provider_request_id(capfire: CaptureLogfire, stream: bool):
+    """Through the agent's `Instrumentation` capability, the failed `chat` span carries the provider's request ID too."""
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(500, 'gpt-4o', body='boom', headers={'x-request-id': 'req-123'})
+
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError(500, 'gpt-4o', body='boom', headers={'x-request-id': 'req-123'})
+        yield  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(fail, stream_function=fail_stream),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=False))],
+    )
+
+    with pytest.raises(ModelHTTPError):
+        if stream:
+            async with agent.run_stream('Hello'):
+                pass  # pragma: no cover
+        else:
+            await agent.run('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    assert chat['attributes']['pydantic_ai.provider.request_id'] == 'req-123'
+
+
 async def test_instrumented_model_non_http_error_has_no_provider_request_id(capfire: CaptureLogfire):
     class ErrorModel(MyModel):
         async def request(

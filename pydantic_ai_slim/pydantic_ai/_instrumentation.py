@@ -1114,11 +1114,18 @@ def record_provider_request_id(span: Span) -> Generator[None]:
     try:
         yield
     except ModelHTTPError as error:
-        if error.headers and (
-            request_id := next((error.headers[h] for h in _PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None)
-        ):
-            span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
+        set_provider_request_id(span, error)
         raise
+
+
+def set_provider_request_id(span: Span, error: BaseException) -> None:
+    """Put the provider's request ID on `span` if `error` is a `ModelHTTPError` whose response carried one."""
+    if (
+        isinstance(error, ModelHTTPError)
+        and error.headers
+        and (request_id := next((error.headers[h] for h in _PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None))
+    ):
+        span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
 
 
 @contextmanager
