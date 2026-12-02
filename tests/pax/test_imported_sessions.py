@@ -546,8 +546,8 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(closing.parts[0])[1].endswith(
         "Claude Code's sub-agents were imported as tasks, by task ID.\n"
-        'These reported, and a report that is not above, such as one from before a compaction, is the output of its '
-        f'task:\n- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
+        "These reported. A report that isn't above, such as one from before a compaction, is its task's "
+        f'output:\n- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
         f'These stopped before they reported:\n- Claude Code agent child is task {child_id} (general-purpose: )'
     )
     assert claude_code_sessions.header(path) == Header(
@@ -643,8 +643,8 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(tmp_p
     closing = context(claude_code_sessions.messages(path)[-1].parts[0])[1]
     assert closing.split("Claude Code's sub-agents")[1] == (
         ' were imported as tasks, by task ID.\n'
-        'These reported, and a report that is not above, such as one from before a compaction, is the output of its '
-        f'task:\n- Claude Code agent done is task {done.id} (general-purpose: Check)\n'
+        "These reported. A report that isn't above, such as one from before a compaction, is its task's "
+        f'output:\n- Claude Code agent done is task {done.id} (general-purpose: Check)\n'
         f'These stopped before they reported:\n- Claude Code agent cut is task {cut.id} (general-purpose: Dig)'
     )
 

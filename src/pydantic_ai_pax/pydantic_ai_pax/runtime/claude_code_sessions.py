@@ -150,8 +150,8 @@ def messages(path: Path) -> list[ModelMessage]:
         closing += "\n\nClaude Code's sub-agents were imported as tasks, by task ID."
     if reported:
         closing += (
-            '\nThese reported, and a report that is not above, such as one from before a compaction, is the output '
-            'of its task:\n' + '\n'.join(reported)
+            "\nThese reported. A report that isn't above, such as one from before a compaction, is its task's "
+            'output:\n' + '\n'.join(reported)
         )
     if stopped:
         closing += '\nThese stopped before they reported:\n' + '\n'.join(stopped)
