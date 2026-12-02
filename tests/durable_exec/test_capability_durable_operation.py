@@ -2325,12 +2325,12 @@ class ObserveHistoryIdentity(AbstractCapability[Any]):
 
 
 def _without_run_values(value: Any) -> Any:
-    """`value` without what differs between two runs of the same conversation: timestamps and run IDs."""
+    """`value` without what differs between two runs of the same conversation: timestamps, durations and run IDs."""
     if isinstance(value, dict):
         return {
             key: _without_run_values(item)
             for key, item in cast(dict[str, Any], value).items()
-            if key not in ('timestamp', 'run_id', 'conversation_id')
+            if key not in ('timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id')
         }
     if isinstance(value, list):
         return [_without_run_values(item) for item in cast(list[Any], value)]
