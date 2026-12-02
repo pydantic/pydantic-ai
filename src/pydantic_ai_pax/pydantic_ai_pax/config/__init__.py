@@ -221,7 +221,9 @@ class Settings(BaseModel):
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
-            'How tool calls print: detailed gives each call its own line with arguments; '
+            'How tool calls print: detailed gives each call its own line with arguments, and in the '
+            'interactive prompt collapses consecutive file reads, searches, and listings into one Explored '
+            'line Ctrl+O expands; '
             'grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output '
             'and display.tool_arg_chars; file diffs still print.'
         ),
