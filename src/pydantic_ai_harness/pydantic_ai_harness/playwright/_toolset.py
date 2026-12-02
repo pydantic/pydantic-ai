@@ -309,6 +309,9 @@ of a `BinaryContent` that would fail the next model request and abort the run.
 _WaitState = Literal['attached', 'detached', 'hidden', 'visible']
 """The `wait_for_selector` states the toolset asks for."""
 
+_VisibilityState = Literal['hidden', 'visible']
+"""The `wait_for_selector` states `wait_for` asks for."""
+
 
 class _Locator(Protocol):
     """The subset of `playwright.async_api.Locator` the toolset drives."""
@@ -2447,7 +2450,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         contained the element reports it hidden immediately, and a race would
         settle on that frame before the one that does contain it has let go.
         """
-        state: Literal['hidden', 'visible'] = 'hidden' if gone else 'visible'
+        state: _VisibilityState = 'hidden' if gone else 'visible'
         waits = [page.wait_for_selector(query, timeout=timeout_ms, state=state)]
         if self._session.cdp_context == 'default':
             waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
@@ -2475,9 +2478,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 task.cancel()
         raise failure
 
-    async def _wait_in_child_frame(
-        self, frame: _Frame, query: str, timeout_ms: int, state: Literal['hidden', 'visible']
-    ) -> None:
+    async def _wait_in_child_frame(self, frame: _Frame, query: str, timeout_ms: int, state: _VisibilityState) -> None:
         """Wait for `query` in `frame` for as long as the session does not withhold the frame.
 
         A withheld frame holds no match: a wait for one to appear fails, and a wait for one
