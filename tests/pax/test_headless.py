@@ -301,7 +301,7 @@ def run_cli(
 ) -> tuple[int | str | None, str, str]:
     """Run `pax --database ... ARGS` in-process with `-a NAME` naming one of `_AGENTS`; the exit code, stdout, and stderr."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(agent_import, 'import_agent', lambda name: agent_import.ImportedAgent(agent=_AGENTS[name]))
+    monkeypatch.setattr(agent_import, 'import_agent', _AGENTS.__getitem__)
     monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), *args])
     with pytest.raises(SystemExit) as exited:
         cli.run()

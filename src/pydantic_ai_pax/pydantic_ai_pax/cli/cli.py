@@ -9,7 +9,6 @@ import re
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
@@ -20,6 +19,7 @@ from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
+    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
     from pydantic_ai_pax.config import Settings, UpdateChannel
     from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -102,11 +102,10 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '-a',
         '--agent',
-        metavar='MODULE:ATTR',
+        metavar='MODULE:ATTR|FILE',
         help=(
-            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, with the '
-            'agent and deps a zero-argument function returns as (agent, deps), or with a YAML or JSON agent spec '
-            'file such as agent.yml; '
+            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with a YAML '
+            'or JSON agent spec file such as agent.yml; '
             "loads no plugins for this session and keeps the agent's model unless -m is given"
         ),
     )
@@ -197,7 +196,6 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
             from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
-            from pydantic_ai_pax.cli.agent_import import import_agent
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -223,18 +221,18 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
-        imported = import_agent(args.agent) if args.agent is not None else None
+        agent, spec_model = _launch_agent(args.agent)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
-        model = args.model or os.getenv('CLAI_MODEL')
+        model = args.model or os.getenv('CLAI_MODEL') or spec_model
         settings_for = _settings_for(
             store,
             model=model,
             request_limit=args.request_limit,
-            agent=imported is not None,
+            agent=agent is not None,
             # Keep the agent's own model over saved, project, and default ones; only -m or CLAI_MODEL replaces it.
-            agent_model=imported is not None and imported.agent.model is not None and not model,
+            agent_model=agent is not None and agent.model is not None and not model,
         )
         settings = settings_for(project)
         if args.prompt is not None:
@@ -250,8 +248,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         project=project,
                         resume=args.resume,
                         resume_from=args.resume_from,
-                        agent=imported.agent if imported else None,
-                        deps=imported.deps if imported else None,
+                        agent=agent,
                         session_id=args.session_id,
                         fork_session=args.fork_session,
                         launch_plugins=args.plugin,
@@ -284,26 +281,25 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         with relay_stderr():
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
-            launch = partial(
-                chat,
-                usage_limits=UsageLimits(request_limit=settings.request_limit),
-                settings=settings,
-                store=store,
-                builtin_plugins=DEFAULT_PLUGINS if args.agent else STOCK_PLUGINS,
-                project=project,
-                resume=args.resume,
-                resume_from=args.resume_from,
-                load_plugins=imported is None,
-                session_id=args.session_id,
-                fork_session=args.fork_session,
-                worktree=worktree,
-                web=served,
-                settings_for=settings_for,
-                launch_plugins=args.plugin,
-            )
-            # Two calls, so each agent is typed with the deps it gets: the stock agent takes none.
             asyncio.run(
-                launch(create_agent(), deps=None) if imported is None else launch(imported.agent, deps=imported.deps)
+                chat(
+                    create_agent() if agent is None else agent,
+                    deps=None,
+                    usage_limits=UsageLimits(request_limit=settings.request_limit),
+                    settings=settings,
+                    store=store,
+                    builtin_plugins=DEFAULT_PLUGINS if args.agent else STOCK_PLUGINS,
+                    project=project,
+                    resume=args.resume,
+                    resume_from=args.resume_from,
+                    load_plugins=agent is None,
+                    session_id=args.session_id,
+                    fork_session=args.fork_session,
+                    worktree=worktree,
+                    web=served,
+                    settings_for=settings_for,
+                    launch_plugins=args.plugin,
+                )
             )
             offer_worktree_cleanup(worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store)
     except Relaunch as relaunch:
@@ -334,6 +330,22 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _launch_agent(spec: str | None) -> 'tuple[AbstractAgent[None, object] | None, str | None]':
+    """Import `--agent`, routing a spec file's model name through Pax's resolver instead of `Agent.__aenter__`."""
+    if spec is None:
+        return None, None
+    from pydantic_ai import Agent
+    from pydantic_ai_pax.cli import agent_import
+
+    agent = agent_import.import_agent(spec)
+    if Path(spec).suffix.lower() in agent_import.SPEC_SUFFIXES and isinstance(agent.model, str):
+        assert isinstance(agent, Agent)
+        spec_model = agent.model
+        agent.model = None
+        return agent, spec_model
+    return agent, None
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

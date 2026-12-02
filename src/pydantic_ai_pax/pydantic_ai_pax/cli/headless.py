@@ -4,8 +4,6 @@ import os
 import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from functools import partial
-from typing import TypeVar
 
 from anyio import CancelScope
 from pydantic_core import to_json
@@ -25,8 +23,6 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
-
-DepsT = TypeVar('DepsT')
 
 
 @asynccontextmanager
@@ -62,8 +58,7 @@ async def run_headless(
     project: ProjectSettings,
     resume: str | None = None,
     resume_from: ImportSource | None = None,
-    agent: AbstractAgent[DepsT, object] | None = None,
-    deps: DepsT = None,
+    agent: AbstractAgent[None, object] | None = None,
     session_id: str | None = None,
     fork_session: bool = False,
     output_format: OutputFormat = 'text',
@@ -73,7 +68,7 @@ async def run_headless(
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
-    A supplied `agent` runs with `deps` and without any plugins, like `chat(..., load_plugins=False)`.
+    A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
     `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
     Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
 
@@ -86,13 +81,15 @@ async def run_headless(
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
     _report_pending(project)
     load_plugins = agent is None
-    stock = create_agent() if agent is None else None
-    if settings.model is None and (stock.model if stock is not None else agent and agent.model) is None:
+    agent = create_agent() if agent is None else agent
+    if settings.model is None and agent.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
     reason: SessionEndReason = 'error'
     with open(os.devnull, 'w', encoding='utf-8') as sink:
-        create = partial(
-            create_shell,
+        shell = create_shell(
+            agent,
+            deps=None,
+            plugins=(),
             usage_limits=UsageLimits(request_limit=settings.request_limit),
             console=Console(file=sink, force_terminal=False),
             settings=settings,
@@ -103,16 +100,10 @@ async def run_headless(
             load_plugins=load_plugins,
             launch_plugins=launch_plugins,
         )
-        # Two calls, so each agent is typed with the deps it gets: the stock agent takes none.
-        if agent is not None:
-            shell = create(agent, deps=deps, plugins=())
-        else:
-            assert stock is not None
-            shell = create(stock, deps=None, plugins=())
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
         if (notice := undecided_notice(shell.session.trust)) is not None:
             print(notice, file=sys.stderr)
-        async with shell.agent:
+        async with agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
@@ -157,12 +148,11 @@ def _answer(output: object, output_format: OutputFormat) -> str:
     return output if isinstance(output, str) else to_json(output, fallback=str).decode()
 
 
-async def _load_plugins(loader: SessionPlugins[None] | SessionPlugins[DepsT]) -> None:
+async def _load_plugins(loader: SessionPlugins[None]) -> None:
     """Load every enabled or launched plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
-    wanted = loader.wanted_names()
     for entry in loader.entries():
-        if entry.name in wanted and entry.name != 'ask_user':
+        if loader.wanted(entry) and entry.name != 'ask_user':
             # Read afresh: a plugin loaded earlier in this loop may include this one.
             current = next(other for other in loader.entries() if other.name == entry.name)
             if current.included_in is None:

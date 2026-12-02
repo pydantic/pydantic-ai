@@ -475,10 +475,6 @@ class SessionPlugins(Generic[DepsT]):
             entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
         )
 
-    def wanted_names(self) -> set[str]:
-        """The names of the plugins `wanted` admits, for a caller that cannot name this loader's deps type."""
-        return {entry.name for entry in self.entries() if self.wanted(entry)}
-
     def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
         """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
         # From what is loaded now: a plugin loaded earlier in this loop may include this one.
