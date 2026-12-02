@@ -39,6 +39,7 @@ from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_objec
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
+from pydantic_ai_harness.capability_storage._capability import storage_workspace
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
 from pydantic_ai_harness.tool_output_limits._bands import (
@@ -207,8 +208,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     store: OverflowStore | WorkspaceOverflowStore | None = None
     """Backend for spilled payloads.
 
-    Defaults to a `WorkspaceOverflowStore` in the run's workspace. When the bands can spill and no store
-    has a workspace to write to, the run fails at its start: attach a workspace, or pass
+    Defaults to a `WorkspaceOverflowStore` in the run's workspace, or in the workspace of the agent's
+    `CapabilityStorage` when it has one. When the bands can spill and no store has a workspace to
+    write to, the run fails at its start: attach a workspace or a `CapabilityStorage`, or pass
     `store=LocalFileOverflowStore()` to keep spills on this machine.
     """
 
@@ -279,17 +281,15 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail the run at its start when a band can spill but no store has a workspace to write to."""
-        store = self._store
         if (
-            isinstance(store, WorkspaceOverflowStore)
-            and store.workspace is None
+            self._spills_to_run_workspace(ctx)
             and not ctx.workspace.attached
             and any(_spills(band.action) for bands in (self._bands, *self._per_tool.values()) for band in bands)
         ):
             raise UserError(
                 "`ToolOutputLimits` spills oversized tool output to the run's workspace, but none is attached "
-                "to this run. Attach one, such as `LocalWorkspace('.')`, or pass `store=LocalFileOverflowStore()` "
-                'to keep spills on this machine.'
+                "to this run. Attach one, such as `LocalWorkspace('.')`, add a `CapabilityStorage` to keep spills "
+                'in a workspace of their own, or pass `store=LocalFileOverflowStore()` to keep spills on this machine.'
             )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolOutputLimits[AgentDepsT]:
@@ -300,18 +300,20 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         """
         return replace_no_init(self, _spilled_calls={})
 
-    @property
-    def _spills_to_run_workspace(self) -> bool:
+    def _spills_to_run_workspace(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether spills are files in the run's workspace, which the run's file tools can read.
 
-        Known from configuration: the default `WorkspaceOverflowStore` without a `workspace` of its own.
+        The default `WorkspaceOverflowStore` without a `workspace` of its own, on a run without a `CapabilityStorage`.
         """
         store = self._store
-        return isinstance(store, WorkspaceOverflowStore) and store.workspace is None
+        return isinstance(store, WorkspaceOverflowStore) and store.workspace is None and storage_workspace(ctx) is None
 
     def _store_for(self, ctx: RunContext[AgentDepsT]) -> OverflowStore:
         store = self._store
-        return store.bind(ctx.workspace) if isinstance(store, WorkspaceOverflowStore) else store
+        if not isinstance(store, WorkspaceOverflowStore):
+            return store
+        storage = storage_workspace(ctx)
+        return store.bind(ctx.workspace if storage is None else storage)
 
     # --- toolset ---
 
@@ -375,10 +377,12 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             store = self._store_for(ctx)
             return await _grep(store, handle, pattern, context, max_matches, offset, _reader_name(ctx))
 
-        prepare = step_aside_for_read_file if self._spills_to_run_workspace else None
+        def step_aside(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition:
+            return step_aside_for_read_file(ctx, tool_def) if self._spills_to_run_workspace(ctx) else tool_def
+
         tools = [
-            Tool(read_tool_result, tool_kind=READ_TOOL_RESULT_KIND, prepare=prepare),
-            Tool(grep_tool_result, tool_kind=GREP_TOOL_RESULT_KIND, prepare=prepare),
+            Tool(read_tool_result, tool_kind=READ_TOOL_RESULT_KIND, prepare=step_aside),
+            Tool(grep_tool_result, tool_kind=GREP_TOOL_RESULT_KIND, prepare=step_aside),
         ]
         return FunctionToolset(tools, id=self.id or 'tool_output_limits')
 
@@ -672,7 +676,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
     def _read_hint(self, ctx: RunContext[AgentDepsT], handle: str) -> str:
         """How the model reads a spill back, naming the tools by the names they have in this run."""
-        if self._spills_to_run_workspace and (reader := ctx.tool_name_for_kind(READ_FILE_KIND)) is not None:
+        if self._spills_to_run_workspace(ctx) and (reader := ctx.tool_name_for_kind(READ_FILE_KIND)) is not None:
             return f' Read it with {reader}(path={handle!r}).'
         reader = ctx.tool_name_for_kind(READ_TOOL_RESULT_KIND) or READ_TOOL_NAME
         return f' Read it with {reader}(handle={handle!r}, offset=0, limit=200, from_end=False, pattern=None).'

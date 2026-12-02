@@ -203,6 +203,7 @@ _CAPABILITY_PAGE_META = {
     'warn-on-cache-busts.md': ('warn_on_cache_busts', 'Warn On Cache Busts'),
     'label-cross-model-history.md': ('label_cross_model_history', 'Label Cross Model History'),
     'step-persistence.md': ('step_persistence', 'Step Persistence'),
+    'capability-storage.md': ('capability_storage', 'Capability Storage'),
     'conversation-search.md': ('conversation_search', 'Conversation Search'),
     'work-log.md': ('work_log', 'Work Log'),
     'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),

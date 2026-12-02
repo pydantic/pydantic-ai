@@ -39,6 +39,7 @@ from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawTool
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import (
     Advisor,
     AnnounceCurrentTime,
@@ -49,6 +50,7 @@ from pydantic_ai_harness import (
     BenchmarkInstructions,
     BubblewrappedWorkspace,
     CapabilityCreation,
+    CapabilityStorage,
     ClampOversizedMessages,
     ClearToolResults,
     Coder,
@@ -381,6 +383,11 @@ def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
     assert merged.strip_ansi is True
 
 
+def _check_capability_storage(merged: CapabilityStorage[None]) -> None:
+    assert merged.workspace.ref == WorkspaceRef(provider='local', id=str(COMBINE_ROOT_B))
+    assert merged._storage.backend is merged.workspace  # pyright: ignore[reportPrivateUsage]
+
+
 def _check_tool_bridge(merged: ToolBridge[None]) -> None:
     assert merged.max_results == 5
 
@@ -686,6 +693,17 @@ CASES: dict[str, CapabilityCase] = {
             _check_tool_output_limits,
         ),
         build=_workspace(ToolOutputLimits),
+    ),
+    'CapabilityStorage': CapabilityCase(
+        Combines(
+            "a run keeps its capabilities' files in one place; the later location wins",
+            lambda: (
+                CapabilityStorage[None](LocalWorkspaceBackend(COMBINE_ROOT_A)),
+                CapabilityStorage[None](LocalWorkspaceBackend(COMBINE_ROOT_B)),
+            ),
+            _check_capability_storage,
+        ),
+        build=lambda tmp_path: CapabilityStorage(LocalWorkspaceBackend(tmp_path)),
     ),
     'ToolBridge': CapabilityCase(
         Combines(

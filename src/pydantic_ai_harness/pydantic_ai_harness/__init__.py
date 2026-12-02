@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
+    from .capability_storage import CapabilityStorage
     from .cdp_browser import CDPBrowser
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
@@ -140,6 +141,7 @@ __all__ = [
     'BubblewrappedWorkspace',
     'BubblewrapWorkspace',
     'CapabilityCreation',
+    'CapabilityStorage',
     'CDPBrowser',
     'ClampOversizedMessages',
     'ClearToolResults',
@@ -279,6 +281,7 @@ _LAZY_EXPORTS = {
     'BubblewrappedWorkspace': 'bubblewrap_sandbox',
     'BubblewrapWorkspace': 'bubblewrap_sandbox',
     'CapabilityCreation': 'capability_creation',
+    'CapabilityStorage': 'capability_storage',
     'CDPBrowser': 'cdp_browser',
     'ClampOversizedMessages': 'compaction',
     'ClearToolResults': 'compaction',
