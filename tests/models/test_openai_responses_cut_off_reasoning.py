@@ -3,7 +3,7 @@
 from __future__ import annotations as _annotations
 
 from collections.abc import AsyncIterable
-from typing import Literal, cast
+from typing import Literal
 
 import pytest
 
@@ -25,7 +25,7 @@ from ..conftest import RequestCapture, try_import
 from .mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
 
 with try_import() as imports_successful:
-    from openai.types.responses.response_output_message import Content, ResponseOutputMessage
+    from openai.types.responses.response_output_message import ResponseOutputMessage
     from openai.types.responses.response_output_text import ResponseOutputText
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -53,7 +53,7 @@ async def _replayed_input(
             [
                 ResponseOutputMessage(
                     id='msg_123',
-                    content=cast(list[Content], [ResponseOutputText(text='done', type='output_text', annotations=[])]),
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
                     role='assistant',
                     status='completed',
                     type='message',
