@@ -56,6 +56,8 @@ class ContextState(AbstractCapability[AgentDepsT]):
     key: str
     """The key the state is stated under, shown to the model as an attribute of the frame, such as `'ui_state'`."""
 
+    _: KW_ONLY
+
     value: Callable[[RunContext[AgentDepsT]], Any]
     """Returns the current value from the run context: text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent],
     or any value Pydantic can serialize to JSON, which is sent as compact JSON.
@@ -70,8 +72,6 @@ class ContextState(AbstractCapability[AgentDepsT]):
 
     A change to a value rendered this way is sent as a unified diff of its text rather than as a JSON Patch.
     """
-
-    _: KW_ONLY
 
     authority: Authority = _CONTEXT_STATE_DEFAULT_AUTHORITY
     """The [authority][pydantic_ai.messages.Authority] the state is stated with, `'operator'` unless you say otherwise.
