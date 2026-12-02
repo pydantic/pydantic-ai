@@ -283,12 +283,14 @@ def test_review_diffs_against_the_base_its_file_list_compares_against(tmp_path: 
     assert (written / 'changed-files.txt').read_text() == 'a.py\t+1 -1\tdiff/a.py.diff\n'
 
 
+@pytest.mark.parametrize('cli', ['opencode', 'vibe'])
 @pytest.mark.parametrize('check', CHECKS, ids=lambda check: check.name)
-def test_prompt_fills_every_placeholder(check: ReviewCheck) -> None:
-    """Each check's prompt carries its fragment and limits, with no placeholder left."""
+def test_prompt_fills_every_placeholder(check: ReviewCheck, cli: str) -> None:
+    """Each check's prompt carries its fragment and limits, and the tools of the CLI it runs on, with no placeholder."""
     context = WORKSPACE / '.github' / '.pr-review-checks' / check.name
-    prompt = build_prompt(check, context, WORKSPACE, pr_number=7, repository='o/r')
+    prompt = build_prompt(check, context, WORKSPACE, pr_number=7, repository='o/r', cli=cli)
     assert not re.search(r'\{[a-z_]+\}', prompt)
+    assert f'- {run_pr_review_check.TOOLS[cli]} Live GitHub' in prompt
     assert '.github/.pr-review-checks/' + check.name in prompt
     assert prompt.rstrip().endswith('}')
     assert ('### Classes to examine in every check' in prompt) is check.security_rubric
@@ -787,18 +789,20 @@ def _vibe_answer(text: str) -> dict[str, object]:
 
 def _vibe_output(
     entries: list[dict[str, object]],
-    export: dict[str, object],
+    export: dict[str, object] | None,
     failed: dict[str, object] | None = None,
     status: int = 0,
 ) -> str:
     """A script that runs as one Vibe run.
 
-    It prints `entries`, writes `export` and the `failed` call its journal records, and exits with `status`.
+    It prints `entries`, writes `export` unless it is `None`, records the `failed` call in its journal, and exits with
+    `status`.
     """
     run = '"$VIBE_HOME/run"'
     printed = ' '.join(shlex.quote(json.dumps(entry)) for entry in entries)
     script = f'mkdir -p {run}/session/journal; printf "%s\\n" {printed}; '
-    script += f'printf "%s" {shlex.quote(json.dumps(export))} > {run}/export.json; '
+    if export is not None:
+        script += f'printf "%s" {shlex.quote(json.dumps(export))} > {run}/export.json; '
     if failed is not None:
         script += f'printf "%s\\n" {shlex.quote(json.dumps(failed))} > {run}/session/journal/0000000000000001.jsonl; '
     return script + f'exit {status}'
@@ -896,6 +900,22 @@ def test_vibe_invalid_answer_gets_one_correction_turn_in_its_session(
     *runs, span = exported
     assert _span_attributes(span)['pr_review_checks.outcome'] == 'COMPLETE'
     assert _runs_of(span, runs) == [_run(MISTRAL, 1, {'correction_turn': True}, steps=8, tokens=70)]
+
+
+def test_vibe_correction_turn_that_exports_nothing_counts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """A correction turn that exports nothing, such as one killed at the time budget, counts nothing.
+
+    It shares its first turn's output directory, so it must not count that turn's export again.
+    """
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1', 'exit 1')
+    first = _vibe_output([VIBE_READ, _vibe_answer('Still reading.')], vibe_export(7))
+    resumed = _vibe_output([_vibe_answer(_result('a.py'))], None)
+    _fake_vibe(tmp_path, monkeypatch, first, resumed)
+    run_pr_review_check.main()
+    *runs, span = exported
+    assert _runs_of(span, runs) == [_run(MISTRAL, 1, {'correction_turn': True}, steps=7, tokens=35)]
 
 
 @pytest.mark.parametrize(

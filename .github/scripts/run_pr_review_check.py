@@ -45,6 +45,12 @@ _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
+# The tools each CLI gives the reviewer, as the prompt states them: Vibe 3.2.0 has no search tool, and runs with only
+# `read_file`.
+TOOLS = {
+    'opencode': 'You have read, grep and glob tools only.',
+    'vibe': 'You have `read_file` only, which reads a file, or lists a directory when given one. You have no search tool.',
+}
 # The correction turn's message. The rejection names only validation error types and a parse position, never answer
 # text.
 CORRECTION = (
@@ -163,9 +169,12 @@ def _annotated_diff(repository: Path, base: str, head: str, path: str) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str) -> str:
-    """Fill the shared prompt with this check's fragment and limits."""
+def build_prompt(
+    check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str, cli: str
+) -> str:
+    """Fill the shared prompt with this check's fragment and limits, and the tools `cli` gives the reviewer."""
     values = {
+        '{tools}': TOOLS[cli],
         '{check_title}': check.title,
         '{check_scope}': check.scope,
         '{pr_number}': str(pr_number),
@@ -225,6 +234,10 @@ def run_opencode(
 def run_vibe(command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float) -> Usage:
     """Stream Vibe's entries to `log`, stop the run at its time budget, and read its usage from its export."""
     usage = Usage(cli='vibe')
+    home = Path(env['VIBE_HOME'])
+    # A correction turn shares its first turn's output directory, so a turn that exports nothing, such as one killed at
+    # the time budget, would count the first turn's export again.
+    (home / mistral_vibe.EXPORT).unlink(missing_ok=True)
     started = time.monotonic()
     # Vibe's stderr repeats the provider's error body, and job logs are public; the error is printed from its records.
     with subprocess.Popen(
@@ -259,7 +272,6 @@ def run_vibe(command: list[str], prompt: str, *, cwd: Path, env: dict[str, str],
         finally:
             timer.cancel()
     usage.seconds = round(time.monotonic() - started)
-    home = Path(env['VIBE_HOME'])
     usage.steps, usage.tokens_by_kind = mistral_vibe.usage(home)
     usage.tokens = usage.tokens_by_kind.total()
     if not usage.stopped:
@@ -380,14 +392,17 @@ def main() -> None:
         check_symlinks(workspace, skip_pr_head=True)
         check_symlinks(head)
         context = write_context(check.name, files, workspace, base=env['BASE_SHA'], head=env['HEAD_SHA'])
-        prompt = build_prompt(check, context, workspace, pr_number=pr_number, repository=repository)
+        prompts = {
+            cli: build_prompt(check, context, workspace, pr_number=pr_number, repository=repository, cli=cli)
+            for cli in TOOLS
+        }
         stream = runner_temp / f'pr-review-checks-{check.name}.ndjson'
         changed = {change.path: change.positions for change in changes}
         # A run on the fallback provider gets only what is left of the time budget.
         deadline = time.monotonic() + check.max_minutes * 60
         usage, _ = run_with_fallback(
             lambda command, cli_env, log, provider: (run_vibe if provider.cli == 'vibe' else run_opencode)(
-                command, prompt, cwd=workspace, env=cli_env, log=log, seconds=deadline - time.monotonic()
+                command, prompts[provider.cli], cwd=workspace, env=cli_env, log=log, seconds=deadline - time.monotonic()
             ),
             agent='reviewer',
             output=stream,

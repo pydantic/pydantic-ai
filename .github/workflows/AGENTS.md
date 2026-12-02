@@ -667,7 +667,8 @@ the `PR Review Checks` cases included:
   only when a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the run's
   Vibe config gives `deepseek-v4-1-flash-1017` `thinking = "high"`, which Vibe sends as `reasoning_effort: "high"`.
   - Vibe runs headless with only `read_file`, which reads a file or lists a directory. Vibe 3.2.0 has no grep or glob
-    tool: it searches through `bash`, which the run never gets. Vibe still lists its other builtins to the model, but
+    tool: it searches through `bash`, which the run never gets. The review prompt names each CLI's own tools (`TOOLS`
+    in `.github/scripts/run_pr_review_check.py`). Vibe still lists its other builtins to the model, but
     headless Vibe denies every call to them, and every read outside the working directory, because nobody can approve
     one. Never run it with `--auto-approve`, `--trust` or `--add-dir`.
   - `CONFIG` in `.github/scripts/mistral_vibe.py` turns off telemetry, update checks, the remote model catalog,

@@ -57,6 +57,8 @@ alias = "{alias}"
 # `high` is the lowest effort above `none` recorded as accepted for this model: the cassette of
 # `test_reasoning_wire_contract[mistral-deepseek-v4-1-flash-thinking-true]` in `tests/test_thinking_wire_contract.py`.
 THINKING = {'deepseek-v4-1-flash-1017': 'high'}
+# Where a run's `--output-dir` gets its export, under `VIBE_HOME`.
+EXPORT = Path('run', 'export.json')
 # `--system-prompt-file` replaces Vibe's own coding-agent instructions.
 SYSTEM_PROMPT = (
     'You review pull requests. Your only tool is `read_file`, which reads a file, or lists a directory when given one. '
@@ -126,7 +128,7 @@ def command(home: Path, *, steps: int | None, session: str | None = None) -> lis
 def export(home: Path) -> Export | None:
     """What the last run in `home` exported, or `None` when it exported nothing, as when it was killed."""
     try:
-        return Export.model_validate_json((home / 'run' / 'export.json').read_bytes())
+        return Export.model_validate_json((home / EXPORT).read_bytes())
     except (OSError, ValidationError):
         return None
 
