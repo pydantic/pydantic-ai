@@ -30,6 +30,7 @@ from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 from pydantic_ai_harness.step_persistence._store import _BUSY_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
 
 
@@ -226,13 +227,7 @@ class SqliteSessionStore:
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(descriptor)
+        ensure_private_file(self.database)
         # As long as the step store waits, so several agents sharing one database rarely see it locked.
         conn = sqlite3.connect(self.database, timeout=_BUSY_TIMEOUT_SECONDS)
         try:

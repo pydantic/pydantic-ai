@@ -45,8 +45,8 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/compact [FOCUS]` | Summarise older messages now (from the built-in `compaction` plugin) |
 | `/auto-compact [TOKENS\|PERCENT\|reset]` | Choose when compaction runs automatically in the compaction settings, or set it directly, such as `70%` or `150k` (from the built-in `compaction` plugin) |
 | `/refine [FOCUS]` | Have the model review and revise its last answer (from the built-in `refinement` plugin) |
-| `/usage` | Tokens and cost per turn |
-| `/cost` | The retained history's total cost and tokens |
+| `/usage` | Tokens and cost per turn and auxiliary source |
+| `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [@MODEL] PROMPT` | Run a copy of the conversation in the background; `/fork cancel N` stops one |
@@ -74,6 +74,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
+| `--minimal` | Load only the `coder`, `ask_user`, and `persistence` plugins for this launch; see [Startup](#startup) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
 | `-c`, `--continue` | Restore the most recent saved session in this directory; see [Saved sessions](#saved-sessions-and-resume) |
@@ -126,6 +127,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
+| `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
 | `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -298,6 +300,22 @@ OpenTelemetry, such as export retries and timeouts, never print to the terminal
 either; logging handlers that a plugin configures still receive them.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for
 completion. Copilot requests use your saved login through the lazy provider resolver.
+
+Once plugins have loaded, the terminal prints one line for each loaded plugin Pax
+doesn't ship, naming the tools it gives the model, such as
+`Plugin scanner: tools port_scan, whois`. A plugin with any tools that aren't known
+before a run, such as an MCP server's, a prefixed toolset's, or a toolset built per
+run, is described by what it adds instead, such as `1 capability`, so the list never
+leaves a tool out. `-p` and `--web` don't print it.
+
+`pax --minimal` loads only the `coder`, `ask_user`, and `persistence` plugins,
+whatever else is enabled, saved, or declared by the project. It saves nothing:
+the next launch without it loads your plugins as before. `/plugins enable NAME` or
+`/plugins add` loads another one for the rest of the launch, also through `/reload`
+and `/update`, and `pax --minimal -x NAME` loads `NAME` too (see
+[Plugins for one launch](#plugins-for-one-launch)). It applies to `-p` and
+`--web` too (`--web` keeps its `web` plugin), and can't be combined with `--agent`,
+which loads no plugins.
 
 ### Updating
 
@@ -1313,11 +1331,17 @@ alter an already running request or revoke credentials at the provider.
 
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
-output tokens, and cost, followed by a totals row. `/cost` prints the retained
-history's total on one line. Both are derived from the retained messages, so
-`/new` resets them, and a cancelled turn's partial responses are counted.
-Compaction drops older responses from these totals; summary requests are not
-included. These are not lifetime spending totals or a billing ledger.
+output tokens, and cost, followed by rows for recorded auxiliary sources (such as
+`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
+the combined total on one line, naming each auxiliary source with its request
+count and cost. Turns are derived from retained messages and auxiliary usage is
+stored per conversation beside the saved history (so the model's history stays
+unchanged). `/new` resets them, and a cancelled turn's partial responses are
+counted. Compaction drops older foreground responses from retained history while
+recording its own summary and relevance-judgement requests as auxiliary usage.
+Conversations named by an earlier Pax version have no `naming` cost breakdown;
+`/usage` still notes their recorded naming tokens. These are not lifetime
+spending totals or a billing ledger.
 
 Prices come from core's genai-prices data for the response's model and provider.
 When there is no price data (a local model, `openrouter` and `vllm` models it
@@ -1330,8 +1354,8 @@ for that.
 When a provider response omits usage information, `/usage` and `/cost` mark the
 known token and cost totals as lower bounds. The response count is still
 included in the request total, and it is not listed as missing price data. The
-footer prefixes a known retained-history cost with `>=` while any retained
-response has omitted usage information.
+footer prefixes a known cost with `>=` while any retained or auxiliary response
+has omitted usage information.
 
 ## The prompt
 
@@ -3109,8 +3133,9 @@ The browser follows Code Puppy's project/session design:
   **TODAY**, **YESTERDAY**, **LAST 7 DAYS**, **LAST 30 DAYS**, then one per month,
   each older card showing its date.
 - `f` cycles which sessions are listed: all of them, Pax's (its own and the ones
-  you imported), or those from Claude Code or Codex. The header names the current
-  choice, such as **Source: all**.
+  you imported), or those from Claude Code or Codex (not with
+  `sessions.import_external` off). The header names the current choice, such as
+  **Source: all**.
 - Enter opens a project or resumes a session. Right opens a scrollable transcript,
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
@@ -3175,7 +3200,9 @@ in Claude Code, the card says **imported, changed since**. A copy Pax has not
 continued is read again from the original when you resume it; once Pax adds a
 turn, the copy is Pax's own and resuming it doesn't bring in the newer turns.
 `/resume claude`, `/resume codex`, and their flags open the same browser with only
-that agent's sessions listed, and `f` lists the others.
+that agent's sessions listed, and `f` lists the others. To keep them out of plain
+`/resume`, run `/set sessions.import_external false`; `/resume claude`,
+`/resume codex`, and the `--resume-claude`/`--resume-codex` flags still import them.
 
 Sessions a script ran are not listed: Codex sessions run with `codex exec`, and
 Claude Code sessions run through the Agent SDK or `claude -p`. Sub-agents' transcripts
@@ -3271,8 +3298,9 @@ untitled or stale session, from any workspace, sending it and its siblings'
 titles to the naming model. It has no tools and does not
 inherit coding plugins. Missing credentials, timeouts, invalid output, or stale
 results leave the existing name usable and do not interrupt foreground work.
-`/usage` and the browser preview show persisted naming token counts separately;
-`/cost` remains retained foreground-history cost.
+Background naming requests are recorded as auxiliary usage (`naming`) per
+conversation and included in `/cost`, `/usage`, and the footer cost; the browser
+preview also shows the saved naming token count.
 
 #### Storage and recovery limits
 

@@ -25,6 +25,24 @@ their initialization contributes to startup time.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for
 completion. Copilot requests use your saved login through the lazy provider resolver.
 
+Once enabled plugins have loaded, the terminal prints a line for each loaded
+plugin Pax doesn't ship (a drop-in, installed, or project plugin; a declaration of
+a built-in's factory counts as shipped), naming the function tools its capabilities give the model:
+`Plugin scanner: tools port_scan, whois`. Pax reads the names without running
+anything, so when it can't tell all of them before a run it prints the plugin's
+`/plugins` summary instead, such as `1 capability`, rather than a list missing some:
+when any capability or toolset is a function built per run, a toolset isn't a
+`FunctionToolset` (an MCP server's tools aren't known until a run), a toolset sits
+under a wrapper toolset that can rename its tools (`prefixed()`, `renamed()`), a
+capability's `get_toolset` raises before `for_agent` binds it, or the plugin declares
+no function tools. A `get_toolset` that raises never fails the launch.
+
+`pax --minimal`, or `chat(only_plugins=...)`, loads only the plugins it names for
+that launch. Every other plugin counts as disabled until the process ends, so yours
+may be held off although it is enabled; nothing is saved for it. `/plugins enable
+NAME` loads it for the rest of the launch, saving nothing when only the launch held
+it off, and `/plugins add` loads a new one.
+
 ## Connect MCP servers
 
 `/mcp` is the front door for MCP servers, modelled on Code Puppy's `/mcp`. The
@@ -3713,7 +3731,13 @@ again. Services with Dynamic Client Registration need none of this: add them as
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
-`await commit_messages(...)` persists and swaps it between turns, and `resolved_model()` is the
+`auxiliary_usage` returns a tuple of `AuxiliaryUsage` entries (exported from
+`pydantic_ai_pax.plugins`, with `source: str`, `usage: RunUsage`, and
+`unpriced: tuple[str, ...]` naming models whose responses had no price data),
+`await record_usage(source, messages, *, conversation_id=None)` aggregates usage and
+unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
+`result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
+modifying `messages`, `await commit_messages(...)` persists and swaps history between turns, and `resolved_model()` is the
 model Pax or the user selected for the next prompt. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
@@ -3770,8 +3794,8 @@ selected model has run in the conversation, a `None` `context_window` shows
 conversation reads `0`, and a resumed one its last response's context. A host built
 outside the shell gets an in-memory `Transcript` and a detached `Status`, so
 tests need no special case. The status row itself is Pax's; a plugin adds to it
-with `get_status_segments`. `cost` is the retained-history cost; when retained
-responses omitted usage information, the shell sets `cost_is_lower_bound` and the
+with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
+or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a subagent, the row
 shows that subagent's figures instead. These fields keep the main conversation's
 values meanwhile and show again when it settles. Plugin fragments stay with the

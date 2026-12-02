@@ -197,7 +197,7 @@ catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai
 
 ### `RelevanceCompaction`
 
-`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, id='relevance_compaction')`:
+`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, judge_capabilities=(), id='relevance_compaction')`:
 `model`, the judge, is required: a decision model (`'system-one:<model>'`, `'typesafe:jev-latest'`) or any
 model with structured output, or a `FallbackModel` of both. Each older step (a response and the
 requests answering it) gets one judge request with two questions, `needed_verbatim` and
@@ -205,9 +205,11 @@ requests answering it) gets one judge request with two questions, `needed_verbat
 trigger), the rest are reduced by `still_matters` rank (summarized when `summarizer` is a
 `SummarizingCompaction`, whose trigger is ignored and can be omitted; otherwise tool
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
-are never dropped. All judge requests of one compaction count as one request; judgements are cached
-per instance by task and step. Judge errors propagate: wrap in `FallbackCompaction`. As a
-`TieredCompaction` tier, set `target_tokens` explicitly.
+are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
+capabilities do not run on judge requests; built once at construction, rebuilt by `with_focus`). All
+judge requests of one compaction count as one request; judgements are cached per instance by task and
+step. Judge errors propagate: wrap in `FallbackCompaction`. As a `TieredCompaction` tier, set
+`target_tokens` explicitly.
 
 ### `ClampOversizedMessages`
 

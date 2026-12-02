@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
-from anyio import get_cancelled_exc_class, move_on_after, to_thread
+from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
 
 from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext, capture_run_messages
 from pydantic_ai._context_size import context_tokens
@@ -66,7 +66,16 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.runtime.auxiliary_usage import (
+    AuxiliaryUsage,
+    AuxiliaryUsageStore,
+    has_recorded_usage,
+    is_lock_error,
+    merge_auxiliary_usage,
+    usage_from_messages,
+)
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
@@ -136,20 +145,13 @@ class SessionStepStore(SqliteStepStore):
         await _unless_locked('tool effect', super().record_tool_effect(record))
 
 
-def _is_locked(exc: sqlite3.OperationalError) -> bool:
-    """Whether SQLite raised `exc` because another connection held the database too long."""
-    # One raised by hand rather than by SQLite carries no code; it is no lock either.
-    code = getattr(exc, 'sqlite_errorcode', None)
-    return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-
-
 async def _unless_locked(
     kind: Literal['run', 'step event', 'step checkpoint', 'tool effect'], write: Awaitable[None]
 ) -> None:
     try:
         await write
     except sqlite3.OperationalError as exc:
-        if not _is_locked(exc):
+        if not is_lock_error(exc):
             raise
         # Below `WARNING`, so mid-turn `logging` does not fall back to printing it over the live display.
         logging.getLogger(__name__).info('Skipped saving a %s: %s', kind, exc)
@@ -727,6 +729,11 @@ class Session(Generic[DepsT, OutputT]):
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        self.auxiliary_store: AuxiliaryUsageStore | None = (
+            AuxiliaryUsageStore(database=conversations.database) if conversations else None
+        )
+        self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
+        self._auxiliary_lock = Lock()
         self.repl_states: ReplStates | None = (
             ReplStates(directory=conversations.database.with_suffix('.repl'), session_id=current_session_id)
             if conversations
@@ -786,6 +793,8 @@ class Session(Generic[DepsT, OutputT]):
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
         """Told the conversation so far, history included, after each model response of a streamed run."""
+        self.on_usage_changed: Callable[[], None] | None = None
+        """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -800,6 +809,60 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Recorded auxiliary model usage for the current conversation, in first-recorded source order."""
+        return tuple(self._auxiliary_usage.values())
+
+    async def record_usage(
+        self,
+        source: str,
+        messages: Sequence[ModelMessage],
+        *,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record usage from the `ModelResponse`s in `messages` under `source` beside the saved history.
+
+        Usage for another conversation ID (such as a background `/fork` sharing this plugin) is
+        persisted only when that conversation exists in the store, leaving delegated task IDs out.
+        """
+        usage, unpriced = usage_from_messages(messages)
+        if not has_recorded_usage(usage):
+            return
+        target_id = conversation_id or self.summary.id
+        if target_id != self.summary.id:
+            if self.auxiliary_store is not None:
+                await self.auxiliary_store.record(target_id, source, usage, unpriced=unpriced, only_if_saved=True)
+            return
+        async with self._auxiliary_lock:
+            saved = (
+                await self.auxiliary_store.record(target_id, source, usage, unpriced=unpriced)
+                if self.auxiliary_store is not None
+                else None
+            )
+            if target_id != self.summary.id:
+                return
+            self._auxiliary_usage[source] = (
+                saved
+                if saved is not None
+                else merge_auxiliary_usage(self._auxiliary_usage.get(source), source, usage, unpriced)
+            )
+            if self.on_usage_changed is not None:
+                self.on_usage_changed()
+
+    async def refresh_auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Reload persisted auxiliary usage for the current conversation so background updates appear."""
+        if self.auxiliary_store is None:
+            return self.auxiliary_usage
+        async with self._auxiliary_lock:
+            conversation_id = self.summary.id
+            loaded = await self.auxiliary_store.get(conversation_id)
+            if self.summary.id == conversation_id:
+                self._auxiliary_usage = {entry.source: entry for entry in loaded}
+                if self.on_usage_changed is not None:
+                    self.on_usage_changed()
+            return self.auxiliary_usage
 
     @property
     def conversation_id(self) -> str:
@@ -836,8 +899,11 @@ class Session(Generic[DepsT, OutputT]):
                 if self.repl_states is not None:
                     # A REPL left by a session deleted outside Pax must not reach the new conversation.
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
+                if self.auxiliary_store is not None:
+                    await self.auxiliary_store.delete(conversation_id)
             cleared = len(self._messages)
             self._messages = []
+            self._auxiliary_usage.clear()
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -873,6 +939,7 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = await self.conversations.save(
                 summary=await self._with_checkout(copy), messages=self._messages
             )
+            self._auxiliary_usage.clear()
             await self._copy_repl(source.id, self.summary.id)
             telemetry.record('conversation forked', messages=len(self._messages))
         finally:
@@ -921,6 +988,8 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
         finally:
             self._running = False
+        if self.on_usage_changed is not None:
+            self.on_usage_changed()
 
     async def resume(
         self,
@@ -953,6 +1022,8 @@ class Session(Generic[DepsT, OutputT]):
                 unarchive=unarchive,
                 busy=continuation.busy,
             )
+        # Restoring parsed the whole saved history, and the one it replaced is freed.
+        release_freed_memory_soon()
         await self._publish()
         if record and self.on_resumed is not None:
             await self.on_resumed()
@@ -1003,14 +1074,13 @@ class Session(Generic[DepsT, OutputT]):
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
             messages = saved.messages
             interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
             if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
                 snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
                 if snapshot is not None:
                     messages = snapshot.messages
+            warning = ''
             if interrupted:
+                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
                 messages = interrupted_history(messages)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
@@ -1033,8 +1103,11 @@ class Session(Generic[DepsT, OutputT]):
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
                 )
+            assert self.auxiliary_store is not None
+            loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self.summary = summary
+            self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1088,7 +1161,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             await self._save_turn(outcome='completed')
         except sqlite3.OperationalError as exc:
-            if not _is_locked(exc):
+            if not is_lock_error(exc):
                 raise
             self._unsaved_turn = True
             # Below `WARNING`, so `logging` does not print it over the live display.
@@ -1106,7 +1179,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             await self._save_turn(outcome='completed')
         except sqlite3.OperationalError as exc:
-            if not _is_locked(exc):
+            if not is_lock_error(exc):
                 raise
             logging.getLogger(__name__).error('Could not save the last finished turn: %s', exc)
 
@@ -1410,6 +1483,8 @@ class Session(Generic[DepsT, OutputT]):
                 self._run_context = None
                 self._pending_steering.clear()
                 self._running = False
+                # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
+                release_freed_memory_soon()
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
