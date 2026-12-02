@@ -105,7 +105,7 @@ def _without_deps(path: str, agent: AbstractAgent[None, object]) -> AbstractAgen
     deps_type: object = agent.deps_type
     # Only a union's arguments say it admits `None`: `Callable[[str], None]` has `NoneType` among its own.
     optional = get_origin(deps_type) in (Union, UnionType) and NoneType in get_args(deps_type)
-    if deps_type not in (NoneType, object, Any) and not optional:
+    if deps_type not in (None, NoneType, object, Any) and not optional:
         name = deps_type.__name__ if isinstance(deps_type, type) else str(deps_type)
         raise TypeError(
             f'--agent {path}: the agent needs deps of type {name}; '

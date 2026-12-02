@@ -45,6 +45,7 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'def read_key(ctx: RunContext[Deps]) -> str:\n'
         "    return f'key is {ctx.deps.api_key}'\n"
         'optional_deps_agent = Agent(TestModel(), deps_type=Deps | None)\n'
+        'none_deps_agent = Agent(TestModel(), deps_type=None)\n'
         'object_deps_agent = Agent(TestModel(), deps_type=object)\n'
         'any_deps_agent = Agent(TestModel(), deps_type=Any)\n'
         'listed_deps_agent = Agent(TestModel(), deps_type=list[Deps])\n'
@@ -56,7 +57,7 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / 'empty.yml').write_text('', encoding='utf-8')
     (tmp_path / 'needs_deps.yml').write_text(
         'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
-        '  required: [user_name]\ninstructions: "Hello {{user_name}}"\n',
+        '  required: [user_name]\n',
         encoding='utf-8',
     )
     monkeypatch.chdir(tmp_path)
@@ -157,7 +158,8 @@ def test_import_agent_errors(path: str, error: type[Exception], message: str) ->
 
 
 @pytest.mark.parametrize(
-    'attr', ['optional_deps_agent', 'typing_optional_deps_agent', 'object_deps_agent', 'any_deps_agent']
+    'attr',
+    ['none_deps_agent', 'optional_deps_agent', 'typing_optional_deps_agent', 'object_deps_agent', 'any_deps_agent'],
 )
 @pytest.mark.usefixtures('fixture_module')
 def test_import_agent_accepts_an_agent_whose_deps_may_be_none(attr: str) -> None:
@@ -415,7 +417,7 @@ def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypat
         (
             'needs_deps.yml',
             'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
-            '  required: [user_name]\ninstructions: "Hello {{user_name}}"\n',
+            '  required: [user_name]\n',
             TypeError,
             r'^--agent needs_deps\.yml: the agent needs deps \(user_name\); '
             r'pass deps from Python with chat\(agent, deps=\.\.\.\) instead$',
