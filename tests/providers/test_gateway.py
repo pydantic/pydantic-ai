@@ -160,6 +160,15 @@ def test_init_gateway_without_api_key_raises_error(env: TestEnv):
         gateway_provider('openai')
 
 
+_GATEWAY_ENV = (
+    'PYDANTIC_AI_GATEWAY_API_KEY',
+    'PAIG_API_KEY',
+    'LOGFIRE_API_KEY',
+    'PYDANTIC_AI_GATEWAY_BASE_URL',
+    'PAIG_BASE_URL',
+)
+
+
 @pytest.mark.parametrize(
     ('variables', 'expected_key'),
     [
@@ -181,7 +190,7 @@ async def test_gateway_api_key_from_environment(env: TestEnv, variables: dict[st
 
     The key's region still picks the base URL, so a Logfire key reaches its own region's Gateway.
     """
-    for name in ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'LOGFIRE_API_KEY', 'PYDANTIC_AI_GATEWAY_BASE_URL'):
+    for name in _GATEWAY_ENV:
         env.remove(name)
     for name, value in variables.items():
         env.set(name, value)
@@ -554,3 +563,43 @@ def test_infer_base_url_no_region():
         )
     ):
         gateway_provider('openai', api_key='not-a-pylf-token')
+
+
+@pytest.mark.parametrize(
+    ('variables', 'base_url'),
+    [
+        pytest.param({'PYDANTIC_AI_GATEWAY_BASE_URL': 'https://proxy.example.com'}, None, id='base-url-env'),
+        pytest.param({}, 'https://proxy.example.com', id='base-url-argument'),
+        pytest.param({}, 'https://gateway-eu.pydantic.dev/proxy', id='other-region'),
+    ],
+)
+def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
+    env: TestEnv, variables: dict[str, str], base_url: str | None
+):
+    """A key from `LOGFIRE_API_KEY` only goes to the Gateway of its own region, never to a custom base URL."""
+    for name in _GATEWAY_ENV:
+        env.remove(name)
+    env.set('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    for name, value in variables.items():
+        env.set(name, value)
+    with pytest.raises(UserError, match=re.escape('A custom Pydantic AI Gateway base URL needs')):
+        gateway_provider('openai', base_url=base_url)
+
+
+def test_gateway_logfire_api_key_with_its_own_region_base_url(env: TestEnv):
+    """Setting the base URL to the key's own regional Gateway still uses `LOGFIRE_API_KEY`."""
+    for name in _GATEWAY_ENV:
+        env.remove(name)
+    env.set('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    provider = gateway_provider('openai', base_url='https://gateway-us.pydantic.dev/proxy/')
+    assert provider.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
+
+
+def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(env: TestEnv):
+    """With a Gateway key set, a custom base URL is fine: `LOGFIRE_API_KEY` isn't read."""
+    for name in _GATEWAY_ENV:
+        env.remove(name)
+    env.set('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
+    provider = gateway_provider('openai', base_url='https://proxy.example.com')
+    assert provider.base_url == 'https://proxy.example.com/openai/'

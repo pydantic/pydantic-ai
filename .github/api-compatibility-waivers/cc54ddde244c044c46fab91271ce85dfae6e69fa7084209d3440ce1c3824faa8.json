@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Harness 0.x: the opt-in `LLM_API_KEY_ENV_PATTERNS` gains `LOGFIRE_API_KEY`, which the Gateway now accepts as its key when no Gateway key is set (#15913). Every existing pattern is unchanged; code passing the tuple to `denied_env_patterns` now also keeps `LOGFIRE_API_KEY` from shell commands.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15915"
+}

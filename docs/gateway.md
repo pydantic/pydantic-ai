@@ -99,7 +99,7 @@ Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable to your Gateway API k
 export PYDANTIC_AI_GATEWAY_API_KEY="pylf_v..."
 ```
 
-Gateway keys are Logfire API keys, so if `LOGFIRE_API_KEY` is already set to a key with Gateway access, that works too: when `PYDANTIC_AI_GATEWAY_API_KEY` isn't set, the Gateway provider uses `LOGFIRE_API_KEY`. A key created only for sending traces to Logfire may not have Gateway access, in which case the Gateway rejects the request with an authentication error; set `PYDANTIC_AI_GATEWAY_API_KEY` to a key that has it.
+Gateway keys are Logfire API keys, so if `LOGFIRE_API_KEY` is already set to a key with Gateway access, that works too: when `PYDANTIC_AI_GATEWAY_API_KEY` isn't set, the Gateway provider uses `LOGFIRE_API_KEY`. A key created only for sending traces to Logfire may not have Gateway access, in which case the Gateway rejects the request with an authentication error; set `PYDANTIC_AI_GATEWAY_API_KEY` to a key that has it. A key from `LOGFIRE_API_KEY` is only sent to the Gateway of the region it belongs to, so a custom base URL (`PYDANTIC_AI_GATEWAY_BASE_URL` or `base_url=`) needs `PYDANTIC_AI_GATEWAY_API_KEY` or `api_key=`.
 
 You can access multiple models with the same API key, as shown in the code snippet below.
 
