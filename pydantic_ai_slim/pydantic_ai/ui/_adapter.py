@@ -4,6 +4,7 @@ import re
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
 from functools import cached_property
@@ -1618,8 +1619,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 for event in self._conversation_saved_events(result.conversation.conversation_id, self._saved_run[1]):
                     yield event
             if on_complete is not None:
-                async for event in dispatch_callback(on_complete, result):
-                    yield event
+                async with aclosing(dispatch_callback(on_complete, result)) as events:
+                    async for event in events:
+                        yield event
 
         return announce
 
