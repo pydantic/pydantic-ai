@@ -847,6 +847,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._prepare_run_context",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::durable_operation_dispatch",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
@@ -910,6 +911,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._prepare_run_context",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._resolve_model_for_request",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::durable_operation_dispatch",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
@@ -1994,6 +1996,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::durable_operation_dispatch",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::agent_instrumentation_settings"
       ]
@@ -3189,9 +3192,8 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._invoke_capability_operation",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_call_durable_operation",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_marked_methods",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::dispatches_as_durable_operation",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::durable_operation_dispatch",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_unclaimed_native_url_ids"
       ]

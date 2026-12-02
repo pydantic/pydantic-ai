@@ -1480,7 +1480,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         from pydantic_ai_harness.code_mode._capability import CodeMode  # imports this module
 
         capability = self.capability
-        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability.id, 'monty_turn') is None:
+        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability, 'monty_turn') is None:
             return None
         if self.monty_sandbox is None or self.os_access is not None:
             return None

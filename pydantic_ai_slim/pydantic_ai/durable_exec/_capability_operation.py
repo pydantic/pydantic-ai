@@ -432,7 +432,7 @@ def _validate_operation_name(name: object) -> str:
 
 
 def durable_operation_dispatch(
-    ctx: RunContext[Any], capability_id: str | None, name: str
+    ctx: RunContext[Any], capability: AbstractCapability[Any], name: str
 ) -> Callable[[RunContext[Any], tuple[Any, ...], dict[str, Any]], Awaitable[Any]] | None:
     """The dispatcher the run installed for a capability's `@durable_operation(name)`, or `None` when it runs inline.
 
@@ -440,9 +440,22 @@ def durable_operation_dispatch(
     an operation leaves the workflow asks the same question `durable_operation` does.
     """
     operations = ctx._durable_operations  # pyright: ignore[reportPrivateUsage]
+    capability_id = capability.id
     if operations is None or capability_id is None:
         return None
-    return operations.get((capability_id, name))
+    dispatcher = operations.get((capability_id, name))
+    if dispatcher is None:
+        return None
+    # The dispatcher runs the capability the run registered under this `id`, or the agent's capability
+    # it was built from. Another instance sharing the `id`, such as one held in a registered
+    # capability's field, runs inline as itself, like a nested capability with an `id` of its own.
+    run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
+    if run_capabilities.get(capability_id) is capability:
+        return dispatcher
+    agent = ctx.agent
+    if agent is not None and any(leaf is capability for leaf in leaf_capabilities(agent.root_capability)):
+        return dispatcher
+    return None
 
 
 def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
@@ -453,7 +466,7 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
         partial_function = cast('partial[object]', target)
         target = partial_function.func
         bound_args = (*partial_function.args, *partial_function.keywords.values())
-    capability = getattr(target, '__self__', None)
+    capability: AbstractCapability[Any] | None = getattr(target, '__self__', None)
     marker = get_durable_operation_marker(target)
     if marker is None or not isinstance(capability, AbstractCapability):
         return False
@@ -463,7 +476,7 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
         if isinstance(value, RunContext):
             ctx = cast(RunContext[Any], value)
             break
-    return ctx is not None and durable_operation_dispatch(ctx, capability.id, marker.name) is not None
+    return ctx is not None and durable_operation_dispatch(ctx, capability, marker.name) is not None
 
 
 def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
@@ -556,7 +569,7 @@ async def _call_durable_operation(
     # The run installs one dispatcher per bound operation on every context it builds. A
     # context without them was never prepared by a run (or was rebuilt worker-side, past
     # the boundary already), so the call belongs inline.
-    dispatcher = durable_operation_dispatch(ctx, capability.id, marker.name)
+    dispatcher = durable_operation_dispatch(ctx, capability, marker.name)
     if dispatcher is None:
         result = await target.__get__(capability, type(capability))(*args, **kwargs)
     else:
