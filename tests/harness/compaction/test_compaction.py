@@ -1306,6 +1306,12 @@ class TestCompaction:
                 ModelSettings(extra_body={'store': False}),
                 id='leaves-out-tool-settings',
             ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice='none', extra_body={'store': False}),
+                ModelSettings(tool_choice='none', extra_body={'store': False}),
+                id='keeps-tools-off',
+            ),
         ],
     )
     async def test_summary_on_the_run_model_inherits_run_model_settings(

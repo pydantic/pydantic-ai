@@ -1192,7 +1192,9 @@ async def write_summary(
         # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
         inherited_settings = copy.copy(cast('ModelSettings', ctx.model_settings))
         # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
-        inherited_settings.pop('tool_choice', None)
+        # One that turns tools off stays, so inherited native tools like `openai_native_tools` stay off too.
+        if inherited_settings.get('tool_choice') not in ('none', []):
+            inherited_settings.pop('tool_choice', None)
         inherited_settings.pop('parallel_tool_calls', None)
     model_settings = merge_model_settings(inherited_settings, summarizer.model_settings)
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
