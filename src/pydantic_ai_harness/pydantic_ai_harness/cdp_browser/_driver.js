@@ -138,7 +138,18 @@
   const inViewport = (rect) => {
     const x = rect.x + rect.width / 2
     const y = rect.y + rect.height / 2
-    return rect.width > 0 && rect.height > 0 && x >= 0 && y >= 0 && x < innerWidth && y < innerHeight
+    const vv = window.visualViewport
+    const ox = vv ? vv.offsetLeft : 0
+    const oy = vv ? vv.offsetTop : 0
+    const vw = vv ? vv.width : innerWidth
+    const vh = vv ? vv.height : innerHeight
+    return rect.width > 0 && rect.height > 0 && x >= ox && y >= oy && x < ox + vw && y < oy + vh
+  }
+
+  /** Convert layout-viewport coordinates (from `getBoundingClientRect`) to CDP `Input.dispatchMouseEvent` coordinates. */
+  const toCdpPoint = (x, y) => {
+    const vv = window.visualViewport
+    return { x: x - (vv ? vv.offsetLeft : 0), y: y - (vv ? vv.offsetTop : 0) }
   }
 
   /**
@@ -388,7 +399,7 @@
         const y = rect.y + rect.height * down
         if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue
         const hit = document.elementFromPoint(x, y)
-        if (!hit || ours(hit)) return { x, y }
+        if (!hit || ours(hit)) return toCdpPoint(x, y)
         cover ||= hit
       }
       if (!cover) return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
@@ -462,7 +473,7 @@
     if (!button) return {}
     if (!inViewport(button.e.getBoundingClientRect())) button.e.scrollIntoView({ block: 'center', behavior: 'instant' })
     const rect = button.e.getBoundingClientRect()
-    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, label: button.text }
+    return { ...toCdpPoint(rect.x + rect.width / 2, rect.y + rect.height / 2), label: button.text }
   }
 
   const NOT_TEXT = /^(checkbox|radio|button|submit|reset|image|hidden|file|range|color)$/

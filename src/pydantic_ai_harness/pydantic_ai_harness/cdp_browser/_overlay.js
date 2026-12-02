@@ -99,6 +99,8 @@
 
   /** Put the cursor somewhere without animating. */
   function place(x, y) {
+    x = Math.max(3, Math.min(window.innerWidth - 3, x))
+    y = Math.max(3, Math.min(window.innerHeight - 3, y))
     target.x = pos.x = x
     target.y = pos.y = y
     pos.vx = pos.vy = 0
@@ -106,6 +108,14 @@
     dot.style.display = 'block'
     draw()
   }
+
+  window.addEventListener(
+    'resize',
+    () => {
+      if (placed && dot) place(target.x, target.y)
+    },
+    { passive: true },
+  )
 
   /** Start the cursor where it was on the previous page, if it hasn't been anywhere on this one yet. */
   function restore(x, y) {
@@ -433,8 +443,11 @@
           return true
         }
         case 'at': {
-          // the viewport point the host is about to act on, and in how many ms
-          const [x, y, box, label, ms] = args
+          // the viewport point the host is about to act on (CDP visual-viewport coords), and in how many ms
+          const [rawX, rawY, box, label, ms] = args
+          const vv = window.visualViewport
+          const x = rawX + (vv ? vv.offsetLeft : 0)
+          const y = rawY + (vv ? vv.offsetTop : 0)
           within = ms ?? null
           fromHost = true
           try {
