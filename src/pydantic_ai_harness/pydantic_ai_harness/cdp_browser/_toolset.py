@@ -27,6 +27,7 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
+from pydantic_ai_harness.cdp_browser._driver import MAX_STEPS, MIN_STEPS, CDPDriver, PageDriver
 from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
@@ -106,6 +107,14 @@ so if what you need is missing, wait briefly and evaluate again.
 {reach}: {hosts}. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.\
 """
 
+DRIVER_INSTRUCTIONS_ADDENDUM = """\
+
+A fast browser driver is also available via the `drive` tool: pass a clear goal (and optional starting `url`) to
+navigate, click, fill forms, and interact with the page automatically without sending raw CDP commands one by one.
+Use `drive` for interactive browsing tasks, and `browser_cdp` when you need exact JS extraction, screenshots, or
+fine-grained control.\
+"""
+
 
 DEFAULT_REACH = (
     "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
@@ -155,6 +164,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         chrome_sandbox: bool = True,
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
+        driver: CDPDriver | None = None,
         id: str | None = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
@@ -164,8 +174,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.allowed_methods = frozenset(allowed_methods)
+        self.driver = driver
         self._lazy = False
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
+        if driver is not None:
+            self.add_function(self.drive, takes_ctx=True, name='drive')
         self._exit_stack: AsyncExitStack | None = None
         self._entered = 0
         self._client: CDPClient | None = None
@@ -173,12 +186,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._targets: dict[str, AttachedTarget] = {}
         self._start_lock = anyio.Lock()
+        self._drive_lock = anyio.Lock()
+        self._active_driver: PageDriver | None = None
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
         default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        return INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        base = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        return base + DRIVER_INSTRUCTIONS_ADDENDUM if self.driver is not None else base
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser."""
@@ -188,6 +204,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             chrome_sandbox=self.chrome_sandbox,
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
+            driver=self.driver,
             id=self.id,
         )
         toolset._lazy = self._lazy
@@ -301,14 +318,49 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             await session.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'BlockedByClient'})
 
     async def _dialog_opening(self, session_id: str | None, params: dict[str, object]) -> None:
-        """Dismiss a dialog, which would otherwise block the page until something answers it.
+        """Dismiss a dialog, or let the active `PageDriver` answer it while `drive` is running.
 
-        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through.
+        A `beforeunload` prompt is accepted by default, so the navigation that raised it goes through.
         """
         if self._client is None or session_id is None:
             return
+        if self._active_driver is not None:
+            await self._active_driver.handle_dialog(session_id, params)
+            return
         accept = params.get('type') == 'beforeunload'
         await self._client.send('Page.handleJavaScriptDialog', {'accept': accept}, session_id)
+
+    async def drive(
+        self,
+        ctx: RunContext[AgentDepsT],
+        goal: str,
+        url: str | None = None,
+        max_steps: Annotated[int | None, Field(ge=MIN_STEPS, le=MAX_STEPS)] = None,
+    ) -> str:
+        """Drive the browser toward a high-level goal using a fast decision model.
+
+        Navigates to `url` (when given), inspects interactive controls on the page, and clicks,
+        types, selects, or scrolls step by step until the goal is reached, the driver gets stuck,
+        or `max_steps` is reached. Returns a summary of the actions taken and the resulting page text.
+
+        Args:
+            ctx: The outer agent run context (for usage accounting and fallback text/tiebreak model).
+            goal: A clear description of what to accomplish on the page.
+            url: Optional `http://` or `https://` URL to open before driving.
+            max_steps: Maximum number of browser actions to take (defaults to the driver's configured limit).
+        """
+        assert self.driver is not None
+        if url is not None:
+            await self._check_navigation(url)
+        tab = await self._ensure_tab()
+        assert self._client is not None
+        async with self._drive_lock:
+            runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
+            self._active_driver = runner
+            try:
+                return await runner.run(url=url, max_steps=max_steps)
+            finally:
+                self._active_driver = None
 
     async def browser_cdp(
         self,

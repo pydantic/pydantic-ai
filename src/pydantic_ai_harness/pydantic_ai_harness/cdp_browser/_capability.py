@@ -16,6 +16,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness.cdp_browser._driver import CDPDriver, DriverModel
 from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
 
 if TYPE_CHECKING:
@@ -103,6 +104,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     policy subclass can carry arbitrary code.
     """
 
+    driver: CDPDriver | DriverModel | None = None
+    """Optional decision-model browser driver, enabling the `drive` tool alongside `browser_cdp`.
+
+    Pass a model name or `Model` (e.g. `'system-one:nimble'`) for defaults, or a `CDPDriver(...)`
+    to customize `text_model`, `tiebreak_model`, `max_steps`, or `max_page_chars`. When `None` (default),
+    only `browser_cdp` is registered.
+    """
+
     id: str | None = 'cdp_browser'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -112,6 +121,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
+    _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -124,6 +134,12 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )
+        if self.driver is None:
+            self._driver = None
+        elif isinstance(self.driver, CDPDriver):
+            self._driver = self.driver
+        else:
+            self._driver = CDPDriver(self.driver)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -150,13 +166,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return self
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
-        """Provide the `browser_cdp` tool."""
+        """Provide the `browser_cdp` tool (and `drive` when `driver` is configured)."""
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
+            driver=self._driver,
             id=self.id,
         )
         toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
@@ -172,6 +189,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
+        driver: str | None = None,
         id: str | None = 'cdp_browser',
         description: str | None = None,
         defer_loading: bool = False,
@@ -184,6 +202,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
+            driver=driver,
             id=id,
             description=description,
             defer_loading=defer_loading,

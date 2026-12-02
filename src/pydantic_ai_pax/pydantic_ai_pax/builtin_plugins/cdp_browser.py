@@ -17,16 +17,19 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
+from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 from pydantic_ai_pax.ui.menus.field_menu import first_error
+from pydantic_ai_pax.ui.rendering import theme
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
@@ -135,6 +138,17 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check."""
 
+    def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:
+        super().__init__(host, settings)
+        self.driver_model: Model | None = None
+
+    async def prepare(self) -> None:
+        try:
+            self.driver_model = await decision_model(self.host)
+        except UserError as exc:  # Browser keeps working with raw `browser_cdp` when decision model fails to load.
+            self.host.console.print(f'Browser driver is off: {exc}', style=theme.color(theme.WARNING), markup=False)
+            self.driver_model = None
+
     def _permission_mode(self) -> str:
         with suppress(KeyError):
             return str(self.host.setting(PERMISSIONS_SETTING))
@@ -153,6 +167,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 chrome_sandbox=settings.chrome_sandbox,
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
+                driver=self.driver_model,
             ),
             _CDPBrowserGuard[DepsT](
                 capability_id=CAPABILITY_ID,

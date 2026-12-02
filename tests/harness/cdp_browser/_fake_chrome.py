@@ -15,6 +15,7 @@ import base64
 import itertools
 import json
 import signal
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeGuard
@@ -97,6 +98,8 @@ class FakeChrome:
     exit_on_start: bool = False
     ignore_close: bool = False
     screenshot: bytes = b'\x89PNG fake image'
+    driver_op_handler: Callable[[str, int | None, str | None], dict[str, object]] | None = None
+    """Optional handler for `Runtime.callFunctionOn` driver JS ops: `(op, id, value) -> result dict`."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
@@ -241,6 +244,8 @@ class FakeChrome:
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
+        elif method == 'Runtime.callFunctionOn':
+            await self._call_function_on(message, params)
         elif method == 'Page.handleJavaScriptDialog':
             assert self._dialog_answer is not None
             answered, accepted = self._dialog_answer
@@ -257,7 +262,28 @@ class FakeChrome:
         else:
             await self._reply(message, {})
 
+    async def _call_function_on(self, message: dict[str, object], params: dict[str, object]) -> None:
+        raw_args = params.get('arguments')
+        args: list[object] = []
+        if isinstance(raw_args, list):
+            for item in raw_args:
+                if is_object_dict(item):
+                    args.append(item.get('value'))
+        op = str(args[0]) if len(args) > 0 and args[0] is not None else ''
+        raw_id = args[1] if len(args) > 1 else None
+        element_id = raw_id if isinstance(raw_id, int) else None
+        raw_val = args[2] if len(args) > 2 else None
+        val = raw_val if isinstance(raw_val, str) else None
+        if self.driver_op_handler is not None:
+            result = self.driver_op_handler(op, element_id, val)
+        else:
+            result = {}
+        await self._reply(message, {'result': {'type': 'object', 'value': result}})
+
     async def _evaluate(self, message: dict[str, object], expression: str, session_id: str | None) -> None:
+        if expression == 'window':
+            await self._reply(message, {'result': {'type': 'object', 'objectId': 'window-1'}})
+            return
         if expression == 'hang':
             self.hanging.set()
             return

@@ -79,6 +79,31 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `driver` | `None` | Optional decision model (e.g. `'system-one:nimble'`) or `CDPDriver(...)` config enabling the `drive` tool alongside `browser_cdp`. |
+
+## Decision-model driver
+
+Pass `driver` with a decision model (or `CDPDriver(...)`) to register a `drive(goal, url, max_steps)` tool alongside
+`browser_cdp`:
+
+```python {test="skip"}
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser, CDPDriver
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[CDPBrowser(driver=CDPDriver('system-one:nimble', max_steps=15))],
+)
+```
+
+At each step, `drive` snapshots the page's visible text and interactive controls, asks the decision model to choose the
+next action (`click`, `type`, `select`, `scroll`, `press_enter`, `done`, or `stuck`), and executes it over CDP. A
+language model (`text_model`, defaulting to the outer run's model) is called only to compose text for input fields and
+to break close ties when the decision model is uncertain. While `drive` is running, JS `alert` dialogs are accepted and
+`confirm`/`beforeunload` dialogs are answered by the decision model.
+
+The `drive` tool shares the same Chrome tab and egress policy as `browser_cdp`, so the agent can use `drive` for
+multi-step navigation and forms and switch to `browser_cdp` for screenshots or exact JavaScript extraction.
 
 ## Two of them
 
@@ -200,5 +225,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 ## API reference
 
 ::: pydantic_ai_harness.cdp_browser.CDPBrowser
+
+::: pydantic_ai_harness.cdp_browser.CDPDriver
 
 ::: pydantic_ai_harness.cdp_browser.CDPBrowserToolset

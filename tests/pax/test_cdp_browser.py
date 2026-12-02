@@ -13,6 +13,7 @@ from websockets.asyncio.server import serve
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -25,11 +26,12 @@ from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBro
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions, unattended_only
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
+from tests.pax.decision_models import NAME as DECISION_MODEL_NAME, StubDecisionModel, decision_host, load_prepared
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
 
@@ -130,10 +132,14 @@ async def test_startup_succeeds_without_chrome(tmp_path: Path, monkeypatch: pyte
         await loader.close('exit')
 
 
+async def _load(host: PluginHost[None]) -> LoadedPlugin[None]:
+    return await load_prepared(CDPBrowserPlugin, host)
+
+
 async def test_deferred_tools_hidden_and_no_browser_launched_until_loaded(
     fake_chrome: FakeChrome,
 ) -> None:
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await _load(_host())
     seen_tools: list[list[str]] = []
     seen_instructions: list[str] = []
 
@@ -152,7 +158,7 @@ async def test_deferred_tools_hidden_and_no_browser_launched_until_loaded(
 
 async def test_normal_turn_succeeds_without_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
     _no_chrome(monkeypatch)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await _load(_host())
     result = await Agent(
         TestModel(call_tools=[], custom_output_text='ok'), deps_type=type(None), capabilities=loaded.capabilities
     ).run('just coding')
@@ -161,7 +167,7 @@ async def test_normal_turn_succeeds_without_chrome(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrome: FakeChrome) -> None:
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await _load(_host())
     seen_tools: list[list[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -202,7 +208,7 @@ async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrom
 
 async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pytest.MonkeyPatch) -> None:
     _no_chrome(monkeypatch)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await _load(_host())
     seen_tools: list[list[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -224,7 +230,7 @@ async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pyte
 
 async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Path) -> None:
     missing = str(tmp_path / 'no-such-chrome')
-    loaded = load_plugin(CDPBrowserPlugin, _host({'chrome_path': missing}))
+    loaded = await _load(_host({'chrome_path': missing}))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -245,7 +251,7 @@ async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Pa
 async def test_configured_chrome_path_succeeds_when_present(tmp_path: Path, fake_chrome: FakeChrome) -> None:
     binary = tmp_path / 'custom-chrome'
     binary.write_text('')
-    loaded = load_plugin(CDPBrowserPlugin, _host({'chrome_path': str(binary)}))
+    loaded = await _load(_host({'chrome_path': str(binary)}))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -263,7 +269,7 @@ async def test_configured_chrome_path_succeeds_when_present(tmp_path: Path, fake
 async def test_missing_env_chrome_path_returns_error_on_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     missing = str(tmp_path / 'bad-env-chrome')
     monkeypatch.setenv('CHROME_PATH', missing)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await _load(_host())
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -283,7 +289,7 @@ async def test_missing_chrome_does_not_block_other_deferred_capabilities(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _no_chrome(monkeypatch)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await _load(_host())
     other = Capability[None](id='other_cap', description='Another deferred capability.', defer_loading=True)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -321,9 +327,8 @@ async def test_disable_via_settings_persists_and_unloads(tmp_path: Path, monkeyp
         await reloaded.close('exit')
 
 
-def test_settings_forwarded_to_cdp_browser() -> None:
-    loaded = load_plugin(
-        CDPBrowserPlugin,
+async def test_settings_forwarded_to_cdp_browser() -> None:
+    loaded = await _load(
         _host(
             {
                 'headless': False,
@@ -342,6 +347,38 @@ def test_settings_forwarded_to_cdp_browser() -> None:
     assert browser.chrome_sandbox is False
     assert browser.allowed_domains == ['example.com']
     assert browser.block_private_addresses is False
+    assert browser.driver is None
+
+
+async def test_decision_model_enables_browser_driver() -> None:
+    stub = StubDecisionModel()
+    host = decision_host('cdp_browser', decision_model=DECISION_MODEL_NAME, judge=stub)
+    loaded = await load_prepared(CDPBrowserPlugin, host)
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.driver is stub
+    assert 'drive' in browser.get_toolset().tools
+
+
+async def test_broken_decision_model_keeps_raw_browser_cdp() -> None:
+    buf = io.StringIO()
+
+    async def fail_resolve(model: str) -> str:
+        raise UserError(f'Missing key for {model}')
+
+    host = PluginHost[None](
+        name='cdp_browser',
+        console=Console(file=buf),
+        settings={},
+        setting=lambda key: {'run.decision_model': DECISION_MODEL_NAME}[key],
+        resolve_model=fail_resolve,
+    )
+    loaded = await load_prepared(CDPBrowserPlugin, host)
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.driver is None
+    assert list(browser.get_toolset().tools) == ['browser_cdp']
+    assert 'Browser driver is off:' in buf.getvalue()
 
 
 def test_settings_validation() -> None:
@@ -396,7 +433,7 @@ async def test_permissions_hold_browser_cdp_outside_full(
     fake_chrome: FakeChrome, mode: PermissionMode | None, allowed: bool
 ) -> None:
     """`CDPBrowserPlugin` allows `browser_cdp` in `full` and fails closed when `auto`, `read-only`, or unset."""
-    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode=mode))
+    loaded = await _load(_host(permission_mode=mode))
     effective: PermissionMode = mode or 'read-only'
     perms = session_permissions(lambda: effective)
 
@@ -447,7 +484,7 @@ async def test_permissions_hold_browser_cdp_outside_full(
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_chrome: FakeChrome) -> None:
     """When `approval_handler` is bound, held `browser_cdp` calls include full arguments (such as `expression`)."""
-    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode='auto'))
+    loaded = await _load(_host(permission_mode='auto'))
     seen: list[PermissionRequest] = []
 
     async def approver(request: PermissionRequest) -> PermissionDecision:
