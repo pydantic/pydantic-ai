@@ -718,6 +718,32 @@ async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
     assert result.usage.tool_calls == 2
 
 
+async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
+    """The server call's reserved place goes when it returns, so `after_tool_execute` sees each call counted once."""
+    counted: list[int] = []
+
+    @dataclass
+    class Counting(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            result: Any,
+        ) -> Any:
+            if call.tool_name == 'add':
+                counted.append(ctx.usage.tool_calls)
+            return result
+
+    agent, _ = bridged_run(Counting())
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
+    # The server call has counted, and the bridge call still holds its own place.
+    assert counted == [2]
+    assert result.usage.tool_calls == 2
+
+
 async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_their_server_calls_run():
     """Each pending bridge call holds its own and its server call's place, so a limit of 3 admits one server call of two."""
     observer = Observer()

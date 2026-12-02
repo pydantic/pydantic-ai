@@ -35,6 +35,7 @@ from ..exceptions import (
 from ..messages import InstructionPart, ToolCallPart, ToolReturnPart
 from ..tool_manager import ToolManager
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
+from ..usage import RunUsage
 from .abstract import AbstractToolset, ToolsetTool
 from .prepared import PreparedToolset
 from .wrapper import WrapperToolset
@@ -160,8 +161,9 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
             raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
+        pending = _PendingCalls(ctx.usage, _reserve_inner_call(ctx))
         manager = ToolManager(
-            toolset=self.wrapped,
+            toolset=_CountOnReturn(self.wrapped, pending),
             root_capability=parent.root_capability,
             ctx=ctx,
             tools=tools,
@@ -171,7 +173,6 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
         # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
-        reserved = _reserve_inner_call(ctx)
         try:
             result = await manager.handle_call(call)
         except (ApprovalRequired, CallDeferred) as exc:
@@ -186,7 +187,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         except ToolFailedError as exc:
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
         finally:
-            ctx.usage.tool_calls -= reserved
+            pending.release_all()
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
         return result
@@ -218,6 +219,41 @@ def _reserve_inner_call(ctx: RunContext[Any]) -> int:
     # usage-attribution: a temporary pending-call reservation, released by the caller
     ctx.usage.tool_calls += 2
     return 2
+
+
+@dataclass
+class _PendingCalls:
+    """The calls `_reserve_inner_call` counted ahead in `usage.tool_calls`, until each counts for real or is released."""
+
+    usage: RunUsage
+    count: int
+
+    def release_one(self) -> None:
+        if self.count:
+            self.usage.tool_calls -= 1
+            self.count -= 1
+
+    def release_all(self) -> None:
+        self.usage.tool_calls -= self.count
+        self.count = 0
+
+
+@dataclass
+class _CountOnReturn(WrapperToolset[AgentDepsT]):
+    """The server's tools, giving back the server call's reserved place once it returns.
+
+    The tool manager counts a server call that returned before it runs its `after_tool_execute` hooks, so the
+    reservation goes then too: otherwise a bridge call started meanwhile sees the server call counted twice.
+    """
+
+    pending: _PendingCalls
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        result = await super().call_tool(name, tool_args, ctx, tool)
+        self.pending.release_one()
+        return result
 
 
 @dataclass
