@@ -611,7 +611,11 @@ def test_claude_code_import_starts_at_the_compaction_summary(tmp_path: Path, seg
     ]
 
 
-def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(tmp_path: Path) -> None:
+@pytest.mark.parametrize('present', [('done', 'cut'), ('done',), ('cut',)], ids=['both', 'reported', 'stopped'])
+def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
+    tmp_path: Path, present: tuple[str, ...]
+) -> None:
+    """The note lists reported and stopped sub-agents under their own sentence, and leaves out an empty one."""
     model = 'claude-opus-5'
     path = write_jsonl(
         Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl',
@@ -626,27 +630,38 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(tmp_p
         ],
     )
     agents = path.with_suffix('') / 'subagents'
-    write_jsonl(
-        agents / 'agent-done.jsonl',
-        [
-            claude_entry('d1', None, 'user', 'Check', isSidechain=True),
-            claude_entry(
-                'd2', 'd1', 'assistant', [{'type': 'text', 'text': 'All fine'}], model=model, isSidechain=True
-            ),
-        ],
-    )
-    write_jsonl(agents / 'agent-cut.jsonl', [claude_entry('c1', None, 'user', 'Look deeper', isSidechain=True)])
-    (agents / 'agent-done.meta.json').write_text(json.dumps({'description': 'Check'}))
-    (agents / 'agent-cut.meta.json').write_text(json.dumps({'description': 'Dig'}))
-    cut, done = claude_code_sessions.tasks(path, 'conversation')
-    assert (done.outcome, done.output, cut.outcome) == ('ok', 'All fine', 'cancelled')
+    if 'done' in present:
+        write_jsonl(
+            agents / 'agent-done.jsonl',
+            [
+                claude_entry('d1', None, 'user', 'Check', isSidechain=True),
+                claude_entry(
+                    'd2', 'd1', 'assistant', [{'type': 'text', 'text': 'All fine'}], model=model, isSidechain=True
+                ),
+            ],
+        )
+        (agents / 'agent-done.meta.json').write_text(json.dumps({'description': 'Check'}))
+    if 'cut' in present:
+        write_jsonl(agents / 'agent-cut.jsonl', [claude_entry('c1', None, 'user', 'Look deeper', isSidechain=True)])
+        (agents / 'agent-cut.meta.json').write_text(json.dumps({'description': 'Dig'}))
+    tasks = {
+        'done' if task.outcome == 'ok' else 'cut': task for task in claude_code_sessions.tasks(path, 'conversation')
+    }
+    expected = ' were imported as tasks, by task ID.'
+    if done := tasks.get('done'):
+        assert done.output == 'All fine'
+        expected += (
+            "\nThese reported. A report that isn't above, such as one from before a compaction, is its task's "
+            f'output:\n- Claude Code agent done is task {done.id} (general-purpose: Check)'
+        )
+    if cut := tasks.get('cut'):
+        assert cut.outcome == 'cancelled'
+        expected += (
+            f'\nThese stopped before they reported:\n- Claude Code agent cut is task {cut.id} (general-purpose: Dig)'
+        )
+    assert sorted(tasks) == sorted(present)
     closing = context(claude_code_sessions.messages(path)[-1].parts[0])[1]
-    assert closing.split("Claude Code's sub-agents")[1] == (
-        ' were imported as tasks, by task ID.\n'
-        "These reported. A report that isn't above, such as one from before a compaction, is its task's "
-        f'output:\n- Claude Code agent done is task {done.id} (general-purpose: Check)\n'
-        f'These stopped before they reported:\n- Claude Code agent cut is task {cut.id} (general-purpose: Dig)'
-    )
+    assert closing.split("Claude Code's sub-agents")[1] == expected
 
 
 async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
