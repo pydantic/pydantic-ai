@@ -2505,7 +2505,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         _ProjectionPass('request_scoped_tail', _request_scoped_tail_pass, reads=frozenset({SystemPromptPart})),
         _ProjectionPass('system_voice', _system_voice_pass, consumes=frozenset({SystemPromptPart})),
         _ProjectionPass('tool_result_order', _tool_result_order_pass),
-        _ProjectionPass('tool_search_repair', _tool_search_repair_pass),
+        _ProjectionPass(
+            'tool_search_repair',
+            _tool_search_repair_pass,
+            # Through `untranslated`, the history before the `local_tool_search` pass consumed them.
+            reads=frozenset({NativeToolSearchCallPart}),
+        ),
         _ProjectionPass('rendered_tool_call_ids', _tool_call_ids_pass),
     )
     """The passes `Model.prepare_messages` runs, in order.
