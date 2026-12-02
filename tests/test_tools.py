@@ -16,9 +16,6 @@ from typing import Annotated, Any, Literal, cast
 import pydantic_core
 import pytest
 from griffe import Docstring
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
@@ -83,7 +80,14 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part, try_import
+
+with try_import() as otel_sdk_installed:
+    # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
+    # `pydantic-ai-slim` / `pydantic-evals` install groups.
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 
 def test_tool_no_ctx():
@@ -2070,7 +2074,7 @@ def test_tool_raises_approval_required():
 
 
 def _approval_test_agent(
-    exporter: InMemorySpanExporter, executed: list[bool]
+    exporter: 'InMemorySpanExporter', executed: list[bool]
 ) -> Agent[None, str | DeferredToolRequests]:
     """An instrumented agent whose only tool requires approval, for approval-decision span tests."""
 
@@ -2095,7 +2099,7 @@ def _approval_test_agent(
     return agent
 
 
-def _approval_decision_events(exporter: InMemorySpanExporter) -> list[tuple[str, dict[str, Any]]]:
+def _approval_decision_events(exporter: 'InMemorySpanExporter') -> list[tuple[str, dict[str, Any]]]:
     """The approval decision events on the exported `execute_tool` spans: `(span name, event attributes)`."""
     return [
         (span.name, dict(event.attributes or {}))
@@ -2106,6 +2110,7 @@ def _approval_decision_events(exporter: InMemorySpanExporter) -> list[tuple[str,
     ]
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_approval_recorded_on_tool_span():
     """An approved deferred call records the decision as an event on the resumed run's `execute_tool` span."""
     exporter = InMemorySpanExporter()
@@ -2132,6 +2137,7 @@ def test_deferred_tool_approval_recorded_on_tool_span():
     )
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_on_tool_span():
     """A denied deferred call records the decision as an event on an `execute_tool` span, though the tool never runs."""
     exporter = InMemorySpanExporter()
@@ -2159,7 +2165,7 @@ def test_deferred_tool_denial_recorded_on_tool_span():
 
 
 def _approval_batch_test_agent(
-    exporter: InMemorySpanExporter, executed: list[str], *, sibling_raises: bool = False
+    exporter: 'InMemorySpanExporter', executed: list[str], *, sibling_raises: bool = False
 ) -> Agent[None, str | DeferredToolRequests]:
     """An instrumented agent whose model requests two approval-required tools in one batch."""
 
@@ -2196,6 +2202,7 @@ def _approval_batch_test_agent(
     return agent
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
     """A denied call's decision is recorded even when another call in the batch raises."""
     exporter = InMemorySpanExporter()
@@ -2226,6 +2233,7 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
     )
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
     """A denied call's decision event is timestamped no later than the start of the batch's other tool span."""
     exporter = InMemorySpanExporter()
