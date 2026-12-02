@@ -305,12 +305,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         guidance, delegated_guidance = coder_instructions(
             autonomy=autonomy,
             extra=instructions,
-            repo_files=bundled_repo_context.filenames
-            if bundled_repo_context is not None and bundled_repo_context.autoload_instructions
-            else None,
-            nested_instructions=bundled_repo_context is not None
-            and bundled_repo_context.nested_traversal
-            and bundled_repo_context.nested_inject == 'contents',
+            repo_context=bundled_repo_context,
         )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
             RequireWorkspace[AgentDepsT]('Coder'),
