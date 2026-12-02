@@ -695,6 +695,34 @@ The `computer` tool shows and controls this computer's screen.
         # The model isn't told: the call that found the restart reads as any other.
         assert returns[1].content == returns[0].content
 
+    async def test_a_restart_during_a_failed_call_is_reported_by_the_next_call_that_succeeds(self) -> None:
+        # Call 2's screenshot finds the screen stopped, its retry starts a new one, and the retry's screenshot fails too.
+        # The pending restart stays on the same backend object until Call 3 succeeds.
+        provider = _StoppableScreenProvider(failing_screenshots={2: True, 3: False})
+        model = _scripted(
+            [{'type': 'screenshot'}], [{'type': 'screenshot'}], [{'type': 'screenshot'}], [{'type': 'screenshot'}]
+        )
+        agent = Agent(model, name='computer', capabilities=[provider.capability(), ComputerUse(settle_seconds=0)])
+        async with agent.run_stream_events('Go.') as stream:
+            events = [e async for e in stream if isinstance(e, ActionsPerformedEvent | DisplayRestartedEvent)]
+            messages = stream.all_messages()
+        assert provider.screen.launches == 2
+        first, _failed, next_ok, last = [
+            part.tool_call_id for message in messages for part in message.parts if isinstance(part, ToolCallPart)
+        ]
+        assert [(event.kind, event.tool_call_id) for event in events] == [
+            ('computer_use.actions_performed', first),
+            ('computer_use.display_restarted', next_ok),
+            ('computer_use.actions_performed', next_ok),
+            ('computer_use.actions_performed', last),
+        ]
+        returns = [part for part in _returns(messages) if isinstance(part, ComputerReturnPart)]
+        assert [part.result for part in returns] == [
+            {'performed': 1},
+            {'performed': 1, 'display_restarted': True},
+            {'performed': 1},
+        ]
+
     @pytest.mark.parametrize(
         'failing_screenshots',
         [
