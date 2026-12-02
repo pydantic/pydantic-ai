@@ -20,5 +20,6 @@
         - check_allow_model_requests
         - infer_model
         - download_item
+        - safe_download
         - create_async_httpx2_client
         - override_allow_model_requests

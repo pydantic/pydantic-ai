@@ -259,6 +259,25 @@ The private-address block covers the special-purpose ranges that IANA's [IPv4](h
 
 A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
 
+### Downloading a URL in your own code {#safe-download}
+
+[`safe_download`][pydantic_ai.models.safe_download] is the function Pydantic AI downloads file URLs with. Use it when your own code fetches a URL your application doesn't control, such as one a user entered or a model passed to a tool. It accepts `http://` and `https://` URLs, applies the checks under [Blocked addresses](#blocked-addresses) to the URL and to every redirect, and returns an `httpx2.Response` with the body already read.
+
+```py {title="safe_download.py" test="skip"}
+from pydantic_ai.models import safe_download
+
+
+async def fetch_robots_txt(site: str) -> str:
+    response = await safe_download(
+        f'https://{site}/robots.txt',
+        headers={'User-Agent': 'MyBot/1.0'},
+        max_bytes=1_000_000,
+    )
+    return response.text
+```
+
+A refused URL raises a `ValueError`, as does a body larger than `max_bytes`. Without `max_bytes` the whole body is read, so set it when you don't trust the server. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked.
+
 ## Uploaded Files
 
 Some model providers have their own file storage APIs where you can upload files and reference them by ID or URL.

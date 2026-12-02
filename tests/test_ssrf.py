@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import inspect
 import ipaddress
 import re
 import zlib
@@ -25,7 +26,7 @@ try:
 except ImportError:  # pragma: no cover
     httpx = None
 
-from pydantic_ai import _ssrf
+from pydantic_ai import _ssrf, models
 from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
@@ -876,6 +877,28 @@ def chunked_stream_response(chunks: list[bytes], *, content_encoding: str | None
 
 class TestSafeDownload:
     """Tests for safe_download function."""
+
+    def test_public_from_models(self) -> None:
+        """`pydantic_ai.models.safe_download` is the function `download_item` and `web_fetch_tool` use."""
+        assert models.safe_download is safe_download
+
+    def test_parameters_after_url_are_keyword_only(self) -> None:
+        url, *options = inspect.signature(models.safe_download).parameters.values()
+        assert url.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert options
+        assert all(option.kind is inspect.Parameter.KEYWORD_ONLY for option in options)
+
+    async def test_private_ip_error_names_allow_local(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+        """A direct caller is pointed at `allow_local`, and a file URL user at `force_download`."""
+        mock_dns.return_value = [(2, 1, 6, '', ('192.168.1.1', 0))]
+
+        with pytest.raises(ValueError) as exc_info:
+            await models.safe_download('http://internal.local/file.txt')
+        assert str(exc_info.value) == (
+            'Access to private/internal IP address (192.168.1.1) is blocked. '
+            "Pass `allow_local=True` to allow local network access, or set `force_download='allow-local'` on a file URL."
+        )
+        mock_ssrf_client.return_value.get.assert_not_called()
 
     async def test_negative_max_bytes_rejected(self) -> None:
         with pytest.raises(ValueError, match='max_bytes must be non-negative'):
