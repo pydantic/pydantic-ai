@@ -6,19 +6,26 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, cast, get_args, get_origin
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError
 from pydantic._internal import _decorators, _generate_schema
 from pydantic._internal._config import ConfigWrapper
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
+
+# Pydantic has no option to dump a secret's value in JSON mode, so the schemas of `SecretStr`, `SecretBytes` and
+# `Secret[T]` are told apart by the serializers that mask them.
+from pydantic.types import (
+    _serialize_secret,  # pyright: ignore[reportPrivateUsage]
+    _serialize_secret_field,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_core import SchemaSerializer, SchemaValidator, core_schema
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 
@@ -87,6 +94,10 @@ class FunctionSchema:
     """A serializer for each parameter whose schema takes a `Json` value, for `dump_json_parameters`."""
     json_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema takes a `Json` value."""
+    secret_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
+    """A serializer for each parameter whose schema takes a `SecretStr`, `SecretBytes` or `Secret[T]`, for `dump_json_parameters`."""
+    secret_kwargs_serializer: SchemaSerializer | None = None
+    """A serializer for the arguments `**kwargs` takes, when its schema takes a secret."""
 
     @cached_property
     def parameter_names(self) -> dict[str, str]:
@@ -135,30 +146,49 @@ class FunctionSchema:
     def dump_json_parameters(
         self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
     ) -> dict[str, Any]:
-        """Dump each validated argument whose parameter takes a `Json` value, with those values as JSON strings.
+        """Dump each validated argument whose parameter takes a `Json` value or a secret, so `revalidate` reads it back.
 
-        A validated `Json` value is the parsed value, which `validator` rejects, as it reads a JSON string. Arguments
-        that cross a boundary as JSON go through this first, so `revalidate` reads them back. Only `round_trip=True`
-        dumps a `Json` value as a JSON string again, but it also leaves computed fields out, which carry fields like
-        `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the computed fields are
-        added back from the plain dump. Every other argument is returned as it is.
+        Arguments that cross a boundary as JSON go through this first.
+
+        A validated `Json` value is the parsed value, which `validator` rejects, as it reads a JSON string. Only
+        `round_trip=True` dumps a `Json` value as a JSON string again, but it also leaves computed fields out, which carry
+        fields like `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the computed
+        fields are added back from the plain dump.
+
+        A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take as
+        the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is replaced
+        by its value. Every other argument is returned as it is.
         """
-        if not self.json_parameter_serializers and self.json_kwargs_serializer is None:
+        if not (
+            self.json_parameter_serializers
+            or self.json_kwargs_serializer
+            or self.secret_parameter_serializers
+            or self.secret_kwargs_serializer
+        ):
             return args_dict
-        dumped: dict[str, Any] = {}
-        for name, value in args_dict.items():
-            serializer = (
-                self.json_parameter_serializers.get(name)
-                if name in self.parameter_fields or name == self.single_arg_name
-                else self.json_kwargs_serializer
-            )
-            if serializer is None:
-                dumped[name] = value
-                continue
-            dumped[name] = serializer.to_python(value, mode='json', by_alias=by_alias, round_trip=True, warnings=False)
-            if not round_trip:
-                plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
-                dumped[name] = _with_left_out_fields(dumped[name], plain)
+        return {
+            name: self._dump_json_argument(name, value, by_alias=by_alias, round_trip=round_trip)
+            for name, value in args_dict.items()
+        }
+
+    def _dump_json_argument(self, name: str, value: Any, *, by_alias: bool | None, round_trip: bool) -> Any:
+        """Dump one argument for `dump_json_parameters`."""
+        if name in self.parameter_fields or name == self.single_arg_name:
+            json_serializer = self.json_parameter_serializers.get(name)
+            secret_serializer = self.secret_parameter_serializers.get(name)
+        else:
+            json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
+        serializer = json_serializer or secret_serializer
+        if serializer is None:
+            return value
+        dump_round_trip = round_trip or json_serializer is not None
+        dumped = serializer.to_python(value, mode='json', by_alias=by_alias, round_trip=dump_round_trip, warnings=False)
+        if secret_serializer is not None:
+            kept = serializer.to_python(value, by_alias=by_alias, round_trip=dump_round_trip, warnings=False)
+            dumped = _with_revealed_secrets(dumped, kept)
+        if not round_trip and json_serializer is not None:
+            plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
+            dumped = _with_left_out_fields(dumped, plain)
         return dumped
 
     async def call(self, args_dict: dict[str, Any], ctx: RunContext[Any]) -> Any:
@@ -268,8 +298,11 @@ def function_schema(
     schema_validator = _schema_validator(schema, function, core_config, config_wrapper.plugin_settings)
     json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(schema, function, core_config, config_wrapper.plugin_settings)
-    json_parameter_serializers, json_kwargs_serializer = _json_argument_serializers(
-        schema, single_arg_name, core_config
+    json_parameter_serializers, json_kwargs_serializer = _argument_serializers(
+        schema, single_arg_name, core_config, _takes_json
+    )
+    secret_parameter_serializers, secret_kwargs_serializer = _argument_serializers(
+        schema, single_arg_name, core_config, _takes_secret
     )
 
     if single_arg_keys is not None:
@@ -326,6 +359,8 @@ def function_schema(
         revalidator=revalidator,
         json_parameter_serializers=json_parameter_serializers,
         json_kwargs_serializer=json_kwargs_serializer,
+        secret_parameter_serializers=secret_parameter_serializers,
+        secret_kwargs_serializer=secret_kwargs_serializer,
     )
 
 
@@ -412,14 +447,73 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
     return round_tripped
 
 
+def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
+    """`dumped`, a JSON-mode dump, with each secret the Python-mode dump `kept` of the same value holds replaced by its value.
+
+    Both dumps list a model's fields, a dict's items and a sequence's items in the same order, so they're paired by
+    position. Where the two dumps differ in shape, as a serializer that reads the mode may make them, `dumped` is kept.
+    """
+    if isinstance(kept, Secret | SecretStr | SecretBytes):
+        return kept.get_secret_value()
+    # A dict's keys are strings in `dumped` only, which is why the two are paired by position.
+    if is_str_dict(dumped) and is_str_dict(kept) and len(dumped) == len(kept):
+        return {
+            key: _with_revealed_secrets(value, kept_value)
+            for (key, value), kept_value in zip(dumped.items(), kept.values())
+        }
+    if (
+        is_list(dumped)
+        and isinstance(kept, list | tuple)
+        # `isinstance` leaves the item type unknown.
+        and len(dumped) == len(kept_items := cast(Sequence[Any], kept))
+    ):
+        return [_with_revealed_secrets(item, kept_item) for item, kept_item in zip(dumped, kept_items)]
+    return dumped
+
+
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
+_SECRET_SERIALIZERS = (_serialize_secret, _serialize_secret_field)
 
-def _json_argument_serializers(
-    schema: core_schema.CoreSchema, single_arg_name: str | None, core_config: core_schema.CoreConfig
+
+def _takes_json(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
+    """Whether `schema` validates a `Json` value anywhere, including in the `definitions` it refers to."""
+    return _contains_schema(schema, _is_json_schema, definitions, set())
+
+
+def _takes_secret(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
+    """Whether `schema` validates a secret anywhere, but not inside a `Json` value.
+
+    By the time a `Json` value is dumped, it is a JSON string with its secrets masked. Pydantic can't dump a secret
+    inside one in Python mode either, so a parameter with one keeps its masked dump.
+    """
+    return _contains_schema(schema, _is_secret_schema, definitions, set()) and not _contains_schema(
+        schema, partial(_is_json_schema_with_secret, definitions=definitions), definitions, set()
+    )
+
+
+def _is_json_schema(schema: dict[str, Any]) -> bool:
+    return schema.get('type') == 'json'
+
+
+def _is_secret_schema(schema: dict[str, Any]) -> bool:
+    """Whether `schema` is that of a `SecretStr`, `SecretBytes` or `Secret[T]`, or a subclass, which JSON mode masks."""
+    serialization = schema.get('serialization')
+    return is_str_dict(serialization) and serialization.get('function') in _SECRET_SERIALIZERS
+
+
+def _is_json_schema_with_secret(schema: dict[str, Any], *, definitions: dict[str, Any]) -> bool:
+    return _is_json_schema(schema) and _contains_schema(schema.get('schema'), _is_secret_schema, definitions, set())
+
+
+def _argument_serializers(
+    schema: core_schema.CoreSchema,
+    single_arg_name: str | None,
+    core_config: core_schema.CoreConfig,
+    takes: Callable[[core_schema.CoreSchema, dict[str, Any]], bool],
 ) -> tuple[dict[str, SchemaSerializer], SchemaSerializer | None]:
-    """Build `FunctionSchema.json_parameter_serializers` and `json_kwargs_serializer` from the arguments `schema`."""
+    """A serializer for each parameter, and for `**kwargs`, whose schema in the arguments `schema` `takes` a value."""
     definitions: list[core_schema.CoreSchema] = []
     arguments_schema = schema
     if schema['type'] == 'definitions':
@@ -430,11 +524,11 @@ def _json_argument_serializers(
     parameter_serializers = {
         name: _serializer(parameter_schema, definitions, core_config)
         for name, parameter_schema in parameter_schemas.items()
-        if _takes_json(parameter_schema, definitions_by_ref, set())
+        if takes(parameter_schema, definitions_by_ref)
     }
     kwargs_serializer = (
         _serializer(kwargs_schema, definitions, core_config)
-        if kwargs_schema is not None and _takes_json(kwargs_schema, definitions_by_ref, set())
+        if kwargs_schema is not None and takes(kwargs_schema, definitions_by_ref)
         else None
     )
     return parameter_serializers, kwargs_serializer
@@ -457,18 +551,24 @@ def _serializer(
     return SchemaSerializer(core_schema.definitions_schema(schema, definitions) if definitions else schema, core_config)
 
 
-def _takes_json(schema: Any, definitions: dict[str, Any], seen: set[str]) -> bool:
-    """Whether `schema` validates a `Json` value anywhere, including in the definitions it refers to."""
+def _contains_schema(
+    schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
+) -> bool:
+    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the definitions it refers to."""
     if is_list(schema):
-        return any(_takes_json(item, definitions, seen) for item in schema)
+        return any(_contains_schema(item, matches, definitions, seen) for item in schema)
     if not is_str_dict(schema):
         return False
-    if schema.get('type') == 'json':
+    if matches(schema):
         return True
     if schema.get('type') == 'definition-ref' and (ref := schema['schema_ref']) not in seen:
         seen.add(ref)
-        return _takes_json(definitions.get(ref), definitions, seen)
-    return any(_takes_json(value, definitions, seen) for key, value in schema.items() if key not in _NON_SCHEMA_KEYS)
+        return _contains_schema(definitions.get(ref), matches, definitions, seen)
+    return any(
+        _contains_schema(value, matches, definitions, seen)
+        for key, value in schema.items()
+        if key not in _NON_SCHEMA_KEYS
+    )
 
 
 @dataclass(kw_only=True)

@@ -8,7 +8,19 @@ from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal
 
 import pytest
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError
+from inline_snapshot import snapshot
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    Field,
+    Json,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+)
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
@@ -20,6 +32,7 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolParams,
     revalidate_function_call,
 )
+from pydantic_ai.durable_exec._toolset import dump_json_function_args
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models.test import TestModel
@@ -438,6 +451,139 @@ async def test_revalidate_function_call_reads_aliased_arguments_as_they_were_val
     else:
         with pytest.raises(ValidationError, match='Field required'):
             await revalidate_function_call(toolset, params, engine_spec=SPEC)
+
+
+class Creds(BaseModel):
+    token: SecretStr
+    key: SecretBytes = Field(alias='apiKey')
+
+
+class Grant(BaseModel):
+    token: SecretStr
+    scopes: Json[list[str]]
+
+
+@dataclass
+class Vault:
+    pin: Secret[int]
+
+
+class Note(TypedDict):
+    text: SecretStr | None
+
+
+class Sealed(BaseModel):
+    token: SecretStr
+
+
+def login(
+    token: SecretStr,
+    creds: Creds,
+    pin: Secret[int],
+    logins: list[Creds],
+    keys: dict[str, SecretBytes],
+    vault: Vault,
+    note: Note,
+    grant: Grant,
+    sealed: Json[Sealed],
+    label: str,
+    **extra: SecretStr,
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def _revealed(value: Any) -> Any:
+    """`value` with each secret replaced by its value, and each model, dataclass or `TypedDict` by its fields."""
+    if isinstance(value, Secret | SecretStr | SecretBytes):
+        return value.get_secret_value()
+    if isinstance(value, BaseModel):
+        return _revealed(dict(value))
+    if isinstance(value, Vault):
+        return _revealed(vars(value))
+    if isinstance(value, dict):
+        return {key: _revealed(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(value, list):
+        return [_revealed(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    return value
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
+    """Secrets in a function tool's arguments cross a durable boundary as their values, not as `'**********'`.
+
+    Pydantic dumps `SecretStr`, `SecretBytes` and `Secret[T]` as the mask in JSON mode, and the worker would validate
+    the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
+    value: at the top level, nested in a model with an aliased field, in a list, a dict, a dataclass and a `TypedDict`,
+    next to a `Json` field, and taken by `**kwargs`. A secret inside a `Json` value is part of a JSON string by then,
+    so it stays masked, as before. Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`.
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([login])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['login']
+    creds = {'token': 'hunter2', 'apiKey': 'k3y'}
+    validated = tool.args_validator.validate_python(
+        {
+            'token': 'hunter2',
+            'creds': creds,
+            'pin': 1234,
+            'logins': [creds, {'token': 'swordfish', 'apiKey': 'k4y'}],
+            'keys': {'primary': 'k5y'},
+            'vault': {'pin': 5678},
+            'note': {'text': 'memo'},
+            'grant': {'token': 'g0', 'scopes': '["read"]'},
+            'sealed': '{"token": "s3aled"}',
+            'label': 'work',
+            'otp': '000111',
+        }
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == snapshot(
+        {
+            'token': 'hunter2',
+            'creds': {'token': 'hunter2', 'apiKey': b'k3y'},
+            'pin': 1234,
+            'logins': [{'token': 'hunter2', 'apiKey': b'k3y'}, {'token': 'swordfish', 'apiKey': b'k4y'}],
+            'keys': {'primary': b'k5y'},
+            'vault': {'pin': 5678},
+            'note': {'text': 'memo'},
+            'grant': {'token': 'g0', 'scopes': '["read"]'},
+            'sealed': '{"token":"**********"}',
+            'label': 'work',
+            'otp': '000111',
+        }
+    )
+    assert dumped['label'] is validated['label']
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('login', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated) | {'sealed': {'token': '**********'}}
+
+
+async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
+    """A tool whose parameters take no secret or `Json` value gets back the arguments it was given, unchanged.
+
+    So what an engine journals for every other tool stays byte-identical. Not a VCR test: no model request is involved.
+    """
+
+    def book(guests: list[dict[str, int]], venue: Venue, job: Job, label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([book])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['book']
+    validated = tool.args_validator.validate_python(
+        {'guests': [{'adults': 2}], 'venue': {'roomName': 'A1'}, 'job': {'dry_run': True}, 'label': 'work'}
+    )
+    wire = JSON_CODEC.dump(dict[str, Any], validated)
+
+    for round_trip in [False, True]:
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+        assert dumped is validated
+        assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
 
 
 async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_rebuildable():

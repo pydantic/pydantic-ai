@@ -236,6 +236,15 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a
+model, so the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. The value is
+stored in the orchestration history in plaintext, as the model response that requested the call already is. A
+secret a hook adds to the arguments is stored there too. Give the tool secrets your application owns, such as API
+keys, from the worker's environment rather than as tool arguments or [dependencies](#dependencies), which are stored
+in history as well, so the model never sees or chooses them. To keep a secret the model must pass out of history,
+pass a value that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its
+input, so its retries still get `'**********'`. A secret inside a `Json` value crosses masked.
+
 ## Approvals and deferred calls
 
 Approvals belong to your orchestrator. Include [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests]

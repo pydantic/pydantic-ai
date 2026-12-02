@@ -116,3 +116,7 @@ An engine's own metadata key wins when a tool sets it, so a tool with `durable=F
 | [Render Workflows](../harness/render-workflows.md) | the parent task run | `'render_workflows'`, whose `False` only lets a per-run toolset through; per tool, `resolve_tool_options` can return `False` |
 
 Restate and Apache Airflow ship their own integrations; see their pages for how they wrap tools.
+
+## Secrets in tool arguments
+
+Temporal, Azure Durable Task and Render Workflows run a function tool in another process and send its arguments there as JSON, which writes a `SecretStr`, `SecretBytes` or `Secret[T]` as `'**********'`. So each one is sent with its value instead, and the tool gets the secret, as it would outside a durable engine. The engine stores the value in its history in plaintext, as it already stores the model response that requested the call. Encrypt that history where the engine supports it, as Temporal does with a [payload codec](./temporal.md#tool-argument-validation), and give a tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) or the worker's environment rather than tool arguments, so the model never sees or chooses them. The other engines that ship in Pydantic AI and Pydantic AI Harness run a function tool in the process that validated its arguments, and pass them on unchanged. Each engine's page says how it stores the value.
