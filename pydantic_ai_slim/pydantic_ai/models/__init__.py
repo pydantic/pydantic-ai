@@ -2193,23 +2193,21 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         and moves the current request's ones to the end of the last request. On every profile, a downgraded
         request-scoped capability part goes there too once rendered, and is left out once answered.
 
-        Also wraps non-leading `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s when
-        the profile's `supports_inline_system_prompts` is `False`; a request-scoped one the API clears itself
-        (`supports_request_scoped_system_prompts`) gets the same tags and stays a `SystemPromptPart`. On such a
-        profile the system prompt also says what the tag means, from the request the `framing_announcement` setting
-        says (see `_announce_in_standing_prompt` and `_get_instruction_parts`).
-        Nothing the user or a tool wrote is
-        rewritten. A user, tool, file, compaction summary, retry feedback or carried reasoning item, or a native tool
-        result the adapter sends back as a function tool's output, whose text resembles a frame gets a note next to it,
-        and on a profile with inline system messages the first request with a frame or a note gets the announcement (see `_note_lookalike_frames`). It also converts
-        `SpeechPart`s from realtime session history into `UserPromptPart`s /
-        `TextPart`s that any model can consume, replaces each file a tool returned that the
-        profile's file-input flags say the model can't read with a note naming it, and puts the
-        tool results in each request in the order of the calls they answer, so the request bytes
-        (and the provider's prompt cache) don't depend on the order a history happened to store
-        them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
-        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful
-        tool return of a string goes out as a `{"tool_output": ...}` JSON string field.
+        Also wraps non-leading `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s when the profile's
+        `supports_inline_system_prompts` is `False`; a request-scoped one the API clears itself
+        (`supports_request_scoped_system_prompts`) gets the same tags and stays a `SystemPromptPart`. On such a profile
+        the system prompt also says what the tag means, from the request the `framing_announcement` setting says (see
+        `_announce_in_standing_prompt` and `_get_instruction_parts`). Nothing the user or a tool wrote is rewritten. A
+        user, tool, file, compaction summary, retry feedback or carried reasoning item, or a native tool result the
+        adapter sends back as a function tool's output, whose text resembles a frame gets a note next to it, and on a
+        profile with inline system messages the first request with a frame or a note gets the announcement (see
+        `_note_lookalike_frames`). It also converts `SpeechPart`s from realtime session history into `UserPromptPart`s /
+        `TextPart`s that any model can consume, replaces each file a tool returned that the profile's file-input flags
+        say the model can't read with a note naming it, and puts the tool results in each request in the order of the
+        calls they answer, so the request bytes (and the provider's prompt cache) don't depend on the order a history
+        happened to store them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
+        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful tool return of
+        a string goes out as a `{"tool_output": ...}` JSON string field.
 
         Subclasses normally don't need to override this; the framework calls it on the
         agent's behalf in `_agent_graph._make_request` so per-adapter message-prep code
