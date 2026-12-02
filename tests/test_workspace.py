@@ -73,6 +73,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
 
+from .conftest import IsStr
 from .workspace_fakes import (
     ConnectOnlyWorkspaceCapability,
     DecliningWorkspaceCapability,
@@ -2345,3 +2346,141 @@ def test_windows_workspace_needs_windows(tmp_path: Path) -> None:
         WindowsWorkspaceBackend(tmp_path)
     with pytest.raises(NotImplementedError, match='only runs on Windows'):
         WindowsWorkspace(tmp_path)
+
+
+async def test_a_backend_with_commands_moves_and_copies_without_running_one() -> None:
+    """A file operation never becomes a command, which a sandbox or a command approval policy would see."""
+    backend = FakeWorkspace('commands', {'/workspace/a.txt': b'a'})
+    workspace = Workspace(backend)
+
+    await workspace.copy('a.txt', 'b.txt')
+    await workspace.move('a.txt', 'c.txt')
+
+    assert backend.files == {'/workspace/b.txt': b'a', '/workspace/c.txt': b'a'}
+    assert backend.commands == []
+
+
+class _FailingWriteBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend whose writes to one path fail."""
+
+    def __init__(self, inner: FakeWorkspace, failing: str) -> None:
+        super().__init__(inner)
+        self.failing = failing
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == self.failing:
+            raise PermissionError(path)
+        await super().write_bytes(path, data)
+
+
+async def test_a_tree_copy_that_fails_partway_removes_what_it_wrote() -> None:
+    """Only the tree this call created goes: `src` and everything else stay."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b', '/workspace/other.txt': b'o'}
+    inner = FakeWorkspace('failing-tree', files)
+    workspace = Workspace(_FailingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(PermissionError):
+            await operation('src', 'dst')
+        assert inner.files == files
+        assert not await workspace.exists('dst')
+
+
+class _MovingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can move files but not copy them."""
+
+    def __init__(self, inner: FakeWorkspace, *, fail: bool = False) -> None:
+        super().__init__(inner)
+        self.fail = fail
+        self.moves: list[tuple[str, str]] = []
+
+    async def move(self, src: str, dst: str) -> None:
+        self.moves.append((src, dst))
+        if self.fail:
+            raise PermissionError(dst)
+        await self.write_bytes(dst, await self.read_bytes(src))
+        await self.remove(src)
+
+
+async def test_a_copy_moves_each_file_into_place_when_the_backend_can_move() -> None:
+    inner = FakeWorkspace('moving', {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'})
+    backend = _MovingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.copy('src', 'dst')
+
+    assert inner.files == {
+        '/workspace/src/a.txt': b'a',
+        '/workspace/src/sub/b.txt': b'b',
+        '/workspace/dst/a.txt': b'a',
+        '/workspace/dst/sub/b.txt': b'b',
+    }
+    assert sorted(backend.moves, key=lambda move: move[1]) == [
+        (IsStr(regex=r'/workspace/dst/\.pydantic-ai-\w+\.tmp'), '/workspace/dst/a.txt'),
+        (IsStr(regex=r'/workspace/dst/sub/\.pydantic-ai-\w+\.tmp'), '/workspace/dst/sub/b.txt'),
+    ]
+
+    # A move is the backend's own.
+    backend.moves.clear()
+    await workspace.move('dst/a.txt', 'moved.txt')
+    assert backend.moves == [('/workspace/dst/a.txt', '/workspace/moved.txt')]
+
+
+async def test_a_copy_removes_its_partial_file_when_the_backends_move_fails() -> None:
+    inner = FakeWorkspace('failing', {'/workspace/a.txt': b'a'})
+
+    with pytest.raises(PermissionError):
+        await Workspace(_MovingBackend(inner, fail=True)).copy('a.txt', 'b.txt')
+
+    assert inner.files == {'/workspace/a.txt': b'a'}
+
+
+async def test_a_plain_wrapper_uses_the_backends_own_move() -> None:
+    inner = FakeWorkspace('wrapped', {'/workspace/a.txt': b'a'})
+    backend = _MovingBackend(inner)
+
+    await WrapperWorkspace(Workspace(backend)).move('a.txt', 'b.txt')
+
+    assert backend.moves == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a'}
+
+
+@posix_only
+async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them(tmp_path: Path) -> None:
+    """The wrapped workspace's own move and copy would skip the wrapper's `write_bytes`, and with it its policy."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+
+    def tree() -> dict[str, str | None]:
+        return {
+            path.relative_to(tmp_path).as_posix(): path.read_text() if path.is_file() else None
+            for path in sorted(tmp_path.rglob('*'))
+        }
+
+    class NoWrites(WrapperWorkspace):
+        async def write_bytes(self, path: str, data: bytes) -> None:
+            raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+
+    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (blocked.move, blocked.copy, Workspace(blocked).move, Workspace(blocked).copy):
+        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
+            await operation('a.txt', 'b.txt')
+    assert tree() == {'a.txt': 'a', 'dir': None, 'dir/x.txt': 'x'}
+
+    class LoggedWrites(WrapperWorkspace):
+        def __init__(self, wrapped: Workspace) -> None:
+            super().__init__(wrapped)
+            self.writes: list[str] = []
+
+        async def write_bytes(self, path: str, data: bytes) -> None:
+            self.writes.append(path)
+            await self.wrapped.write_bytes(path, data)
+
+    logged = LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    await logged.copy('dir', 'copied')
+    await logged.move('a.txt', 'b.txt')
+
+    root = tmp_path.resolve()
+    assert logged.writes == [str(root / 'copied' / 'x.txt'), str(root / 'b.txt')]
+    assert tree() == {'b.txt': 'a', 'copied': None, 'copied/x.txt': 'x', 'dir': None, 'dir/x.txt': 'x'}

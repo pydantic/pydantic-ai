@@ -715,9 +715,9 @@ class Workspace(WorkspaceBackend):
         directory into itself, raises `ValueError`.
 
         Uses the backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove]: `LocalWorkspaceBackend` renames
-        with `os.replace`, which is atomic within one filesystem. Without it, it copies through the file methods,
-        as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes `src`, which is not atomic. It
-        never runs a command.
+        with `os.replace`, which is atomic within one filesystem, and moves a symlink as itself. Without it, it
+        copies through the file methods, as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes
+        `src`, which is not atomic. It never runs a command.
 
         Under durable execution, a move that finished before its result was recorded runs again on retry, finds
         `src` gone and raises `FileNotFoundError`, though the move worked.
@@ -742,10 +742,14 @@ class Workspace(WorkspaceBackend):
         directory or one of its ancestors, or copying a directory into itself, raises `ValueError`.
 
         Uses the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy]: `LocalWorkspaceBackend` copies
-        beside `dst` and renames the copy into place, so `dst` changes at once. Without it, it reads each file and
-        writes it to its new path, making directories with `make_dir`. If the backend has
-        [`SupportsMove`][pydantic_ai.workspaces.SupportsMove], each file is written beside its new path and moved
-        into place, so no file is seen half-written. It never runs a command.
+        beside `dst` and renames the copy into place, so `dst` changes at once, and copies symlinks as symlinks.
+        Without it, it reads each file and writes it to its new path, making directories with `make_dir`. If the
+        backend has [`SupportsMove`][pydantic_ai.workspaces.SupportsMove], each file is written beside its new path
+        and moved into place, so no file is seen half-written. It never runs a command.
+
+        The file methods can't make a symlink, so without the backend's own copy a symlink is replaced by a copy
+        of what it leads to, and a symlink to a directory inside a copied tree raises `OSError` before anything is
+        written. If a tree copy fails partway, the part of `dst` it wrote is removed.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
         backend = self._backend
@@ -767,7 +771,7 @@ class Workspace(WorkspaceBackend):
     async def _check_transfer(self, source: str, destination: str, verb: Literal['move', 'copy']) -> bool:
         """Refuse a move or copy that `move` and `copy` document as an error; return whether `source` is a directory."""
         paths = self.paths
-        # Resolve the parents, not the entries, as `remove` does: a symlink is moved or copied as itself.
+        # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
         real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
         if is_within(await self.working_dir(), real_source, sep=paths.sep):
@@ -788,28 +792,53 @@ class Workspace(WorkspaceBackend):
     async def _copy_through_file_methods(
         self, source: str, destination: str, *, is_dir: bool, mover: SupportsMove | None
     ) -> None:
-        """Copy with this workspace's file methods, moving each file into place with `mover` when there is one.
-
-        A symlink to a directory inside a copied tree is refused: its target could be the tree itself, so
-        following it might never end, and the file methods can't make a symlink.
-        """
+        """Copy with this workspace's file methods, moving each file into place with `mover` when there is one."""
         if not is_dir:
             return await self._copy_file_through_file_methods(source, destination, mover=mover)
+        plan = await self._plan_tree_copy(source, destination)
+        # `_check_transfer` found nothing at `destination`, so the tree there is this call's to remove on failure.
+        await self.make_dir(destination)
+        try:
+            for entry_source, entry_destination, entry_is_dir in plan:
+                if entry_is_dir:
+                    await self.make_dir(entry_destination)
+                else:
+                    await self._copy_file_through_file_methods(entry_source, entry_destination, mover=mover)
+        except BaseException:
+            # Shield only this bounded removal of the partial copy, as the shell filesystem does.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.remove(destination)
+            raise
+
+    async def _plan_tree_copy(self, source: str, destination: str) -> list[tuple[str, str, bool]]:
+        """Every entry under `source`, parents first, with its new path and whether it is a directory.
+
+        Walks the whole tree before anything is written, so a copy it refuses leaves nothing behind. It refuses
+        `source` being a symlink to a directory that holds `destination`, as the copy would contain itself, and a
+        symlink to a directory inside the tree: its target could be the tree itself, so following it might never
+        end, and the file methods can't make a symlink.
+        """
         paths = self.paths
         real_source = await self.realpath(source)
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
         if is_within(real_destination, real_source, sep=paths.sep):
-            # `source` is a symlink to a directory that holds `destination`, so the copy would contain itself.
             raise ValueError(f'cannot copy {source!r} into itself')
-        await self.make_dir(destination)
-        for entry in await self.list_dir(source):
-            if entry.is_dir and await self.realpath(entry.path) != paths.join(real_source, entry.name):
-                raise OSError(
-                    f'cannot copy {entry.path!r}, a symlink to a directory, without a backend that copies itself'
-                )
-            await self._copy_through_file_methods(
-                entry.path, paths.join(destination, entry.name), is_dir=entry.is_dir, mover=mover
-            )
+        plan: list[tuple[str, str, bool]] = []
+        pending = [(source, real_source, destination)]
+        while pending:
+            directory, real_directory, new_directory = pending.pop()
+            for entry in await self.list_dir(directory):
+                new_path = paths.join(new_directory, entry.name)
+                plan.append((entry.path, new_path, entry.is_dir))
+                if not entry.is_dir:
+                    continue
+                real_entry = paths.join(real_directory, entry.name)
+                if await self.realpath(entry.path) != real_entry:
+                    raise OSError(
+                        f'cannot copy {entry.path!r}, a symlink to a directory, without a backend that copies itself'
+                    )
+                pending.append((entry.path, real_entry, new_path))
+        return plan
 
     async def _copy_file_through_file_methods(
         self, source: str, destination: str, *, mover: SupportsMove | None

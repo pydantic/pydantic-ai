@@ -209,9 +209,12 @@ directory. `dst` is the new path, not a directory to put `src` in:
 How atomic they are depends on the backend:
 
 - `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
-  `dst` and then renames the copy into place, so `dst` changes all at once.
+  `dst` and then renames the copy into place, so `dst` changes all at once. A symlink is moved or copied as
+  a symlink.
 - Any other backend, including a sandbox, copies by reading and writing each file through its file operations,
-  never by running a command. A move then copies and removes `src`, so it isn't atomic.
+  never by running a command. A move then copies and removes `src`, so it isn't atomic. File operations can't
+  make a symlink, so a symlink is replaced by a copy of what it leads to, and a symlink to a directory inside a
+  tree raises `OSError` before anything is written.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 
