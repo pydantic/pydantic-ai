@@ -34,8 +34,8 @@ SUPPORT: Mapping[str, Support] = {
     'BrowserUse': _ID_LESS,
     'CompactOnRequest': Support(
         'broken',
-        'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-        match='cannot be added at runtime with Temporal',
+        'its strategy runs in an activity, whose `RunContext` omits the `capabilities` it reads',
+        match="'capabilities' is not available on 'TemporalRunContext'",
         issue=14403,
     ),
     'IPythonCodeMode': Support(
@@ -43,12 +43,6 @@ SUPPORT: Mapping[str, Support] = {
         "it refuses durable execution, as an engine can't replay a kernel's state",
         match='`IPythonCodeMode` is not supported under durable execution',
         issue=14494,
-    ),
-    'ModelFallback': Support(
-        'broken',
-        "a fallback model named by a string that `ResolveModelId` builds isn't carried across the boundary by name",
-        match=r"The model instance '[^']+' was not registered with `TemporalDurability`",
-        issue=13249,
     ),
     'Planning': Support(
         'refused',
