@@ -1084,16 +1084,16 @@ async def test_no_score_limit(allow_model_requests: None):
     assert len(question.criteria) == 11
 
 
-async def test_whole_number_choices_from_zero_each_described_are_a_rubric(allow_model_requests: None):
-    """A rubric built at run time needs no class to read docstrings from, so it works wherever the code runs."""
+async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_model_requests: None):
+    """Whole-number keys are labels to pick from, each with its meaning, and the answer is the number itself."""
     model = InMemoryDecisionModel()
-    levels = Choices({level: f'Level {level}' for level in range(11)}, description='How good is it?')
-    result = await Agent(model, output_type=levels).run('Score this.')
+    outcome = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened?')
+    result = await Agent(model, output_type=outcome).run('The page loaded.')
 
-    assert result.output == 10
+    assert result.output in (200, 404)
     question = model.requests[0].questions['response']
-    assert isinstance(question, ScoreQuestion)
-    assert question.criteria == [f'Level {level}' for level in range(11)]
+    assert isinstance(question, ChoiceQuestion)
+    assert question.criteria == {'200': 'It worked.', '404': 'There is nothing there.'}
 
 
 class TenLevelDecisionModel(InMemoryDecisionModel):

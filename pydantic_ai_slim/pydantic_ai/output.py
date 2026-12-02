@@ -645,10 +645,8 @@ def Choices(
     Like [`StructuredDict`][pydantic_ai.output.StructuredDict] it returns a type, so it works as an
     `output_type`, as a field of a Pydantic model, and as a tool parameter.
 
-    The keys are strings, or whole numbers. Whole numbers from 0 upwards, each described, are the levels of a
-    rubric, which a [decision model](../models/decision.md#what-each-field-type-does) scores rather than picks
-    from, the same as an `IntEnum` with [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings]:
-    `Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'})`.
+    The keys are strings, or whole numbers, and the value is the picked key with its own type:
+    `Choices({200: 'It worked.', 404: 'There is nothing there.'})` gives an `int`.
 
     Args:
         choices: The choices, as a sequence of keys, a mapping from key to its description, or a mapping from

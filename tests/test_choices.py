@@ -106,7 +106,7 @@ def test_partially_described_choices_describe_only_what_was_described():
 
 
 def test_whole_number_keys_are_an_integer_schema():
-    """Whole numbers keep their type on the wire, so 0 to n, each described, reads as a rubric's levels."""
+    """Whole numbers keep their type on the wire, so the model picks the number itself, described or not."""
     urgency = Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'}, description='How urgent?')
     assert output_tool(urgency)['parameters']['properties']['response'] == snapshot(
         {
