@@ -212,8 +212,9 @@ class FunctionSchema:
         dumped = serializer.to_python(value, mode='json', by_alias=by_alias, round_trip=dump_round_trip, warnings=False)
         if secret_serializer is not None:
             # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
-            # JSON string in `dumped`, so the secrets inside one stay masked.
-            kept = serializer.to_python(value, by_alias=by_alias, warnings=False)
+            # JSON string in `dumped`, so the secrets inside one stay masked. Computed fields are left out, so a secret
+            # one returns stays masked: the durable unit computes it again.
+            kept = serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
             dumped = _with_revealed_secrets(dumped, kept, name, masked, by_position=not moves_secrets)
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
@@ -482,8 +483,8 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
 def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str], *, by_position: bool) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
-    A model's fields and a dict's items are paired by their keys' JSON form, as `round_trip` may leave a model's
-    computed fields out of `dumped`, and a serializer may reorder a dict. A sequence's items are paired by position,
+    A model's fields and a dict's items are paired by their keys' JSON form, as a serializer may reorder a dict. An
+    item only `dumped` has, like a computed field, which `kept` leaves out, is kept as dumped. A sequence's items are paired by position,
     only `by_position`: not when a serializer function of the argument's own may have reordered them in JSON mode.
     Where the two dumps differ in shape, as a `Json` value or a serializer that
     reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
@@ -539,11 +540,15 @@ def _holds_secret(kept: Any) -> bool:
 
 
 def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | None:
-    """`kept`'s values in the order of `dumped`'s items, or `None` when they don't pair."""
+    """`kept`'s values in the order of `dumped`'s items, or `None` when they don't pair.
+
+    Each of `kept`'s items must be in `dumped`. An item only `dumped` has, like a computed field, pairs with `None`,
+    which holds no secret.
+    """
     # A dict whose keys aren't strings has them in their JSON form in `dumped` only.
     by_json_key: dict[Any, Any] = dict(zip(to_jsonable_python(dict.fromkeys(kept)), kept.values()))
-    if len(by_json_key) == len(kept) and dumped.keys() <= by_json_key.keys():
-        return [by_json_key[key] for key in dumped]
+    if len(by_json_key) == len(kept) and by_json_key.keys() <= dumped.keys():
+        return [by_json_key.get(key) for key in dumped]
     return None
 
 

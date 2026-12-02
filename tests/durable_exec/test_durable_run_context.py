@@ -575,6 +575,64 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     assert _revealed(revalidated) == _revealed(validated)
 
 
+class Credential(BaseModel):
+    ref: str
+
+    @computed_field
+    @property
+    def token(self) -> SecretStr:
+        return SecretStr(f'vault:{self.ref}')
+
+
+class SignIn(BaseModel):
+    credential: Credential
+    password: SecretStr
+
+
+def sign_in(credential: Credential, attempt: SignIn) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_computed_secret_masked(round_trip: bool):
+    """A secret that a computed field returns is dumped as Pydantic dumps it, at the top level of a model and nested.
+
+    It isn't a tool argument: the durable unit computes it again, so sending it would only store it in the engine's
+    history, and no warning is needed. The secret beside it is still sent. Not a VCR test: no model request is
+    involved.
+    """
+    toolset = FunctionToolset[None]([sign_in])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['sign_in']
+    validated = tool.args_validator.validate_python(
+        {'credential': {'ref': 'a'}, 'attempt': {'credential': {'ref': 'b'}, 'password': 'hunter2'}}
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    if round_trip:
+        # `round_trip=True` leaves the computed fields out.
+        assert dumped == snapshot(
+            {'credential': {'ref': 'a'}, 'attempt': {'credential': {'ref': 'b'}, 'password': 'hunter2'}}
+        )
+    else:
+        assert dumped == snapshot(
+            {
+                'credential': {'ref': 'a', 'token': '**********'},
+                'attempt': {'credential': {'ref': 'b', 'token': '**********'}, 'password': 'hunter2'},
+            }
+        )
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('sign_in', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert revalidated['credential'].token.get_secret_value() == 'vault:a'
+    assert revalidated['attempt'].credential.token.get_secret_value() == 'vault:b'
+    assert revalidated['attempt'].password.get_secret_value() == 'hunter2'
+
+
 class Sealed(BaseModel):
     token: SecretStr
 
