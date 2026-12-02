@@ -455,46 +455,41 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if self.settings.delegate_models or not self.settings.sub_agents or database is None:
             return ()
         names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        names = [name for name in names if name == name.strip() and name.isprintable()]
-        active = await self.host.default_model_name()
+        # Same key rule as `delegate_models`: skip empty, padded, or control-character rows so loading `coder` cannot fail.
+        names = [name for name in names if name and name == name.strip() and name.isprintable()]
+        try:
+            configured = self.host.setting('model')
+        except KeyError:
+            configured = None
+        active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
-    def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+    def _sub_agents(self) -> bool | SubAgents[DepsT]:
         settings = self.settings
-        custom_delegation = bool(settings.delegate_models) or bool(self._saved_models) or settings.review_agent
-        coder = Coder[DepsT](
-            instructions=settings.instructions,
-            unrestricted_filesystem=settings.unrestricted_filesystem,
-            workspace=settings.workspace,
-            repo_context=settings.repo_context,
-            sub_agents=settings.sub_agents and not custom_delegation,
-            agent_folders=settings.folders(home=Path.home()) or None,
-            task_control=TaskControl()
-            if settings.sub_agents and settings.task_control and not custom_delegation
-            else None,
-        )
-        capabilities: list[AgentCapability[DepsT]] = [coder]
-        if settings.sub_agents and custom_delegation:
+        if not settings.sub_agents or not (settings.delegate_models or self._saved_models or settings.review_agent):
+            return settings.sub_agents
+        agents: list[SubAgent[object]] = []
+        if settings.review_agent:
+            reviewer = Agent(
+                deps_type=object,
+                name=REVIEW_AGENT_NAME,
+                description='Review code and proposed changes with read-only file tools.',
+                instructions=(
+                    'Read the repository instructions in your workspace. '
+                    'Review the code or changes described in the task. '
+                    'Return actionable findings with file paths.'
+                ),
+                capabilities=[
+                    FileSystem[object](read_only=True),
+                    RepoContext[object](walk_up='repo_root'),
+                    NON_STRICT_SCHEMAS,
+                ],
+            )
+            agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
+        if settings.delegate_models:
+            # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
-            agents: list[SubAgent[object]] = []
-            if settings.review_agent:
-                reviewer = Agent(
-                    deps_type=object,
-                    name=REVIEW_AGENT_NAME,
-                    description='Review code and proposed changes with read-only file tools.',
-                    instructions=(
-                        'Read the repository instructions in your workspace. '
-                        'Review the code or changes described in the task. '
-                        'Return actionable findings with file paths.'
-                    ),
-                    capabilities=[
-                        FileSystem[object](read_only=True),
-                        RepoContext[object](walk_up='repo_root'),
-                        NON_STRICT_SCHEMAS,
-                    ],
-                )
-                agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
             models: dict[str, ModelOption] = {
                 key: ModelOption(
                     option.model,
@@ -502,21 +497,35 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     settings=ModelSettingsForm.model_validate(option.settings).to_model_settings(),
                 )
                 for key, option in settings.delegate_models.items()
-            } or {name: ModelOption(name) for name in self._saved_models}
-            capabilities.append(
-                SubAgents[DepsT](
-                    agents=agents,
-                    models=models,
-                    include_self=True,
-                    agent_folders=settings.folders(home=Path.home()) or None,
-                    task_control=TaskControl() if settings.task_control else None,
-                    workspace_resolver=review_workspace if settings.review_agent else None,
-                    shared_capabilities=[
-                        SessionModels[DepsT](self._resolve_delegate_model),
-                        ModelDefaults[DepsT](self.host.model_settings),
-                    ],
-                )
-            )
+            }
+        else:
+            models = {name: ModelOption(name) for name in self._saved_models}
+        return SubAgents[DepsT](
+            agents=agents,
+            models=models,
+            include_self=True,
+            agent_folders=settings.folders(home=Path.home()) or None,
+            task_control=TaskControl() if settings.task_control else None,
+            workspace_resolver=review_workspace if settings.review_agent else None,
+            shared_capabilities=[
+                SessionModels[DepsT](self._resolve_delegate_model),
+                ModelDefaults[DepsT](self.host.model_settings),
+            ],
+        )
+
+    def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        settings = self.settings
+        sub_agents = self._sub_agents()
+        coder = Coder[DepsT](
+            instructions=settings.instructions,
+            unrestricted_filesystem=settings.unrestricted_filesystem,
+            workspace=settings.workspace,
+            repo_context=settings.repo_context,
+            sub_agents=sub_agents,
+            agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
+            task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+        )
+        capabilities: list[AgentCapability[DepsT]] = [coder]
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)

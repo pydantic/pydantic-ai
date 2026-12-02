@@ -163,7 +163,8 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
 5. [`SubAgents`](subagents.md)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
-   sub-task to a fresh run of itself (see below). Pass `sub_agents=False` to leave it out.
+   sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
+   one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
 
 Then capabilities that shape the run without adding tools:
@@ -226,8 +227,8 @@ calls and cost. To have the agent delegate, ask for it in the prompt, in `AGENTS
 Only what is bound to the `Agent` carries over to a delegate; capabilities, toolsets, instructions, and model
 settings passed to `run()` do not. So bind `Coder` with `Agent(capabilities=[...])`: passing it to `run()`
 raises a `UserError` unless you also pass `sub_agents=False`. Disk agent definitions load only with `agent_folders=`. Pass
-`sub_agents=False` to drop `delegate_task`, or compose [`SubAgents`](subagents.md) yourself for a different roster,
-per-delegate budgets, or a model menu.
+`sub_agents=False` to drop `delegate_task`, or pass your own [`SubAgents`](subagents.md) as `sub_agents=` for a different roster,
+per-delegate budgets, or a model menu while keeping `Coder`'s delegation guidance.
 
 Pass `task_control=TaskControl()` to let the agent run delegations as tasks it manages: in the background, steered with
 `message_task`, answered when they ask with `ask_parent`, cancelled, and resumed. See
