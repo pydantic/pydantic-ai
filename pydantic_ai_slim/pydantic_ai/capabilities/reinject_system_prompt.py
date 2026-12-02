@@ -141,6 +141,10 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
             # never holds `RealtimeModelSettings`.
             model_settings=cast('ModelSettings | None', ctx.model_settings),
         )
+        if self.replace_existing and self._keeps_head(sys_parts, request_messages, persistent_messages):
+            # What this capability put at the head on an earlier step is still there and renders the same: leave the
+            # request as it is, so the history isn't rebuilt with an equal prompt on every step.
+            return request_context
         if self.replace_existing:
             # A head part matching the configured prompt is that prompt, e.g. as another
             # reinjector already prepended it this step, unlike a summary a capability put there.
@@ -162,6 +166,22 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
         )
         return request_context
 
+    def _keeps_head(
+        self,
+        sys_parts: Sequence[SystemPromptPart],
+        request_messages: Sequence[ModelMessage],
+        persistent_messages: Sequence[ModelMessage],
+    ) -> bool:
+        """Whether the head this capability put there on an earlier step is in place in both histories and unchanged."""
+        head = self._head
+        if head is None or [_rendered(part) for part in head] != [_rendered(part) for part in sys_parts]:
+            return False
+        return all(
+            len(standing := _standing_system_prompt(messages)) == len(head)
+            and all(kept is put for kept, put in zip(standing, head))
+            for messages in (request_messages, persistent_messages)
+        )
+
 
 def _has_system_prompt(messages: Sequence[ModelMessage]) -> bool:
     for msg in messages:
@@ -175,6 +195,10 @@ def _standing_system_prompt(messages: Sequence[ModelMessage]) -> list[SystemProm
     first_request = next(m for m in messages if isinstance(m, ModelRequest))
     standing = first_request.parts[: _standing_system_prompt_count(first_request)]
     return [part for part in standing if isinstance(part, SystemPromptPart)]
+
+
+def _rendered(part: SystemPromptPart) -> tuple[str, str | None]:
+    return part.content, part.dynamic_ref
 
 
 def _without_parts(messages: Sequence[ModelMessage], parts: Sequence[SystemPromptPart]) -> list[ModelMessage]:
