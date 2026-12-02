@@ -459,18 +459,23 @@ class PendingMessageQueue(list[PendingMessage]):
         """Queue content a durable unit carried for a tool call, in call order among the step's other carried content.
 
         Parallel tool calls' units complete in an order a replay doesn't reproduce, so the content goes before
-        content already queued for a later call of the same step, which `call_order` (the run step and the call's
-        position in its model response) identifies. Other queued content keeps its place.
+        the first content already queued for a later call of the same step, which `call_order` (the run step and
+        the call's position in its model response) identifies, and so before anything queued after that content,
+        such as what a hook enqueued once that later call's unit completed. Other queued content keeps its place.
         """
         with self._lock:
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
-            index = len(self)
-            while index > 0:
-                earlier = self._call_order.get(self[index - 1].enqueue_id)
-                if earlier is None or earlier[0] != call_order[0] or earlier[1] <= call_order[1]:
-                    break
-                index -= 1
+            index = next(
+                (
+                    index
+                    for index, queued in enumerate(self)
+                    if (earlier := self._call_order.get(queued.enqueue_id)) is not None
+                    and earlier[0] == call_order[0]
+                    and earlier[1] > call_order[1]
+                ),
+                len(self),
+            )
             super().insert(index, pending)
             self._call_order[pending.enqueue_id] = call_order
 

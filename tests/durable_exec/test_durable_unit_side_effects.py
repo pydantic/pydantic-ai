@@ -25,6 +25,7 @@ from pydantic_ai._enqueue import (
     recording_unit_side_effects,
 )
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._codec import JSON_CODEC
@@ -53,6 +54,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -537,6 +539,81 @@ async def test_parallel_tool_calls_queue_carried_messages_in_call_order_on_first
     replayed = await build().run('Go')
 
     assert queued(first_run.all_messages()) == ['from first', 'from second']
+    assert queued(replayed.all_messages()) == queued(first_run.all_messages())
+
+
+class _AfterSecondCall(AbstractCapability[Any]):
+    """Enqueues from the run's own context once the `second` tool call has completed."""
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if call.tool_name == 'second':
+            ctx.enqueue('after second', priority='when_idle')
+        return result
+
+
+async def test_carried_message_goes_before_what_was_queued_after_a_later_call():
+    """A message queued after a later call's unit completed doesn't keep an earlier call's carried message behind it.
+
+    On the first run `second` completes first and the hook enqueues after it, before `first` completes; a replay
+    completes the units in call order. Both runs queue `first`'s message ahead of `second`'s, and the hook's after it.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    second_done = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('first', {}, tool_call_id='call-first'),
+                    ToolCallPart('second', {}, tool_call_id='call-second'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(model),
+            name='parallel_hook',
+            deps_type=type(None),
+            capabilities=[_AfterSecondCall(), JournalDurability(journal)],
+        )
+
+        @agent.tool
+        async def first(ctx: RunContext[None]) -> str:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_done.wait()
+            ctx.enqueue('from first', priority='when_idle')
+            return 'first'
+
+        @agent.tool
+        async def second(ctx: RunContext[None]) -> str:
+            ctx.enqueue('from second', priority='when_idle')
+            second_done.set()
+            return 'second'
+
+        return agent
+
+    def queued(messages: list[ModelMessage]) -> list[object]:
+        return [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and part.content != 'Go'
+        ]
+
+    first_run = await build().run('Go')
+    replayed = await build().run('Go')
+
+    assert queued(first_run.all_messages()) == ['from first', 'from second', 'after second']
     assert queued(replayed.all_messages()) == queued(first_run.all_messages())
 
 
