@@ -34,10 +34,6 @@ from pgtask import Client, JSONValue, Task, TaskRegistry, Worker
 from psycopg import AsyncConnection
 
 from pydantic_ai_harness.pgtask import PGTaskDurability
-from pydantic_ai_harness.pgtask._context import (
-    _UNSUPPORTED_STEP_NAME_CHAR,  # pyright: ignore[reportPrivateUsage]
-    TaskSteps,
-)
 
 from .pgtask.conftest import pgtask_dsn  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
@@ -58,24 +54,23 @@ _RAN: dict[str, list[StepKey]] = {}
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_steps() -> Iterator[None]:
-    step = TaskSteps.step
+    step = Task.step
 
-    async def recording(self: TaskSteps, name: str, operation: Callable[[], Awaitable[object]]) -> object:
-        sanitized = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', name)
-        key = (sanitized, self.occurrences[sanitized])
-
+    async def recording(
+        self: Task, name: str, operation: Callable[[], Awaitable[object]], occurrence: int = 0
+    ) -> object:
         async def body() -> object:
-            _RAN.setdefault(self.task.id, []).append(key)
+            _RAN.setdefault(self.id, []).append((name, occurrence))
             try:
                 return await operation()
             except Exception:
-                _FAILED.setdefault(self.task.id, []).append(sanitized)
+                _FAILED.setdefault(self.id, []).append(name)
                 raise
 
-        return await step(self, name, body)
+        return await step(self, name, body, occurrence)
 
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(TaskSteps, 'step', recording)
+        monkeypatch.setattr(Task, 'step', recording)
         yield
     _FAILED.clear()
     _RAN.clear()
