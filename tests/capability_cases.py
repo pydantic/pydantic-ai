@@ -220,25 +220,6 @@ class DurableSteps:
     stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
 
-@dataclass(frozen=True, kw_only=True)
-class Calls(conformance.Calls):
-    """The public `Calls`, with why running them moves the prompt-cache prefix.
-
-    `moves_cache_prefix` belongs on `CapabilityCase`, beside `durable_steps`, but #14376 (the C1 route matrix) reads
-    it as `CASES[name].calls.moves_cache_prefix`. Whichever of the two lands second moves it there, and makes a
-    public case's `calls` the public `Calls` itself instead of a copy.
-    """
-
-    moves_cache_prefix: str | None = None
-    """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
-    that runs them one per response marks the run `moves_cache_prefix` with it."""
-
-    @classmethod
-    def of(cls, calls: conformance.Calls, *, moves_cache_prefix: str | None = None) -> Calls:
-        """The public `calls` of a case, for its `CapabilityCase`."""
-        return cls(calls.made, build=calls.build, follow_ups=calls.follow_ups, moves_cache_prefix=moves_cache_prefix)
-
-
 @dataclass(frozen=True)
 class CapabilityCase:
     """One capability: what two of it on one agent mean, and how the suites build it."""
@@ -251,11 +232,14 @@ class CapabilityCase:
     """The module its optional dependency group provides, when its module needs one; a test skips it without."""
     env: Mapping[str, str] = field(default_factory=dict[str, str])
     """Credentials it checks when it's built; nothing is sent, as the scripted model never calls its tools."""
-    calls: Calls | None = None
-    """Calls that run its tools, for the contracts and suites that call them: `Calls.of` the public ones, from
-    `CALLS`, unless they need a stand-in from the tests."""
+    calls: conformance.Calls | None = None
+    """Calls that run its tools, for the contracts and suites that call them: the public ones, from `CALLS`, unless
+    they need a stand-in from the tests."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    moves_cache_prefix: str | None = None
+    """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
+    that runs them one per response marks the run `moves_cache_prefix` with it."""
     launches_python: str | None = None
     """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
     the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
@@ -533,7 +517,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_instrumentation,
         ),
-        calls=Calls.of(CALLS['Instrumentation']),
+        calls=CALLS['Instrumentation'],
         durable_steps=ECHO_STEPS,
     ),
     'ReinjectSystemPrompt': CapabilityCase(
@@ -610,7 +594,7 @@ CASES: dict[str, CapabilityCase] = {
     'PrefixTools': CapabilityCase(
         Anonymous('structural wrapper, applied once per wrapped capability'),
         build=lambda _: PrefixTools(Toolset(FunctionToolset([_no_op_tool])), prefix='extra'),
-        calls=Calls.of(CALLS['PrefixTools']),
+        calls=CALLS['PrefixTools'],
         durable_steps=ECHO_STEPS,
     ),
     'DynamicCapability': CapabilityCase(
@@ -634,7 +618,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: MCP(local=MCPToolset(_mcp_server())),
         requires='fastmcp',
-        calls=Calls.of(CALLS['MCP']),
+        calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
@@ -646,7 +630,7 @@ CASES: dict[str, CapabilityCase] = {
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),
         build=lambda _: Toolset(FunctionToolset([_no_op_tool])),
-        calls=Calls.of(CALLS['Toolset']),
+        calls=CALLS['Toolset'],
         durable_steps=ECHO_STEPS,
     ),
     'Hooks': CapabilityCase(Anonymous('several hook bundles compose')),
@@ -673,7 +657,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
         # The step's model answers, so the fallback model is never sent anything.
         build=lambda _: ModelFallback(TestModel()),
-        calls=Calls.of(CALLS['ModelFallback']),
+        calls=CALLS['ModelFallback'],
         durable_steps=ECHO_STEPS,
     ),
     'RetryOnModelErrors': CapabilityCase(
@@ -707,12 +691,12 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'SetToolMetadata': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
-        calls=Calls.of(CALLS['SetToolMetadata']),
+        calls=CALLS['SetToolMetadata'],
         durable_steps=ECHO_STEPS,
     ),
     'IncludeToolReturnSchemas': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
-        calls=Calls.of(CALLS['IncludeToolReturnSchemas']),
+        calls=CALLS['IncludeToolReturnSchemas'],
         durable_steps=ECHO_STEPS,
     ),
     'DeferredCapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
@@ -863,23 +847,17 @@ FORWARDS_USAGE = Contract('forwards_usage', applies=lambda _, case: case.calls i
 """Every request a capability's calls send, nested runs included, counts toward the run's usage and stays within
 its `request_limit`, which a nested run that leaves out the run's usage or limits breaks."""
 
-WORKSPACE_FROM_FUNCTION = Contract(
-    'workspace_from_function',
-    applies=_buildable,
-    exempt={
-        'Skills': Exempt(
-            'it reads its catalog in `for_run`, before the run selects a workspace a capability function supplies: '
-            'https://github.com/pydantic/pydantic-ai/pull/10403'
-        ),
-    },
-)
+WORKSPACE_FROM_FUNCTION = Contract('workspace_from_function', applies=_buildable)
 """A capability that uses the run's workspace works the same when a capability function supplies it, which the run
-selects only after every `for_run`."""
+selects before any `for_run`."""
 
 PENDING_CALLS = 'pending: C0 backfill'
 """How an exemption from `declares_calls` starts when the case can have `calls`, but nobody has written them yet."""
 
-_ROUTE = f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+_ROUTE = (
+    "a route other tools' calls take, which `tests/harness/test_capability_routes.py` (C1) runs every case's calls "
+    'through'
+)
 
 DECLARES_CALLS = Contract(
     'declares_calls',
@@ -898,7 +876,9 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('ToolSearch',), Exempt(_ROUTE)),
+        'ToolSearch': Exempt(
+            f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+        ),
         **dict.fromkeys(
             (
                 'AskUser',
@@ -921,7 +901,19 @@ vacuously. An exemption says why the tools can't run offline; one whose reason s
 case still to be backfilled, which `test_pending_calls_backfill` counts.
 """
 
-Engine = Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render']
+SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
+"""C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
+system message in the history, and every `ModelResponse` in the history is one the model returned.
+
+The first part is the check `Model.prepare_messages` runs on every request, which `tests/conftest.py` turns on; this
+contract runs each case's calls below `'operator'`, where there is lowered text for it to find. That check takes every
+system message in the history it's handed for the application's, so the second part catches one a capability writes
+into the history itself: the contract's agent has no system prompt, so the application wrote none.
+"""
+
+Engine = Literal[
+    'dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'
+]
 """A durable execution engine, core or Harness."""
 
 ENGINES: tuple[Engine, ...] = get_args(Engine)
@@ -935,6 +927,7 @@ ENGINE_CAPABILITIES: Mapping[Engine, str] = {
     'pgtask': 'PGTaskDurability',
     'azure_durable_task': 'AzureDurableTaskDurability',
     'render': 'RenderWorkflows',
+    'hatchet': 'HatchetDurability',
 }
 """The durability capability of each engine: every public `BaseDurabilityCapability` must be one of them."""
 
@@ -947,6 +940,7 @@ ENGINE_SUPPORT_MODULES: Mapping[Engine, str] = {
     'pgtask': 'pydantic_ai_harness.pgtask._conformance',
     'azure_durable_task': 'pydantic_ai_harness.azure_durable_task._conformance',
     'render': 'pydantic_ai_harness.render._conformance',
+    'hatchet': 'pydantic_ai.durable_exec.hatchet._conformance',
 }
 """The support table of each engine: a module with its `SUPPORT` and `RECOVERY`.
 
@@ -955,7 +949,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('pgtask', 'azure_durable_task', 'render')
+PENDING_ENGINES: tuple[Engine, ...] = ('pgtask', 'azure_durable_task', 'render', 'hatchet')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1120,6 +1114,7 @@ CONTRACTS = (
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
     DECLARES_CALLS,
+    SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
     DURABLE_PREFECT,

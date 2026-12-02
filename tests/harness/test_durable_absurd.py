@@ -52,6 +52,9 @@ _FAILED: dict[str, list[str]] = {}
 """The steps whose body raised in a task's latest attempt, by task id. Absurd stores no checkpoint for a step that
 raised, so the only record of one is the error that propagated out of it."""
 
+# A sequential engine runs `BackgroundTools`' calls in the foreground, which it warns about; its cell says so.
+pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the foreground:UserWarning')
+
 _REPEAT = re.compile(r'#\d+$')
 """What Absurd appends to the name of a step that has run before in the task, to tell its repeats apart."""
 

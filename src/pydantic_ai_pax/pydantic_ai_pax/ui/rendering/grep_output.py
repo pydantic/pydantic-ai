@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import FunctionToolCallEvent, FunctionToolResultEvent
+from pydantic_ai import FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import ToolOutput, terminal_text
 
@@ -12,6 +12,17 @@ class GrepArgs(BaseModel):
 
     pattern: str
     path: str = '.'
+
+
+def grep_argument(part: ToolCallPart) -> str | None:
+    """The pattern and folder a `grep` call searches; `None` for another tool, or for arguments that do not validate."""
+    if part.tool_name != 'grep':
+        return None
+    try:
+        args = GrepArgs.model_validate_json(part.args_as_json_str())
+    except (ValidationError, ValueError):
+        return None
+    return f'{args.pattern!r} in {args.path!r}'
 
 
 class GrepOutput:
@@ -31,15 +42,11 @@ class GrepOutput:
     def render(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> bool:
         """Return false for unrelated or unsupported tool calls."""
         if isinstance(event, FunctionToolCallEvent):
-            if event.part.tool_name != 'grep':
+            argument = grep_argument(event.part)
+            if argument is None:
                 return False
-            try:
-                args = GrepArgs.model_validate_json(event.part.args_as_json_str())
-            except (ValidationError, ValueError):
-                return False
-            label = f'grep {args.pattern!r} in {args.path!r}'
-            self._calls[event.part.tool_call_id] = label
-            self.tool_output.header(event.part.tool_call_id, name='grep', argument=f'{args.pattern!r} in {args.path!r}')
+            self._calls[event.part.tool_call_id] = f'grep {argument}'
+            self.tool_output.header(event.part.tool_call_id, name='grep', argument=argument)
             return True
         label = self._calls.pop(event.part.tool_call_id, None)
         if label is None or event.part.outcome != 'success':
