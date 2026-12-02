@@ -166,6 +166,7 @@ async def _attach_existing(ws_url: str) -> AsyncGenerator[CDPClient]:
     async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
         client = CDPClient(ws)
         async with client.run():
+            await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
             yield client
 
 

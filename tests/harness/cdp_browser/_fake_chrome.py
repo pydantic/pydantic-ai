@@ -99,6 +99,7 @@ class FakeChrome:
     ignore_close: bool = False
     screenshot: bytes = b'\x89PNG fake image'
     driver_op_handler: Callable[[str, int | None, str | None], dict[str, object]] | None = None
+    mouse_dialog: str | None = None
     """Optional handler for `Runtime.callFunctionOn` driver JS ops: `(op, id, value) -> result dict`."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
@@ -276,6 +277,16 @@ class FakeChrome:
             await self._reply(message, {})
         elif method == 'Page.captureScreenshot':
             await self._reply(message, {'data': base64.b64encode(self.screenshot).decode()})
+        elif method == 'Input.dispatchMouseEvent' and params.get('type') == 'mousePressed' and self.mouse_dialog:
+            dialog_type, self.mouse_dialog = self.mouse_dialog, None
+            answered, _accepted = self._dialog_answer = (anyio.Event(), [])
+            await self._event(
+                'Page.javascriptDialogOpening',
+                {'type': dialog_type, 'message': 'Continue?'},
+                session_id,
+            )
+            await answered.wait()
+            await self._reply(message, {})
         elif method == 'Browser.close':
             if not self.ignore_close:
                 self.process.exit(0)

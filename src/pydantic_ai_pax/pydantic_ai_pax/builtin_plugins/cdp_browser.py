@@ -25,7 +25,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
-from pydantic_ai_pax.builtin_plugins._chrome_download import (
+from pydantic_ai_pax.builtin_plugins.chrome_download import (
     chrome_for_testing_platform,
     cloakbrowser_extra_args,
     cloakbrowser_platform,
@@ -195,6 +195,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 description=_DESCRIPTION_WITH_DRIVER if self.driver_model is not None else _DESCRIPTION,
                 defer_loading=True,
                 headless=settings.headless,
+                allow_headless_override=True,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
                 user_data_dir=profile_dir,

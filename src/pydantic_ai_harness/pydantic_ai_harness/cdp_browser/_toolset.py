@@ -170,6 +170,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self,
         *,
         headless: bool = True,
+        allow_headless_override: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | Path | None = None,
@@ -184,6 +185,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         # CDP mistakes are common and cheap to correct, so allow a few in a row
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
+        self.allow_headless_override = allow_headless_override
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.user_data_dir = user_data_dir
@@ -220,12 +222,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         """Give each run a fresh toolset, so concurrent runs never share a browser."""
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
+            allow_headless_override=self.allow_headless_override,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
+            extra_args=self.extra_args,
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
             driver=self.driver,
+            overlay=self.overlay,
             id=self.id,
         )
         toolset._lazy = self._lazy
@@ -285,6 +290,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         await self._start(headless=headless, attach=False)
 
     async def _ensure_tab(self, *, headless: bool | None = None) -> CDPSession:
+        if headless is not None and headless != self.headless and not self.allow_headless_override:
+            raise ModelRetry('headless override is disabled on this CDPBrowser capability')
         if self._tab is not None and (headless is None or headless == self._effective_headless):
             return self._tab
         if self._entered == 0:
@@ -333,6 +340,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         client.on('Page.javascriptDialogOpening', self._dialog_opening)
         try:
             with anyio.fail_after(SETUP_TIMEOUT_SECONDS):
+                await client.send('Target.setAutoAttach', AUTO_ATTACH)
                 if create_tab:
                     created = await client.send('Target.createTarget', {'url': 'about:blank'})
                     target_id = created.get('targetId')
@@ -341,8 +349,6 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     self._wanted_target_id = target_id
                     self._owned_target_id = target_id
                     await client.send('Target.attachToTarget', {'targetId': target_id, 'flatten': True})
-                else:
-                    await client.send('Target.setAutoAttach', AUTO_ATTACH)
                 return await self._first_page
         except TimeoutError:
             raise RuntimeError(f'Chrome did not attach its first tab within {SETUP_TIMEOUT_SECONDS:g}s') from None

@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
-import pytest
-
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, AgentRunResult, UsageLimits
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver
 from tests.harness.cdp_browser._fake_chrome import FakeChrome
-
-pytestmark = [pytest.mark.anyio]
 
 
 def _choice_model(
@@ -30,7 +25,7 @@ def _choice_model(
         pick = picks[min(idx, len(picks) - 1)]
         probs = probabilities[idx] if probabilities and idx < len(probabilities) else None
         idx += 1
-        details: dict[str, Any] | None = {'probabilities': {'response': probs}} if probs is not None else None
+        details: dict[str, object] | None = {'probabilities': {'response': probs}} if probs is not None else None
         return ModelResponse(
             parts=[ToolCallPart(tool_name=tool.name, args={'response': pick})],
             provider_details=details,
@@ -57,7 +52,7 @@ def _outer_agent_model(goal: str, *, url: str | None = None, max_steps: int | No
         nonlocal called
         if not called:
             called = True
-            args: dict[str, Any] = {'goal': goal}
+            args: dict[str, object] = {'goal': goal}
             if url is not None:
                 args['url'] = url
             if max_steps is not None:
@@ -93,10 +88,10 @@ def _base_snapshot(
     }
 
 
-def _drive_report(result: Any) -> str:
+def _drive_report(result: AgentRunResult[str]) -> str:
     for msg in result.all_messages():
         for part in msg.parts:
-            if getattr(part, 'tool_name', None) == 'drive' and getattr(part, 'part_kind', None) == 'tool-return':
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'drive':
                 return str(part.content)
     raise AssertionError('No drive tool return found')
 
@@ -281,7 +276,7 @@ class TestCDPDriver:
         assert 'status: stuck' in report
         assert 'repeated' in report
 
-    async def test_drive_respects_max_steps_and_egress(self, chrome: FakeChrome) -> None:
+    async def test_drive_respects_max_steps(self, chrome: FakeChrome) -> None:
         counter = 0
 
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
@@ -330,6 +325,7 @@ class TestCDPDriver:
 
     async def test_drive_answers_js_dialogs(self, chrome: FakeChrome) -> None:
         dialog_sent = False
+        chrome.mouse_dialog = 'confirm'
 
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
             if op == 'snapshot':
@@ -359,6 +355,7 @@ class TestCDPDriver:
         )
         result = await agent.run('go')
         assert 'status: done' in _drive_report(result)
+        assert any(m == 'Page.handleJavaScriptDialog' and p == {'accept': True} for _, m, p in chrome.received)
 
     async def test_user_data_dir_persists_across_launches(self, chrome: FakeChrome, tmp_path: Path) -> None:
         profile_dir = tmp_path / 'persistent-profile'
@@ -442,6 +439,7 @@ class TestCDPDriver:
             capabilities=[
                 CDPBrowser(
                     headless=True,
+                    allow_headless_override=True,
                     user_data_dir=profile_dir,
                     driver=_choice_model(['done']),
                 )
@@ -449,7 +447,9 @@ class TestCDPDriver:
         )
         await agent.run('go')
         # First launch was eager (headless=True); headless=False triggered relaunch without --headless=new.
-        assert any('--headless=new' not in args for args in chrome.launches)
+        assert len(chrome.launches) == 2
+        assert '--headless=new' in chrome.launches[0]
+        assert '--headless=new' not in chrome.launches[1]
         # Last launch was kept open: no Browser.close after the final launch.
         methods = [m for _, m, _ in chrome.received]
         assert methods[-1] != 'Browser.close'
@@ -457,6 +457,36 @@ class TestCDPDriver:
         assert any(
             m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
             for _, m, p in chrome.received
+        )
+
+    async def test_headless_override_refused_when_disabled(self, chrome: FakeChrome) -> None:
+        calls = 0
+
+        def outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={
+                                'method': 'Page.navigate',
+                                'params': {'url': 'https://example.com/'},
+                                'headless': False,
+                            },
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content='refused')])
+
+        agent = Agent(FunctionModel(outer), capabilities=[CDPBrowser(headless=True)])
+        result = await agent.run('go')
+        assert result.output == 'refused'
+        assert any(
+            'headless override is disabled' in str(getattr(part, 'content', ''))
+            for msg in result.all_messages()
+            for part in getattr(msg, 'parts', ())
         )
 
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:

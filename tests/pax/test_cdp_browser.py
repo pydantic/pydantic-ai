@@ -455,7 +455,7 @@ async def test_download_chrome_for_testing_extracts_binary(tmp_path: Path) -> No
 
     import httpx
 
-    from pydantic_ai_pax.builtin_plugins._chrome_download import (
+    from pydantic_ai_pax.builtin_plugins.chrome_download import (
         _binary_relative_path,  # pyright: ignore[reportPrivateUsage]
         chrome_for_testing_platform,
         download_chrome_for_testing,
@@ -498,7 +498,7 @@ async def test_download_cloakbrowser_extracts_binary_and_enables_flags(tmp_path:
 
     import httpx
 
-    from pydantic_ai_pax.builtin_plugins._chrome_download import (
+    from pydantic_ai_pax.builtin_plugins.chrome_download import (
         _CLOAK_BUILDS,  # pyright: ignore[reportPrivateUsage]
         cloakbrowser_platform,
         download_cloakbrowser,

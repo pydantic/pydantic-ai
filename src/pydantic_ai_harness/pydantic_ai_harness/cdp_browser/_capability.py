@@ -69,6 +69,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     chrome_path: str | None = None
     """The Chrome or Chromium binary. Defaults to `CHROME_PATH`, then the usual install locations."""
 
+    allow_headless_override: bool = False
+    """Allow the model to override `headless` per tool call via the `headless` argument."""
+
     chrome_sandbox: bool = True
     """Run Chrome with its renderer sandbox, as `PlaywrightBrowser.chromium_sandbox` does.
 
@@ -188,6 +191,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Provide the `browser_cdp` tool (and `drive` when `driver` is configured)."""
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
+            allow_headless_override=self.allow_headless_override,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
@@ -206,6 +210,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         cls,
         *,
         headless: bool = True,
+        allow_headless_override: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | None = None,
@@ -222,6 +227,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
         return cls(
             headless=headless,
+            allow_headless_override=allow_headless_override,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
             user_data_dir=user_data_dir,

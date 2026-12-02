@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15921",
+  "reason": "MODEL_SUBCOMMANDS adds the 'decision' subcommand to configure run.decision_model."
+}
