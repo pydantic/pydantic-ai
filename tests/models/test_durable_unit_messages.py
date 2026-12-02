@@ -16,12 +16,15 @@ from typing import Any, Literal, cast
 import pytest
 
 from pydantic_ai import (
+    BinaryContent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
@@ -126,6 +129,52 @@ class Case:
 
 CASES = [
     Case('openai-plain', 'openai', lambda: _history('openai'), trims=True),
+    Case(
+        'openai-retry-feedback',
+        'openai',
+        lambda: _history(
+            'openai', dropped_request=[RetryFeedbackPart('Read it again.', retry=RetryInfo(cause='model_retry'))]
+        ),
+        trims=True,
+    ),
+    Case(
+        'openai-tool-return-file',
+        'openai',
+        lambda: _history(
+            'openai',
+            dropped_request=[
+                ToolReturnPart(
+                    'read_log',
+                    ['see the chart', BinaryContent(b'\x89PNG', media_type='image/png')],
+                    tool_call_id='call_2',
+                )
+            ],
+        ),
+        trims=False,
+    ),
+    Case(
+        'anthropic-retry-feedback',
+        'anthropic',
+        lambda: _history(
+            'anthropic', dropped_request=[RetryFeedbackPart('Read it again.', retry=RetryInfo(cause='model_retry'))]
+        ),
+        trims=True,
+    ),
+    Case(
+        'anthropic-tool-return-file',
+        'anthropic',
+        lambda: _history(
+            'anthropic',
+            dropped_request=[
+                ToolReturnPart(
+                    'read_log',
+                    ['see the chart', BinaryContent(b'\x89PNG', media_type='image/png')],
+                    tool_call_id='call_2',
+                )
+            ],
+        ),
+        trims=False,
+    ),
     Case(
         'openai-standing-prompt-planted',
         'openai',
