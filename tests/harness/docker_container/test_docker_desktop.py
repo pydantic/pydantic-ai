@@ -756,3 +756,52 @@ async def test_a_restarted_x_server_emits_display_restarted_event(docker: FakeDo
         {'performed': 1, 'display_restarted': True},
         {'performed': 1},
     ]
+
+
+async def test_a_restart_during_a_failed_call_waits_for_the_next_call(docker: FakeDocker, container_dir: Path) -> None:
+    model = scripted_computer_model(
+        [{'type': 'screenshot'}],
+        # Call 2 restarts the dropped X server while reading display_size, then fails validation off-screen.
+        [{'type': 'click', 'x': 99999, 'y': 99999}],
+        [{'type': 'screenshot'}],
+        [{'type': 'screenshot'}],
+    )
+    agent = Agent(
+        model,
+        capabilities=[
+            DockerContainer(desktop=True, working_dir=str(container_dir)),
+            ComputerUse(native=False, settle_seconds=0),
+        ],
+    )
+    events: list[ActionsPerformedEvent | DisplayRestartedEvent] = []
+
+    @agent.on_event(ActionsPerformedEvent, DisplayRestartedEvent)
+    async def collect(ctx: RunContext[None], event: ActionsPerformedEvent | DisplayRestartedEvent) -> None:
+        del ctx
+        events.append(event)
+        if len(events) == 1:
+            await anyio.to_thread.run_sync(docker.remove_display)
+
+    result = await agent.run('Go.')
+
+    assert docker.xvfb_starts == 2
+    first, _failed, next_ok, last = [
+        part.tool_call_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    assert [(event.kind, event.tool_call_id) for event in events] == [
+        ('computer_use.actions_performed', first),
+        ('computer_use.display_restarted', next_ok),
+        ('computer_use.actions_performed', next_ok),
+        ('computer_use.actions_performed', last),
+    ]
+    returns = [
+        part for message in result.all_messages() for part in message.parts if isinstance(part, ComputerReturnPart)
+    ]
+    assert [part.result for part in returns] == [
+        {'performed': 1},
+        {'performed': 1, 'display_restarted': True},
+        {'performed': 1},
+    ]

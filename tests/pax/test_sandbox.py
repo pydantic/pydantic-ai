@@ -63,7 +63,6 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
-from pydantic_ai_harness.computer_use._display import LazyDisplay, SupportsRestartReporting
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
@@ -2862,26 +2861,28 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(local_provider.sys, 'platform', 'linux')
     assert 'needs smolmachines' in (smol_p.missing(desktop=True) or '')
 
-    fake_display = FakeDisplay()
-    restarts = iter([False, True])
+    class _RestartingDisplay(FakeDisplay):
+        def __init__(self) -> None:
+            super().__init__()
+            self.restarted = False
 
-    async def start_display() -> bool:
-        return next(restarts)
+        def take_restart(self) -> bool:
+            restarted, self.restarted = self.restarted, False
+            return restarted
 
-    lazy_display = LazyDisplay(fake_display, start_display)
+    fake_display = _RestartingDisplay()
     inner_backend = FakeSandboxBackend(
-        WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=lazy_display
+        WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=fake_display
     )
     reached = local_provider._Reached(inner_backend)  # pyright: ignore[reportPrivateUsage]
     display = reached.display
-    assert display is not None and display is reached.display
+    assert isinstance(display, local_provider._ReachedDisplay) and display is reached.display  # pyright: ignore[reportPrivateUsage]
     assert isinstance(display, SupportsZoom) and isinstance(display, SupportsCursorPosition)
-    assert isinstance(display, SupportsRestartReporting)
     assert reached.reached is False
     assert await display.display_size() == (1280, 800)
     assert reached.reached is True
     assert display.take_restart() is False
-    lazy_display.mark_stopped()
+    fake_display.restarted = True
     assert await display.screenshot() == PNG_A
     assert display.take_restart() is True
     assert display.take_restart() is False
@@ -2904,9 +2905,8 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     )
     min_reached = local_provider._Reached(min_backend)  # pyright: ignore[reportPrivateUsage]
     min_display = min_reached.display
-    assert min_display is not None
+    assert isinstance(min_display, local_provider._ReachedDisplay)  # pyright: ignore[reportPrivateUsage]
     assert isinstance(min_display, SupportsZoom) and isinstance(min_display, SupportsCursorPosition)
-    assert isinstance(min_display, SupportsRestartReporting)
     assert min_display.take_restart() is False
     with pytest.raises(WorkspaceUnavailableError):
         await min_display.display_size()
