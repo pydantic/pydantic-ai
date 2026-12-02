@@ -34,15 +34,6 @@
   }
   const visible = (e) =>
     !e.closest('[aria-hidden="true"], [inert]') && e.checkVisibility({ opacityProperty: true, visibilityProperty: true })
-  /**
-   * FNV-1a over UTF-16 code units, as hex; driver.py's `_digest` must match. Tells the driver a password field holds
-   * a value the goal quotes without the value leaving the page.
-   */
-  const digest = (text) => {
-    let h = 0x811c9dc5
-    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0
-    return h.toString(16)
-  }
   const tidy = (text, max = 80) => {
     text = (text || '').replace(/\s+/g, ' ').trim()
     return text.length > max ? text.slice(0, max - 1) + '…' : text
@@ -247,7 +238,7 @@
     const away = new Map()
     let omitted = 0
     const populateState = (el, kind, label, element) => {
-      for (const state of ['checked', 'selected', 'expanded', 'value', 'options', 'editable', 'secret', 'digest', 'called', 'placeholder']) {
+      for (const state of ['checked', 'selected', 'expanded', 'value', 'options', 'editable', 'secret', 'called', 'placeholder']) {
         delete element[state]
       }
       for (const state of ['checked', 'selected', 'expanded']) {
@@ -269,12 +260,9 @@
         if (takesText) {
           element.editable = !readOnly
           const held = 'value' in el ? String(el.value) : el.innerText
-          // a password's value stays in the page; only its `digest` goes back
+          // a password's value stays in the page; only whether it is filled goes back
           element.value = el.type === 'password' ? (held ? '(filled, hidden)' : '') : tidy(held, 200)
-          if (el.type === 'password') {
-            element.secret = true
-            if (held) element.digest = digest(held)
-          }
+          if (el.type === 'password') element.secret = true
           // The field's id or name (`destinationInput`) tells apart fields with the same label, or with a label that
           // is only their current value.
           const called = tidy(el.id || el.getAttribute('name') || '', 40)

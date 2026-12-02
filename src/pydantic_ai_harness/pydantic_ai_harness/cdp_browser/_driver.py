@@ -121,7 +121,6 @@ class _Element(BaseModel):
     editable: bool = False
     value: str | None = None
     secret: bool = False
-    digest: str | None = None
     called: str | None = None
     placeholder: str | None = None
     near: str | None = None
@@ -731,7 +730,7 @@ class PageDriver:
             _, action, note = await self._pick_action(snap)
         except (CDPError, TimeoutError, *CLOSED_ERRORS) as exc:  # pragma: no cover
             return await self._finish('error', f'Browser error: {exc}')
-        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError) as exc:  # pragma: no cover
+        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError) as exc:
             return await self._finish('error', f'Driver model error: {type(exc).__name__}: {exc}')
 
         if isinstance(action, _DoneAction):
@@ -758,7 +757,7 @@ class PageDriver:
             summary, error = await self._execute_action(action, snap)
         except (CDPError, TimeoutError, *CLOSED_ERRORS) as exc:  # pragma: no cover
             return await self._finish('error', f'Action failed: {exc}')
-        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError) as exc:  # pragma: no cover
+        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError) as exc:
             return await self._finish('error', f'Text model error: {type(exc).__name__}: {exc}')
 
         tag = f' [{note}]' if note else ''

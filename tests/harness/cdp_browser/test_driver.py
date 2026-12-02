@@ -238,6 +238,37 @@ class TestCDPDriver:
         inserted = [p for _, m, p in chrome.received if m == 'Input.insertText']
         assert inserted == [{'text': 'pydantic ai'}]
 
+    async def test_drive_reports_decision_model_error(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            _base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Save'}]) if op == 'snapshot' else {}
+        )
+
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise UnexpectedModelBehavior('bad key')
+
+        result = await Agent(
+            _outer_agent_model('Save'), capabilities=[CDPBrowser(driver=CDPDriver(FunctionModel(broken)))]
+        ).run('go')
+        report = _drive_report(result)
+        assert 'status: error' in report
+        assert 'Driver model error: UnexpectedModelBehavior: bad key' in report
+
+    async def test_drive_reports_text_model_error(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            _base_snapshot(elements=[{'id': 1, 'role': 'textbox', 'label': 'Search', 'editable': True}])
+            if op == 'snapshot'
+            else {}
+        )
+
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise UnexpectedModelBehavior('no text')
+
+        driver = CDPDriver(model=_choice_model(['type_1']), text_model=FunctionModel(broken))
+        result = await Agent(_outer_agent_model('Search'), capabilities=[CDPBrowser(driver=driver)]).run('go')
+        report = _drive_report(result)
+        assert 'status: error' in report
+        assert 'Text model error: UnexpectedModelBehavior: no text' in report
+
     async def test_drive_tiebreak_when_uncertain(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
             if op == 'snapshot':
