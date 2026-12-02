@@ -792,11 +792,7 @@ async def _run_for_streams(
             await anyio.to_thread.run_sync(lambda: build_capabilities(name, PUBLIC[name].load, case.fixture, directory))
         )
         workspace = [] if _supplies_workspace(capabilities) else [LocalWorkspace[None](directory)]
-
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            yield 'done'
-
-        model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), stream_function=stream)
+        model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))
         result = await Agent(model, deps_type=type(None), capabilities=[*capabilities, *workspace]).run('go')
     # A nested run's requests, such as a sub-agent's, go to other models.
     return [r for r in recorder.requests if r.model is recorder.requests[0].model], result.all_messages()
