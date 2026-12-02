@@ -44,7 +44,6 @@ with try_import() as imports_successful:
 
     from pydantic_ai.capabilities import MCP
     from pydantic_ai.native_tools import MCPServerTool
-    from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp not installed')
 
@@ -555,13 +554,24 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
     assert list(entry) == ['name', 'input_schema']
 
 
-def test_a_server_with_no_authority_gets_no_native_mcp_tool():
-    """The provider would fetch the server's definitions itself, so its native tool isn't offered; the bridge is."""
+async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
+    """The provider would fetch the server's definitions itself, so its native tool isn't offered; the bridge is.
+
+    A `FunctionModel` run: no provider takes a native MCP tool from it, so the capability's own native tool list shows
+    what a provider would be offered.
+    """
     capability = MCP(local=docs_server(), native=MCPServerTool(id='docs', url='https://docs.example.com/mcp'))
     assert [tool.id for tool in capability.get_native_tools()] == ['docs']  # type: ignore[attr-defined]
     lowered = capability.with_authority('none')
     assert lowered.get_native_tools() == []
-    assert isinstance(lowered.get_toolset(), MCPBridgeToolset)
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[lowered]).run('Hi')
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['docs_call_tool']]
 
 
 @pytest.mark.parametrize(
