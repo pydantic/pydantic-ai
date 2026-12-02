@@ -115,9 +115,11 @@ the type is `Autonomy`),
 `unrestricted_filesystem=False` (`True` sets `FileSystem(root_dir='/', read_only_patterns=[])`),
 `repo_context=True` (`RepoContext` walking up to the repository root and surfacing nested instruction
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
-`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True`,
+`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True` (pass a
+`SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
-is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `caching=True`,
+is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
+are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
 `strict=False`.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
@@ -140,7 +142,7 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `cac
   binding it next to `Coder`, which would load the files twice; that also keeps the project note.
 - File tools stay in the working directory with `.git`, `.env*`, keys, and `secrets*` read-only; `shell`
   bypasses all of that. To change a bundled setting (hashes, allowlist, `list_directory`), compose
-  `FileSystem`/`Shell`/`SubAgents` yourself; `RepoContext` is configured through `repo_context=RepoContext(...)`.
+  `FileSystem`/`Shell` yourself; `RepoContext` and `SubAgents` can be replaced through `repo_context=RepoContext(...)` and `sub_agents=SubAgents(...)`.
 - **Prompt caching is on by default** (`cache=True`): a coding run resends the same tools and
   instructions plus a growing conversation on every request, so each request reads back the previous
   one's prefix. What it does per provider and what it costs:
@@ -714,10 +716,16 @@ trusted instructions, not `/` or all of home; repository links can select readab
 files beneath it. See
 [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
 for resolution, labels, and backend requirements.
-Below `'operator'` workspace authority, each walk-up file is read at `authority_of(path)` (an ancestor:
-its `path_authority` entry's level, else the workspace's), and only `'operator'` files go in the
-instructions: the working directory's own file is named for the model to read with its file tools, and
-an ancestor's file is sent once as a workspace-sourced `ContextFilePart` (again when it changes).
+Below `'operator'` workspace authority, each walk-up or extra-source file is read at `authority_of(path)` (an
+ancestor or out-of-workspace extra source: its `path_authority` entry's level, else the workspace's), and only
+`'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
+file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
+(again when it changes).
+Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
+(from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
+`position='before'`, framed so repository files below override them when trusted) or sub-repository directories after
+it (`position='after'`, not repeated by nested traversal); `AgentContextInventory.loaded_files` reports the autoloaded
+display labels.
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the

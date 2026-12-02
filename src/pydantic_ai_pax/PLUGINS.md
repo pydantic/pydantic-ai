@@ -1229,6 +1229,7 @@ settings using the former import paths are redirected to the new modules.
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
+| `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
@@ -1330,8 +1331,11 @@ instead of failing to load `coder`.
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.
 Models, accounts, saved chains, and saved settings
-resolve through the session's model services. An empty mapping preserves inheritance and the
-existing delegate schema. The menu does not add specialists or enable directory selection.
+resolve through the session's model services. With `sub_agents` enabled and an empty mapping, Pax
+automatically offers every saved `/model` entry by its `/model` name (read in name order when the plugin
+loads) whenever another model besides the active one is saved; an empty mapping preserves inheritance and
+the existing delegate schema when no other model is saved, and a non-empty mapping replaces the automatic
+list. The menu does not add specialists or enable directory selection.
 With `sub_agents` enabled, `review_agent=true` separately adds the isolated, one-shot `Review`
 specialist. Only that specialist accepts `working_directory`, with a plain local parent workspace (optionally
 wrapped in `ReadOnlyWorkspace`). Sandbox and custom policy wrappers are rejected. Its read-only
@@ -1432,6 +1436,7 @@ workspace and its default filenames: one instruction file per directory,
 | `inventory_tool` | `false` | give the agent `inventory_agent_context`, which maps the repo's `.claude`, `.agents`, `.codex`, and `.grok` assets |
 | `nested_traversal` | `true` | when the agent reads, lists, writes or edits in a directory, tell it about the instruction files of that directory and of every directory between it and the workspace |
 | `nested_inject` | `"contents"` | what nested traversal adds: `"contents"` (the file itself) or `"pointer"` (one line naming the file) |
+| `global_files` | `true` | also load user-global instruction files from `repo_context.global_file_paths` before repository instructions (`open_stock_agent` defaults this off; pass `plugin_settings={'repo_context': {'global_files': True}}` to opt in) |
 
 After a turn that sent the model a changed instruction file, `repo_context` adds
 `AGENTS.md updated` to the status row's `plugins` group until the next prompt; see
@@ -1442,12 +1447,13 @@ the repository. Add a root to `repo_context.walk_up_roots` to stop it elsewhere;
 avoid a root that other users can write to, such as `/tmp`, whose `AGENTS.md`
 would then load too.
 
-Two global user-only `/set` keys control autoload boundaries, not plugin JSON fields:
+Three global user-only `/set` keys control autoload boundaries and user-global files, not plugin JSON fields:
 
 | `/set` key | Default | Does |
 |---|---|---|
 | `repo_context.walk_up_roots` | `["~"]` | JSON string list of inclusive stops, resolved through symlinks, used only when `walk_up` is `true`; the nearest one containing the workspace applies, and with none, the walk stops at the repository root |
 | `repo_context.autoload_symlink_roots` | `[]` | JSON string list of authorized external instruction-symlink target directories |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off |
 
 These keys are rejected in `.clai/settings.json` and plugin JSON. Changes apply
 next run. See [Repository instructions](docs/reference.md#repository-instructions)

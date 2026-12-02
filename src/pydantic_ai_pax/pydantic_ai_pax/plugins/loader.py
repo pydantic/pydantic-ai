@@ -348,6 +348,10 @@ class SessionPlugins(Generic[DepsT]):
             raise ValueError(f'Unknown plugin: {name}')
         return entry
 
+    def loaded_plugins(self) -> tuple[Plugin[BaseModel, DepsT], ...]:
+        """Currently loaded plugin instances, in load order."""
+        return tuple(host.plugin for host in self._loaded.values())
+
     def capabilities(self) -> list[AgentCapability[DepsT]]:
         """Bound on every run, in load order, minus capabilities left out by `suspend`."""
         return [capability for _, capability in self._active_capabilities()]
