@@ -170,8 +170,8 @@ first, each chunk updating the summary so far. Chunks never split a tool call fr
 message is dropped: an oversized message has its tool output cut instead. The span records
 `compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
-`model=None` inherits the run's model; a non-text model (for example a decision model) needs `model=` set
-or the first compaction raises `UserError`.
+`model=None` inherits the run's model and the settings of the request being compacted; a non-text model
+(for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `incremental=True` (update the previous summary rather than
 re-summarize), `keep_user_messages=False`, `tool_return_max_chars=500`, `summary_prompt` (must

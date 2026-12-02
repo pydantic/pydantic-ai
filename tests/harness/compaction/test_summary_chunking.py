@@ -275,6 +275,21 @@ class TestSummarizingCompaction:
         assert all(tokens <= _WINDOW - 1_200 for tokens in summarizer.request_tokens)
         assert len(summarizer.prompts) == snapshot(12)
 
+    async def test_a_run_setting_reserve_counts_when_summarizing_with_the_run_model(self) -> None:
+        """A summary written with the run's model inherits the run's `max_tokens`, so that budget is left free too."""
+        history = _turns(12)
+        summarizer = _Summarizer()
+        compaction = SummarizingCompaction(
+            max_messages=2, keep_messages=1, preserve_first_user_message=False, tool_return_max_chars=500
+        )
+        agent = Agent(summarizer.model, deps_type=type(None), capabilities=[compaction])
+
+        await agent.run('next', message_history=history, model_settings=ModelSettings(max_tokens=1_200))
+
+        assert all(tokens <= _WINDOW - 1_200 for tokens in summarizer.request_tokens)
+        # Twelve summary requests, then the run's own request.
+        assert len(summarizer.prompts) == snapshot(13)
+
     async def test_a_message_larger_than_a_chunk_has_its_tool_output_cut_to_fit(self) -> None:
         summarizer = _Summarizer()
         history = _tool_turns(3, size=20_000)

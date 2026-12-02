@@ -85,7 +85,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -189,6 +189,7 @@ def _make_ctx(
         messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
         usage_limits: UsageLimits | None = None
         model: Model = dataclasses.field(default_factory=TestModel)
+        model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
@@ -1150,6 +1151,17 @@ Complete the current task immediately and avoid unnecessary tool calls.</system>
 # ---------------------------------------------------------------------------
 
 
+def _settings_recorder() -> tuple[FunctionModel, list[ModelSettings | None]]:
+    """A model that replies with text and records the model settings of each request it gets."""
+    observed_settings: list[ModelSettings | None] = []
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        observed_settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart(content='A reply.')])
+
+    return FunctionModel(respond), observed_settings
+
+
 class TestCompaction:
     async def test_registered_without_trigger_raises(self):
         agent = Agent(TestModel(), capabilities=[SummarizingCompaction(model='test')])
@@ -1268,6 +1280,95 @@ class TestCompaction:
         assert observed_settings == [ModelSettings(temperature=1.0, max_tokens=1_024)]
         assert summary_settings == original_summary_settings
         assert model_defaults == original_model_defaults
+
+    @pytest.mark.parametrize(
+        ('summary_settings', 'run_settings', 'expected'),
+        [
+            pytest.param(
+                None,
+                ModelSettings(temperature=1.0, extra_body={'store': False}),
+                ModelSettings(temperature=1.0, extra_body={'store': False}),
+                id='inherits',
+            ),
+            pytest.param(
+                ModelSettings(temperature=0.0),
+                ModelSettings(temperature=1.0, extra_body={'store': False}),
+                ModelSettings(temperature=0.0, extra_body={'store': False}),
+                id='summary-settings-override',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(
+                    tool_choice=ToolOrOutput(function_tools=['lookup']),
+                    parallel_tool_calls=False,
+                    extra_body={'store': False},
+                ),
+                ModelSettings(extra_body={'store': False}),
+                id='leaves-out-tool-settings',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice='none', extra_body={'store': False}),
+                ModelSettings(tool_choice='none', extra_body={'store': False}),
+                id='keeps-tools-off',
+            ),
+        ],
+    )
+    async def test_summary_on_the_run_model_inherits_run_model_settings(
+        self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings
+    ):
+        """A data-handling setting like a storage opt-out reaches the summary request, not just the run's own."""
+        model, observed_settings = _settings_recorder()
+
+        def lookup() -> str:
+            return 'found'  # pragma: no cover
+
+        comp = SummarizingCompaction(max_messages=2, keep_messages=1, model_settings=summary_settings)
+        agent = Agent(model, tools=[lookup], capabilities=[comp])
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert observed_settings == [expected, run_settings]
+
+    async def test_summary_on_its_own_model_does_not_inherit_run_model_settings(self):
+        """The run's settings are meant for the run's model, so a summarizer on another model doesn't get them."""
+        summarizer, observed_settings = _settings_recorder()
+        comp = SummarizingCompaction(model=summarizer, max_messages=2, keep_messages=1)
+        agent = Agent(FunctionModel(_summary_response), capabilities=[comp])
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
+        )
+
+        assert observed_settings == [None]
+
+    @pytest.mark.parametrize('reroute', [False, True], ids=['settings-only', 'model-and-settings'])
+    async def test_summary_follows_the_settings_a_capability_sets_on_the_request(self, reroute: bool):
+        """A capability ahead of compaction that changes the request's settings changes the summary's too."""
+        request_model, observed_settings = _settings_recorder()
+        request_settings = ModelSettings(extra_body={'store': False})
+
+        class SetRequest(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return dataclasses.replace(request_context, model=request_model, model_settings=request_settings)
+
+        agent = Agent(
+            FunctionModel(_summary_response) if reroute else request_model,
+            deps_type=type(None),
+            capabilities=[SetRequest(), SummarizingCompaction(max_messages=2, keep_messages=1)],
+        )
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
+        )
+
+        assert observed_settings == [request_settings, request_settings]
 
     async def test_compaction_replaces_old_messages(self):
         comp = SummarizingCompaction(model='test:m', max_messages=3, keep_messages=1, preserve_first_user_message=False)

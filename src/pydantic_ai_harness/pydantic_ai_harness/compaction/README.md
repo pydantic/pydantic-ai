@@ -895,9 +895,12 @@ summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackComp
 `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the
 parent run's limits.
 
-`model_settings` merges over the summary model's defaults without mutating the model or the
-dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
-agent's capabilities do not run on the summary call.
+With `model=None`, the summary request inherits the model settings of the request being
+compacted, such as `openai_store=False`. A summarizer with its own `model` doesn't, since those
+settings are meant for the run's model. `model_settings` merges over the inherited settings and the
+summary model's defaults without mutating the model or the dictionary. `summarization_capabilities`
+attaches capabilities to the summary agent; the outer agent's capabilities do not run on the summary
+call.
 
 The summary request is non-streaming unless `event_stream_handler` is set. Pass a handler to watch
 the summary being written, or `drain_summary_events` to stream without handling events, for a
@@ -1002,8 +1005,8 @@ still one request.
 
 - The window is the summarizer model's own `context_window` (its profile's, else the pricing
   registry's). When neither knows it, the request goes out whole.
-- The room left for the summary is the summarizer's `max_tokens` model setting, else a quarter of
-  the window, at most 8,192 tokens.
+- The room left for the summary is the summary request's `max_tokens` model setting, inherited
+  with `model=None`, else a quarter of the window, at most 8,192 tokens.
 - Requests are measured with the `tokenizer`, or the text estimate, as the triggers are.
 - A message (or a tool call with its returns) too large for a request alone has its tool output and
   harness data cut further, with the truncation marker, until it fits. It is never dropped.
