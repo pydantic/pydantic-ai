@@ -183,6 +183,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
@@ -190,6 +191,7 @@ class ModelSettings(TypedDict, total=False):
     * Z.AI
     * Bedrock Mantle
     * Claude Agent
+    * Cloudflare
     """
 
     temperature: float
@@ -214,6 +216,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot (not sent for the Anthropic models that reject sampling settings, e.g.
       `claude-opus-4.8`)
     * Ollama
@@ -221,6 +224,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * System One
     """
 
@@ -246,6 +250,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot (not sent for the Anthropic models that reject sampling settings, e.g.
       `claude-opus-4.8`)
     * Ollama
@@ -253,6 +258,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     top_k: int
@@ -293,14 +299,17 @@ class ModelSettings(TypedDict, total=False):
     * Mistral (numeric seconds only, not `httpx.Timeout`)
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
     """
@@ -405,12 +414,14 @@ class ModelSettings(TypedDict, total=False):
     * Cohere
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
     * Google Decisions
@@ -430,12 +441,14 @@ class ModelSettings(TypedDict, total=False):
     * xAI
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     tool_choice: ToolChoice
@@ -480,6 +493,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare (sent, but endpoint acceptance is unverified)
     """
 
     seed: int
@@ -496,12 +510,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     presence_penalty: float
@@ -518,12 +534,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     frequency_penalty: float
@@ -540,12 +558,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     logit_bias: dict[str, int]
@@ -557,12 +577,14 @@ class ModelSettings(TypedDict, total=False):
     * Groq
     * HuggingFace
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama (sent, but Ollama documents `logit_bias` as unsupported)
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     stop_sequences: list[str]
@@ -584,12 +606,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     extra_headers: dict[str, str]
@@ -603,17 +627,21 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Google
     * Groq
+    * Mistral
     * Bedrock
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
     """
@@ -783,6 +811,7 @@ class ModelSettings(TypedDict, total=False):
     * Cerebras (sent and enum-validated — HTTP 200 on an ordinary key; the tiers are in private
       preview, so no effect is observable without access)
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Groq (`'default'` is sent as `'on_demand'`; `'priority'` is omitted; `'performance'` via `groq_service_tier`)
     * Ollama
@@ -791,6 +820,7 @@ class ModelSettings(TypedDict, total=False):
     * Z.AI
     * Bedrock Mantle
     * xAI (`'default'` and `'priority'` only; `'auto'` and `'flex'` are omitted)
+    * Cloudflare
 
     The OpenAI-derived model classes send the OpenAI value unchanged, so the OpenAI column of the
     mapping table applies to them.
@@ -810,14 +840,17 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
 

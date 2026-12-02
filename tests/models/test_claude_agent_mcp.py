@@ -6,6 +6,7 @@ is a subprocess's, not HTTP that a cassette could record.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import Any
 
@@ -51,7 +52,8 @@ def no_status_wait(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def claude_agent(*responses: FakeResponse, **script: Any) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
-    fake = FakeClaudeCode(list(responses), mcp_servers=SERVERS, **script)
+    script.setdefault('mcp_servers', SERVERS)
+    fake = FakeClaudeCode(list(responses), **script)
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
     return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
@@ -172,6 +174,29 @@ async def test_the_servers_are_found_once_after_they_load():
     assert len(fake.sessions) == 2
     # Each session waits for the servers it offers, not only Pydantic AI's own, which is there at once.
     assert [session.status_polls for session in fake.sessions] == [3, 3]
+
+
+async def test_a_user_without_servers_doesnt_wait_for_them_again(monkeypatch: pytest.MonkeyPatch):
+    """Finding no servers waits once; a session offers none, so it doesn't wait for any."""
+    monkeypatch.setattr(_claude_agent_sessions, '_MCP_STATUS_WAIT', 0.01)
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]), mcp_servers=[])
+    agent = Agent(model, model_settings=ALL)
+
+    await agent.run('First.')
+    await agent.run('Second.')
+
+    assert len(fake.discoveries) == 1
+    assert [session.status_polls for session in fake.sessions] == [0, 0]
+
+
+async def test_concurrent_first_requests_find_the_servers_once():
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]), pending_polls=2)
+    agent = Agent(model, model_settings=ALL)
+
+    await asyncio.gather(agent.run('First.'), agent.run('Second.'))
+
+    assert len(fake.discoveries) == 1
+    assert len(fake.sessions) == 2
 
 
 async def test_servers_that_never_finish_loading(monkeypatch: pytest.MonkeyPatch):

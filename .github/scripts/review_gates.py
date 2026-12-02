@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
+from urllib.parse import urlencode
 
 from compliance_lock import LOCKED_PATHS
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
@@ -36,6 +37,8 @@ REVIEW_CONTEXTS: dict[ReviewGate, str] = {
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
+# The `before` of the push that created a branch.
+NO_COMMIT = '0' * 40
 # The douwebot prompt in `bots.yml` asks for this prefix on every optional finding.
 OPTIONAL_FINDING_PREFIX = 'Optional:'
 # Review bots by REST login. `finding_reviewer` tells the `github-actions[bot]` reviewers apart by receipt.
@@ -77,11 +80,13 @@ class ReviewUser(BaseModel):
 
 class _Repository(BaseModel):
     id: int = Field(gt=0)
+    full_name: str
 
 
 class _Branch(Commit):
-    """A pull request's head or base: its commit and the repository that holds it."""
+    """A pull request's head or base: its branch, its commit and the repository that holds it."""
 
+    ref: str
     repo: _Repository
 
 
@@ -120,6 +125,15 @@ class ReviewComment(BaseModel):
     original_commit_id: str
     created_at: datetime
     body: str
+
+
+class Push(BaseModel):
+    """One update of a branch in the repository activity log, and the account that made it."""
+
+    before: str
+    after: str
+    # `None` for an account GitHub has since deleted.
+    actor: ReviewUser | None
 
 
 class ReviewRun(BaseModel):
@@ -212,6 +226,9 @@ class ReviewGitHub(Protocol):
     def resolved_comment_ids(self) -> set[int]: ...
     def verified_review_run(self, run_id: int, head: str) -> bool: ...
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
+    def merge_base(self, base: str, head: str) -> str: ...
+    def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
+    def github_dir_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
 
@@ -259,8 +276,9 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
     A pull request runs its own copy of `protect-github-dir.yml`, which a fork can edit; this verdict comes from
-    default-branch code. The author's resolved permission is the only trust signal: an app pushes branches into this
-    repository without holding write access, and `author_association` misreports private org members.
+    default-branch code. It judges the author, then every account that pushed a change the head still carries.
+    Resolved permission is the trust signal: an app pushes branches into this repository without holding write
+    access, and `author_association` misreports private org members.
     """
     protected = sorted(
         {
@@ -273,9 +291,61 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
     if not protected:
         return Verdict(summary=['No file under `.github/` changed.'])
     author = pull.user
-    if author.login in GITHUB_DIR_BOTS or _maintainer(github, author):
-        return Verdict(summary=[f'@{author.login} may change `.github/`.'])
-    return Verdict(failures=[f'Only a maintainer may change `.github/`; this PR changes {", ".join(protected)}.'])
+    if not may_change_github_dir(github, author):
+        return Verdict(failures=[f'Only a maintainer may change `.github/`; this PR changes {", ".join(protected)}.'])
+    if failures := github_dir_push_failures(github, pull, protected):
+        return Verdict(failures=failures)
+    return Verdict(summary=[f'@{author.login} and every account that pushed these changes may change `.github/`.'])
+
+
+def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
+    """A person with write access, or an allowlisted bot."""
+    return user is not None and (user.login in GITHUB_DIR_BOTS or _maintainer(github, user))
+
+
+def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
+    """Name each account that may not change `.github/` and pushed a change to `protected` that the head still carries.
+
+    The repository activity log names the account behind each update of the branch, by `git push` or through the
+    API, while a commit's author and committer are whatever its creator wrote. The walk follows each update's
+    `before` back from the head to the update that created the branch, or to a commit on the base branch. A push
+    counts for a path only when it changed the file and the head still differs from the file before that push. A
+    merge of the base branch that changes only other files, or a push a later push reverts, does not count; a merge
+    that combines the base branch's change to a file with the pull request's own change to it does.
+    """
+    head = pull.head.sha
+    permitted = {pull.user.login: True}
+    files: dict[str, dict[str, str]] = {}
+    pushed: dict[str, set[str]] = {}
+    expected = head
+    for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref):
+        # Updates after the evaluated head, and those of an earlier branch with the same name, lead elsewhere.
+        if push.after != expected:
+            continue
+        login = push.actor.login if push.actor else 'ghost'
+        if login not in permitted:
+            permitted[login] = may_change_github_dir(github, push.actor)
+        if not permitted[login]:
+            before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
+            for sha in {before, push.after, head} - files.keys():
+                files[sha] = github.github_dir_files(sha)
+            old, new, now = files[before], files[push.after], files[head]
+            pushed.setdefault(login, set()).update(
+                path for path in protected if old.get(path) != new.get(path) and old.get(path) != now.get(path)
+            )
+        if push.before == NO_COMMIT:
+            break
+        expected = push.before
+    else:
+        if github.merge_base(pull.base.sha, expected) != expected:
+            return [
+                'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
+            ]
+    return [
+        f'Only a maintainer may change `.github/`; @{login} pushed {", ".join(sorted(paths))}.'
+        for login, paths in sorted(pushed.items())
+        if paths
+    ]
 
 
 def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
@@ -615,6 +685,18 @@ class _Issue(BaseModel):
     created_at: datetime
 
 
+class _TreeEntry(BaseModel):
+    path: str
+    mode: str
+    type: str
+    sha: str
+
+
+class _Tree(BaseModel):
+    tree: list[_TreeEntry]
+    truncated: bool
+
+
 _PERMISSION = TypeAdapter(_Permission)
 _ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
 
@@ -639,6 +721,7 @@ _SIZED_FILE_PAGES = TypeAdapter(list[list[_SizedFile]])
 _SIZED_FILES = TypeAdapter(list[_SizedFile])
 _REVIEW_PAGES = TypeAdapter(list[list[Review]])
 _COMMENT_PAGES = TypeAdapter(list[list[ReviewComment]])
+_PUSH_PAGES = TypeAdapter(list[list[Push]])
 _JOB_PAGES = TypeAdapter(list[_Jobs])
 _THREAD_PAGES = TypeAdapter(list[_ThreadsPage])
 # A douwebot finding always starts its own thread, so the first comment identifies it.
@@ -802,6 +885,23 @@ class ReviewGhCli(GhCli):
             ):
                 own.add(sha)
         return own
+
+    def head_pushes(self, repo: str, ref: str) -> list[Push]:
+        """Every recorded update of branch `ref`, newest first, from `repo`, the repository that holds the branch."""
+        query = urlencode({'ref': f'refs/heads/{ref}', 'per_page': 100})
+        pages = _PUSH_PAGES.validate_json(self._api('--paginate', '--slurp', f'repos/{repo}/activity?{query}'))
+        return [push for page in pages for push in page]
+
+    def github_dir_files(self, sha: str) -> dict[str, str]:
+        """The mode and blob of each file under `.github/` at a commit; a fork's commits resolve here too."""
+        root = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{sha}'))
+        directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
+        if directory is None:
+            return {}
+        tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{directory}?recursive=1'))
+        if tree.truncated:
+            raise GateError(f'GitHub truncated the `.github/` tree at {sha}.')
+        return {f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'}
 
     def issue_created_at(self, number: int) -> datetime | None:
         """The issues endpoint also serves pull requests; `None` when the number names neither."""

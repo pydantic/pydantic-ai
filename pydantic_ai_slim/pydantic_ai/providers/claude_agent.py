@@ -85,5 +85,8 @@ class ClaudeAgentProvider(AnthropicProvider):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        await self._sessions.release_lease()
-        return await super().__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self._sessions.release_lease()
+        finally:
+            suppress = await super().__aexit__(exc_type, exc_val, exc_tb)
+        return suppress

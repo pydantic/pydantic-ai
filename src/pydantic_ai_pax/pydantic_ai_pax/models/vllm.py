@@ -9,7 +9,16 @@ import httpx2
 from anyio import to_thread
 from openai import AsyncOpenAI
 from prompt_toolkit import PromptSession
-from pydantic import BaseModel, Field, HttpUrl, SecretStr, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    Field,
+    HttpUrl,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+)
 from termflow.tui import MenuBuilder, MenuItem
 from typing_extensions import override
 
@@ -20,6 +29,7 @@ from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -74,6 +84,17 @@ class ServedModel(BaseModel):
     """One OpenAI-compatible discovery result."""
 
     id: str = Field(min_length=1)
+    max_model_len: int | None = None
+    """The context length vLLM serves the model with; LoRA cards and other OpenAI-compatible servers omit it."""
+
+    @field_validator('max_model_len', mode='wrap')
+    @classmethod
+    def optional_length(cls, value: object, handler: ValidatorFunctionWrapHandler) -> int | None:
+        """Drop a length that is not a whole number instead of rejecting the model list."""
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
 
 
 class ModelList(BaseModel):
@@ -94,8 +115,10 @@ def api_url(value: str) -> str:
     return root if root.endswith('/v1') else root + '/v1'
 
 
-async def discover(connection: Connection, *, transport: httpx.AsyncBaseTransport | None = None) -> list[str]:
-    """Query only the requested endpoint; do not forward credentials across redirects."""
+async def discover(
+    connection: Connection, *, transport: httpx.AsyncBaseTransport | None = None
+) -> dict[str, int | None]:
+    """Each served model's name and context length; query only the requested endpoint, never across redirects."""
     token = await to_thread.run_sync(partial(resolve_key, token=connection.token), abandon_on_cancel=True)
     headers = {'Authorization': f'Bearer {token}'} if token else {}
     async with httpx.AsyncClient(transport=transport, timeout=20, follow_redirects=False, trust_env=False) as client:
@@ -105,12 +128,12 @@ async def discover(connection: Connection, *, transport: httpx.AsyncBaseTranspor
         except httpx.HTTPError:
             raise UserError('Model discovery failed. Check the server URL, token, and connectivity.') from None
     try:
-        names = sorted({model.id for model in ModelList.model_validate_json(response.content).data})
+        served = ModelList.model_validate_json(response.content).data
     except ValidationError:
         raise UserError('The server returned an invalid model list.') from None
-    if not names:
+    if not served:
         raise UserError('The server returned no models.')
-    return names
+    return {model.id: model.max_model_len for model in sorted(served, key=lambda model: model.id)}
 
 
 def save_connection(connection: Connection, *, account: str = 'vllm') -> None:
@@ -164,12 +187,22 @@ async def connect(context: CommandContext, args: list[str]) -> str:
         connection = await prompt_connection()
     if connection is None:
         return 'Connection cancelled.'
-    names = await discover(connection)
-    selected = await run_worker(lambda: choose(names))
+    served = await discover(connection)
+    selected = await run_worker(lambda: choose(list(served)))
     if selected is None:
         return 'Connection cancelled.'
     await to_thread.run_sync(save_connection, connection, abandon_on_cancel=True)
-    return context.set_setting(['model', f'vllm:{selected}'])
+    name = f'vllm:{selected}'
+    if (window := served[selected]) is not None and window > 0:
+        await to_thread.run_sync(partial(default_context_window, context.store, name, window), abandon_on_cancel=True)
+    return context.set_setting(['model', name])
+
+
+def default_context_window(store: SettingsStore, model: str, window: int) -> None:
+    """Save `window` as `model`'s context window unless `/model settings` already holds one."""
+    saved = store.model_settings(model)
+    if 'context_window' not in saved:
+        store.save_model_settings(model, {**saved, 'context_window': window})
 
 
 async def prompt_connection() -> Connection | None:
