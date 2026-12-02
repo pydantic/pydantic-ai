@@ -228,7 +228,8 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
     # `test_bedrock_openai_converse`) — unlike every other proprietary GPT model, they construct on
     # `BedrockConverseModel`. Converse rejects their sampling settings and takes their reasoning effort in the
     # Responses API shape; GPT-6 Astra and GPT-6.1 Sol can't turn reasoning off. Bedrock documents a 30-minute
-    # prompt-cache TTL for all of them.
+    # prompt-cache TTL for all of them. Forcing tool use regressed GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna in live
+    # runs, so only the other five force it.
     for base_name in (
         'gpt-5.6-sol',
         'gpt-5.6-luna',
@@ -240,6 +241,7 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
         'gpt-6.1-terra',
     ):
         assert BedrockProvider.model_profile(f'openai.{base_name}') == {
+            'bedrock_supports_tool_choice': base_name not in ('gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'),
             'bedrock_disallows_sampling_settings': True,
             'bedrock_supports_stop_sequences': False,
             'bedrock_thinking_variant': 'openai_responses',

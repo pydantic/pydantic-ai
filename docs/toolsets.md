@@ -973,6 +973,8 @@ The toolset lifecycle provides hooks for managing state at different scopes:
 - [`for_run_step()`][pydantic_ai.toolsets.AbstractToolset.for_run_step]: Called at the start of each run step. Return a modified instance for per-step state transitions. If managing inner toolset transitions (e.g. swapping one toolset for another), you are responsible for the inner lifecycle (exiting the old, entering the new).
 - [`__aenter__()`][pydantic_ai.toolsets.AbstractToolset.__aenter__] and [`__aexit__()`][pydantic_ai.toolsets.AbstractToolset.__aexit__]: Set up and tear down resources (e.g. network connections) that should live for the duration of the agent run.
 
+Under an `anyio` cancellation, such as an `anyio.fail_after()` deadline around a run or an `async with agent:` block, a toolset's `__aexit__()` is cut at its next `await`. Run teardown that must finish inside `anyio.CancelScope(shield=True)`. Bound shielded teardown that does I/O with `anyio.move_on_after(..., shield=True)` instead, so a hung call can't hang the exit indefinitely.
+
 ### Per-run and per-step lifecycle
 
 Toolsets support lifecycle hooks for per-run isolation and per-step state management:
