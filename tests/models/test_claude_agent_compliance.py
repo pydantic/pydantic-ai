@@ -68,7 +68,7 @@ def chosen_options(options: ClaudeAgentOptions) -> dict[str, Any]:
         value = getattr(options, option.name)
         default = option.default_factory() if option.default_factory is not dataclasses.MISSING else option.default
         if value != default:
-            chosen[option.name] = value
+            chosen[option.name] = value.__name__ if callable(value) else value
     chosen['mcp_servers'] = {name: server['type'] for name, server in chosen['mcp_servers'].items()}
     chosen['hooks'] = {
         event: [(matcher.matcher, len(matcher.hooks)) for matcher in matchers]
@@ -134,6 +134,7 @@ async def test_claude_code_runs_with_exactly_these_options():
             'setting_sources': [],
             'skills': [],
             'client_app': f'pydantic-ai/{__version__}',
+            'stderr': '_log_stderr',
         }
     )
     # The agent's instructions replace Claude Code's own system prompt, read from a file the user alone can read.

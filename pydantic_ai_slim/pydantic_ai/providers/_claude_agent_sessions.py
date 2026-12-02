@@ -19,6 +19,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import tempfile
@@ -96,6 +97,14 @@ KEEP_TRANSCRIPTS_HEADER = 'x-pydantic-ai-claude-agent-keep-transcripts'
 
 _MCP_SERVER = 'pydantic_ai'
 _TOOL_PREFIX = f'mcp__{_MCP_SERVER}__'
+
+_logger = logging.getLogger('pydantic_ai')
+
+
+def _log_stderr(line: str) -> None:
+    """Log a line Claude Code wrote to stderr."""
+    _logger.debug('Claude Code: %s', line)
+
 
 _MAX_SESSIONS = 8
 """Live sessions kept per provider; the least recently used idle one is closed to make room for another."""
@@ -699,6 +708,7 @@ class ClaudeCodeSessions:
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
             env=_session_env(config),
+            stderr=_log_stderr,
         )
 
     async def _find_user_mcp_servers(self) -> dict[str, str]:
@@ -718,6 +728,7 @@ class ClaudeCodeSessions:
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
             env=_ENV,
+            stderr=_log_stderr,
         )
         transport = self.transport_factory(options) if self.transport_factory is not None else None
         client = ClaudeSDKClient(options=options, transport=transport)
