@@ -5661,7 +5661,6 @@ async def test_a_follow_up_held_back_with_nothing_new_in_the_conversation_is_ski
     assert len(creates) == (3 if tool_answers_before_response_ends else 4)
 
 
-@pytest.mark.anyio
 async def test_a_skipped_follow_up_settles_its_tool_round() -> None:
     """The response that answered a skipped follow-up's results counts as answering them, as a merged request would."""
     ws = _QueuedWebSocket()
@@ -5701,7 +5700,6 @@ async def test_a_skipped_follow_up_settles_its_tool_round() -> None:
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize('new_input', [None, 'spoken_turn', 'text_context', 'create_response'])
 async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversation_since_the_last_create(
     new_input: Literal['spoken_turn', 'text_context', 'create_response'] | None,
@@ -5755,7 +5753,6 @@ async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversatio
         await task
 
 
-@pytest.mark.anyio
 async def test_an_explicit_response_request_is_sent_when_nothing_is_new_in_the_conversation() -> None:
     """`create_response()` behind an active response goes out even with nothing new, e.g. to ask for a greeting."""
     ws = PushWebSocket()
