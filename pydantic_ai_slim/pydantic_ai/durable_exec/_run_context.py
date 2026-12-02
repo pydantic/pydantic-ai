@@ -336,11 +336,11 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
             serialized['workspace_ref'] = workspace_ref
-        # Set while a dynamic toolset under a name-changing wrapper is listed, so a `prepare` that
-        # runs in the unit reads its tool's own retry count.
         # Only when set, so a payload for a run without a `user_id` is unchanged.
         if ctx.user_id is not None:
             serialized['user_id'] = ctx.user_id
+        # Set while a dynamic toolset under a name-changing wrapper is listed, so a `prepare` that
+        # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
         return serialized

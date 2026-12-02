@@ -1024,8 +1024,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 compacting before the prompt cache expires.
             conversation_id: ID of the conversation the history belongs to. If omitted, falls back to the most
                 recent `conversation_id` on `message_history`, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
-            run_id: Optional ID for this run, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
             user_id: ID of the end user this run is for, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
+            run_id: Optional ID for this run, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
             model: Optional model to compact for, required if `model` was not set when creating the agent.
             instructions: Optional additional instructions for the conversation's request the history is compacted
                 with.
