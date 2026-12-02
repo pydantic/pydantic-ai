@@ -950,12 +950,16 @@ async def test_bedrock_credential_refresh_error_on_count_tokens(
 
     Not a VCR test: the refresh fails before a request is sent.
     """
-    _expire_aws_credentials(env, mocker, MetadataRetrievalError(error_msg='response body of the metadata endpoint'))
+    error = MetadataRetrievalError(error_msg='response body of the metadata endpoint')
+    _expire_aws_credentials(env, mocker, error)
 
     with pytest.raises(ModelConnectionError) as exc_info:
         await make_model().count_tokens([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
 
     assert exc_info.value.message == snapshot('Failed to retrieve AWS credentials (`MetadataRetrievalError`)')
+    cause = exc_info.value.__cause__
+    # The OpenAI SDK's Bedrock client raises an `OpenAIError` from botocore's error.
+    assert cause is error or (type(cause) is OpenAIError and cause.__cause__ is error)
 
 
 @pytest.mark.parametrize('make_model', [*SIGV4_ROUTES, MANTLE_CHAT_ROUTE])

@@ -52,8 +52,11 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'openai') -> Gener
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
     except OpenAIError as e:
         # The SDK's Bedrock client signs requests with botocore, which refreshes expired temporary credentials as it
-        # signs, and raises a failed refresh as an `OpenAIError` from botocore's.
-        if not isinstance(cause := e.__cause__, _model_errors.aws_credential_retrieval_errors()):
+        # signs, and raises a failed refresh as a bare `OpenAIError` from botocore's. A subclass is someone else's
+        # error, like the OAuth providers' `CredentialsPersistenceError` from a token store's failed save.
+        if type(e) is not OpenAIError or not isinstance(
+            cause := e.__cause__, _model_errors.aws_credential_retrieval_errors()
+        ):
             raise
         raise _model_errors.bedrock_credential_error(model_name, cause) from e
 
