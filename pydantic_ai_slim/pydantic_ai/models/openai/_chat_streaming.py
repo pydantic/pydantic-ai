@@ -208,7 +208,11 @@ class OpenAIStreamedResponse(StreamedResponse):
         # Annotation positions count into the message's original text, so citations only go on a single text part that
         # still equals it: not split by reasoning, and not changed by removing thinking tags or whitespace.
         citations = (
-            map_chat_citations(annotations, part.content)
+            map_chat_citations(
+                annotations,
+                part.content,
+                content_offsets=self._model_profile.get('openai_chat_url_citation_content_offsets', False),
+            )
             if len(text_part_ids) == 1 and part.content == ''.join(self._raw_text_deltas)
             else None
         )
