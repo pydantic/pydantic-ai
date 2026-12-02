@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import inspect
 import warnings
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -41,7 +42,7 @@ from ._deferred import (
 from ._json_schema import UseEnumMemberDocstrings
 from ._run_context import AgentDepsT, RunContext
 from ._warnings import PydanticAIDeprecationWarning
-from .exceptions import UserError
+from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
 from .messages import (
     ToolPartKind,
@@ -296,6 +297,21 @@ DocstringFormat: TypeAlias = Literal['google', 'numpy', 'sphinx', 'auto']
 
 A = TypeVar('A')
 
+_warned_enum_source_unavailable: weakref.WeakSet[type[Enum]] = weakref.WeakSet()
+
+
+def _warn_enum_source_unavailable(enum_cls: type[Enum]) -> None:
+    """Say once per enum that it opted into its member docstrings, but they could not be read."""
+    if enum_cls in _warned_enum_source_unavailable:
+        return
+    _warned_enum_source_unavailable.add(enum_cls)
+    warnings.warn(
+        f'`{enum_cls.__qualname__}` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its '
+        'members are described to the model by their values alone. Define it with a `class` statement in a module '
+        'or notebook cell, or describe the options with `Choices`.',
+        EnumDocstringsUnavailableWarning,
+    )
+
 
 class GenerateToolJsonSchema(GenerateJsonSchema):
     def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
@@ -319,6 +335,9 @@ class GenerateToolJsonSchema(GenerateJsonSchema):
         # for; `setdefault` keeps the canonical name's own docstring when both have one, since `__members__`
         # lists a member before its aliases.
         declared = _utils.enum_member_docstrings(enum_cls)
+        if declared is None:
+            _warn_enum_source_unavailable(enum_cls)
+            return json_schema
         docstrings: dict[str, str] = {}
         for name, member in enum_cls.__members__.items():
             if (docstring := declared.get(name)) is not None:
@@ -475,7 +494,7 @@ class Tool(Generic[ToolAgentDepsT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -761,9 +780,9 @@ class ToolDefinition:
     `strict=False` keeps the whole request on `AUTO` (Gemini's mode is request-wide, not per-tool).
     When `None` (the default), the value is inferred per provider: OpenAI enables strict mode when the
     `parameters_json_schema` is strict-compatible; Google defaults to `VALIDATED` on supported models
-    (Gemini 2.5+); Anthropic and Bedrock leave it off unless you explicitly set `strict=True`.
+    (Gemini 2.5+); Anthropic, Bedrock and Mistral leave it off unless you explicitly set `strict=True`.
 
-    Note: this is currently supported by OpenAI, Anthropic, Google, and Bedrock models. See
+    Note: this is currently supported by OpenAI, Anthropic, Google, Mistral, and Bedrock models. See
     [Strict Mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode) for the full per-provider table.
     """
 

@@ -42,6 +42,10 @@ async def test_override_workspace_precedence(tmp_path: Path) -> None:
             await agent.run('go', workspace=LocalWorkspaceBackend(explicit))
         ).workspace.ref == replacement_backend.ref
     assert (await agent.run('go')).workspace.ref == WorkspaceRef(provider='local', id=str(original))
+    with pytest.raises(UserError, match='Unknown model'):
+        with agent.override(workspace=replacement_backend, model='no-such-provider:model'):
+            pass  # pragma: no cover
+    assert (await agent.run('go')).workspace.ref == WorkspaceRef(provider='local', id=str(original))
     with WrapperAgent(agent).override(workspace=replacement_backend):
         assert (await agent.run('go')).workspace.ref == replacement_backend.ref
 
