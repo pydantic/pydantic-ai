@@ -456,3 +456,146 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
         }
     ]
     assert session['sessionId'] == IsStr()
+
+
+async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:
+    """`pax acp` advertises embedded context for file attachments, not model-dependent image/audio."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+    assert response.agent_capabilities is not None
+    assert response.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(embedded_context=True)
+
+
+async def test_new_session_advertises_configured_and_saved_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The configured model is first, followed by saved models in order without duplicates or `chain:` entries."""
+    from pydantic_ai_pax.models import key_profiles
+
+    resolved: list[str] = []
+
+    def fake_profile_model(name: str, **_kwargs: object) -> FunctionModel:
+        resolved.append(name)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield f'answered by {name}'
+
+        return FunctionModel(stream_function=stream)
+
+    monkeypatch.setattr(key_profiles, 'model', fake_profile_model)
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='anthropic:claude-sonnet-4-6')
+    store.add_model(name='openai@work:gpt-5.2')
+    store.add_model(name='test')
+    store.save_chain(name='work', models=['openai:gpt-5.2'])
+
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            assert session.config_options is not None
+            [option] = session.config_options
+            assert isinstance(option, schema.SessionConfigOptionSelect)
+            assert option.id == 'model'
+            assert option.current_value == 'test'
+            assert [item.value for item in option.options if isinstance(item, schema.SessionConfigSelectOption)] == [
+                'test',
+                'anthropic:claude-sonnet-4-6',
+                'openai@work:gpt-5.2',
+            ]
+            updated = await conn.set_config_option(
+                config_id='model', session_id=session.session_id, value='openai@work:gpt-5.2'
+            )
+            assert updated is not None
+            [updated_option] = updated.config_options
+            assert isinstance(updated_option, schema.SessionConfigOptionSelect)
+            assert updated_option.current_value == 'openai@work:gpt-5.2'
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert resolved == ['openai@work:gpt-5.2']
+    assert client.text() == 'answered by openai@work:gpt-5.2'
+
+
+async def test_model_instance_does_not_advertise_saved_models(tmp_path: Path) -> None:
+    """A pre-built `Model` keeps running as-is even when the settings store has saved model names."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='anthropic:claude-sonnet-4-6')
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'from function model'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            assert session.config_options is None
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+    assert client.text() == 'from function model'
+
+
+async def test_none_model_uses_saved_models_when_present(tmp_path: Path) -> None:
+    """Without an explicit model, saved non-chain models are advertised; an empty store advertises none."""
+    empty_store = SettingsStore(tmp_path / 'empty.db')
+    async with open_acp_agent(workspace=tmp_path, model=None, store=empty_store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            assert (await conn.new_session(cwd=str(tmp_path), mcp_servers=[])).config_options is None
+
+    populated = SettingsStore(tmp_path / 'populated.db')
+    populated.add_model(name='test')
+    async with open_acp_agent(workspace=tmp_path, model=None, store=populated, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            assert session.config_options is not None
+            [option] = session.config_options
+            assert isinstance(option, schema.SessionConfigOptionSelect)
+            assert option.current_value == 'test'
+
+
+async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) -> None:
+    """`shell`, `grep`, and `list_files` emit rich ACP kinds and locations alongside `default_coding_presenter`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    opened = tmp_path / 'project'
+    (opened / 'src').mkdir(parents=True)
+    (opened / 'src' / 'app.py').write_text('hello = 1\n')
+
+    calls = [
+        DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='c-shell'),
+        DeltaToolCall(name='grep', json_args=json.dumps({'pattern': 'hello', 'path': 'src'}), tool_call_id='c-grep'),
+        DeltaToolCall(
+            name='list_files', json_args=json.dumps({'path': 'src', 'glob': '*.py'}), tool_call_id='c-list-path'
+        ),
+        DeltaToolCall(name='list_files', json_args=json.dumps({}), tool_call_id='c-list-root'),
+        DeltaToolCall(name='read_file', json_args=json.dumps({'path': 'src/app.py'}), tool_call_id='c-read'),
+    ]
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _answered(messages) is not None:
+            yield 'done'
+            return
+        yield dict(enumerate(calls))
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('inspect')])
+
+    starts = {
+        update.tool_call_id: (update.kind, [loc.path for loc in update.locations or ()])
+        for update in client.updates
+        if isinstance(update, schema.ToolCallStart)
+    }
+    assert starts == {
+        'c-shell': ('execute', []),
+        'c-grep': ('search', [str(opened / 'src')]),
+        'c-list-path': ('search', [str(opened / 'src')]),
+        'c-list-root': ('search', []),
+        'c-read': ('read', [str(opened / 'src' / 'app.py')]),
+    }
