@@ -75,7 +75,9 @@ from pydantic_ai import UnsupportedSettingWarning, models
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -86,7 +88,9 @@ from .conftest import anthropic_2023_06_01_client
 with try_import() as openai_available:
     from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel, BedrockMantleResponsesModel
     from pydantic_ai.models.cerebras import CerebrasModel
+    from pydantic_ai.models.cloudflare import CloudflareChatModel
     from pydantic_ai.models.crusoe import CrusoeModel
+    from pydantic_ai.models.deepseek import DeepSeekChatModel, DeepSeekResponsesModel
     from pydantic_ai.models.github_copilot import GitHubCopilotModel
     from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
@@ -98,6 +102,7 @@ with try_import() as openai_available:
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -687,6 +692,16 @@ def _crusoe(client: httpx2.AsyncClient) -> Model:
     return CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key=PROBE_KEY, http_client=client))
 
 
+def _deepseek_chat(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat` doesn't think by default, so the sampling settings aren't dropped for reasoning.
+    return DeepSeekChatModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _deepseek_responses(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat`, for the same reason as `_deepseek_chat`.
+    return DeepSeekResponsesModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
 def _github_copilot(client: httpx2.AsyncClient) -> Model:
     # A GPT id: the Anthropic ids that reject sampling settings drop `temperature`/`top_p` before the wire.
     return GitHubCopilotModel('gpt-5.4', provider=GitHubCopilotProvider(api_key=PROBE_KEY, http_client=client))
@@ -768,6 +783,20 @@ def _system_one(client: httpx2.AsyncClient) -> Model:
     )
 
 
+def _cloudflare(client: httpx2.AsyncClient) -> Model:
+    return CloudflareDecisionsModel(
+        '@cf/cloudflare/clef-flash',
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
+def _cloudflare_chat(client: httpx2.AsyncClient) -> Model:
+    return CloudflareChatModel(
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
 def _openai_decisions(client: httpx2.AsyncClient) -> Model:
     return OpenAIDecisionsModel('gpt-6-luna', provider=OpenAIProvider(api_key=PROBE_KEY, http_client=client))
 
@@ -801,6 +830,13 @@ CASES = [
     ),
     Case('CerebrasModel', ('Cerebras',), http_probe(_cerebras), _needs(openai_available, 'openai')),
     Case('CrusoeModel', ('Crusoe',), http_probe(_crusoe), _needs(openai_available, 'openai')),
+    Case(
+        'DeepSeekChatModel',
+        ('DeepSeek', 'DeepSeek Chat Completions'),
+        http_probe(_deepseek_chat),
+        _needs(openai_available, 'openai'),
+    ),
+    Case('DeepSeekResponsesModel', ('DeepSeek',), http_probe(_deepseek_responses), _needs(openai_available, 'openai')),
     Case('GitHubCopilotModel', ('GitHub Copilot',), http_probe(_github_copilot), _needs(openai_available, 'openai')),
     Case('OllamaModel', ('Ollama',), http_probe(_ollama), _needs(openai_available, 'openai')),
     Case('OpenRouterModel', ('OpenRouter',), http_probe(_openrouter), _needs(openai_available, 'openai')),
@@ -841,6 +877,19 @@ CASES = [
         DECISION_HOLDS_WITHOUT_SENDING,
     ),
     Case('SystemOneModel', ('System One',), decision_probe(_system_one), (), DECISION_HOLDS_WITHOUT_SENDING),
+    Case(
+        'CloudflareDecisionsModel',
+        ('Cloudflare Decisions',),
+        decision_probe(_cloudflare),
+        (),
+        DECISION_HOLDS_WITHOUT_SENDING,
+    ),
+    Case(
+        'CloudflareChatModel',
+        ('Cloudflare',),
+        http_probe(_cloudflare_chat),
+        _needs(openai_available, 'openai'),
+    ),
     Case(
         'OpenAIDecisionsModel',
         ('OpenAI Decisions',),
@@ -1130,6 +1179,8 @@ RETRY_CASES = [
     ),
     RetryCase('CerebrasModel', ('Cerebras',), _cerebras, (3, 1, 2), marks=_OPENAI),
     RetryCase('CrusoeModel', ('Crusoe',), _crusoe, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekChatModel', ('DeepSeek',), _deepseek_chat, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekResponsesModel', ('DeepSeek',), _deepseek_responses, (3, 1, 2), marks=_OPENAI),
     RetryCase('GitHubCopilotModel', ('GitHub Copilot',), _github_copilot, (3, 1, 2), marks=_OPENAI),
     RetryCase('OllamaModel', ('Ollama',), _ollama, (3, 1, 2), marks=_OPENAI),
     RetryCase('OpenRouterModel', ('OpenRouter',), _openrouter, (3, 1, 2), marks=_OPENAI),
@@ -1224,6 +1275,8 @@ RETRY_CASES = [
         marks=_needs(typesafe_available, 'typesafe-sdk'),
     ),
     RetryCase('SystemOneModel', ('System One',), _system_one, (1, 1, 1), decision=True),
+    RetryCase('CloudflareDecisionsModel', ('Cloudflare Decisions',), _cloudflare, (1, 1, 1), decision=True),
+    RetryCase('CloudflareChatModel', ('Cloudflare',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
 ]
 """Every model reached over a mockable HTTP client.
 
