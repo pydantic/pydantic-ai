@@ -5848,7 +5848,7 @@ def _legacy_retry_as_sendable(
     return UserPromptPart(content=part.model_response(), timestamp=part.timestamp)
 
 
-def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
+def _sendable_request_parts(
     parts: Sequence[ModelRequestPart],
 ) -> Generator[ModelRequestPart]:
     """A request's parts as an adapter maps them, with any deprecated `RetryPromptPart` rendered.
