@@ -86,6 +86,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
+from .._model_request_attempts import AttemptStart, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -2065,10 +2066,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_operation(self, params: ModelRequestParams) -> ModelResponse:
         response: ModelResponse | None = None
+        start = AttemptStart()
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, Exception):
+                # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
+                # failed unit again on recovery instead, like Prefect, times it again, as the request ran again.
+                mark_attempt_timing(error, start)
             await self._withdraw_unreturned_response(params, response)
             raise
         self._stamp_response(response, params.messages)
@@ -2078,6 +2084,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
         produced_output = False
+        start = AttemptStart()
 
         run_id = params.run_context.run_id
         origin = (
@@ -2115,6 +2122,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
         except BaseException as error:
+            if isinstance(error, Exception):
+                # Timed here, as a replay raises the recorded error without running the unit.
+                mark_attempt_timing(error, start)
             if response is None and streamed is not None:
                 # The stream failed while it was consumed: its request may already have been submitted.
                 with suppress(Exception):
