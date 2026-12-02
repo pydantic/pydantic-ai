@@ -415,7 +415,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 _profile,
                 ModelProfile(supported_document_media_types=document_media_types & TEXT_DOCUMENT_MEDIA_TYPES),
             )
-        if not _profile.get('openai_chat_supports_web_search', False):
+        if not self._supports_web_search(_profile):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
         if (provider := self.provider) is not None and (
@@ -426,6 +426,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
         return cast(OpenAIModelProfile, _profile)
 
+    def _supports_web_search(self, profile: ModelProfile) -> bool:
+        """Whether the model sends `WebSearchTool`, given its resolved profile.
+
+        This method may be overridden by subclasses of `OpenAIChatModel` whose API declares web search another way.
+        """
+        return profile.get('openai_chat_supports_web_search', False)
+
     def prepare_request(
         self,
         model_settings: ModelSettings | None,
@@ -434,7 +441,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # Check for WebSearchTool before base validation to provide a helpful error message
         if (
             any(isinstance(tool, WebSearchTool) for tool in model_request_parameters.native_tools)
-            and not self.profile.get('openai_chat_supports_web_search', False)
+            and not self._supports_web_search(self.profile)
             and not any(t.unless_native == 'web_search' for t in model_request_parameters.function_tools)
         ):
             raise UserError(
@@ -789,7 +796,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 finish_reason='content_filter',
             )
 
-        items: list[ModelResponsePart] = []
+        items = self._process_native_tool_calls(choice.message)
 
         if thinking_parts := self._process_thinking(choice.message):
             items.extend(thinking_parts)
@@ -823,6 +830,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             canonical_system=self._canonical_system_stamp,
             finish_reason=finish_reason,
         )
+
+    def _process_native_tool_calls(self, message: chat.ChatCompletionMessage) -> list[ModelResponsePart]:
+        """Hook that maps the native tool calls the API ran before it answered, and their thinking, to parts.
+
+        This method may be overridden by subclasses of `OpenAIChatModel` whose API returns these calls.
+        """
+        return []
 
     def _fill_missing_finish_reason(self, response: chat.ChatCompletion) -> bool:
         """Fill in the finish reason of a response that came without one, and say whether it did."""
@@ -1137,7 +1151,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                     self._map_response_thinking_part(item)
                 elif isinstance(item, ToolCallPart):
                     self._map_response_tool_call_part(item)
-                elif isinstance(item, NativeToolCallPart | NativeToolReturnPart):  # pragma: no cover
+                elif isinstance(item, NativeToolCallPart | NativeToolReturnPart):
                     self._map_response_builtin_part(item)
                 elif isinstance(item, FilePart):  # pragma: no cover
                     self._map_response_file_part(item)

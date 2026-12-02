@@ -116,18 +116,18 @@ def unmapped_choice_data(
     return {key: value for key, value in data.items() if value}
 
 
-class _ChatCompletionMessage(chat.ChatCompletionMessage):
+class LenientChatCompletionMessage(chat.ChatCompletionMessage):
     @field_validator('content', mode='before')
     @classmethod
     def _join_content_parts(cls, value: object) -> object:
         return split_content_parts(value)[0]
 
 
-class _ChatCompletionChoice(chat_completion.Choice):
+class LenientChatCompletionChoice(chat_completion.Choice):
     finish_reason: Annotated[str, Field(min_length=1)]  # type: ignore[reportIncompatibleVariableOverride]
     """OpenAI-compatible providers can return arbitrary `finish_reason` values (e.g. `"guardrail_intervened"`)."""
 
-    message: _ChatCompletionMessage  # type: ignore[reportIncompatibleVariableOverride]
+    message: LenientChatCompletionMessage  # type: ignore[reportIncompatibleVariableOverride]
     """OpenAI-compatible providers can return `content` as a list of parts rather than a string."""
 
 
@@ -149,7 +149,7 @@ class LenientChatCompletion(chat.ChatCompletion):
 
     model_config = {'title': 'ChatCompletion'}
 
-    choices: list[_ChatCompletionChoice]  # type: ignore[reportIncompatibleVariableOverride]
+    choices: list[LenientChatCompletionChoice]  # type: ignore[reportIncompatibleVariableOverride]
 
     service_tier: str | None = None  # type: ignore[reportIncompatibleVariableOverride]
     """OpenAI-compatible providers can return arbitrary `service_tier` values (e.g. `"standard"`, `"on_demand"`)."""
