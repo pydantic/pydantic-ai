@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     SystemPromptPart,
     TextContent,
@@ -108,6 +109,22 @@ def _repo_notes(messages: list[ModelMessage]) -> list[str]:
             if isinstance(part, UserPromptPart) and (text := _user_text(part)).startswith('<context_file'):
                 notes.append(text)
     return notes
+
+
+def _part_text(part: ModelRequestPart) -> str:
+    if isinstance(part, UserPromptPart):
+        return _user_text(part)
+    return str(getattr(part, 'content', ''))
+
+
+def _context_file_parts(messages: list[ModelMessage]) -> list[ContextFilePart]:
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ContextFilePart)
+    ]
 
 
 class TestDiscoverInstructionFiles:
@@ -1504,6 +1521,33 @@ class TestNestedTraversal:
         assert _repo_notes(second.new_messages()) == snapshot(
             ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
         )
+
+    async def test_a_resent_nested_file_says_it_replaces_the_earlier_copy(self, tmp_path: Path) -> None:
+        """Two copies of one file don't say which applies, so the re-sent one says it replaces the earlier one."""
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        nested.write_text('NESTED RULE TWO', encoding='utf-8')
+        second = await self._read_files(tmp_path, ['sub/one.py'], message_history=first.all_messages())
+
+        def framed(messages: list[ModelMessage]) -> list[str]:
+            return [
+                _part_text(part)
+                for message in sent_messages(messages)
+                for part in message.parts
+                if 'context_file' in _part_text(part)
+            ]
+
+        assert framed(second.new_messages()) == snapshot(
+            [
+                'The accompanying <context_file path="sub/AGENTS.md"> is the current text of an instruction file this conversation showed before. It replaces the earlier copy of that file, which no longer applies.',
+                '<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>',
+            ]
+        )
+        assert [type(part).__name__ for part in _context_file_parts(first.all_messages())] == ['ContextFilePart']
+        assert [type(part).__name__ for part in _context_file_parts(second.new_messages())] == [
+            '_ResentContextFilePart'
+        ]
 
     async def test_an_edit_after_the_runs_check_waits_for_the_next_run(self, tmp_path: Path) -> None:
         nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
