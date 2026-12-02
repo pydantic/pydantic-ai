@@ -279,7 +279,7 @@ model = BedrockConverseModel(
 agent = Agent(model)
 ```
 
-If you pass an application inference profile ARN as the model name instead, it gets Bedrock's default `max_tokens`, so set `max_tokens` yourself.
+An application inference profile ARN passed as the model name isn't recognized as any model, so it loses capability detection (the Claude thinking variant then has to be set through `profile=`) and gets Bedrock's default `max_tokens`. Use `bedrock_inference_profile` instead.
 
 See [Application inference profiles](https://pydantic.dev/docs/ai/models/bedrock/#using-aws-application-inference-profiles).
 
