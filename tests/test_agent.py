@@ -6975,11 +6975,11 @@ def test_infer_name_keeps_name_already_set():
 
 
 def test_infer_name_keeps_first_name_of_racing_threads(monkeypatch: pytest.MonkeyPatch):
-    """When two threads run an unnamed agent for the first time, the name the first one infers sticks.
+    """A run keeps the name another thread's run inferred while this run read its caller's frame.
 
-    Thread A's run passes the entry point's `name` check, then waits while thread B's run infers the name
-    `b_agent`, then infers its own name `a_agent`. Not a public-API test: the race needs B to name the agent
-    while A's `_infer_name` reads its caller's frame, and no public hook runs there.
+    Thread A's run passes the `name` checks, then waits while thread B's run infers the name `b_agent`, then
+    finds its own name `a_agent`. Not a public-API test: the race needs B to name the agent while A's
+    `_infer_name` reads its caller's frame, and no public hook runs there.
     """
     shared = Agent('test')
     a_checked = threading.Event()
