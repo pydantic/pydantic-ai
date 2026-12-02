@@ -42,7 +42,7 @@ from ._model_names import OpenAIModelName
 from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
 from ._settings import OpenAIChatModelSettings
 
-_DEPRECATED_HOOKS = {'_validate_response': 'validate_response'}
+_DEPRECATED_HOOKS = {'_validate_response': 'validate_chunks'}
 """The hooks `OpenAIStreamedResponse` renamed from a private name, by their old name."""
 
 
@@ -50,7 +50,7 @@ _DEPRECATED_HOOKS = {'_validate_response': 'validate_response'}
 class OpenAIStreamedResponse(StreamedResponse):
     """Implementation of `StreamedResponse` for OpenAI models.
 
-    Subclass it and override [`validate_response`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_response]
+    Subclass it and override [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks]
     to repair non-conforming chunks from an OpenAI-compatible server, then return the subclass from
     [`OpenAIChatModel.streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls].
     """
@@ -89,7 +89,7 @@ class OpenAIStreamedResponse(StreamedResponse):
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         with map_api_errors(self._model_name, self._model_id_namespace):
-            async for chunk in MapStreamDecodeErrors(self.validate_response(), self._model_name):
+            async for chunk in MapStreamDecodeErrors(self.validate_chunks(), self._model_name):
                 for event in self._map_chunk(chunk):
                     yield event
 
@@ -239,11 +239,11 @@ class OpenAIStreamedResponse(StreamedResponse):
             citations=citations,
         )
 
-    def validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
+    def validate_chunks(self) -> AsyncIterable[ChatCompletionChunk]:
         """Yield the chunks of the streamed response.
 
         Override this in a subclass to repair chunks from an OpenAI-compatible server that don't match the OpenAI
-        schema, by wrapping `super().validate_response()` in an async generator that edits and yields each chunk (or
+        schema, by wrapping `super().validate_chunks()` in an async generator that edits and yields each chunk (or
         build `ChatCompletionChunk`s from your own validation of the raw payload).
 
         By default, the chunks pass through unchanged. The OpenAI SDK builds them as `ChatCompletionChunk`s without

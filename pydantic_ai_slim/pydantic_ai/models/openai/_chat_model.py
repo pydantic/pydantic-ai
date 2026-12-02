@@ -954,7 +954,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         Override this in a subclass to return your own subclass of
         [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], for example one that repairs
-        non-conforming chunks in [`validate_response`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_response].
+        non-conforming chunks in [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
         """
         return OpenAIStreamedResponse
 

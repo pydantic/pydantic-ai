@@ -140,7 +140,7 @@ class LenientChatCompletionChunk(ChatCompletionChunk):
     It accepts any string as `service_tier`. The OpenAI SDK builds the chunks of a streamed response without
     validating them; a subclass of
     [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse] can repair them in
-    [`validate_response`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_response].
+    [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
     """
 
     model_config = {'title': 'ChatCompletionChunk'}

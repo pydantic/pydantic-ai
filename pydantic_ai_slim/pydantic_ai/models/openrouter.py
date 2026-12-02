@@ -1678,7 +1678,7 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
     _annotations: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
 
     @override
-    async def validate_response(self):
+    async def validate_chunks(self):
         try:
             async for chunk in self._response:
                 chunk_dict = chunk.model_dump()

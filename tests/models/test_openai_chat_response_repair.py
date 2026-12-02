@@ -82,8 +82,8 @@ class _RepairingModel(OpenAIChatModel):
 
 
 class _RepairingStreamedResponse(OpenAIStreamedResponse):
-    async def validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
-        async for chunk in super().validate_response():
+    async def validate_chunks(self) -> AsyncIterable[ChatCompletionChunk]:
+        async for chunk in super().validate_chunks():
             for choice in chunk.choices:
                 if isinstance(text := (choice.delta.model_extra or {}).get('text'), str):
                     choice.delta.content = text
@@ -124,7 +124,7 @@ async def test_validate_completion_override_repairs_response(allow_model_request
     assert received == [{'country': 'FR'}]
 
 
-async def test_validate_response_override_repairs_stream(allow_model_requests: None) -> None:
+async def test_validate_chunks_override_repairs_stream(allow_model_requests: None) -> None:
     unrepaired, _ = _object_arguments_agent(OpenAIChatModel)
     with pytest.raises(UnexpectedModelBehavior):
         async with unrepaired.run_stream('Which city?'):
@@ -146,11 +146,11 @@ async def test_private_hook_overrides_are_deprecated(allow_model_requests: None)
             def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
                 return super().validate_completion(response)
 
-    with pytest.warns(PydanticAIDeprecationWarning, match='\\._validate_response` is deprecated.*`validate_response`'):
+    with pytest.warns(PydanticAIDeprecationWarning, match='\\._validate_response` is deprecated.*`validate_chunks`'):
 
         class OldStreamedResponse(_RepairingStreamedResponse):
             async def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
-                async for chunk in super().validate_response():
+                async for chunk in super().validate_chunks():
                     yield chunk
 
     with pytest.warns(

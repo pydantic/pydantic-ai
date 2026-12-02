@@ -276,7 +276,7 @@ class SnowflakeStreamedResponse(OpenAIStreamedResponse):
     """Implementation of `StreamedResponse` for Snowflake Cortex models."""
 
     @override
-    async def validate_response(self) -> AsyncIterable[chat.ChatCompletionChunk]:
+    async def validate_chunks(self) -> AsyncIterable[chat.ChatCompletionChunk]:
         async for chunk in self._response:
             # The SDK's lenient parse accepts the stub's invalid `type`, which warns when serialized.
             # Suppress those warnings before removing the stub and strictly revalidating the chunk.

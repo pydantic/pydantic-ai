@@ -854,4 +854,4 @@ model = RepairingChatModel(
 )
 ```
 
-For a streamed response, subclass [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], override [`validate_response()`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_response] to repair each chunk as it arrives, and return your subclass from [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls] on your model.
+For a streamed response, subclass [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], override [`validate_chunks()`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks] to repair each chunk as it arrives, and return your subclass from [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls] on your model.

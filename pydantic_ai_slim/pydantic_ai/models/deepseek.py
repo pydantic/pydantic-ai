@@ -673,7 +673,7 @@ class DeepSeekChatStreamedResponse(OpenAIStreamedResponse):
     """Implementation of `StreamedResponse` for DeepSeek's Chat Completions API with its web tools."""
 
     @override
-    async def validate_response(self) -> AsyncIterator[chat.ChatCompletionChunk]:
+    async def validate_chunks(self) -> AsyncIterator[chat.ChatCompletionChunk]:
         async for chunk in self._response:
             yield _ChatChunk.model_validate(chunk.model_dump(warnings=False))
 
