@@ -126,7 +126,7 @@ from ..capability_cases import (
     Rejected,
     Unbuildable,
 )
-from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
+from ..function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
@@ -624,6 +624,8 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
         calls=CALLS['SystemReminders'],
         durable_steps=ECHO_STEPS,
+        # A route that makes a request past the reminder's drops it from that request.
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
