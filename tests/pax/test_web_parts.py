@@ -28,7 +28,6 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
 )
-from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -46,7 +45,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import DeferredToolRequests
+from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.file_system import (
@@ -1074,15 +1073,22 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
 
 async def test_web_leaves_approvals_alone_for_the_stock_agent() -> None:
     """With the stock agent, `web` leaves approvals as they were, for a later handler or the run's output, as before
-    `pax --web --agent`. The agent of your own is covered by `test_run_web_asks_in_the_browser_about_your_own_agents_approvals`.
-
-    The handler is reached through the capability, since only a run with a deferred call would otherwise call it."""
+    `pax --web --agent`. The agent of your own is covered by `test_run_web_asks_in_the_browser_about_your_own_agents_approvals`."""
     plugin = WebPlugin.from_host(PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}))
-    *_, own_approvals = plugin.get_capabilities()
-    assert isinstance(own_approvals, HandleDeferredToolCalls)
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    plain = DeferredToolRequests(approvals=[ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain')])
-    assert await own_approvals.handle_deferred_tool_calls(ctx, requests=plain) is None
+    ran: list[str] = []
+    delete = Tool(lambda: ran.append('delete') or 'deleted', name='delete', requires_approval=True)
+    agent = Agent(
+        TestModel(call_tools=['delete']),
+        deps_type=type(None),
+        tools=[delete],
+        output_type=[str, DeferredToolRequests],
+        capabilities=plugin.get_capabilities(),
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        result = await agent.run('Delete a.txt')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_name for call in result.output.approvals] == ['delete']
+    assert ran == []
 
 
 def test_web_flag_returns_after_the_web_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
