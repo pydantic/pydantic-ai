@@ -1990,32 +1990,50 @@ async def test_decorated_model_request_hook_round_trips_request_only_mutation() 
 class EnqueueInBeforeModelRequest(AbstractCapability[Any]):
     id = 'enqueue_before_model'
 
+    def __init__(self) -> None:
+        self.calls = 0
+
     @durable_operation('before_model_request')
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
+        self.calls += 1
         ctx.enqueue('later')
-        return request_context  # pragma: no cover
+        return request_context
 
 
-async def test_decorated_model_request_hook_rejects_enqueue() -> None:
-    """A durable model request hook gets the guarded run context, like every other durable unit.
+def _history_shape(messages: list[ModelMessage]) -> list[list[tuple[str, object]]]:
+    return [
+        [(part.part_kind, part.content) for part in message.parts if isinstance(part, UserPromptPart | TextPart)]
+        for message in messages
+    ]
 
-    The unit's recorded result is replayed without re-running the hook, so an enqueued message would
-    reach the model on the first run and be dropped on replay.
+
+async def test_decorated_model_request_hook_enqueue_is_carried_and_replayed() -> None:
+    """A durable model request hook's enqueued message travels in the unit's recorded result.
+
+    The replay gets the recorded result without running the hook again, and the message reaches the
+    history on both runs exactly as in a plain run.
     """
+    plain = await Agent(
+        TestModel(call_tools=[]), name='enqueue_before_model', capabilities=[EnqueueInBeforeModelRequest()]
+    ).run('test')
+    capability = EnqueueInBeforeModelRequest()
     agent = Agent(
         TestModel(call_tools=[]),
         name='enqueue_before_model',
-        capabilities=[EnqueueInBeforeModelRequest(), RecordingDurability()],
+        capabilities=[capability, ReplayingDurability()],
     )
 
-    with pytest.raises(UserError) as exc_info:
-        await agent.run('test')
+    first = await agent.run('test')
+    replayed = await agent.run('test')
 
-    assert str(exc_info.value) == snapshot(
-        "`ctx.enqueue()` is not supported inside a durable unit: the durable runtime replays the unit's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from journal-level code instead."
+    assert capability.calls == 1
+    assert _history_shape(plain.all_messages()) == snapshot(
+        [[('user-prompt', 'test')], [('user-prompt', 'later')], [('text', 'success (no tool calls)')]]
     )
+    assert _history_shape(first.all_messages()) == _history_shape(plain.all_messages())
+    assert _history_shape(replayed.all_messages()) == _history_shape(plain.all_messages())
 
 
 class RecordModelInBeforeModelRequest(AbstractCapability[Any]):
