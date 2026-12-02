@@ -15655,7 +15655,11 @@ async def test_server_history_conflicting_answers_for_one_tool_call_fail_the_req
     ],
 )
 async def test_server_history_repeated_identical_answer_runs_the_tool_once(held: str, expected: list[Any]):
-    """A tool call answered twice with the same answer resumes the run, and the tool runs once."""
+    """A tool call answered twice with the same answer resumes the run, and the tool runs once.
+
+    This stays offline, without a recorded provider: what it checks is the answer the adapter takes from the
+    request before the run resumes, and no provider response can change that.
+    """
     events, deleted = await _answer_pending_delete(held, True, True)
 
     assert events == expected
