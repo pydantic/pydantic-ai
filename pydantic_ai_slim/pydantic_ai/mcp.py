@@ -9,7 +9,7 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -1689,7 +1689,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return result
 
     @asynccontextmanager
-    async def _calling_run(self) -> AsyncIterator[None]:
+    async def _calling_run(self) -> AsyncGenerator[None]:
         """Record the current run as calling a tool for the duration of the call."""
         if (run_context := get_current_run_context()) is None:
             yield

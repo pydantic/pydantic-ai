@@ -72,6 +72,7 @@ from pydantic_ai.toolsets._instruction_collection import (
     make_contribution,
 )
 from pydantic_ai.usage import RunUsage
+from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
@@ -1041,7 +1042,9 @@ class TestMCPToolsetIntegration:
         calling_agent = Agent(FunctionModel(call_sample_text), deps_type=str, toolsets=[toolset])
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with opening_agent.iter('Hello', deps='opening run') as opening_run:
-                await opening_run.next(opening_run.next_node)
+                node = opening_run.next_node
+                assert not isinstance(node, End)
+                await opening_run.next(node)
                 assert toolset.is_running
                 await calling_agent.run('Hello', deps='calling run')
         await transport.close()
