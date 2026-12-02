@@ -28,10 +28,12 @@ from pydantic_ai_harness.planning import (
     SqlitePlanStore,
     TaskStatus,
 )
-from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.runtime.sessions import PLAN_DATABASE as PLAN_DATABASE
+from pydantic_ai_pax.plugins import ConversationDeleted, DepsT, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+PLAN_DATABASE = 'plan.db'
+"""The plans' database, in the folder that holds the settings database and `sessions.db`."""
 
 _MARKS = {
     TaskStatus.pending: ('◻', ''),
@@ -43,22 +45,11 @@ _MARKS = {
 """Each status's mark and the theme role its step is painted in; `''` keeps the terminal's colour."""
 
 
-class _ShownPlanStore(SqlitePlanStore):
-    """A conversation's plan in `plan.db`, keeping the steps it last read for the panel to draw."""
-
-    shown: Sequence[PlanItem] = ()
-
-    async def get_items(self) -> list[PlanItem]:
-        # Every plan tool reads the plan back after its last change, before it reports the change.
-        self.shown = await super().get_items()
-        return self.shown
-
-
 @dataclass
 class _TrackedRun:
     """A shown conversation's active run: its store and the plan-changing tool calls queued to render."""
 
-    store: _ShownPlanStore
+    store: SqlitePlanStore
     call_ids: set[str] = field(default_factory=set[str])
 
 
@@ -71,7 +62,7 @@ class _PlanPanels(AbstractCapability[DepsT]):
         default_factory=dict[str, Sequence[PlanItem]], init=False, repr=False
     )
 
-    def track(self, run_id: str | None, store: _ShownPlanStore) -> None:
+    def track(self, run_id: str | None, store: SqlitePlanStore) -> None:
         self._runs[run_id] = _TrackedRun(store)
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
@@ -87,7 +78,7 @@ class _PlanPanels(AbstractCapability[DepsT]):
         self, ctx: RunContext[DepsT], event: PlanCreatedEvent | PlanUpdatedEvent | PlanDeletedEvent
     ) -> None:
         if event.tool_call_id is not None and (tracked := self._runs.get(ctx.run_id)) is not None:
-            self._panels[event.tool_call_id] = tracked.store.shown
+            self._panels[event.tool_call_id] = await tracked.store.get_items()
             tracked.call_ids.add(event.tool_call_id)
 
     def take(self, tool_call_id: str) -> Sequence[PlanItem] | None:
@@ -134,12 +125,16 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         if self._database is not None:
             await to_thread.run_sync(_create_private, self._database)
 
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        if self._database is not None and await to_thread.run_sync(self._database.exists):
+            await SqlitePlanStore(str(self._database), session=event.conversation_id).set_items([])
+
     def _store(self, ctx: RunContext[DepsT]) -> PlanStore:
         """The plan of the conversation on screen; any other run, such as a delegated task's, plans in memory."""
         conversation_id = self.host.conversation.conversation_id
         if self._database is None or ctx.conversation_id != conversation_id:
             return InMemoryPlanStore()
-        store = _ShownPlanStore(str(self._database), session=conversation_id)
+        store = SqlitePlanStore(str(self._database), session=conversation_id)
         self._panels.track(ctx.run_id, store)
         return store
 

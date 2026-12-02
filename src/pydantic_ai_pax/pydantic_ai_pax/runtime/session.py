@@ -65,7 +65,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
-from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
@@ -694,6 +694,8 @@ class Session(Generic[DepsT, OutputT]):
         """The Git checkout `workspace` is in, read once, when a session is first saved here."""
         self.on_change: Callable[[ConversationChanged], Awaitable[None]] | None = None
         """Told when `conversation_id` or `title` changes; the shell fires it to plugins."""
+        self.on_delete: Callable[[ConversationDeleted], Awaitable[None]] | None = None
+        """Told when a conversation is deleted or an explicit unused ID is claimed; the shell fires it to plugins."""
         self.claim: Callable[[str], AbstractContextManager[None]] = lambda conversation_id: nullcontext()
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
@@ -790,6 +792,11 @@ class Session(Generic[DepsT, OutputT]):
         if self.on_change is not None:
             await self.on_change(ConversationChanged(conversation_id=identity[0], title=identity[1]))
 
+    async def deleted(self, conversation_id: str) -> None:
+        """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
+        if self.on_delete is not None:
+            await self.on_delete(ConversationDeleted(conversation_id=conversation_id))
+
     async def clear(self, conversation_id: str | None = None) -> None:
         """Start a new conversation without replacing the agent or plugins.
 
@@ -801,6 +808,7 @@ class Session(Generic[DepsT, OutputT]):
             if self.repl_states is not None:
                 # A REPL left by a session deleted outside Pax must not reach the new conversation.
                 await to_thread.run_sync(self.repl_states.delete, conversation_id)
+            await self.deleted(conversation_id)
         cleared = len(self._messages)
         self.replace_messages(())
         telemetry.record('conversation cleared', messages=cleared)
@@ -832,6 +840,8 @@ class Session(Generic[DepsT, OutputT]):
         )
         self.summary = await self.conversations.save(summary=await self._with_checkout(copy), messages=self._messages)
         await self._copy_repl(source.id, self.summary.id)
+        if conversation_id is not None:
+            await self.deleted(conversation_id)
         telemetry.record('conversation forked', messages=len(self._messages))
         await self._publish()
         return f'Forked {source.title} ({source.id}) into {self.summary.id}.'

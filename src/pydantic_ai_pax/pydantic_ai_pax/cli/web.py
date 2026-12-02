@@ -172,8 +172,8 @@ async def _serve_web(
                 await shell.loader.load(WEB)
             web = _loaded_web(shell.loader)
             assert web is not None, 'a failed load raises'
-            if resume is not None:
-                shell.session.record_resumed()
+            # Now that observability has subscribed and plugins have loaded.
+            await shell.sessions.finish_start()
             if notice:
                 console.print(notice, markup=False)
             # Before the page is reachable, so a browser opening a session at once finds Pax serving them.

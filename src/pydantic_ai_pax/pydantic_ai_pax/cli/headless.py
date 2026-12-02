@@ -114,9 +114,8 @@ async def run_headless(
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)
                     await _load_plugins(shell.loader)
-                    if resume is not None:
-                        # Now that observability has subscribed, under the restored conversation.
-                        shell.session.record_resumed()
+                    # Now that observability has subscribed and plugins have loaded.
+                    await shell.sessions.finish_start()
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     try:

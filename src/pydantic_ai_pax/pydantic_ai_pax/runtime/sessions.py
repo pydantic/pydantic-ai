@@ -16,7 +16,6 @@ from rich.console import Console
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.step_persistence import StepPersistence
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationOrder,
@@ -52,9 +51,6 @@ DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 ResultT = TypeVar('ResultT')
 
-PLAN_DATABASE = 'plan.db'
-"""The plans' database, in the folder that holds the settings database and `sessions.db`."""
-
 
 class Sessions(Generic[DepsT, OutputT]):
     """One session's services, over the naming worker its process shares; nothing is module-global."""
@@ -81,6 +77,8 @@ class Sessions(Generic[DepsT, OutputT]):
         self.context = context
         self.launched = launched
         """The conversation ID launch options picked, carried across `/reload`."""
+        self._claimed_id: str | None = None
+        """An explicit `--session-id` applied before plugins loaded, waiting to fire `ConversationDeleted`."""
         self.quiet: Callable[[], AbstractAsyncContextManager[None]] = nullcontext
         """Entered to tell plugins about a background rename; the shell holds it until no turn or command runs."""
         self.naming = NamingClient(
@@ -259,9 +257,18 @@ class Sessions(Generic[DepsT, OutputT]):
             notice = f'{notice}\n{await self.session._fork(session_id)}'  # pyright: ignore[reportPrivateUsage]
         elif session_id is not None:
             await self.session.clear(session_id)
+        if session_id is not None:
+            self._claimed_id = self.session.conversation_id
         if notice or session_id is not None:
             self.launched = self.session.conversation_id
         return notice
+
+    async def finish_start(self) -> None:
+        """Complete a startup `start()` once plugins have loaded: record any resume and clear any explicit ID."""
+        self.session.record_resumed()
+        if (claimed := self._claimed_id) is not None:
+            self._claimed_id = None
+            await self.session.deleted(claimed)
 
     @property
     def chosen(self) -> bool:
@@ -315,11 +322,12 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('Session changed. Refresh and rename again.')
 
     async def delete(self, conversation_id: str) -> None:
-        """Delete a saved conversation, not the current one, with its Monty state and todo plan; one running elsewhere is refused."""
+        """Delete a saved conversation, not the current one, with its Monty state; one running elsewhere is refused."""
         if conversation_id == self.session.conversation_id:
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
         await self._delete(source)
+        await self.session.deleted(source.id)
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
@@ -384,9 +392,14 @@ class Sessions(Generic[DepsT, OutputT]):
             return self._browser_entries(saved, imports.listing(query, limit), limit=limit, archived=archived)
 
         retitled: dict[str, str] = {}
+        deleted: list[str] = []
 
         async def archive(source: ConversationSummary, archived: bool) -> None:
             await (self.archive(source.id) if archived else self.unarchive(source.id))
+
+        async def delete(source: ConversationSummary) -> None:
+            await self._delete(source)
+            deleted.append(source.id)
 
         async def rename(source: ConversationSummary, title: str) -> None:
             await self._rename_saved(source, title)
@@ -400,7 +413,7 @@ class Sessions(Generic[DepsT, OutputT]):
                 active_id=self.session.summary.id,
                 refresh=listing,
                 preview=lambda session_id: apply(self._preview(session_id, imports=imports)),
-                delete=lambda source: apply(self._delete(source)),
+                delete=lambda source: apply(delete(source)),
                 rename=lambda source, title: apply(rename(source, title)),
                 archive=lambda source, archived: apply(archive(source, archived)),
                 # Saved sessions have a revision; one that is not yet imported has none.
@@ -408,9 +421,11 @@ class Sessions(Generic[DepsT, OutputT]):
             ).run()
 
         selected = await run_worker(browse)
-        # Plugins hear of a rename once the browser has closed, so none of them draws over it.
+        # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
             await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
+        for deleted_id in deleted:
+            await self.session.deleted(deleted_id)
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:
@@ -433,14 +448,11 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then its `run_code` REPL and todo plan; one another live session holds is refused."""
+        """Delete a saved session, then its `run_code` REPL; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
-        plan_database = self.store.database.with_name(PLAN_DATABASE)
-        if await run_sync(plan_database.exists):
-            await SqlitePlanStore(str(plan_database), session=source.id).set_items([])
 
     async def _preview(self, conversation_id: str, *, imports: ImportCatalog) -> str:
         try:

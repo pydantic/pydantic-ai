@@ -5,7 +5,12 @@ import stat
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 
+import anyio
+import pytest
 from inline_snapshot import snapshot
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 
@@ -25,19 +30,26 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.planning import PlanItem, Planning, SqlitePlanStore, TaskStatus
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax import DEFAULT_PLUGINS, chat
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, render_plan_panel
-from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.cli import headless, web
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import ConversationDeleted, LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.runtime.sessions import Sessions
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
+from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
+
+from .._timeouts import READINESS_WAIT_TIMEOUT
+
+REUSED_ID = '0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
 
 PLAN = [
     {'id': 'migrate', 'content': 'Add the migration', 'status': 'completed'},
@@ -109,6 +121,7 @@ class Shell:
         )
         self.plugin: LoadedPlugin[None] = load_plugin(PlanningPlugin, host)
         self.session.plugins = self.plugin.capabilities
+        self.session.on_delete = self.plugin.dispatch
 
     async def start(self) -> None:
         await self.plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
@@ -149,7 +162,7 @@ async def test_the_plan_follows_the_conversation_through_resume_and_new(tmp_path
     assert stat.S_IMODE(database.stat().st_mode) == 0o600
 
 
-async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path) -> None:
+async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = Script()
     settings_database = tmp_path / 'config.db'
     first = Shell(tmp_path, script, settings_database=settings_database)
@@ -162,42 +175,175 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path) -> None:
     await second.session.prompt('plan')
     second_id = second.session.conversation_id
 
-    # Deleting runs through `Sessions.delete` (no `planning` plugin loaded), removing only the deleted session's plan.
-    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    context = CommandContext(
-        settings=Settings(model=None),
-        store=SettingsStore(settings_database),
-        apply_setting=lambda key, settings: None,
-    )
-    service = Sessions(
-        session=Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path),
-        store=store,
-        context=context,
-    )
-    await service.delete(first_id)
-
     database = tmp_path / PLAN_DATABASE
-    assert await SqlitePlanStore(str(database), session=first_id).get_items() == []
-    kept = await SqlitePlanStore(str(database), session=second_id).get_items()
-    assert [item.id for item in kept] == ['migrate', 'endpoint', 'tests']
+    planning_builtin = PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=True)
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, session_namer=False),
+        store=SettingsStore(settings_database),
+        builtin_plugins=(planning_builtin,),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        # `host.sessions.delete` dispatches `ConversationDeleted` and removes only the deleted session's plan.
+        await shell.sessions.delete(first_id)
+        assert await SqlitePlanStore(str(database), session=first_id).get_items() == []
+        kept = await SqlitePlanStore(str(database), session=second_id).get_items()
+        assert [item.id for item in kept] == ['migrate', 'endpoint', 'tests']
 
-    # Deleting a session when `plan.db` does not exist never creates one.
+        # Deleting from the `/resume` browser notifies plugins only once the browser closes.
+        seen_deleted: list[str] = []
+        original_on_delete = shell.session.on_delete
+        assert original_on_delete is not None
+
+        async def record_delete(event: ConversationDeleted) -> None:
+            seen_deleted.append(event.conversation_id)
+            await original_on_delete(event)
+
+        shell.session.on_delete = record_delete
+
+        def delete_in_browser(browser: SessionBrowser) -> str:
+            browser.reload()
+            assert browser.selected is not None and browser.selected.id == second_id
+            browser.delete(browser.selected)
+            assert seen_deleted == []
+            return ''
+
+        monkeypatch.setattr(SessionBrowser, 'run', delete_in_browser)
+        assert await shell.sessions.browse(None) == ''
+        assert seen_deleted == [second_id]
+        assert await SqlitePlanStore(str(database), session=second_id).get_items() == []
+    finally:
+        await shell.close('exit')
+
+    # Deleting when `plan.db` does not exist, or on a host without a settings database, never creates `plan.db`.
     no_plan_dir = tmp_path / 'no_plan'
     no_plan_dir.mkdir()
-    no_plan_store = SqliteSessionStore(database=no_plan_dir / 'sessions.db')
-    ephemeral = Session(Agent(TestModel()), deps=None, conversations=no_plan_store, workspace=no_plan_dir)
-    await ephemeral.prompt('hi')
-    no_plan_service = Sessions(
-        session=Session(Agent(TestModel()), deps=None, conversations=no_plan_store, workspace=no_plan_dir),
-        store=no_plan_store,
-        context=CommandContext(
-            settings=Settings(model=None),
-            store=SettingsStore(no_plan_dir / 'config.db'),
-            apply_setting=lambda key, settings: None,
+    unstarted = load_plugin(
+        PlanningPlugin,
+        PluginHost[None](
+            name='planning',
+            console=Console(file=io.StringIO()),
+            settings={},
+            settings_database=no_plan_dir / 'config.db',
         ),
     )
-    await no_plan_service.delete(ephemeral.conversation_id)
+    await unstarted.dispatch(ConversationDeleted(conversation_id='missing'))
     assert not (no_plan_dir / PLAN_DATABASE).exists()
+
+    in_memory = load_plugin(
+        PlanningPlugin,
+        PluginHost[None](name='planning', console=Console(file=io.StringIO()), settings={}, settings_database=None),
+    )
+    await in_memory.dispatch(ConversationDeleted(conversation_id='missing'))
+
+
+async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
+    """`Session.clear(id)` and `Session._fork(id)` drop any plan left under an ID deleted outside Pax."""
+    script = Script()
+    settings_database = tmp_path / 'config.db'
+    database = tmp_path / PLAN_DATABASE
+    shell = Shell(tmp_path, script, settings_database=settings_database)
+    await shell.start()
+
+    # Write a stale plan under `REUSED_ID` with no saved session row in `sessions.db`.
+    await SqlitePlanStore(str(database), session=REUSED_ID).set_items([PlanItem(id='old', content='Old step')])
+    await shell.session.clear(REUSED_ID)
+    assert await SqlitePlanStore(str(database), session=REUSED_ID).get_items() == []
+    await shell.session.prompt('read')
+    assert 'No plan yet.' in script.results[-1]
+
+    # Forking into an explicit unused ID also clears any stale plan left under that ID.
+    other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+    await SqlitePlanStore(str(database), session=other_id).set_items([PlanItem(id='stale', content='Stale step')])
+    await shell.session._fork(other_id)  # pyright: ignore[reportPrivateUsage]
+    assert await SqlitePlanStore(str(database), session=other_id).get_items() == []
+    await shell.session.prompt('read')
+    assert 'No plan yet.' in script.results[-1]
+
+
+async def test_startup_session_id_clears_a_stale_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--session-id` drops any stale plan once plugins load, across terminal, headless, and web launches."""
+    monkeypatch.chdir(tmp_path)
+    settings_database = tmp_path / 'config.db'
+    database = tmp_path / PLAN_DATABASE
+    store = SettingsStore(settings_database)
+    planning_builtin = PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=True)
+    store.save_plugin(planning_builtin)
+
+    async def seed_stale(session_id: str) -> None:
+        await SqlitePlanStore(str(database), session=session_id).set_items([PlanItem(id='old', content='Old step')])
+
+    # Terminal launch (`chat(..., session_id=...)`).
+    await seed_stale(REUSED_ID)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text('/exit\n')
+        await chat(
+            Agent(TestModel()),
+            deps=None,
+            console=Console(file=io.StringIO()),
+            store=store,
+            builtin_plugins=(planning_builtin,),
+            session_id=REUSED_ID,
+        )
+    assert await SqlitePlanStore(str(database), session=REUSED_ID).get_items() == []
+
+    # Headless launch (`pax -p ... --session-id ...`).
+    script = Script()
+    await seed_stale(REUSED_ID)
+    monkeypatch.setattr(
+        headless,
+        'create_agent',
+        lambda: create_stock_agent(FunctionModel(script.respond, stream_function=script.stream)),
+    )
+    assert (
+        await headless.run_headless(
+            text='read',
+            settings=Settings(model=None, code_mode=False),
+            store=store,
+            project=ProjectSettings(),
+            session_id=REUSED_ID,
+        )
+        == 0
+    )
+    assert 'No plan yet.' in script.results[-1]
+    assert await SqlitePlanStore(str(database), session=REUSED_ID).get_items() == []
+
+    # Web launch (`pax --web --session-id ...`), with a second unused ID since the headless run saved `REUSED_ID`.
+    web_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+    await seed_stale(web_id)
+    opened: list[str] = []
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
+    ready = anyio.Event()
+
+    class _Output(io.StringIO):
+        def write(self, s: str) -> int:
+            if 'Press Ctrl+C to quit.' in s:
+                ready.set()
+            return super().write(s)
+
+    with anyio.move_on_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: web.run_web(
+                    settings_for=lambda _project: Settings(model='test'),
+                    store=store,
+                    project=ProjectSettings(),
+                    console=Console(file=_Output(), force_terminal=False, width=200),
+                    session_id=web_id,
+                    port=0,
+                )
+            )
+            await ready.wait()
+            group.cancel_scope.cancel()
+    assert await SqlitePlanStore(str(database), session=web_id).get_items() == []
 
 
 async def test_each_change_draws_the_plan_once(tmp_path: Path) -> None:

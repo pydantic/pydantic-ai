@@ -633,6 +633,7 @@ def create_shell(
     session.on_change = _ConversationFooter(
         status=status, fire=loader.fire, shown=session.conversation_id, history=lambda: session.messages
     ).changed
+    session.on_delete = loader.fire
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
