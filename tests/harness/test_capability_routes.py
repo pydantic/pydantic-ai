@@ -340,10 +340,11 @@ async def _native(calls: Calls, directory: Path) -> RouteRun:
     return RouteRun(result.all_messages(), _ran(calls, observer))
 
 
-async def _through(route: Route, calls: Calls, directory: Path, kernel: IPythonKernel | None = None) -> RouteRun:
-    """What the calls do on `route`."""
+async def _through(
+    route: Route, calls: Calls, native: RouteRun, directory: Path, kernel: IPythonKernel | None = None
+) -> RouteRun:
+    """What the calls do on `route`, given what they did natively."""
     if route == 'type_adapter':
-        native = await _native(calls, directory)
         loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
         return RouteRun(loaded, native.ran)
     capabilities, observer = await _built(calls, directory)
@@ -414,7 +415,7 @@ async def _assert_same(name: str, route: Route, directory: Path, kernel: IPython
     calls = _calls(name)
     native = await _native(calls, directory / 'native')
     assert native.ran, 'the calls ran no tool'
-    routed = await _through(route, calls, directory / route, kernel)
+    routed = await _through(route, calls, native, directory / route, kernel)
     with_content = name in PROBES
     expected = typed_history(native.messages, with_content=with_content)
     actual = typed_history(routed.messages, with_content=with_content)

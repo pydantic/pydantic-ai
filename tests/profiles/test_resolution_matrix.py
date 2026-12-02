@@ -1265,7 +1265,6 @@ def test_gateway_gpt_oss_inline_defs():
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -1399,16 +1398,32 @@ def test_huggingface_zai_glm_5_3_inline_defs():
 
 @pytest.mark.skipif(not mistral_imports(), reason='mistral not installed')
 def test_mistral_zai_glm_5_3_flash_inline_defs():
-    """The `zai-glm-5-3` family match covers Flash with inline-defs transformation; unrelated ids are untouched."""
-    expected = snapshot(
+    """The `zai-glm-5-3` family match covers Flash with inline-defs transformation; unrelated ids are untouched.
+
+    Only GLM-5.3 itself is text-only on Mistral's API; Flash reads images. Both always reason and take
+    `'low'`/`'high'` efforts.
+    """
+    assert _normalize(MistralProvider.model_profile('zai-glm-5-3')) == snapshot(
         {
             'tool_call_id_length': 9,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'mistral_reasoning_efforts': frozenset({'low', 'high'}),
+            'supports_image_input': False,
             'supports_inline_system_prompts': True,
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
         }
     )
-    assert _normalize(MistralProvider.model_profile('zai-glm-5-3')) == expected
-    assert _normalize(MistralProvider.model_profile('zai-glm-5-3-flash')) == expected
+    assert _normalize(MistralProvider.model_profile('zai-glm-5-3-flash')) == snapshot(
+        {
+            'tool_call_id_length': 9,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'mistral_reasoning_efforts': frozenset({'low', 'high'}),
+            'supports_inline_system_prompts': True,
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+        }
+    )
     assert _normalize(MistralProvider.model_profile('zai-glm-5-30')) == snapshot(
         {
             'tool_call_id_length': 9,
@@ -1854,6 +1869,55 @@ def test_bedrock_openai():
             'thinking_always_enabled': True,
             'default_framing_announcement': 'always',
             'supports_video_input': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+def test_bedrock_openai_gpt_converse():
+    """Converse GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 force tool use, except GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna.
+
+    Converse accepts a forced `toolChoice` from those three as well, but forcing regressed them in live runs.
+    """
+    assert _normalize(BedrockProvider.model_profile('global.openai.gpt-6-sol')) == snapshot(
+        {
+            'bedrock_supports_tool_choice': True,
+            'bedrock_disallows_sampling_settings': True,
+            'bedrock_supports_stop_sequences': False,
+            'bedrock_thinking_variant': 'openai_responses',
+            'supports_thinking': True,
+            'default_cache_retention': timedelta(seconds=1800),
+            'supports_video_input': False,
+        }
+    )
+    assert {
+        name: _normalize(BedrockProvider.model_profile(f'global.openai.{name}')).get(
+            'bedrock_supports_tool_choice', False
+        )
+        for name in (
+            'gpt-5.6-sol',
+            'gpt-5.6-terra',
+            'gpt-5.6-luna',
+            'gpt-6-sol',
+            'gpt-6-luna',
+            'gpt-6-astra',
+            'gpt-6.1-sol',
+            'gpt-6.1-terra',
+            'gpt-6.2-sol',
+            'gpt-6.2-astra',
+        )
+    } == snapshot(
+        {
+            'gpt-5.6-sol': True,
+            'gpt-5.6-terra': False,
+            'gpt-5.6-luna': False,
+            'gpt-6-sol': True,
+            'gpt-6-luna': False,
+            'gpt-6-astra': True,
+            'gpt-6.1-sol': True,
+            'gpt-6.1-terra': True,
+            'gpt-6.2-sol': True,
+            'gpt-6.2-astra': True,
         }
     )
 
@@ -3112,7 +3176,6 @@ def test_ollama_gpt_oss():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'ignore_streamed_leading_whitespace': True,
             'default_framing_announcement': 'always',
             'supported_native_tools': frozenset(
@@ -3175,7 +3238,6 @@ def test_vllm_gpt_oss_hf_namespace():
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -3641,7 +3703,6 @@ def test_together_qwen():
                     'json_schema_transformer': _GptOssJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -3659,7 +3720,6 @@ def test_together_qwen():
                     'json_schema_transformer': _GptOssJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -3863,7 +3923,6 @@ def test_openai_compatible_groq_route_keeps_json_mode_unset():
                     'json_schema_transformer': _GptOssJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -4804,7 +4863,6 @@ def test_otari_gpt_oss_on_groq():
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -4873,7 +4931,6 @@ def test_stav_gpt_oss():
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -5009,13 +5066,15 @@ def test_crusoe_zai():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_crusoe_harmony():
+    """Crusoe accepts a native mid-conversation `system` message, but gpt-oss's own profile opts out of it."""
     profile = CrusoeProvider.model_profile('openai/gpt-oss-120b')
+    assert profile is not None
+    assert profile.get('supports_inline_system_prompts') is False
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),

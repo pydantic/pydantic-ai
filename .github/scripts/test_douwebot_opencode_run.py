@@ -850,6 +850,13 @@ MISTRAL_THEN_GLM = json.dumps(
 )
 
 
+def test_mistral_runs_declare_deepseek_v4_1_flash_at_high_effort() -> None:
+    """DeepSeek V4.1 Flash on Mistral reasons only when asked to, so each Mistral link's run asks for high effort."""
+    assert read_only_config(agent='reviewer', provider=MISTRAL_DEEPSEEK)['providers'] == {
+        'mistral': {'models': {'deepseek-v4-1-flash-1017': {'settings': {'reasoningEffort': 'high'}}}}
+    }
+
+
 CAPACITY = 'Not enough capacity available for this request, please retry later.'
 
 
