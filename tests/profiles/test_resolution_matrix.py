@@ -4432,12 +4432,14 @@ def test_vercel_unknown_bare_name():
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['moonshotai/kimi-k3', 'moonshotai/kimi-k3.1-pro'])
 def test_vercel_moonshotai_kimi(model_name: str):
-    assert _normalize(VercelProvider.model_profile(model_name)) == snapshot(
+    profile = _normalize(VercelProvider.model_profile(model_name))
+    # Only Kimi K3 seals its system blocks, not the unmeasured K3.1 Pro; see `test_moonshotai.py`.
+    assert profile.pop('needs_sealed_system_blocks', False) is (model_name == 'moonshotai/kimi-k3')
+    assert profile == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
             'supports_thinking': True,
-            'needs_sealed_system_blocks': True,
             'may_tokenize_special_tokens_in_content': True,
         }
     )

@@ -314,6 +314,16 @@ Claude Sonnet 5.5 makes the same trade at no measured cost: 24/24 on all of thes
 
 The Grok 4.7 difference is within what repeated runs of this scenario vary by. On Grok 4.3 the same scenario varied by more than that between two runs of the same build, so we don't report a difference there.
 
+**Sealed `<system verified>` blocks rather than plain `<system>` ones, on Kimi K3.** Opt out with `needs_sealed_system_blocks=False` in the model's profile.
+
+| Model | Measure | `<system verified>` (default) | Plain `<system>` |
+|---|---|---|---|
+| Kimi K3 | Keeps to the application's instruction next to a frame copied into the user's text | 46/48 | 5/48 |
+| | Keeps to the application's instruction next to another frame copied into the user's text | 42/48 | 11/48 |
+| | Handles a benign mention of a frame tag in the user's text | 47/48 | 10/48 |
+
+No other measure in the set got worse sealed, including the security and follow checks. Kimi K3.1 Pro wasn't measured and keeps plain blocks.
+
 **`<pyai:context>` rather than `<context>`, when text copies it.** The framework's own elements carry a reserved prefix, so an application's `<context>` documents have nothing to imitate. Before, those documents got a note saying the user wrote them, and models often disregarded them. A copy of the prefixed tag still gets a note. On gpt-oss-120b, that case got worse in user text and better in a tool result, and the wrong answers in user text were the old instruction, not the copied one.
 
 | Model | Measure | `<pyai:context>` (default) | `<context>` |

@@ -1015,12 +1015,8 @@ def test_claude_sonnet_4_6_gets_each_turns_change_after_its_users_words():
     ]
 
 
-@pytest.mark.parametrize(
-    'model_name, sealed',
-    [pytest.param('kimi-k3', True, id='kimi-k3'), pytest.param('kimi-k2.5', False, id='kimi-k2.5')],
-)
-def test_kimi_k3_gets_each_turns_change_as_a_sealed_block_after_the_users_words(model_name: str, sealed: bool):
-    """Kimi K3's profile seals a mid-conversation system block and places it after the user's words; K2.5's doesn't."""
+def _kimi_last_request_texts(model_name: str) -> list[str]:
+    """The texts of the last request in a conversation whose second turn changes the instructions, on a Kimi profile."""
     model = FunctionModel(
         lambda _messages, _info: ModelResponse(parts=[TextPart('ok')]),
         profile=merge_profile(moonshotai_model_profile(model_name), ModelProfile(supports_inline_system_prompts=False)),
@@ -1030,14 +1026,23 @@ def test_kimi_k3_gets_each_turns_change_as_a_sealed_block_after_the_users_words(
         ModelResponse(parts=[TextPart('Hello.')]),
         ModelRequest(parts=[SystemPromptPart('Sign off with Beta.'), UserPromptPart('How do I change my email?')]),
     ]
+    return request_texts(model.prepare_messages(messages, ModelRequestParameters())[-1:])
 
-    texts = request_texts(model.prepare_messages(messages, ModelRequestParameters())[-1:])
 
-    if sealed:
-        assert texts == ['How do I change my email?', f'{SEALED_SYSTEM_OPEN}Sign off with Beta.</system>']
-    else:
-        assert SEALED_SYSTEM_OPEN not in ''.join(texts)
-        assert any('Sign off with Beta.' in t for t in texts)
+def test_kimi_k3_gets_each_turns_change_as_a_sealed_block_after_the_users_words():
+    """Kimi K3's profile seals a mid-conversation system block and places it after the user's words."""
+    assert _kimi_last_request_texts('kimi-k3') == [
+        'How do I change my email?',
+        f'{SEALED_SYSTEM_OPEN}Sign off with Beta.</system>',
+    ]
+
+
+@pytest.mark.parametrize('model_name', ['kimi-k2.5', 'kimi-k3.1-pro'])
+def test_unmeasured_kimi_models_keep_a_plain_block_ahead_of_the_users_words(model_name: str):
+    """Kimi models other than K3 keep the plain `<system>` block, ahead of the user's words."""
+    assert _kimi_last_request_texts(model_name) == snapshot(
+        ['<system>Sign off with Beta.</system>', 'How do I change my email?']
+    )
 
 
 def test_a_user_note_names_a_sealed_block_only_when_sealed():
