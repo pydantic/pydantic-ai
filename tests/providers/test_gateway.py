@@ -189,6 +189,8 @@ async def test_gateway_api_key_from_environment(env: TestEnv, variables: dict[st
     """The Gateway key comes from `PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`, else `LOGFIRE_API_KEY`.
 
     The key's region still picks the base URL, so a Logfire key reaches its own region's Gateway.
+    Unit (not VCR): the claim is which key the request hook puts on the wire and which regional host it
+    targets, and a recording of the Gateway's auth wouldn't show the header the hook adds.
     """
     for name in _GATEWAY_ENV:
         env.remove(name)
@@ -566,20 +568,23 @@ def test_infer_base_url_no_region():
 
 
 @pytest.mark.parametrize(
-    ('variables', 'base_url'),
+    ('logfire_key', 'variables', 'base_url'),
     [
-        pytest.param({'PYDANTIC_AI_GATEWAY_BASE_URL': 'https://proxy.example.com'}, None, id='base-url-env'),
-        pytest.param({}, 'https://proxy.example.com', id='base-url-argument'),
-        pytest.param({}, 'https://gateway-eu.pydantic.dev/proxy', id='other-region'),
+        pytest.param(
+            'pylf_v1_us_logfire', {'PYDANTIC_AI_GATEWAY_BASE_URL': 'https://proxy.example.com'}, None, id='base-url-env'
+        ),
+        pytest.param('pylf_v1_us_logfire', {}, 'https://proxy.example.com', id='base-url-argument'),
+        pytest.param('pylf_v1_us_logfire', {}, 'https://gateway-eu.pydantic.dev/proxy', id='other-region'),
+        pytest.param('logfire-key', {}, 'https://proxy.example.com', id='key-without-region'),
     ],
 )
 def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
-    env: TestEnv, variables: dict[str, str], base_url: str | None
+    env: TestEnv, logfire_key: str, variables: dict[str, str], base_url: str | None
 ):
     """A key from `LOGFIRE_API_KEY` only goes to the Gateway of its own region, never to a custom base URL."""
     for name in _GATEWAY_ENV:
         env.remove(name)
-    env.set('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    env.set('LOGFIRE_API_KEY', logfire_key)
     for name, value in variables.items():
         env.set(name, value)
     with pytest.raises(UserError, match=re.escape('A custom Pydantic AI Gateway base URL needs')):
