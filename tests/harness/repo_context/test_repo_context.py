@@ -2767,7 +2767,10 @@ class TestExtraSources:
             deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0
         )
         assert inherited_extra_sources(bare_ctx) == []
-        assert await _covered_extra_sources(None, Workspace(LocalWorkspaceBackend(working_dir=tmp_path))) == set()
+        assert (
+            await _covered_extra_sources(None, Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), tmp_path)
+            == set()
+        )
 
         # Untrusted extra source in a child run arrives as a ContextFilePart, never in instructions.
         global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'LOWERED GLOBAL')
@@ -2854,9 +2857,9 @@ class TestExtraSources:
         )
         [after_only] = inherited_extra_sources(after_only_ctx)
         assert after_only.get_ordering() == CapabilityOrdering(wrapped_by=[RepoContext])
-        assert await _covered_extra_sources(wrapped_after, Workspace(LocalWorkspaceBackend(working_dir=repo))) == {
-            (global_file.as_posix(), 'after')
-        }
+        assert await _covered_extra_sources(
+            wrapped_after, Workspace(LocalWorkspaceBackend(working_dir=repo)), repo
+        ) == {(global_file.resolve(), 'after')}
 
         # When `before_run` resolved no existing extra sources, nothing is carried into child runs.
         missing_only = RepoContext[None](extra_sources=('does-not-exist.md',), nested_traversal=False)
@@ -3185,3 +3188,74 @@ class TestExtraSources:
         assert 'SAFE FALLBACK' in child_seen[0]
         assert 'AUTHORIZED RULE' in child_seen[0]
         assert 'PRIVATE ENV SECRET' not in child_seen[0]
+
+    async def test_sub_agents_do_not_drop_inherited_dir_when_child_selects_different_filename(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / 'repo'
+        shared = repo / 'shared'
+        _write(shared / 'CLAUDE.md', 'PARENT CLAUDE RULE')
+        _write(shared / 'AGENTS.md', 'CHILD AGENTS RULE')
+
+        seen_different: list[str] = []
+        seen_empty: list[str] = []
+
+        async def child_diff_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_different.append(info.instructions or '')
+            yield 'diff ok'
+
+        async def child_empty_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_empty.append(info.instructions or '')
+            yield 'empty ok'
+
+        child_diff = Agent(
+            FunctionModel(stream_function=child_diff_stream),
+            deps_type=type(None),
+            name='child_diff',
+            capabilities=[
+                RepoContext[None](extra_sources=('shared',), filenames=('AGENTS.md',), nested_traversal=False)
+            ],
+        )
+        child_empty = Agent(
+            FunctionModel(stream_function=child_empty_stream),
+            deps_type=type(None),
+            name='child_empty',
+            capabilities=[
+                RepoContext[None](extra_sources=('shared',), filenames=('MISSING.md',), nested_traversal=False)
+            ],
+        )
+
+        step = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'child_diff', 'task': 'one'}),
+                        tool_call_id='c1',
+                    ),
+                    1: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'child_empty', 'task': 'two'}),
+                        tool_call_id='c2',
+                    ),
+                }
+            else:
+                yield 'done'
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](extra_sources=('shared',), filenames=('CLAUDE.md',), nested_traversal=False),
+                SubAgents(agents=[SubAgent(child_diff), SubAgent(child_empty)], agent_folders=None),
+            ],
+        )
+        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+
+        assert 'PARENT CLAUDE RULE' in seen_different[0]
+        assert 'CHILD AGENTS RULE' in seen_different[0]
+        assert 'PARENT CLAUDE RULE' in seen_empty[0]
