@@ -77,6 +77,8 @@ class Sessions(Generic[DepsT, OutputT]):
         self.context = context
         self.launched = launched
         """The conversation ID launch options picked, carried across `/reload`."""
+        self._claimed_id: str | None = None
+        """An explicit `--session-id` applied before plugins loaded, waiting to fire `ConversationDeleted`."""
         self.quiet: Callable[[], AbstractAsyncContextManager[None]] = nullcontext
         """Entered to tell plugins about a background rename; the shell holds it until no turn or command runs."""
         self.naming = NamingClient(
@@ -250,6 +252,7 @@ class Sessions(Generic[DepsT, OutputT]):
         resume_from: ImportSource | None = None,
         session_id: str | None = None,
         fork: bool = False,
+        defer_notify: bool = False,
     ) -> str:
         """Apply the launch options and return the notice to show.
 
@@ -258,6 +261,8 @@ class Sessions(Generic[DepsT, OutputT]):
         ID; otherwise `session_id` names the new conversation. Raises `ValueError` for options
         Claude Code would refuse, before changing anything.
         A named `resume` is not shown yet: the caller records and shows it once plugins have loaded.
+        `defer_notify=True` holds back `ConversationDeleted(reason='reused')` for an explicit `session_id`
+        until `finish_start()` runs after startup plugins load.
         """
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
         if resume:
@@ -272,12 +277,21 @@ class Sessions(Generic[DepsT, OutputT]):
             notice = ''
         if fork and notice:
             # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
-            notice = f'{notice}\n{await self.session._fork(session_id)}'  # pyright: ignore[reportPrivateUsage]
+            notice = f'{notice}\n{await self.session._fork(session_id, notify=not defer_notify)}'  # pyright: ignore[reportPrivateUsage]
         elif session_id is not None:
-            await self.session.clear(session_id)
+            await self.session.clear(session_id, notify=not defer_notify)
+        if defer_notify and session_id is not None:
+            self._claimed_id = self.session.conversation_id
         if notice or session_id is not None:
             self.launched = self.session.conversation_id
         return notice
+
+    async def finish_start(self) -> None:
+        """Complete a startup `start()` once plugins have loaded: record any resume and clear any explicit ID."""
+        self.session.record_resumed()
+        if (claimed := self._claimed_id) is not None:
+            self._claimed_id = None
+            await self.session.deleted(claimed, reason='reused')
 
     @property
     def chosen(self) -> bool:
@@ -336,6 +350,7 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
         await self._delete(source)
+        await self.session.deleted(source.id, reason='deleted')
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
@@ -420,9 +435,14 @@ class Sessions(Generic[DepsT, OutputT]):
             return self._browser_entries(saved, on_disk(query, limit), limit=limit, archived=archived, source=source)
 
         retitled: dict[str, str] = {}
+        deleted: list[str] = []
 
         async def archive(source: ConversationSummary, archived: bool) -> None:
             await (self.archive(source.id) if archived else self.unarchive(source.id))
+
+        async def delete(source: ConversationSummary) -> None:
+            await self._delete(source)
+            deleted.append(source.id)
 
         async def rename(source: ConversationSummary, title: str) -> None:
             await self._rename_saved(source, title)
@@ -436,7 +456,7 @@ class Sessions(Generic[DepsT, OutputT]):
                 active_id=self.session.summary.id,
                 refresh=listing,
                 preview=lambda session_id: apply(self._preview(session_id, imports=imports)),
-                delete=lambda source: apply(self._delete(source)),
+                delete=lambda source: apply(delete(source)),
                 rename=lambda source, title: apply(rename(source, title)),
                 archive=lambda source, archived: apply(archive(source, archived)),
                 # Saved sessions have a revision; one that is not yet imported has none.
@@ -450,9 +470,11 @@ class Sessions(Generic[DepsT, OutputT]):
             return browser.run()
 
         selected = await run_worker(browse)
-        # Plugins hear of a rename once the browser has closed, so none of them draws over it.
+        # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
             await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
+        for deleted_id in deleted:
+            await self.session.deleted(deleted_id, reason='deleted')
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:
