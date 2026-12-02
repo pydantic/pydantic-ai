@@ -44,12 +44,6 @@ SUPPORT: Mapping[str, Support] = {
         match='`IPythonCodeMode` is not supported under durable execution',
         issue=14494,
     ),
-    'ModelFallback': Support(
-        'broken',
-        "a fallback model named by a string that `ResolveModelId` builds isn't carried across the boundary by name",
-        match=r"The model instance '[^']+' was not registered with `TemporalDurability`",
-        issue=13249,
-    ),
     'Planning': Support(
         'refused',
         'its tools emit plan events, which Temporal refuses from an activity',
