@@ -195,7 +195,7 @@ Canonical guidance: [MCP capability](docs/capabilities/mcp.md), [MCP clients](do
 
 ### Persistent state and tenant identity
 
-The application must bind conversations, response identifiers, memory namespaces, deferred results, Code Mode REPL state, and workspace reattachment to the authorized user. An identifier supplied by a client is not proof of ownership.
+The application must bind conversations, response identifiers, memory namespaces, deferred results, Code Mode REPL state, and workspace reattachment to the authorized user. An identifier supplied by a client is not proof of ownership. A run's `user_id` is set only by the application: the UI adapters ignore one a client sends, and it is never read from message history.
 
 Anthropic message threads (`anthropic_previous_message_id`) continue from the response ID in the message history. With `history_digest_key` set, that response's `history_digest` is an HMAC covering its ID and thread fingerprint, so a client can't continue another conversation's thread, or its own under other instructions or tools. Without the key, a client can compute the digest itself, so the application must not enable threads for client-held history.
 
@@ -221,11 +221,11 @@ A setting that suppresses one content field does not establish that the same con
 
 Span attributes, both conversation IDs included, label telemetry; they don't prove who owns a conversation. Logfire copies the baggage of an incoming request onto each span by default. Pydantic AI removes only `pydantic_ai.root_conversation_id` from it, and only for the spans of an agent run, so an application that adds up cost or bills by span attributes for clients it doesn't trust should set `logfire.configure(distributed_tracing=False)` or drop the `baggage` header at its edge.
 
-A run's `user_id` identifies an end user, so where it goes matters. Pydantic AI never sends it to a model provider; an application that does so through a provider's end-user setting, such as OpenAI's `openai_safety_identifier`, discloses it to that provider, and should send a hash, as the [run user docs](docs/agent.md#run-user-id) recommend. Only the operator sets it: the UI adapters ignore any `user_id` a client sends, and it is never read from message history.
+Pydantic AI never sends a run's `user_id` to a model provider. An application that sends it through a provider's end-user setting, such as OpenAI's `openai_safety_identifier`, discloses it to that provider, and should send a keyed hash, as the [run user ID docs](docs/agent.md#run-user-id) recommend.
 
 Configuration also carries secrets. Request settings such as extra headers and bodies, native-tool credentials, and identifiers derived from a URL can hold credentials, because a URL can carry one in its user info, path or query. Keep them out of traces, frontend events, and durable activity names. A credential must reach only the service it was issued for. One that reaches another service, or an audience the application did not choose such as end users' browsers, breaks a boundary; one that reaches only the application's own traces or logs is a bug. A provider's `base_url` is part of that service: the provider sends its credentials there, OAuth subscription tokens included, and the Codex and ChatGPT providers inject theirs only over HTTPS and only to the `base_url` origin (host and port).
 
-Canonical guidance: [Logfire](docs/logfire.md), [instrumentation](docs/capabilities/instrumentation.md), [Pax telemetry](src/pydantic_ai_pax/docs/reference.md#telemetry-and-references), [Pax storage and authentication](src/pydantic_ai_pax/README.md), [tool output limits](docs/harness/tool-output-limits.md), and [work log stores](docs/harness/work-log.md#stores).
+Canonical guidance: [Logfire](docs/logfire.md), [instrumentation](docs/capabilities/instrumentation.md), [Pax telemetry](src/pydantic_ai_pax/docs/reference.md#telemetry-and-references), [Pax storage and authentication](src/pydantic_ai_pax/README.md), [tool output limits](docs/harness/tool-output-limits.md), [work log stores](docs/harness/work-log.md#stores), and [run user ID](docs/agent.md#run-user-id).
 
 ### Availability and resource lifetime
 

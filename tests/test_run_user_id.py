@@ -6,6 +6,8 @@ import asyncio
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
 
@@ -163,3 +165,17 @@ async def test_wrapper_agent_forwards_user_id():
         async for _ in agent_run:
             pass
     assert seen == ['u-w', 'u-w']
+
+
+async def test_user_id_never_reaches_the_model_request():
+    """The model gets neither the user ID nor an end-user setting derived from it unless the application adds one."""
+    seen: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr((messages, info.model_settings, info.model_request_parameters)))
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model)).run('hi', user_id='user-42')
+
+    assert seen
+    assert all('user-42' not in request for request in seen)
