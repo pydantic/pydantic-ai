@@ -34,6 +34,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import MCPPlugin, MCPServers, MCPSettings, MCPStore, ServerEntry, StdioServer
+from pydantic_ai_pax.mcp.settings import Servers
 from pydantic_ai_pax.mcp.store import ProjectFile
 from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -128,7 +129,7 @@ async def run_session(
     store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
     store.trust(*store.project_files())
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=output or io.StringIO()), settings={})
-    servers = {} if plugged is None else {'plugged': plugged}
+    servers: Servers = {} if plugged is None else {'plugged': plugged}
     plugin = MCPPlugin(host, MCPSettings(servers=servers), store=store)
     settings = SettingsStore(folder / 'config.db')
     if trusted is not None:
