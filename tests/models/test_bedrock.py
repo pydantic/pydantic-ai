@@ -4721,6 +4721,40 @@ async def test_gateway_bedrock_openai_tool_choice_required(
     )
 
 
+async def test_gateway_bedrock_openai_single_forced_tool(
+    allow_model_requests: None, gateway_api_key: str | None
+) -> None:
+    """GPT-6.1 Terra's profile enables forced tool choice, so a single forced tool is sent as Converse's `tool` choice."""
+    provider = gateway_provider(
+        'bedrock',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=provider)
+    weather = ToolDefinition(
+        name='get_weather', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
+    )
+    clock = ToolDefinition(
+        name='get_time', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
+    )
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        response = await model.request(
+            [ModelRequest.user_text_prompt('What time is it in Paris?')],
+            BedrockModelSettings(tool_choice=['get_weather']),
+            ModelRequestParameters(function_tools=[weather, clock]),
+        )
+
+    assert [
+        ([tool['toolSpec']['name'] for tool in sent['toolConfig']['tools']], sent['toolConfig'].get('toolChoice'))
+        for sent in sent_requests
+    ] == snapshot([(['get_weather', 'get_time'], {'tool': {'name': 'get_weather'}})])
+    assert response.parts[-1] == snapshot(
+        ToolCallPart(
+            tool_name='get_weather', args={'city': 'Paris'}, tool_call_id='call_416ae9179d05533d85a12248dc075906'
+        )
+    )
+
+
 async def test_bedrock_thinking_false_openai_responses_variant_always_on(
     allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
 ) -> None:
