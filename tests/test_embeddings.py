@@ -1657,6 +1657,25 @@ class TestBedrock:
                     await model.embed(['first', 'second'], input_type='document')
                 assert pytest.RaisesGroup(ModelAPIError, ModelRateLimitError).matches(exc_info.value.__context__)
 
+    async def test_failed_request_stops_requests_not_yet_sent(self, bedrock_provider: BedrockProvider):
+        """Once a request fails, the requests still waiting for a `bedrock_max_concurrency` slot aren't sent."""
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error_response = {
+            'Error': {'Code': 'ValidationException', 'Message': 'Invalid input'},
+            'ResponseMetadata': {'HTTPStatusCode': 400},
+        }
+        settings = BedrockEmbeddingSettings(bedrock_max_concurrency=1)
+
+        with patch.object(
+            model.client,
+            'invoke_model',
+            side_effect=ClientError(error_response, 'InvokeModel'),  # pyright: ignore[reportArgumentType]
+        ) as invoke_model:
+            with pytest.raises(ModelHTTPError) as exc_info:
+                await model.embed(['a', 'b', 'c'], input_type='document', settings=settings)
+        assert exc_info.value.status_code == 400
+        assert invoke_model.call_count == 1
+
     @pytest.mark.parametrize('error_type', ['read-timeout', 'endpoint-connection'])
     async def test_transport_error(self, bedrock_provider: BedrockProvider, error_type: str):
         """botocore raises transport failures as `BotoCoreError`, which maps to `ModelAPIError` like `BedrockConverseModel`."""
