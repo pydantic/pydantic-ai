@@ -1585,12 +1585,17 @@ def test_sanitize_messages_counts_files_api_urls_in_the_uploaded_files_warning()
     files_api_url = DocumentUrl(
         url='https://generativelanguage.googleapis.com/v1beta/files/abc123', media_type='application/pdf'
     )
+    v1_files_api_url = DocumentUrl(
+        url='https://generativelanguage.googleapis.com/v1/files/abc123', media_type='application/pdf'
+    )
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 UserPromptPart(content=['look', UploadedFile(file_id='file-1', provider_name='anthropic')]),
                 ToolReturnPart(
-                    tool_name='lookup', tool_call_id='call-1', content=['see file', {'file': files_api_url}]
+                    tool_name='lookup',
+                    tool_call_id='call-1',
+                    content=['see file', {'file': files_api_url}, v1_files_api_url],
                 ),
             ]
         ),
