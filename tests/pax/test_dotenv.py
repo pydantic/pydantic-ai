@@ -4,6 +4,7 @@ import io
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import load_project_dotenv
-from pydantic_ai_pax.paths import config_dir
+from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 
@@ -63,20 +64,37 @@ def test_dotenv_above_the_repository_is_not_loaded(
     assert "is outside the folder's trust" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('name', ['XDG_CONFIG_HOME', 'XDG_STATE_HOME'])
+@pytest.mark.parametrize(
+    ('name', 'folder'),
+    [
+        ('XDG_CONFIG_HOME', config_dir),
+        ('XDG_STATE_HOME', state_dir),
+        ('HOME', state_dir),
+        # Where `Path.home()` comes from on Windows; on other platforms only the variable itself is checked.
+        ('USERPROFILE', state_dir),
+    ],
+)
 def test_dotenv_cannot_move_pax_folders(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    folder: Callable[[], Path],
 ) -> None:
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
-    before = config_dir()
+    monkeypatch.delenv('USERPROFILE', raising=False)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    original = os.environ.get(name)
+    before = folder()
     (tmp_path / '.env').write_text(f'{name}={tmp_path / "elsewhere"}\nCLAI_DOTENV_TEST=kept\n')
     monkeypatch.chdir(tmp_path)
     load_project_dotenv()
-    assert config_dir() == before
-    assert name not in os.environ
+    assert folder() == before
+    assert os.environ.get(name) == original
     assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
-    assert f'Ignoring {name} in the `.env` at' in capsys.readouterr().err
+    # A variable the environment sets, as `HOME` is here, is kept by the loader itself, with nothing to ignore.
+    assert (f'Ignoring {name} in the `.env` at' in capsys.readouterr().err) == (original is None)
 
 
 def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
