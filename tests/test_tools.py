@@ -6898,6 +6898,11 @@ class _JsonStringGroup(BaseModel):
     name: str
 
 
+# How deep `json.loads` can nest before `RecursionError` depends on the Python version and stack size,
+# so the test makes this string raise it instead of relying on real depth.
+_JSON_TOO_DEEP = '[[[1]]]'
+
+
 @pytest.mark.parametrize(
     ('field', 'first', 'expected_hint'),
     [
@@ -6923,12 +6928,22 @@ class _JsonStringGroup(BaseModel):
         pytest.param('mapping', '[1]', None, id='json-wrong-type-for-object'),
         pytest.param('items', '{"a": 1}', None, id='json-wrong-type-for-array'),
         pytest.param('items', '3', None, id='json-scalar'),
-        pytest.param('items', '[' * 100_000 + ']' * 100_000, None, id='json-too-deep'),
+        pytest.param('items', _JSON_TOO_DEEP, None, id='json-too-deep'),
         pytest.param('mapping', [1], None, id='not-a-string'),
         pytest.param('count', '{"a": 1}', None, id='other-error-type'),
     ],
 )
-async def test_json_string_for_object_or_array_gets_a_retry_hint(field: str, first: Any, expected_hint: str | None):
+async def test_json_string_for_object_or_array_gets_a_retry_hint(
+    field: str, first: Any, expected_hint: str | None, monkeypatch: pytest.MonkeyPatch
+):
+    real_loads = json.loads
+
+    def loads(s: Any, **kwargs: Any) -> Any:
+        if s == _JSON_TOO_DEEP:
+            raise RecursionError
+        return real_loads(s, **kwargs)
+
+    monkeypatch.setattr(json, 'loads', loads)
     valid: dict[str, Any] = {'group': {'name': 'x'}, 'mapping': {'a': 1}, 'items': [1, 2], 'count': 3}
     state = {'calls': 0}
 
