@@ -5908,10 +5908,9 @@ async def test_run_stream_deferred_tool_call_after_streamed_text_ends_the_run_wi
 
     This pins the documented limit. Flip this test if a deferred call after streamed text is made to reach the handlers.
     """
-    seen: list[DeferredToolRequests] = []
 
-    def record(ctx: RunContext, requests: DeferredToolRequests) -> None:
-        seen.append(requests)
+    def handle(ctx: RunContext, requests: DeferredToolRequests) -> None:
+        raise NotImplementedError  # the handler never runs
 
     async def text_then_deferred_call(
         messages: list[ModelMessage], info: AgentInfo
@@ -5922,7 +5921,7 @@ async def test_run_stream_deferred_tool_call_after_streamed_text_ends_the_run_wi
     agent = Agent(
         FunctionModel(stream_function=text_then_deferred_call),
         output_type=[str, DeferredToolRequests],
-        capabilities=[HandleDeferredToolCalls(handler=record)],
+        capabilities=[HandleDeferredToolCalls(handler=handle)],
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -5934,7 +5933,6 @@ async def test_run_stream_deferred_tool_call_after_streamed_text_ends_the_run_wi
     assert output == DeferredToolRequests(
         approvals=[ToolCallPart(tool_name='delete_file', args='{"path": "a.txt"}', tool_call_id='c1')]
     )
-    assert seen == []
     assert len(result.all_messages()) == 2
 
 
