@@ -3633,7 +3633,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         synthetic_chat_reasoning = item.id in ('content', 'reasoning', 'reasoning_content')
         native_reasoning = not synthetic_chat_reasoning or bool(item.signature or raw_content)
         # Encrypted reasoning carries its state inline, so it's also sent back to a provider
-        # that accepts this one's encrypted data, with the item ID it was issued under.
+        # that accepts this one's encrypted data. The item ID it was issued under is only sent back to an endpoint
+        # that accepts the response's server state: another endpoint of the API has the item recorded under that
+        # ID on the first request and rejects a later one that sends it again with an `item_conflict`.
         signature: str | None = None
         if (
             item.signature
@@ -3666,16 +3668,18 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: _ResponsesMapMessagesContext,
     ) -> None:
         reasoning_item = response_context.reasoning_item
-        if (reasoning_item is None or reasoning_item['id'] != item_id) and (
+        if (reasoning_item is None or response_context.reasoning_item_id != item_id) and (
             signature or item.content or raw_content
         ):  # pragma: no branch
             reasoning_item = responses.ResponseReasoningItemParam(
-                id=item_id,
                 summary=[],
                 encrypted_content=signature,
                 type='reasoning',
             )
+            if self.accepts_server_state(response_context.message):
+                reasoning_item['id'] = item_id
             response_context.reasoning_item = reasoning_item
+            response_context.reasoning_item_id = item_id
             context.openai_messages.append(reasoning_item)
 
         if item.content:
@@ -3896,6 +3900,8 @@ class _ResponsesMapModelResponseContext:
     """IDs of reasoning items OpenAI can't look up, which are sent as text instead."""
     message_item: responses.ResponseOutputMessageParam | None = None
     reasoning_item: responses.ResponseReasoningItemParam | None = None
+    reasoning_item_id: str | None = None
+    """The ID `reasoning_item` was issued under, which it only carries when its endpoint accepts it."""
     web_search_item: responses.ResponseFunctionWebSearchParam | None = None
     file_search_item: responses.ResponseFileSearchToolCallParam | None = None
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None

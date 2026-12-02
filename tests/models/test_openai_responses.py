@@ -7688,6 +7688,45 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
 
 
 @pytest.mark.parametrize(
+    ('provider_name', 'provider_url', 'expected_id'),
+    [
+        pytest.param('openai-codex', 'https://chatgpt.com/backend-api/codex', None, id='other-endpoint'),
+        pytest.param('openai', 'https://api.openai.com/v1', 'rs_x', id='same-endpoint'),
+    ],
+)
+async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
+    allow_model_requests: None, provider_name: str, provider_url: str, expected_id: str | None
+):
+    """Encrypted reasoning from another endpoint is sent back without the ID it was recorded under there."""
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock([])))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='What is 2+2?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(content='', id='rs_x', signature='enc', provider_name=provider_name),
+                TextPart(content='4', id='msg_x', provider_name=provider_name),
+            ],
+            provider_name=provider_name,
+            provider_url=provider_url,
+        ),
+    ]
+    _, openai_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
+        messages,
+        model_settings=cast(OpenAIResponsesModelSettings, model.settings or {}),
+        model_request_parameters=ModelRequestParameters(),
+    )
+    reasoning_items = [m for m in openai_messages if m.get('type') == 'reasoning']
+    assert len(reasoning_items) == 1
+    assert reasoning_items[0].get('id') == expected_id
+    assert reasoning_items[0] == {
+        **({'id': expected_id} if expected_id else {}),
+        'summary': [],
+        'encrypted_content': 'enc',
+        'type': 'reasoning',
+    }
+
+
+@pytest.mark.parametrize(
     ('thinking_part', 'expected_input'),
     [
         pytest.param(
