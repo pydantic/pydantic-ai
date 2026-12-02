@@ -365,7 +365,8 @@ def tool_result_otel_value(value: Any, settings: InstrumentationSettings) -> obj
     separate redaction.
 
     Walked to the depth `redact_binary_content` walks: containers and `ToolReturn`, not a user's own model. A tool
-    return part is walked only when binary content is excluded, so it otherwise keeps its own serialization.
+    return part keeps its own serialization, with its binary content redacted as `redact_binary_content` does when
+    binary content is excluded.
     """
     from pydantic_ai.messages import multi_modal_otel_part
 
@@ -441,14 +442,14 @@ def _replace_binary_content(
                 }
             case BaseToolReturnPart():
                 # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
-                # `ToolReturn.metadata`, MCP Apps records included. With binary content included, a part
-                # keeps its own serialization.
+                # `ToolReturn.metadata`, MCP Apps records included. A part keeps its own serialization, so
+                # its media is only redacted, never turned into message parts.
+                part: BaseToolReturnPart[object, object] = value  # pyright: ignore[reportUnknownVariableType]
                 if not redact:
-                    return value  # pyright: ignore[reportUnknownVariableType]
-                return replace(  # pyright: ignore[reportUnknownVariableType]
-                    value,  # pyright: ignore[reportUnknownArgumentType]
-                    content=walk(value.content),
-                    metadata=walk(redact_mcp_app_binary(value.metadata)),
+                    return part
+                redact_walk = partial(_replace_binary_content, active=active, media_part=None, redact=True)
+                return replace(
+                    part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
                 )
             case DeferredToolRequests():
                 # Carries the metadata a deferring tool attached, so the run's own output has to drop

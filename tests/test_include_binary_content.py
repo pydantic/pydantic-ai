@@ -329,11 +329,11 @@ CASES = [
                     'tool_returns': {
                         'nested': {
                             'tool_name': 'draw',
-                            'content': REDACTED_IMAGE_PART,
+                            'content': REDACTED_IMAGE,
                             'tool_call_id': 'nested',
                             'tool_kind': None,
                             'ui_visibility': None,
-                            'metadata': {'thumbnail': REDACTED_IMAGE_PART},
+                            'metadata': {'thumbnail': REDACTED_IMAGE},
                             'timestamp': IsStr(),
                             'outcome': 'success',
                             'retry': None,

@@ -3499,7 +3499,7 @@ class TestCodeMode:
             else snapshot(
                 (
                     {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
-                    {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                    {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
                     {
                         'mcp_app': {
                             'resource_uri': 'ui://charts/view',
