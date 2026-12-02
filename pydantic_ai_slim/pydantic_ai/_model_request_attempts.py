@@ -150,7 +150,8 @@ def failed_attempt(
 
     `kind` says whether the request moved on from it to the same model or another one. A rejected response's cost is
     filled in first, so the attempt carries it, as is that of a stream the error ended after the provider billed for
-    it (see `carry_partial_response`).
+    it (see `carry_partial_response`). An error timed inside the durable unit that raised it (see `mark_attempt_timing`)
+    keeps that timing instead of `start` and `duration`, so a replay records the attempt as it ran.
     """
     timestamp = start.timestamp
     if isinstance(failure, Exception):
