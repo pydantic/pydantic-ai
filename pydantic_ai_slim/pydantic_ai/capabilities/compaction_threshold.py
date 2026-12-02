@@ -134,15 +134,12 @@ class CompactionThreshold(AbstractCapability[Any]):
 
         Under durable execution, a model request records the window of the model that served it on its response, so
         a replay reads the window the recorded run decided with. Before the history has one for this model, the window
-        is the model's own, which a release or pricing data with another window could change on replay. Outside durable
-        execution there's no replay, so the window is always the model's current one, even for a history a durable run
-        recorded.
+        is the model's own, which a release or pricing data with another window could change on replay. A recorded
+        window is used whenever the history has one, durable or not: the deprecated `TemporalAgent`, `DBOSAgent` and
+        `PrefectAgent` run without a durability capability, so a run can't tell it's in a workflow being replayed.
         """
         model = request_context.model
-        if (
-            ctx.in_durable_context
-            and (recorded := recorded_context_window(request_context.messages, model.model_name)) is not None
-        ):
+        if (recorded := recorded_context_window(request_context.messages, model.model_name)) is not None:
             return recorded
         window = model.context_window
         if window is not None and ctx.in_durable_context and not self._warned_live_window:
