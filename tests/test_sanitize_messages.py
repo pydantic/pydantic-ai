@@ -572,8 +572,6 @@ def test_sanitize_messages_counts_files_api_urls_in_the_uploaded_files_warning()
     [
         pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', False, id='v1'),
         pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', False, id='v1beta'),
-        pytest.param('https://GENERATIVELANGUAGE.googleapis.com/v1beta/files/abc123', False, id='host-case'),
-        pytest.param('https://generativelanguage.googleapis.com:443/v1/files/abc123', False, id='default-port'),
         pytest.param('http://generativelanguage.googleapis.com/v1beta/files/abc123', True, id='http'),
         pytest.param('https://generativelanguage.googleapis.com:8443/v1beta/files/abc123', True, id='other-port'),
         pytest.param('https://generativelanguage.googleapis.com.example/v1beta/files/abc123', True, id='other-host'),

@@ -7561,17 +7561,9 @@ def _sanitize_request_parts(
 def _names_google_files_api_file(url: str) -> bool:
     """Whether a URL names a Google Files API file, under `v1` or `v1beta`.
 
-    The host is compared in any case, and the default port may be given. Matches every URL that
-    `is_google_files_api_url` does.
+    A literal, case-sensitive prefix check that matches every URL `is_google_files_api_url` does.
     """
-    if _utils.is_google_files_api_url(url):
-        return True
-    parsed = urlparse(url)
-    return (
-        parsed.scheme == 'https'
-        and parsed.netloc.lower() in ('generativelanguage.googleapis.com', 'generativelanguage.googleapis.com:443')
-        and parsed.path.startswith(('/v1/files', '/v1beta/files'))
-    )
+    return _utils.is_google_files_api_url(url) or url.startswith('https://generativelanguage.googleapis.com/v1/files')
 
 
 def _filter_user_content(
