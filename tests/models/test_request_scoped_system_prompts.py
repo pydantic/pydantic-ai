@@ -794,7 +794,8 @@ async def review_budget_runs(
             for part in message.parts:
                 if isinstance(part, SystemPromptPart):
                     request.append(('system', part.content, part.scope))
-                elif isinstance(part, UserPromptPart | TextPart):
+                else:
+                    assert isinstance(part, UserPromptPart | TextPart)
                     request.append((part.part_kind, str(part.content), ''))
         sent.append(request)
         return ModelResponse(parts=[TextPart('ok')])
