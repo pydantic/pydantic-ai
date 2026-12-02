@@ -128,9 +128,9 @@ class Search(Plugin):
 ```
 
 Restart Pax to discover the drop-in, or use /plugins enable search while running.
-/greet Ada prints Hello Ada.
-Use /plugins reload search after editing. Or install a package in Pax's Python
-environment and run /plugins add search my_package.search. A module defining exactly one public Plugin subclass can be
+/greet Ada prints Hello Ada. Use /plugins reload search after editing. Or
+install a package in Pax's Python environment and run /plugins add search
+my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability
 class. For a bare capability class, the optional JSON supplies constructor
 keyword arguments; for a Plugin, it is validated against its settings model:

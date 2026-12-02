@@ -3,11 +3,13 @@
 import inspect
 from collections.abc import AsyncIterator
 from importlib.resources import files
+from io import StringIO
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from unittest.mock import patch
 
 import pytest
+from pydantic import BaseModel
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -31,7 +33,7 @@ from pydantic_ai_pax.app import create_agent
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.customization import customization_guide
 from pydantic_ai_pax.pax_docs import CAPABILITY_ID, PaxDocs
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 
 DOC_TOOLS = {'search_pax_docs', 'read_pax_docs'}
 CATALOG_LINE = f'- {CAPABILITY_ID}: Use when asked to customize Pax itself'
@@ -238,10 +240,12 @@ async def test_guide_concise_example_reads_through_the_workspace(tmp_path: Path)
     namespace: dict[str, object] = {}
     exec(code, namespace)
     plugin_class = namespace['Concise']
-    assert isinstance(plugin_class, type)
+    assert isinstance(plugin_class, type) and issubclass(plugin_class, Plugin)
+    # `issubclass` cannot narrow `Plugin`'s generic parameters at runtime.
+    concise = cast(type[Plugin[BaseModel, None]], plugin_class)
 
     (tmp_path / 'notes.txt').write_text('one\ntwo\nthree\n')
-    loaded = load_plugin(plugin_class, PluginHost[None](name='concise', console=Console(), settings={}))  # pyright: ignore[reportArgumentType]
+    loaded = load_plugin(concise, PluginHost[None](name='concise', console=Console(file=StringIO()), settings={}))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
