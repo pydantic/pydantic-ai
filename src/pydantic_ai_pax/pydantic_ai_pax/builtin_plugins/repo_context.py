@@ -6,7 +6,7 @@ The built-in `repo_context` plugin: the workspace's instruction files, through h
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -15,11 +15,15 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.repo_context import ContextFilePart, RepoContext
+from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 _PATHS = TypeAdapter(list[str])
+
+GLOBAL_FILES_FEATURE = 'repo-context-global-files'
+"""Builds without it would reject a saved `global_files`, so they drop the setting instead."""
 
 
 class RepoContextSettings(BaseModel):
@@ -47,10 +51,23 @@ class RepoContextSettings(BaseModel):
     nested_inject: Literal['pointer', 'contents'] = Field(
         default='contents', description='What nested traversal adds: the file contents or a one-line pointer.'
     )
+    global_files: bool = Field(
+        default=True,
+        description=(
+            'Also load user-global instruction files from `repo_context.global_files` '
+            '(`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md` by default) before repository '
+            'instructions.'
+        ),
+    )
 
 
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     """`RepoContext`, anchored at the run workspace's working directory like the `coder` plugin."""
+
+    @classmethod
+    def from_host(cls, host: PluginHost[DepsT]) -> Self:
+        requires = {'global_files': [GLOBAL_FILES_FEATURE]}
+        return cls(host, host.settings(RepoContextSettings, requires=requires))
 
     def __init__(self, host: PluginHost[DepsT], settings: RepoContextSettings) -> None:
         super().__init__(host, settings)
@@ -81,7 +98,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         new = event.result.new_messages()
         block = InstructionId(CapabilityInstructionSource('repo_context'))
         sent = {
-            part.directory: part.content
+            (part.directory, part.path): part.content
             for message in messages[: len(messages) - len(new)]
             for part in message.parts
             if isinstance(part, ContextFilePart)
@@ -91,10 +108,11 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
                 self._reloaded_in = self.host.conversation.conversation_id
                 return
             if isinstance(part, ContextFilePart):
-                if sent.get(part.directory, part.content) != part.content:
+                key = (part.directory, part.path)
+                if sent.get(key, part.content) != part.content:
                     self._reloaded_in = self.host.conversation.conversation_id
                     return
-                sent[part.directory] = part.content
+                sent[key] = part.content
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         # A retitle keeps the conversation, and its notice with it.
@@ -105,6 +123,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         # Read once per run: settings edits apply to the next run, not its cached instructions.
         walk_up_roots = ['~']
         symlink_roots: list[str] = []
+        global_files = list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
         # The store validates path policy; narrow the host's JSON values without depending on unrelated settings.
         with suppress(KeyError):
             walk_up_roots = _PATHS.validate_python(self.host.setting('repo_context.walk_up_roots'), strict=True)
@@ -112,13 +131,17 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             symlink_roots = _PATHS.validate_python(
                 self.host.setting('repo_context.autoload_symlink_roots'), strict=True
             )
+        with suppress(KeyError):
+            global_files = _PATHS.validate_python(self.host.setting('repo_context.global_files'), strict=True)
         settings = self.settings
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
+        extra_sources = [Path(path).expanduser() for path in global_files] if settings.global_files else ()
         return RepoContext[DepsT](
             home_dir=home_dir,
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
+            extra_sources=extra_sources,
             expose_inventory_tool=settings.inventory_tool,
             nested_traversal=settings.nested_traversal,
             nested_inject=settings.nested_inject,

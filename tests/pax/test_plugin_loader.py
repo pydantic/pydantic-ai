@@ -15,9 +15,11 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai_harness.repo_context import AgentContextInventory
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
@@ -1733,4 +1735,87 @@ async def test_repo_context_authorizes_workspace_links_independently_of_walk_up(
     assert model.last_model_request_parameters is not None
     text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
     assert 'Authorized workspace link sentinel.' in text
+
+
+async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / 'home'
+    (home / '.claude').mkdir(parents=True)
+    (home / '.agents').mkdir(parents=True)
+    (home / '.codex').mkdir(parents=True)
+    claude_file = home / '.claude' / 'CLAUDE.md'
+    agents_file = home / '.agents' / 'AGENTS.md'
+    codex_file = home / '.codex' / 'AGENTS.md'
+    claude_file.write_text('Global claude rule.\n')
+    agents_file.write_text('Global agents rule.\n')
+    codex_file.symlink_to(claude_file)  # deduped against ~/.claude/CLAUDE.md
+
+    workspace = tmp_path / 'repo'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Repo rule.\n')
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.chdir(workspace)
+
+    store = SettingsStore(tmp_path / 'config.db')
+    host = PluginHost[None](
+        name='repo_context',
+        console=Console(file=io.StringIO()),
+        settings={'inventory_tool': True},
+        setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
+        workspace=lambda: workspace,
+    )
+    loaded = load_plugin(RepoContextPlugin, host)
+
+    model = TestModel(call_tools=['inventory_agent_context'])
+    result = await Agent(model, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model.last_model_request_parameters is not None
+    text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert text.count('Global claude rule.') == 1
+    assert text.index('Global claude rule.') < text.index('Global agents rule.')
+    assert text.index('Global agents rule.') < text.index('Repo rule.')
+
+    tool_return = next(
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert isinstance(tool_return.content, AgentContextInventory)
+    assert tool_return.content.loaded_files == [claude_file.as_posix(), agents_file.as_posix(), 'AGENTS.md']
+
+    # Clearing `repo_context.global_files` turns them off on the next run.
+    store.set('repo_context.global_files', [])
+    model_off = TestModel(call_tools=[])
+    await Agent(model_off, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe off', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_off.last_model_request_parameters is not None
+    text_off = '\n'.join(part.content for part in model_off.last_model_request_parameters.instruction_parts or [])
+    assert 'Global claude rule.' not in text_off
+    assert 'Repo rule.' in text_off
+
+    # Turning `global_files` off in plugin settings also skips them even when `repo_context.global_files` is set.
+    store.reset('repo_context.global_files')
+    host_off = PluginHost[None](
+        name='repo_context',
+        console=Console(file=io.StringIO()),
+        settings={'global_files': False},
+        setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
+        workspace=lambda: workspace,
+    )
+    loaded_off = load_plugin(RepoContextPlugin, host_off)
+    model_plugin_off = TestModel(call_tools=[])
+    await Agent(model_plugin_off, deps_type=type(None), capabilities=loaded_off.capabilities).run(
+        'probe plugin off', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_plugin_off.last_model_request_parameters is not None
+    text_plugin_off = '\n'.join(
+        part.content for part in model_plugin_off.last_model_request_parameters.instruction_parts or []
+    )
+    assert 'Global claude rule.' not in text_plugin_off
+    assert 'Repo rule.' in text_plugin_off
     assert 'AGENTS.md' in text

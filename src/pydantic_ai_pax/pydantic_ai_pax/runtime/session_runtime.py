@@ -337,6 +337,7 @@ def create_shell(
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
+    session.global_instruction_files = tuple(settings.repo_context_global_files)
     models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
     session.resolve_model = models.resolve
     session.expand_model = models.expand

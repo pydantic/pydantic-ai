@@ -14,7 +14,7 @@ from pydantic_ai_pax.ui.rendering import theme
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
-_SESSION_KEYS = ('model', 'run.tool_retries', 'run.request_limit', 'run.instructions')
+_SESSION_KEYS = ('model', 'run.tool_retries', 'run.request_limit', 'run.instructions', 'repo_context.global_files')
 
 
 class SessionSettings(Generic[DepsT, OutputT]):
@@ -63,6 +63,8 @@ class SessionSettings(Generic[DepsT, OutputT]):
             self.session.tool_retries = updated.tool_retries
         elif key == 'run.instructions':
             self.session.instructions = updated.instructions
+        elif key == 'repo_context.global_files':
+            self.session.global_instruction_files = tuple(updated.repo_context_global_files)
         else:
             self.session.usage_limits = replace(
                 self.session.usage_limits or UsageLimits(), request_limit=updated.request_limit

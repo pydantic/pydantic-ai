@@ -15,7 +15,7 @@ from pydantic import JsonValue
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai.capabilities import Capability, LocalWorkspace, Thinking
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -336,3 +336,109 @@ async def test_approval_gated_host_configuration(tmp_path: Path, monkeypatch: py
     assert isinstance(result.output, str)
     assert 'HOST_VARIABLE=forwarded' in result.output
     assert 'gateway-secret' not in result.output
+
+
+async def test_stock_agent_and_sub_agents_load_user_global_instructions(tmp_path: Path) -> None:
+    """User-global instruction files reach the stock agent and its delegated sub-agents, without duplicating on `self`."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Global rule: skip heavy local runs.\n')
+
+    workspace = tmp_path / 'project'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Repo rule: use uv.\n')
+    disk_agent = workspace / '.claude' / 'agents' / 'checker.md'
+    disk_agent.parent.mkdir(parents=True, exist_ok=True)
+    disk_agent.write_text('---\nname: checker\ndescription: Checks work.\n---\nCheck carefully.\n')
+
+    seen_parent: list[str] = []
+    seen_self: list[str] = []
+    seen_checker: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions = info.instructions or ''
+        prompts = [
+            part.content
+            for msg in messages
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        if prompts == ['check work']:
+            seen_checker.append(instructions)
+            return ModelResponse(parts=[TextPart('checker ok')])
+        return ModelResponse(parts=[TextPart('unexpected')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        instructions = info.instructions or ''
+        prompts = [
+            part.content
+            for msg in messages
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        if prompts == ['self work']:
+            seen_self.append(instructions)
+            yield 'self ok'
+            return
+        if _answered(messages) is not None:
+            yield 'all done'
+            return
+        seen_parent.append(instructions)
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task', json_args='{"agent_name": "self", "task": "self work"}', tool_call_id='d1'
+            ),
+            1: DeltaToolCall(
+                name='delegate_task', json_args='{"agent_name": "checker", "task": "check work"}', tool_call_id='d2'
+            ),
+        }
+
+    async with open_stock_agent(workspace=workspace, model=FunctionModel(respond, stream_function=stream)) as agent:
+        await agent.run('start')
+
+    assert seen_parent[0].index('Global rule: skip heavy local runs.') < seen_parent[0].index('Repo rule: use uv.')
+    assert seen_self[0].count('Global rule: skip heavy local runs.') == 1
+    assert 'Global rule: skip heavy local runs.' in seen_checker[0]
+
+    # Built-in `Review` specialist (which has its own `RepoContext`) also receives global files before repo files.
+    seen_review: list[str] = []
+
+    async def review_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        prompts = [
+            part.content
+            for msg in messages
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        if prompts == ['review work']:
+            seen_review.append(info.instructions or '')
+            yield 'review ok'
+            return
+        if _answered(messages) is not None:
+            yield 'reviewed'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task', json_args='{"agent_name": "Review", "task": "review work"}', tool_call_id='r1'
+            )
+        }
+
+    async with open_stock_agent(
+        workspace=workspace,
+        model=FunctionModel(stream_function=review_stream),
+        plugin_settings={'coder': {'review_agent': True}},
+    ) as agent:
+        await agent.run('review')
+
+    assert seen_review[0].index('Global rule: skip heavy local runs.') < seen_review[0].index('Repo rule: use uv.')
+
+    # Opting out via `plugin_settings` leaves global files out.
+    model = TestModel(call_tools=[], custom_output_text='done')
+    async with open_stock_agent(
+        workspace=workspace, model=model, plugin_settings={'repo_context': {'global_files': False}}
+    ) as agent:
+        await agent.run('hello')
+    assert model.last_model_request_parameters is not None
+    text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or ())
+    assert 'Global rule: skip heavy local runs.' not in text
+    assert 'Repo rule: use uv.' in text

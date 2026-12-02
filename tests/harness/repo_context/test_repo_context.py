@@ -16,7 +16,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -46,17 +46,24 @@ from pydantic_ai_harness.repo_context import (
     ContextFile,
     ContextFilePart,
     ContextFilePathPart,
+    ContextSource,
     RepoContext,
     RepoContextToolset,
     file_digest,
     pin_accepted_files,
 )
+from pydantic_ai_harness.repo_context._capability import (
+    _covered_extra_sources,  # pyright: ignore[reportPrivateUsage]
+    inherited_extra_sources,
+)
 from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
+    coerce_context_source,
     discover_instruction_files,
     find_dir_context_file,
     render_context_files,
 )
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
 
@@ -2376,3 +2383,475 @@ class TestPinAcceptedFiles:
 
         pinned = await pin_accepted_files(workspace, accepted, changed='user')
         assert await pinned.authority_of('AGENTS.md') == 'none'
+
+
+class TestExtraSources:
+    def test_validation_and_coercion(self) -> None:
+        with pytest.raises(UserError, match='position'):
+            ContextSource('x', position='invalid')  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='sequence of paths'):
+            RepoContext(extra_sources='AGENTS.md')  # str is a Sequence[str], rejected at runtime
+        with pytest.raises(UserError, match='sequence of paths'):
+            RepoContext(extra_sources=Path('AGENTS.md'))  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='sequence of paths'):
+            RepoContext(extra_sources=ContextSource('AGENTS.md'))  # type: ignore[arg-type]
+        assert coerce_context_source({'path': 'repo-a', 'position': 'after'}) == ContextSource(
+            'repo-a', position='after'
+        )
+        assert coerce_context_source({'path': 'repo-a'}) == ContextSource('repo-a', position='before')
+        with pytest.raises(UserError, match='position'):
+            coerce_context_source({'path': 'repo-a', 'position': 'middle'})
+        with pytest.raises(UserError, match='entries must be paths'):
+            coerce_context_source({'path': 'repo-a', 'extra': True})
+        with pytest.raises(UserError, match='entries must be paths'):
+            coerce_context_source(42)
+
+        spec_agent = Agent.from_spec(
+            {
+                'model': 'test',
+                'capabilities': [
+                    {'RepoContext': {'extra_sources': ['global.md', {'path': 'repo-a', 'position': 'after'}]}}
+                ],
+            },
+            custom_capability_types=[RepoContext],
+        )
+        caps: list[AbstractCapability[object]] = []
+        spec_agent.root_capability.apply(caps.append)
+        assert any(isinstance(cap, RepoContext) for cap in caps)
+
+    async def test_before_and_after_precedence_and_dedup(self, tmp_path: Path) -> None:
+        home = tmp_path / 'home'
+        claude = _write(home / '.claude' / 'CLAUDE.md', 'GLOBAL CLAUDE')
+        agents = _write(home / '.agents' / 'AGENTS.md', 'GLOBAL AGENTS')
+        codex = _write(home / '.codex' / 'AGENTS.md', 'GLOBAL CLAUDE')  # duplicate content
+        missing = home / '.missing' / 'AGENTS.md'
+
+        repo = tmp_path / 'ws'
+        _write(repo / 'AGENTS.md', 'WORKSPACE ROOT')
+        _write(repo / 'repo-a' / 'AGENTS.md', 'REPO A')
+        _write(repo / 'repo-a' / 'src' / 'a.py', 'a = 1')
+        (repo / 'empty-dir').mkdir(parents=True)
+        _write(repo / 'repo-b' / 'AGENTS.md', 'REPO B')
+        _write(repo / 'repo-b' / 'b.py', 'b = 1')
+
+        cap = RepoContext[object](
+            extra_sources=(
+                claude,
+                agents,
+                codex,
+                missing,
+                ContextSource('repo-a', position='after'),
+                ContextSource('empty-dir', position='after'),
+            ),
+            nested_traversal=True,
+            nested_inject='contents',
+        )
+        instructions: list[str | None] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if len(instructions) == 0:
+                instructions.append(info.instructions)
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path":"repo-a/src/a.py"}', tool_call_id='a')}
+            elif len(instructions) == 1:
+                instructions.append(info.instructions)
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path":"repo-b/b.py"}', tool_call_id='b')}
+            else:
+                instructions.append(info.instructions)
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(), cap],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+
+        text = instructions[0] or ''
+        assert text.count('GLOBAL CLAUDE') == 1
+        assert text.index('GLOBAL CLAUDE') < text.index('GLOBAL AGENTS')
+        assert text.index('GLOBAL AGENTS') < text.index('WORKSPACE ROOT')
+        assert text.index('WORKSPACE ROOT') < text.index('REPO A')
+        assert 'REPO B' not in text
+
+        # Strategy 3 does not repeat `repo-a`, which Strategy 1 already loaded, but still surfaces `repo-b`.
+        notes = [
+            part.path
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        ]
+        assert notes == ['repo-b/AGENTS.md']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_symlink_rules_for_file_and_directory_extra_sources(self, tmp_path: Path) -> None:
+        dotfiles = _write(tmp_path / 'dotfiles' / 'CLAUDE.md', 'DOTFILES GLOBAL')
+        claude_link = tmp_path / 'home' / '.claude' / 'CLAUDE.md'
+        claude_link.parent.mkdir(parents=True)
+        claude_link.symlink_to(dotfiles)
+        codex_link = tmp_path / 'home' / '.codex' / 'AGENTS.md'
+        codex_link.parent.mkdir(parents=True)
+        codex_link.symlink_to(claude_link)
+
+        secret = _write(tmp_path / 'secret.txt', 'SECRET')
+        authorized_dir = tmp_path / 'shared'
+        authorized = _write(authorized_dir / 'shared.md', 'AUTHORIZED LINK')
+
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / 'escape.md').symlink_to(secret)
+        (repo / 'allowed.md').symlink_to(authorized)
+        _write(repo / 'local.md', 'LOCAL FILE')
+
+        cap = RepoContext[object](
+            extra_sources=(claude_link, codex_link, 'escape.md', 'allowed.md', 'local.md'),
+            autoload_symlink_roots=(authorized_dir,),
+            nested_traversal=False,
+        )
+        model = TestModel(call_tools=[])
+        await Agent(model, capabilities=[cap]).run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert text.count('DOTFILES GLOBAL') == 1
+        assert claude_link.as_posix() in text
+        assert codex_link.as_posix() not in text
+        assert 'SECRET' not in text
+        assert 'AUTHORIZED LINK' in text
+        assert 'LOCAL FILE' in text
+
+    async def test_authority_for_extra_sources_and_same_dir_data_parts(self, tmp_path: Path) -> None:
+        home = tmp_path / 'home'
+        global_file = _write(home / '.claude' / 'CLAUDE.md', 'GLOBAL OPERATOR')
+        other_a = _write(home / 'shared' / 'a.md', 'SHARED A1')
+        other_b = _write(home / 'shared' / 'b.md', 'SHARED B1')
+        repo = tmp_path / 'repo'
+        _write(repo / 'AGENTS.md', 'UNTRUSTED REPO')
+
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=repo)),
+            authority='none',
+            path_authority={str(global_file): 'operator'},
+        )
+        cap = RepoContext[object](
+            extra_sources=(global_file, other_a, other_b),
+            nested_traversal=False,
+        )
+        seen_instructions: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_instructions.append(info.instructions or '')
+            yield 'done'
+
+        def data_parts(messages: list[ModelMessage]) -> list[tuple[str, str, str]]:
+            return [
+                (part.path, part.content, part.source.authority)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ContextFilePart)
+            ]
+
+        agent = Agent(FunctionModel(stream_function=stream), capabilities=[cap])
+        first = await agent.run('turn 1', workspace=workspace)
+        assert 'GLOBAL OPERATOR' in seen_instructions[0]
+        assert 'UNTRUSTED REPO' not in seen_instructions[0]
+        assert 'SHARED A1' not in seen_instructions[0]
+        assert 'SHARED B1' not in seen_instructions[0]
+        assert data_parts(first.all_messages()) == [
+            (other_a.as_posix(), 'SHARED A1', 'none'),
+            (other_b.as_posix(), 'SHARED B1', 'none'),
+        ]
+
+        # Re-running with unchanged files does not duplicate either same-directory data part.
+        second = await agent.run('turn 2', message_history=first.all_messages(), workspace=workspace)
+        assert len(data_parts(second.all_messages())) == 2
+
+        # Editing only `other_a` re-sends `other_a` without re-sending `other_b`.
+        _write(other_a, 'SHARED A2')
+        third = await agent.run('turn 3', message_history=second.all_messages(), workspace=workspace)
+        third_parts = data_parts(third.all_messages())
+        assert third_parts[-1] == (other_a.as_posix(), 'SHARED A2', 'none')
+        assert len(third_parts) == 3
+
+    async def test_inventory_lists_loaded_files(self, tmp_path: Path) -> None:
+        global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'GLOBAL')
+        repo = tmp_path / 'repo'
+        _write(repo / 'AGENTS.md', 'REPO')
+        sub = repo / 'pkg'
+        _write(sub / 'AGENTS.md', 'PKG')
+        _write(sub / '.claude' / 'skills' / 's' / 'SKILL.md', 'skill')
+
+        cap = RepoContext[object](
+            walk_up='repo_root',
+            extra_sources=(global_file,),
+            expose_inventory_tool=True,
+        )
+        _write(repo / '.git' / 'HEAD', 'ref: refs/heads/main\n')
+        agent = Agent(TestModel(call_tools=['inventory_agent_context']), capabilities=[cap])
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
+        tool_return = next(
+            part
+            for msg in result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        )
+        assert isinstance(tool_return.content, AgentContextInventory)
+        assert tool_return.content.loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+
+        # With autoload off, `loaded_files` is empty.
+        off_cap = RepoContext[object](autoload_instructions=False, expose_inventory_tool=True)
+        off_result = await Agent(TestModel(call_tools=['inventory_agent_context']), capabilities=[off_cap]).run(
+            'go', workspace=LocalWorkspaceBackend(working_dir=sub)
+        )
+        off_return = next(
+            part
+            for msg in off_result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        )
+        assert isinstance(off_return.content, AgentContextInventory)
+        assert off_return.content.loaded_files == []
+
+        # In an untrusted workspace, the unloaded working-dir file is excluded from `loaded_files`,
+        # while the operator global file and lowered ancestor file are included.
+        untrusted = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=sub)),
+            authority='none',
+            path_authority={str(global_file): 'operator'},
+        )
+        untrusted_result = await agent.run('go', workspace=untrusted)
+        untrusted_return = next(
+            part
+            for msg in untrusted_result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        )
+        assert isinstance(untrusted_return.content, AgentContextInventory)
+        assert untrusted_return.content.loaded_files == [global_file.as_posix(), '../AGENTS.md']
+
+        # Direct `RepoContextToolset` without a `loaded_files` callback returns an empty list.
+        direct = RepoContextToolset[object](('.claude',), 'inventory_agent_context')
+        inv = await direct.inventory_agent_context(_run_context(Workspace(LocalWorkspaceBackend(working_dir=sub))))
+        assert inv.loaded_files == []
+
+    async def test_sub_agents_inherit_extra_sources_without_duplicating_self(self, tmp_path: Path) -> None:
+        global_before = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'GLOBAL BEFORE')
+        repo = tmp_path / 'repo'
+        _write(repo / 'AGENTS.md', 'REPO ROOT')
+        _write(repo / 'extra-after' / 'AGENTS.md', 'EXTRA AFTER')
+
+        seen_helper: list[str] = []
+        seen_grandchild: list[str] = []
+        seen_reviewer: list[str] = []
+        seen_self: list[str] = []
+
+        def record_sync(bucket: list[str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            bucket.append(info.instructions or '')
+            return ModelResponse(parts=[TextPart('ok')])
+
+        async def record_stream(bucket: list[str], messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            bucket.append(info.instructions or '')
+            yield 'ok'
+
+        grandchild = Agent(
+            FunctionModel(
+                lambda m, i: record_sync(seen_grandchild, m, i),
+                stream_function=lambda m, i: record_stream(seen_grandchild, m, i),
+            ),
+            deps_type=type(None),
+            name='grandchild',
+        )
+
+        def helper_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not seen_helper:
+                seen_helper.append(info.instructions or '')
+                return ModelResponse(
+                    parts=[ToolCallPart('delegate_task', {'agent_name': 'grandchild', 'task': 'nested'}, 'gc')]
+                )
+            return ModelResponse(parts=[TextPart('helper done')])
+
+        async def helper_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if not seen_helper:
+                seen_helper.append(info.instructions or '')
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'grandchild', 'task': 'nested'}),
+                        tool_call_id='gc',
+                    )
+                }
+            else:
+                yield 'helper done'
+
+        helper = Agent(
+            FunctionModel(helper_sync, stream_function=helper_stream),
+            deps_type=type(None),
+            name='helper',
+            capabilities=[SubAgents(agents=[SubAgent(grandchild)], agent_folders=None)],
+        )
+        reviewer = Agent(
+            FunctionModel(
+                lambda m, i: record_sync(seen_reviewer, m, i),
+                stream_function=lambda m, i: record_stream(seen_reviewer, m, i),
+            ),
+            deps_type=type(None),
+            name='reviewer',
+            capabilities=[RepoContext[None](nested_traversal=False)],
+        )
+
+        parent_calls = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal parent_calls
+            if any(
+                isinstance(part, UserPromptPart) and part.content == 'self task'
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+            ):
+                seen_self.append(info.instructions or '')
+                yield 'self done'
+                return
+            parent_calls += 1
+            if parent_calls == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'helper', 'task': 'help'}),
+                        tool_call_id='c1',
+                    ),
+                    1: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'reviewer', 'task': 'review'}),
+                        tool_call_id='c2',
+                    ),
+                    2: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'self', 'task': 'self task'}),
+                        tool_call_id='c3',
+                    ),
+                }
+            else:
+                yield 'all done'
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](
+                    extra_sources=(global_before, ContextSource('extra-after', position='after')),
+                    nested_traversal=False,
+                ),
+                SubAgents(agents=[SubAgent(helper), SubAgent(reviewer)], include_self=True, agent_folders=None),
+            ],
+        )
+        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+
+        # Named helper without RepoContext gets both inherited extra sources, and passes them to grandchild.
+        assert 'GLOBAL BEFORE' in seen_helper[0] and 'EXTRA AFTER' in seen_helper[0]
+        assert 'REPO ROOT' not in seen_helper[0]
+        assert 'GLOBAL BEFORE' in seen_grandchild[0] and 'EXTRA AFTER' in seen_grandchild[0]
+
+        # Reviewer with its own RepoContext gets GLOBAL BEFORE before REPO ROOT, and EXTRA AFTER after REPO ROOT.
+        assert seen_reviewer[0].index('GLOBAL BEFORE') < seen_reviewer[0].index('REPO ROOT')
+        assert seen_reviewer[0].index('REPO ROOT') < seen_reviewer[0].index('EXTRA AFTER')
+
+        # Self already binds RepoContext with those extra sources, so neither is duplicated.
+        assert seen_self[0].count('GLOBAL BEFORE') == 1
+        assert seen_self[0].count('EXTRA AFTER') == 1
+
+    async def test_inherited_extra_sources_edge_cases(self, tmp_path: Path) -> None:
+        # Synthetic context without root_capability yields no inherited capabilities.
+        bare_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0
+        )
+        assert inherited_extra_sources(bare_ctx) == []
+        assert _covered_extra_sources(None) == set()
+
+        # Untrusted extra source in a child run arrives as a ContextFilePart, never in instructions.
+        global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'LOWERED GLOBAL')
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        child_seen: list[tuple[str, list[str]]] = []
+
+        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            texts = [
+                str(part.content)
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, UserPromptPart)
+            ]
+            child_seen.append((info.instructions or '', texts))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        child = Agent(FunctionModel(child_sync), deps_type=type(None), name='child')
+        step = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'child', 'task': 'check'}),
+                        tool_call_id='c1',
+                    )
+                }
+            else:
+                yield 'done'
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](extra_sources=(global_file,), nested_traversal=False),
+                SubAgents(agents=[SubAgent(child)], agent_folders=None),
+            ],
+        )
+        untrusted = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=repo)), authority='none')
+        await parent.run('go', workspace=untrusted)
+        assert 'LOWERED GLOBAL' not in child_seen[0][0]
+        assert any('LOWERED GLOBAL' in text and '<context_file' in text for text in child_seen[0][1])
+
+        # Inherited capability without an attached workspace is a no-op and is non-serializable.
+        root_ctx = RunContext[None](
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            prompt=None,
+            messages=[],
+            run_step=0,
+            root_capability=RepoContext[None](extra_sources=(global_file,), nested_traversal=False),
+        )
+        [inherited] = inherited_extra_sources(root_ctx)
+        assert inherited.get_serialization_name() is None
+        model = TestModel(call_tools=[])
+        await Agent(model, deps_type=type(None), capabilities=[inherited]).run('no workspace')
+        assert model.last_model_request_parameters is not None
+        assert 'LOWERED GLOBAL' not in '\n'.join(
+            part.content for part in model.last_model_request_parameters.instruction_parts or ()
+        )
+
+        # A parent with only `position='after'` extra sources (even wrapped in a `WrapperCapability`) produces a
+        # single after-positioned carrier, and `_covered_extra_sources` unwraps it too.
+        wrapped_after = PrefixTools(
+            wrapped=RepoContext[None](
+                extra_sources=(ContextSource(global_file, position='after'),), nested_traversal=False
+            ),
+            prefix='rc',
+        )
+        after_only_ctx = RunContext[None](
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            prompt=None,
+            messages=[],
+            run_step=0,
+            root_capability=wrapped_after,
+        )
+        [after_only] = inherited_extra_sources(after_only_ctx)
+        assert after_only.get_ordering() == CapabilityOrdering(wrapped_by=[RepoContext])
+        assert _covered_extra_sources(wrapped_after) == {(global_file.as_posix(), 'after')}

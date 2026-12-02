@@ -599,3 +599,31 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
         'c-list-root': ('search', []),
         'c-read': ('read', [str(opened / 'src' / 'app.py')]),
     }
+
+
+async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
+    """An untrusted ACP folder still receives `~/.claude/CLAUDE.md` as operator instructions, not repo `AGENTS.md`."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Global ACP rule.\n')
+    opened = tmp_path / 'untrusted-repo'
+    opened.mkdir()
+    (opened / 'AGENTS.md').write_text('Untrusted repo rule.\n')
+
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(info.instructions or '')
+        yield 'done'
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+
+    assert 'Global ACP rule.' in seen[0]
+    assert 'Untrusted repo rule.' not in seen[0]

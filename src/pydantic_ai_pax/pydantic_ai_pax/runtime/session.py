@@ -5,8 +5,8 @@ import os
 import sqlite3
 import sys
 import weakref
-from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -492,12 +492,32 @@ def _command_env() -> dict[str, str]:
     }
 
 
+def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
+    """`'operator'` `path_authority` entries for user-global instruction files that do not contain `working_dir`.
+
+    Skipping any path that resolves to `working_dir` or one of its ancestors keeps a broad entry such as `~`
+    from elevating an untrusted repository beneath it.
+    """
+    if not paths:
+        return None
+    resolved_working_dir = Path(working_dir).resolve()
+    authority: dict[str, Authority] = {}
+    for raw in paths:
+        expanded = Path(raw).expanduser()
+        # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
+        with suppress(OSError, RuntimeError):
+            if not resolved_working_dir.is_relative_to(expanded.resolve()):
+                authority[str(expanded)] = 'operator'
+    return authority or None
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
     messages: Sequence[ModelMessage] = (),
     *,
     authority: Authority = 'operator',
+    path_authority: Mapping[str, Authority] | None = None,
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
@@ -514,9 +534,11 @@ def local_workspace(
     )
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(directory, env=_command_env(), id=None, authority=authority)
+        fallback = fallback_type(
+            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env(), authority=authority)
+    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -727,6 +749,8 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
+        self.global_instruction_files: Sequence[str] = ()
+        """User-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
         """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
         self.project_instructions: Callable[[], ProjectInstructions[DepsT] | None] = lambda: None
@@ -1205,7 +1229,12 @@ class Session(Generic[DepsT, OutputT]):
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
-        if (local := local_workspace(configured, self.workspace, self._messages, authority=authority)) is None:
+        path_authority = global_files_authority(self.global_instruction_files, working_dir=self.workspace)
+        if (
+            local := local_workspace(
+                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+            )
+        ) is None:
             return False
         capabilities.append(local)
         return True

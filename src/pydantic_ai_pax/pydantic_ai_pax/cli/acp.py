@@ -20,9 +20,10 @@ from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
+from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.runtime.session import local_workspace
+from pydantic_ai_pax.runtime.session import global_files_authority, local_workspace
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
@@ -97,7 +98,10 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    workspace: AgentCapability[None] | None = local_workspace([], folder, authority=trust.authority)
+    path_authority = global_files_authority(DEFAULT_GLOBAL_INSTRUCTION_FILES, working_dir=folder)
+    workspace: AgentCapability[None] | None = local_workspace(
+        [], folder, authority=trust.authority, path_authority=path_authority
+    )
     # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
     # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
     assert workspace is not None and not callable(workspace)
