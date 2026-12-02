@@ -3438,6 +3438,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
+        'user_id',  # so keys of runs without one don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -3483,6 +3484,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        user_id='u-1',
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3528,6 +3530,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                'user_id': 'u-1',
             }
         }
     )
@@ -4466,7 +4469,9 @@ def test_a_hostname_derived_toolset_id_leaves_tool_cache_keys_as_they_were() -> 
 
     The projection is what it was when the toolset had no `id`, so a flow run before the upgrade still finds its tasks.
     """
-    from pydantic_ai.durable_exec.prefect._cache_policies import _replace_toolset_tools  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.durable_exec.prefect._cache_policies import (
+        _replace_toolset_tools,  # pyright: ignore[reportPrivateUsage]
+    )
 
     def projection(toolset: MCPToolset[None]) -> object:
         tool = ToolsetTool(

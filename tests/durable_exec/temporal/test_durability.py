@@ -458,6 +458,57 @@ async def test_durability_carries_user_id_into_activities(client: Client):
             assert output == expected
 
 
+user_id_inner_agent = Agent(
+    FunctionModel(_call_user_id_tool), name='durability_user_id_inner', toolsets=[user_id_toolset]
+)
+
+
+async def _delegate_tool(ctx: RunContext[None]) -> str:
+    return (await user_id_inner_agent.run('Who am I?')).output
+
+
+def _call_delegate_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+        [tool_return] = [part for part in last.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(tool_return.content))])
+    return ModelResponse(parts=[ToolCallPart('_delegate_tool', {})])
+
+
+delegate_toolset = FunctionToolset[None](id='user_id_delegate_tools')
+delegate_toolset.add_function(_delegate_tool)
+user_id_delegating_agent = Agent(
+    FunctionModel(_call_delegate_tool),
+    name='durability_user_id_delegating',
+    toolsets=[delegate_toolset],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdDelegatingWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_delegating_agent.run('Delegate', user_id=user_id)).output
+
+
+async def test_durability_activity_tool_runs_inherit_user_id(client: Client):
+    """An agent a tool runs inside an activity inherits the run's `user_id` from the serialized context."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdDelegatingWorkflow],
+        plugins=[AgentPlugin(user_id_delegating_agent)],
+    ):
+        output = await client.execute_workflow(
+            UserIdDelegatingWorkflow.run,
+            args=['u-42'],
+            id=UserIdDelegatingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'user: u-42'
+
+
 async def test_durability_run_sync_in_workflow_fails_the_workflow(client: Client):
     """`agent.run_sync()` inside a workflow fails the workflow with a clear error instead of hanging.
 

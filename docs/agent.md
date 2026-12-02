@@ -1513,19 +1513,21 @@ Pass `user_id` to say which end user a run is for. Tools, hooks and other code r
 
 ```python {title="run_user_id.py"}
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.test import TestModel
 
-agent = Agent(TestModel(call_tools=['greet']))
+agent = Agent('{{ openai:medium }}')
+
+OPEN_TICKETS = {'user-42': 3}
 
 
 @agent.tool
-def greet(ctx: RunContext) -> str:
-    return f'Hello, {ctx.user_id}!'
+def open_ticket_count(ctx: RunContext) -> str:
+    count = OPEN_TICKETS.get(ctx.user_id or '', 0)
+    return f'{ctx.user_id} has {count} open tickets.'
 
 
-result = agent.run_sync('Say hello', user_id='user-42')
+result = agent.run_sync('How many open tickets do I have?', user_id='user-42')
 print(result.output)
-#> {"greet":"Hello, user-42!"}
+#> You have 3 open tickets.
 ```
 
 `user_id` is accepted by `run`, `run_sync`, `run_stream`, `run_stream_sync`, `run_stream_events`, `iter` and [`realtime()`](realtime/overview.md), and by the server-side entry points of the [UI adapters](ui/overview.md). It's identity, not authority: it names the user, but doesn't change what anyone or anything is allowed to do.
@@ -1533,7 +1535,7 @@ print(result.output)
 - **Set it from your own authentication.** The value only ever comes from the run argument. It's never read back from message history, [run metadata](#run-metadata) or anything a client sends, so a client can't claim to be another user. The UI adapters take it as a server-side argument and ignore any `user_id` in the request body, `forwarded_props` or message metadata.
 - **Runs started from a run inherit it.** A tool or [delegate](harness/subagents.md) that calls `agent.run(...)` without its own `user_id` gets the outer run's, fixed for that run. An explicit `user_id` on the nested run wins. Runs started elsewhere, such as in another process, aren't affected: pass `user_id` to each.
 
-If you put a user ID in [run metadata](#run-metadata) so far, pass `user_id` instead.
+If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
 
 #### Concurrency Limiting
 

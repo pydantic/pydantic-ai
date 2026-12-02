@@ -108,6 +108,26 @@ class Summarize(AbstractCapability[Any]):
 
 
 @dataclass
+class RecordUserId(AbstractCapability[Any]):
+    """Records the `user_id` the compaction run was given."""
+
+    seen: list[str | None] = field(default_factory=list[str | None])
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        self.seen.append(ctx.user_id)
+
+
+async def test_user_id_reaches_the_compaction_run():
+    record = RecordUserId()
+    agent = Agent(FunctionModel(not_sent, model_name='primary'), capabilities=[Summarize(), record])
+
+    await agent.compact_history(history(), user_id='u-7')
+    await agent.compact_history(history())
+
+    assert record.seen == ['u-7', None]
+
+
+@dataclass
 class Lifecycle(AbstractCapability[Any]):
     """Records the run lifecycle hooks and the compaction events, in order."""
 

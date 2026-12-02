@@ -5510,6 +5510,7 @@ async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
     assert seen == [None, 'u-server']
 
 
+@pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_adapter_dispatch_request():
     agent = Agent(model=TestModel())
     request = SubmitMessage(

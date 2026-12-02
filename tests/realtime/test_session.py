@@ -11258,6 +11258,26 @@ async def test_agent_realtime_session_user_id() -> None:
         assert result.part.content == f'user={user_id}'
 
 
+async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
+    inner: Agent[None, str] = Agent(TestModel(call_tools=['whoami']))
+
+    @inner.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'inner user={ctx.user_id}'
+
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool
+    async def delegate(ctx: RunContext) -> str:
+        return (await inner.run('who?')).output
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='delegate', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn), user_id='u-rt').session() as session:
+        events = [e async for e in session]
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert 'inner user=u-rt' in str(result.part.content)
+
+
 async def test_session_stamps_conversation_id_and_classic_resume_resolves_it() -> None:
     seeded = [ModelRequest(parts=[UserPromptPart(content='seed')])]
     conn = FakeRealtimeConnection(

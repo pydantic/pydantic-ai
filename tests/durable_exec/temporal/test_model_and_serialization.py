@@ -1236,6 +1236,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
+        'user_id',  # serialized only when the run has one; defaults to `None` otherwise
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))

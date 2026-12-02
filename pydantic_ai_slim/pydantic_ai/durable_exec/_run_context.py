@@ -101,10 +101,12 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # just doesn't inherit one, rather than the tool failing on the read.
 # `_tool_name_path` is serialized only when a name-changing wrapper set it, and empty is what a
 # listing outside one carries: a payload without it lists like a run without wrappers did.
+# `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
+    ('user_id', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -292,7 +294,6 @@ class DurableRunContext(RunContext[AgentDepsT]):
         serialized: dict[str, Any] = {
             'run_id': ctx.run_id,
             'conversation_id': ctx.conversation_id,
-            'user_id': ctx.user_id,
             'metadata': ctx.metadata,
             'retries': ctx.retries,
             'tool_call_id': ctx.tool_call_id,
@@ -337,6 +338,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             serialized['workspace_ref'] = workspace_ref
         # Set while a dynamic toolset under a name-changing wrapper is listed, so a `prepare` that
         # runs in the unit reads its tool's own retry count.
+        # Only when set, so a payload for a run without a `user_id` is unchanged.
+        if ctx.user_id is not None:
+            serialized['user_id'] = ctx.user_id
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
         return serialized

@@ -600,7 +600,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """
 
     user_id: str | None = None
-    """Identifier of the end user this run is for, if the application said.
+    """Identifier of the end user this run is for, if the application set one.
 
     The `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one
     (for example a tool or delegate calling `agent.run(...)` without its own `user_id`), fixed for the run.

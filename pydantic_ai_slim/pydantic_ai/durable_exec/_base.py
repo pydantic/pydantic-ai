@@ -31,7 +31,7 @@ import anyio
 from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
@@ -1389,7 +1389,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
         """Install the durable run-context policy used by common tool handlers."""
-        with self._durable_run_context_scope(ctx) as durable_ctx:
+        # A unit doesn't share the run's context, so an agent a tool runs here inherits the run's
+        # `user_id` from the serialized context instead.
+        with self._durable_run_context_scope(ctx) as durable_ctx, _run_user.bind_user_id(ctx.user_id):
             yield durable_ctx
 
     def _bind_validate_tool_arguments_operation(

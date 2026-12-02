@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-import pytest
+import asyncio
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.models.test import TestModel
 
 
@@ -121,17 +120,46 @@ async def test_user_id_is_not_read_from_message_history_or_metadata():
     assert seen == ['u-1', None]
 
 
-@pytest.mark.parametrize('method', ['run', 'iter'])
-async def test_wrapper_agent_forwards_user_id(method: str):
-    from pydantic_ai.agent import WrapperAgent
+async def test_concurrent_runs_keep_their_own_user_id():
+    seen: list[tuple[str, str | None]] = []
+    gate = asyncio.Event()
+    inner = Agent(TestModel(call_tools=['read_user']), name='inner')
 
+    @inner.tool
+    def read_user(ctx: RunContext[None]) -> str:
+        seen.append(('inner', ctx.user_id))
+        return 'ok'
+
+    outer = Agent(TestModel(call_tools=['delegate']), name='outer')
+
+    @outer.tool
+    async def delegate(ctx: RunContext[None]) -> str:
+        # Both outer runs are active before either starts its inner run.
+        if ctx.user_id == 'u-1':
+            await gate.wait()
+        else:
+            gate.set()
+        await inner.run('delegated')
+        return str(ctx.user_id)
+
+    first, second = await asyncio.gather(outer.run('hi', user_id='u-1'), outer.run('hi', user_id='u-2'))
+
+    assert (first.output, second.output) == ('{"delegate":"u-1"}', '{"delegate":"u-2"}')
+    assert sorted(seen) == [('inner', 'u-1'), ('inner', 'u-2')]
+
+
+def test_run_stream_sync_user_id():
+    seen: list[str | None] = []
+    result = _recording_agent(seen).run_stream_sync('hi', user_id='u-6')
+    result.get_output()
+    assert seen == ['u-6']
+
+
+async def test_wrapper_agent_forwards_user_id():
     seen: list[str | None] = []
     wrapper = WrapperAgent(_recording_agent(seen))
-    if method == 'run':
-        await wrapper.run('hi', user_id='u-w')
-    else:
-        kwargs: dict[str, Any] = {'user_id': 'u-w'}
-        async with wrapper.iter('hi', **kwargs) as agent_run:
-            async for _ in agent_run:
-                pass
-    assert seen == ['u-w']
+    await wrapper.run('hi', user_id='u-w')
+    async with wrapper.iter('hi', user_id='u-w') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert seen == ['u-w', 'u-w']

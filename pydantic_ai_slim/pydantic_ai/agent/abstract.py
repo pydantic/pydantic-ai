@@ -959,6 +959,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         focus: str | None = None,
         reason: _messages.CompactionReason = 'manual',
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1024,6 +1025,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation the history belongs to. If omitted, falls back to the most
                 recent `conversation_id` on `message_history`, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
             run_id: Optional ID for this run, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
+            user_id: ID of the end user this run is for, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
             model: Optional model to compact for, required if `model` was not set when creating the agent.
             instructions: Optional additional instructions for the conversation's request the history is compacted
                 with.
@@ -1055,6 +1057,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             run_result = await self.run(
                 message_history=message_history,
                 conversation_id=conversation_id,
+                user_id=user_id,
                 run_id=run_id,
                 model=model,
                 instructions=instructions,
