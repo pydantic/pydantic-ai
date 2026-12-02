@@ -2809,7 +2809,12 @@ async def test_function_toolset_defaults_on_tool_instances_replay(
 def _ambient_context_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         return ModelResponse(parts=[TextPart('done')])
-    return ModelResponse(parts=[ToolCallPart('ambient_run_id', {}, tool_call_id='ambient-1')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('ambient_run_id', {}, tool_call_id='ambient-1'),
+            ToolCallPart('ambient_run_id_dynamic', {}, tool_call_id='ambient-2'),
+        ]
+    )
 
 
 async def ambient_run_id() -> str:
@@ -2826,12 +2831,19 @@ ambient_context_agent = Agent(
 ambient_context_agent.tool_plain(ambient_run_id)
 
 
+@ambient_context_agent.toolset(id='ambient_dynamic')
+def ambient_dynamic_toolset(ctx: RunContext[None]) -> AbstractToolset[None]:
+    toolset = FunctionToolset[None](id='ambient_dynamic_tools')
+    toolset.tool_plain(name='ambient_run_id_dynamic')(ambient_run_id)
+    return toolset
+
+
 @workflow.defn
 class AmbientRunContextWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> list[str]:
         result = await ambient_context_agent.run(prompt)
-        return [
+        return [str(result.run_id)] + [
             str(part.content)
             for message in result.all_messages()
             for part in message.parts
@@ -2840,7 +2852,10 @@ class AmbientRunContextWorkflow:
 
 
 async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client: Client):
-    """The activity installs the rebuilt run context as the ambient one, so code without a `RunContext` finds its run."""
+    """Tool activities, a dynamic toolset's included, install the rebuilt run context as the ambient one.
+
+    So code without a `RunContext` argument finds the run it belongs to, not just some run.
+    """
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -2854,5 +2869,5 @@ async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client
             task_queue=TASK_QUEUE,
         )
 
-    assert len(returned) == 1
-    assert returned[0] != '<no current run context>'
+    run_id, *tool_returns = returned
+    assert tool_returns == [run_id, run_id]

@@ -19,8 +19,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import ToolDefinition
 
-pytestmark = pytest.mark.anyio
-
 
 def _is_set(seen: dict[str, RunContext[Any] | None], location: str) -> bool:
     return seen[location] is not None

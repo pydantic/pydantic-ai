@@ -650,9 +650,8 @@ async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None
         return query
 
     class Probe(AbstractCapability[None]):
-        async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[str]:
-            seen['wrap_run'] = current_run_id()
-            return await handler()
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen['before_run'] = current_run_id()
 
         async def before_tool_execute(
             self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
@@ -670,7 +669,7 @@ async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None
 
     assert session.result is not None
     assert all(run_id is not None for run_id in seen.values())
-    assert set(seen) == {'wrap_run', 'before_tool_execute', 'tool'}
+    assert set(seen) == {'before_run', 'before_tool_execute', 'tool'}
     assert get_current_run_context() is None
 
 
