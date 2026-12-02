@@ -515,7 +515,7 @@ def _entry_point_tier(group: str, protected_names: Collection[str]) -> dict[str,
                 f'entry points can add capabilities but not replace the built-in {ep.name!r}. '
                 'To use it anyway, list it in `CapabilityNamespace.names` or `types`.',
                 UserWarning,
-                stacklevel=4,
+                stacklevel=2,
             )
             continue
         # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too. An entry point can
