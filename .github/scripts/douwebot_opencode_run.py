@@ -94,11 +94,16 @@ ZAI = Provider(
 # OpenCode 2.2.5 spells for the `low` variant of a Coding Plan model (`zaiChat` in packages/core/src/variant.ts), which
 # send Z.AI `reasoning_effort: "low"`. Set on the model rather than chosen as a variant, they also reach the agents
 # that title, compact and summarize the run.
+# DeepSeek V4.1 Flash on Mistral reasons only when a request sets `reasoning_effort` (`docs/capabilities/thinking.md`),
+# and OpenCode 2.2.5 sets none for it unless the model's settings do. Its entry sends `reasoning_effort: "high"`, the
+# lowest effort above `none` recorded as accepted for this model: the cassette of
+# `test_reasoning_wire_contract[mistral-deepseek-v4-1-flash-thinking-true]` in `tests/test_thinking_wire_contract.py`.
 MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
     'zai-coding-plan/glm-5.4': {
         'limit': {'context': 1_000_000, 'output': 131_072},
         'settings': {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoningEffort': 'low'},
     },
+    'mistral/deepseek-v4-1-flash-1017': {'settings': {'reasoningEffort': 'high'}},
 }
 # OpenCode Zen's free models, with no key: OpenCode 2.2.5 then sends Zen the key `public`. Zen reports a spent free
 # allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`: `toSessionError` in
