@@ -30,6 +30,7 @@ from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.step_persistence._store import _BUSY_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
 
 
 class SessionConflict(ValueError):
@@ -232,7 +233,8 @@ class SqliteSessionStore:
             pass
         else:
             os.close(descriptor)
-        conn = sqlite3.connect(self.database, timeout=10)
+        # As long as the step store waits, so several agents sharing one database rarely see it locked.
+        conn = sqlite3.connect(self.database, timeout=_BUSY_TIMEOUT_SECONDS)
         try:
             conn.create_function('casefold', 1, str.casefold, deterministic=True)
             conn.execute('PRAGMA journal_mode=WAL')

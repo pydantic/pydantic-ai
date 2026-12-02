@@ -164,17 +164,17 @@ remove it. Changes apply from your next prompt, with no restart.
 
 These are on from the start:
 
-- `coder`: the file and shell tools, delegating tasks to sub-agents, and Agent Skills.
-  It reminds the model to change course when it repeats itself, and a turn that reaches
-  `run.request_limit` in the main run ends with a final answer instead of an error (reaching
-  the limit inside a `delegate_task` child still raises).
-  Configure a delegate model menu to select a model per call. Separately enable a read-only `Review`
+- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
+  a configured delegate model menu), and Agent Skills. A turn that reaches `run.request_limit` in the
+  main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
+  child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
 - `refinement`: `/refine`, which has the model review and revise its last answer
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
+- `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
 - `notifications`: a desktop notification when a turn finishes
@@ -393,8 +393,9 @@ A second account of the same provider is a profile, written `PROVIDER@PROFILE`:
 /model openai-codex@*:gpt-6-astra   # every signed-in Codex account, in /accounts order
 ```
 
-When a provider has more than one account, a model runs on the first one and moves to
-the next when it hits a rate or usage limit.
+A plain `PROVIDER:MODEL` runs on the provider's default account. With `PROVIDER@*:MODEL`,
+or `/set accounts.pool true`, a model runs on the first account and moves to the next when it
+hits a rate or usage limit.
 
 ### Fallback chains
 

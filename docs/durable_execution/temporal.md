@@ -249,6 +249,8 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Temporal stores the value in the workflow history in plaintext, as it already stores the model response that requested the call. A secret that isn't in the model response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, is stored there too. Encrypt history with a [payload codec](https://docs.temporal.io/develop/python/converters-and-encryption#custom-payload-codec), and give the tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) rather than tool arguments, so the model never sees or chooses them. Temporal stores `deps` in history as well, so the payload codec covers both. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, and a warning says so: see [Secrets in tool arguments](./overview.md#secrets-in-tool-arguments).
+
 ### Agent Run Context and Dependencies
 
 As workflows and activities run in separate processes, any values passed between them need to be serializable. As these payloads are stored in the workflow execution event history, Temporal limits their size to 2MB by default — see [Large Payloads](#large-payloads) for what that budget actually buys you.
@@ -317,7 +319,9 @@ the folders at run start adds a toolset at run time, which Temporal refuses, so 
 #### Command timeouts {#harness-command-timeouts}
 
 An activity has 60 seconds by default. `run_command` and `shell` get 300 seconds, which covers the `shell`
-tool's 270-second foreground wait. A `run_command` given a longer timeout, through
+tool's 270-second foreground wait. Inside an activity, that wait is read from the clock and ends early enough
+for the call to return the command's handles before the activity times out, on a slow workspace or under a
+shorter timeout too. A `run_command` given a longer timeout, through
 `Shell(default_timeout=...)` or the model's `timeout_seconds`, needs a longer activity. Set it with
 `SetToolMetadata` in the agent's capabilities:
 
