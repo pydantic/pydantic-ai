@@ -351,6 +351,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     argument, the most recent `conversation_id` on `message_history`, or a fresh UUID7
     (inside a durable workflow or flow, a UUID derived from `run_id`).
     """
+    user_id: str | None = None
+    """Identifier of the end user this run is for, if the application said.
+
+    The `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one
+    (for example a tool or delegate calling `agent.run(...)` without its own `user_id`), fixed for the run.
+    It is only ever set by the application: never read from message history, run metadata or client input.
+    It names the user; it doesn't change what anyone, user or model, is allowed to do.
+    """
     metadata: dict[str, Any] | None = None
     """Metadata associated with this agent run, if configured."""
     model_settings: ModelSettings | RealtimeModelSettings | None = None

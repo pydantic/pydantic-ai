@@ -411,6 +411,53 @@ async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: C
     assert 'in the same process as the run itself' in activity_error.cause.message
 
 
+async def _user_id_tool(ctx: RunContext[None]) -> str:
+    return f'user: {ctx.user_id}'
+
+
+def _call_user_id_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+        [tool_return] = [part for part in last.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(tool_return.content))])
+    return ModelResponse(parts=[ToolCallPart('_user_id_tool', {})])
+
+
+user_id_toolset = FunctionToolset[None](id='user_id_tools')
+user_id_toolset.add_function(_user_id_tool)
+user_id_durable_agent = Agent(
+    FunctionModel(_call_user_id_tool),
+    name='durability_user_id',
+    toolsets=[user_id_toolset],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdWorkflow:
+    @workflow.run
+    async def run(self, user_id: str | None) -> str:
+        return (await user_id_durable_agent.run('Who am I?', user_id=user_id)).output
+
+
+async def test_durability_carries_user_id_into_activities(client: Client):
+    """`ctx.user_id` reaches a tool running in an activity, which has none of the workflow's run state."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdWorkflow],
+        plugins=[AgentPlugin(user_id_durable_agent)],
+    ):
+        for user_id, expected in [('u-42', 'user: u-42'), (None, 'user: None')]:
+            output = await client.execute_workflow(
+                UserIdWorkflow.run,
+                args=[user_id],
+                id=f'{UserIdWorkflow.__name__}-{user_id}',
+                task_queue=TASK_QUEUE,
+            )
+            assert output == expected
+
+
 async def test_durability_run_sync_in_workflow_fails_the_workflow(client: Client):
     """`agent.run_sync()` inside a workflow fails the workflow with a clear error instead of hanging.
 

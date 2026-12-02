@@ -1316,6 +1316,8 @@ class GraphAgentState:
     `conversation_id` on `message_history`, or a freshly generated UUID7. See the
     `Agent.iter` docstring for the resolution priority.
     """
+    user_id: str | None = None
+    """The end user this run is for: the `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one."""
     conversation_revision: str | None = None
     """The [`revision`][pydantic_ai.conversation.Conversation.revision] of the conversation this run was given, if any.
 
@@ -6482,6 +6484,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         run_step=ctx.state.run_step,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
+        user_id=ctx.state.user_id,
         metadata=ctx.state.metadata,
         tool_manager=ctx.deps.tool_manager,
         root_capability=ctx.deps.root_capability,

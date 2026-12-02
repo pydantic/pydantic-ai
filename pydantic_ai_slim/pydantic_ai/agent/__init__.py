@@ -52,6 +52,7 @@ from .. import (
     _enqueue,
     _instructions,
     _output,
+    _run_user,
     _system_prompt,
     _usage_attribution,
     _utils,
@@ -1792,6 +1793,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[AgentDepsT] = None,
@@ -1821,6 +1823,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[AgentDepsT] = None,
@@ -1850,6 +1853,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[AgentDepsT] = None,
@@ -1944,6 +1948,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             message_history: History of the conversation so far.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
+            user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
             instructions: Optional additional instructions to use for this run.
@@ -1993,6 +1998,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 message_history=message_history,
                 deferred_tool_results=deferred_tool_results,
                 conversation_id=conversation_id,
+                user_id=user_id,
                 conversation_revision=conversation_revision,
                 conversation_unsaved=conversation_unsaved,
                 conversation_unchecked=conversation_unchecked,
@@ -2026,6 +2032,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         conversation_revision: str | None = None,
         conversation_unsaved: list[_messages.ModelMessage] | None = None,
         conversation_unchecked: bool = False,
@@ -2129,6 +2136,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 message_history,
                 default=bootstrap_capability.get_default_conversation_id(resolved_run_id),
             ),
+            user_id=_run_user.resolve_user_id(user_id),
             conversation_revision=conversation_revision,
             conversation_unsaved=conversation_unsaved,
             conversation_unchecked=conversation_unchecked,
@@ -2230,6 +2238,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
+            user_id=state.user_id,
             _cancellation=cancellation,
         )
 
@@ -4512,6 +4521,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         usage_limits: _usage.UsageLimits | None = None,
         metadata: AgentMetadata[AgentDepsT] | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         run_lifecycle: bool = False,
@@ -4540,6 +4550,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # "fork off this history" here too rather than becoming a literal id shared by every such session.
         conversation_id = _agent_graph.resolve_conversation_id(conversation_id, message_history)
         run_id = _agent_graph.resolve_run_id(run_id, message_history)
+        user_id = _run_user.resolve_user_id(user_id)
         max_tool_retries = self._resolve_tool_retries()
         cancellation = RunCancellation() if run_lifecycle else None
         run_context = RunContext[AgentDepsT](
@@ -4555,6 +4566,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage_limits=usage_limits if usage_limits is not None else _usage.UsageLimits(request_limit=None),
             model_settings=None,
             conversation_id=conversation_id,
+            user_id=user_id,
             run_id=run_id,
             # Seed `ctx.messages` from `message_history` like `iter` does, so dynamic `@agent.instructions`
             # functions and capability `for_run` hooks see the prior conversation. KEEP IN SYNC with `iter`.
@@ -4638,6 +4650,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage=run_context.usage,
             run_id=run_id,
             conversation_id=conversation_id,
+            user_id=user_id,
             metadata=run_context.metadata,
         )
 
@@ -4670,6 +4683,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             if lifecycle_state is not None:
                 # As for a classic run: nothing the session records is credited to an enclosing run's span.
                 session_stack.enter_context(_usage_attribution.accumulate(None))
+                session_stack.enter_context(_run_user.bind_user_id(user_id))
                 assert cancellation is not None
                 # Setup-time `for_run` callbacks have the same context contract as a classic run:
                 # cancellation becomes available only once the run lifecycle has an owning task.
@@ -4863,6 +4877,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         usage_limits: _usage.UsageLimits | None = None,
         metadata: AgentMetadata[AgentDepsT] | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         audio_retention: AudioRetention = 'transcript_only',
@@ -4905,6 +4920,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage_limits=usage_limits,
             metadata=metadata,
             conversation_id=conversation_id,
+            user_id=user_id,
             run_id=run_id,
             message_history=message_history,
             run_lifecycle=True,
@@ -5386,6 +5402,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # `Instrumentation.wrap_run`), so an uninstrumented run started from inside an
             # instrumented one doesn't report its usage on the caller's span.
             stack.enter_context(_usage_attribution.accumulate(None))
+            # A run this one starts without a `user_id` of its own inherits this run's.
+            stack.enter_context(_run_user.bind_user_id(state.user_id))
 
             # Bind the run's cancellation controller to this task and register the token BEFORE any
             # potentially-blocking setup (the concurrency limiter, model entry): a run queued behind

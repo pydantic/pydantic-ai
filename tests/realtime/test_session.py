@@ -11243,6 +11243,21 @@ async def test_agent_realtime_session_metadata_and_conversation_id() -> None:
     assert 'gold' in str(result.part.content)
 
 
+async def test_agent_realtime_session_user_id() -> None:
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'user={ctx.user_id}'
+
+    for user_id in ('u-1', None):
+        conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='whoami', args='{}'), ResponseDone()])
+        async with agent.realtime(FakeRealtimeModel(conn), user_id=user_id).session() as session:
+            events = [e async for e in session]
+        result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+        assert result.part.content == f'user={user_id}'
+
+
 async def test_session_stamps_conversation_id_and_classic_resume_resolves_it() -> None:
     seeded = [ModelRequest(parts=[UserPromptPart(content='seed')])]
     conn = FakeRealtimeConnection(

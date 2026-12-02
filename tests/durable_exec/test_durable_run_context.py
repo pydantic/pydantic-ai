@@ -91,6 +91,23 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
         await ctx.emit(Progress())
 
 
+async def test_restore_carries_user_id():
+    payloads: list[dict[str, Any]] = []
+    agent = Agent(TestModel(), name='example')
+
+    @agent.tool
+    def capture(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello', user_id='u-42')
+    await agent.run('hello')
+    with_user, without_user = payloads
+
+    assert DurableRunContext.restore(with_user, deps=None, agent=agent, engine_spec=SPEC).user_id == 'u-42'
+    assert DurableRunContext.restore(without_user, deps=None, agent=agent, engine_spec=SPEC).user_id is None
+
+
 async def test_subclass_carries_extra_fields():
     class PromptRunContext(DurableRunContext[Any]):
         @classmethod
