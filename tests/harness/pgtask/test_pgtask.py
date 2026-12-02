@@ -25,7 +25,7 @@ from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.exceptions import ModelRetry, RunCancelled, ToolFailed, UserError
+from pydantic_ai.exceptions import ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1105,8 +1105,8 @@ class TestRetryAfter:
         agent = Agent(rate_limited_once(counter, 5.0), name='last', capabilities=[PGTaskDurability()])
 
         async def body(attempt: int) -> None:
-            # pgtask raises a step's failure as a `RuntimeError` naming the error.
-            with pytest.raises(RuntimeError, match='ModelRateLimitError'):
+            # pgtask raises the exception a step's operation raised.
+            with pytest.raises(ModelRateLimitError):
                 await agent.run('hi')
 
         task_id = await run_in_task(pgtask_db, body, attempts=1)
