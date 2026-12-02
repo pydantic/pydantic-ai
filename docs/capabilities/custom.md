@@ -1515,28 +1515,50 @@ A capability can be [deferred](on-demand.md), loaded by the model or your code p
 4. **Don't block or wait for activation inside a hook.** Per-step hooks such as `before_model_request` only run once the capability is active. To branch on whether it is, read [`ctx.capability_active`][pydantic_ai.tools.RunContext.capability_active] or [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids].
 5. **Keep per-run state on the run, not the capability instance.** The instance is shared by every run of the agent; see [per-run state isolation](#per-run-state-isolation).
 
-```python {test="skip" lint="skip"}
+```python {title="lazy_setup.py"}
+from typing import Any
+
+from pydantic_ai import Agent, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 
+events: list[str] = []
 
-class LedgerToolset(FunctionToolset[None]):
+
+class LedgerToolset(FunctionToolset[Any]):
     async def __aenter__(self):
-        self.session = await open_ledger_session()  # runs when the capability is activated
+        events.append('opened')  # stands in for connecting to a service
         return self
 
     async def __aexit__(self, *args):
-        await self.session.close()
+        events.append('closed')
         return None
 
 
-class Ledger(AbstractCapability[None]):
+class Ledger(AbstractCapability[Any]):
     id = 'ledger'
     description = 'Reads and updates the ledger.'
     defer_loading = True
 
     def get_toolset(self):
-        return LedgerToolset()  # nothing connects until the model loads `ledger`
+        return LedgerToolset()  # nothing is opened until the model loads `ledger`
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart(f'events before the answer: {events}')])
+
+
+agent = Agent(FunctionModel(model_fn), capabilities=[Ledger()])
+
+result = agent.run_sync('Check the ledger.')
+print(result.output)
+#> events before the answer: ['opened']
+print(events)
+#> ['opened', 'closed']
 ```
 
 Which hook to use for what:
