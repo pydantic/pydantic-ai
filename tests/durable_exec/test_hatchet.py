@@ -1339,6 +1339,7 @@ def test_engine_spec_names_hatchet_nondeterminism_error():
     """The engine spec names Hatchet's error for a replay that diverged from the event log as a nondeterminism error.
 
     That's what lets the shared durable layer let it fail the run, even raised in a Code Mode sandbox.
+    A unit test: Hatchet only raises it on a replay that diverged, which a run of unchanged code doesn't make.
     """
     assert HATCHET_ENGINE_SPEC.nondeterminism_error_types == (NonDeterminismError,)
 
@@ -1407,14 +1408,20 @@ async def test_outside_durable_task_is_transparent(app: App):
 
 
 def test_hatchet_task_name_escapes_invalid_characters():
-    """Hatchet names allow letters, digits, `.`, `-` and `_`; everything else is escaped deterministically."""
+    """Hatchet names allow letters, digits, `.`, `-` and `_`; everything else is escaped deterministically.
+
+    A unit test: a run registers only the names its agents give, so it can't show every character escaped.
+    """
     assert hatchet_task_name('my agent__function_toolset__<agent>.call_tool') == (
         'my-20-agent__function_toolset__-3c-agent-3e-.call_tool'
     )
 
 
 def test_hatchet_task_names_never_collide():
-    """`-` introduces an escape and is escaped itself, so different names never become the same task name."""
+    """`-` introduces an escape and is escaped itself, so different names never become the same task name.
+
+    A unit test: a run registers only the names its agents give, so it can't show that no two names collide.
+    """
     names = ['toolset__a/b', 'toolset__a-2f-b', 'toolset__a_x2f_b', 'toolset__a-b']
     assert len({hatchet_task_name(name) for name in names}) == len(names)
 
