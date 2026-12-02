@@ -223,9 +223,9 @@ class TaskRouter:
         async with self._lock:
             if not self._users:
                 await self._stack.enter_async_context(self.owner.opened())
-                # Loading the saved tasks parsed each one's full history and then dropped it, and glibc keeps
-                # that freed memory for reuse instead of returning it: hundreds of megabytes for a large task
-                # directory.
+                # Loading the saved tasks parses the full history of each task the directory's index doesn't cover
+                # (all of them on the first open) and then drops it, and glibc keeps that freed memory for reuse
+                # instead of returning it: hundreds of megabytes for a large task directory.
                 release_freed_memory()
             self._users += 1
         try:
