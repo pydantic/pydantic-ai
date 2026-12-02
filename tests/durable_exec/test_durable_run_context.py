@@ -500,7 +500,8 @@ def login(
 def _revealed(value: Any) -> Any:
     """`value` with each secret replaced by its value, and each model, dataclass or `TypedDict` by its fields."""
     if isinstance(value, Secret | SecretStr | SecretBytes):
-        return value.get_secret_value()
+        secret: Secret[Any] | SecretStr | SecretBytes = value
+        return secret.get_secret_value()
     if isinstance(value, BaseModel):
         return _revealed(dict(value))
     if isinstance(value, Vault):
@@ -648,7 +649,7 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(
     that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by position, `note`
     would get the secret. Not a VCR test: no model request is involved.
     """
-    monkeypatch.setattr(_function_schema, '_tools_warned_of_masked_secrets', set())
+    monkeypatch.setattr(_function_schema, '_tools_warned_of_masked_secrets', set[str]())
     toolset = FunctionToolset[None]([case.function])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))[case.function.__name__]
