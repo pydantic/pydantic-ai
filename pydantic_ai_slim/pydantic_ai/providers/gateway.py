@@ -22,8 +22,10 @@ if TYPE_CHECKING:
     from groq import AsyncGroq
     from openai import AsyncOpenAI
 
+    from pydantic_ai.profiles import ModelProfile
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.anthropic import AsyncAnthropicClient
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 _gateway_providers: weakref.WeakSet[Provider[Any]] = weakref.WeakSet()
@@ -180,10 +182,9 @@ def gateway_provider(
         return provider
 
     if canonical in ('openai', 'openai-chat', 'openai-responses'):
-        from .openai import OpenAIProvider
-
+        openai_provider_cls = _openai_provider_cls(upstream_provider)
         return _build_gateway_provider(
-            lambda client: OpenAIProvider(api_key=api_key, base_url=base_url, http_client=client),
+            lambda client: openai_provider_cls(api_key=api_key, base_url=base_url, http_client=client),
             api_key=api_key,
             base_url=base_url,
             http_client=http_client,
@@ -282,6 +283,49 @@ def _build_gateway_provider(
     _gateway_providers.add(provider)
     provider._model_id_namespace = f'gateway/{provider.name}'  # pyright: ignore[reportPrivateUsage]
     return provider
+
+
+def _openai_provider_cls(upstream_provider: str) -> type[OpenAIProvider]:
+    """The `OpenAIProvider` class for an OpenAI-API Gateway route; `doubleword` models get `_doubleword_model_profile`."""
+    from .openai import OpenAIProvider
+
+    if upstream_provider != 'doubleword':
+        return OpenAIProvider
+
+    class DoublewordGatewayProvider(OpenAIProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return _doubleword_model_profile(model_name)
+
+    return DoublewordGatewayProvider
+
+
+def _doubleword_model_profile(model_name: str) -> ModelProfile:
+    """The profile for a model on the Gateway's `doubleword` route.
+
+    Starts from the OpenAI Chat Completions baseline and the `vendor/model` family profile that other
+    OpenAI-compatible services use. Doubleword takes a top-level `reasoning_effort` for thinking, with `'none'`
+    to turn it off, and rejects provider-specific fields such as `thinking` or `chat_template_kwargs`. The
+    controls apply only to models the family profile says think, so a model without them isn't sent a field it
+    may reject.
+    """
+    from pydantic_ai.profiles import merge_profile
+    from pydantic_ai.profiles._family import vendor_family_model_profile
+    from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile, openai_model_profile
+
+    family = vendor_family_model_profile(model_name)
+    if family is None:
+        family = openai_model_profile(model_name)
+    profile = merge_profile(OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer), family)
+    if not profile.get('supports_thinking'):
+        return profile
+    return merge_profile(
+        profile,
+        OpenAIModelProfile(
+            openai_chat_supports_max_reasoning_effort=True,
+            openai_chat_thinking_false_body={'reasoning_effort': 'none'},
+        ),
+    )
 
 
 def is_gateway_provider(provider: Provider[Any]) -> bool:

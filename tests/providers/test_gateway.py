@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from decimal import Decimal
@@ -458,6 +459,61 @@ def test_infer_model_gateway_route_without_own_provider():
     assert isinstance(model, OpenAIChatModel)
     assert model.model_name == 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
     assert model.base_url == f'{GATEWAY_BASE_URL}/doubleword/'
+
+
+_DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'chat_template_kwargs', 'extra_body')
+
+
+async def _doubleword_request_body(model_name: str, thinking: Any) -> dict[str, Any]:
+    """The thinking-related fields of the request body `gateway/doubleword:<model_name>` sends for `thinking`."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'chatcmpl-1',
+                'object': 'chat.completion',
+                'created': 1,
+                'model': model_name,
+                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+        model = OpenAIChatModel(model_name, provider=provider)
+        settings: Any = {} if thinking is None else {'thinking': thinking}
+        await Agent(model, model_settings=settings).run('hi')
+    return {key: bodies[0][key] for key in _DOUBLEWORD_BODY_KEYS if key in bodies[0]}
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize(
+    'model_name, thinking, expected',
+    [
+        ('deepseek-ai/DeepSeek-V4.1-Flash', None, {}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', False, {'reasoning_effort': 'none'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', True, {'reasoning_effort': 'medium'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'high', {'reasoning_effort': 'high'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'xhigh', {'reasoning_effort': 'xhigh'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'max', {'reasoning_effort': 'max'}),
+        # Qwen and GLM have no thinking control in the family profiles, so nothing is sent.
+        ('Qwen/Qwen3-30B-A3B', False, {}),
+        ('zai-org/GLM-5.3', 'high', {}),
+        ('some-model-without-a-vendor', False, {}),
+    ],
+)
+async def test_gateway_doubleword_thinking(
+    allow_model_requests: None, model_name: str, thinking: Any, expected: dict[str, Any]
+):
+    """Unit (not VCR): the claim is the request body we build, and there is no Doubleword cassette.
+
+    A thinking model gets a top-level `reasoning_effort` (`'none'` for `thinking=False`) and none of the
+    provider-specific fields Doubleword rejects; a model the family profile doesn't mark as thinking gets nothing.
+    """
+    assert await _doubleword_request_body(model_name, thinking) == expected
 
 
 @patch.dict(
