@@ -70,6 +70,8 @@ def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
 
         It answers in one fast request and writes nothing: use it for a judgment, such as whether a log shows
         a failure or which of several labels fits a text, not for anything that needs reasoning or prose.
+        In `run_code`, fan out over many items in parallel with `await asyncio.gather(*(system_one(...) for ...))`
+        to classify, filter, or score a batch in one turn.
 
         Args:
             ctx: The run, whose usage the request counts toward.
