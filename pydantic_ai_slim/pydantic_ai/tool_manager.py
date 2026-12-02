@@ -1016,6 +1016,22 @@ class ToolManager(Generic[AgentDepsT]):
             validation_error=validation_error,
         )
 
+    def reject_cut_off_tool_call(self, call: ToolCallPart) -> ValidatedToolCall[AgentDepsT]:
+        """Fail a function tool call known to be cut off, as a retry, without validating its arguments.
+
+        No validate hook, repair or decoding sees the call, so nothing can make an incomplete call look complete.
+        It counts against the tool's retry budget like any other validation failure.
+        """
+        assert self.ctx is not None
+        call = self._with_tool_kind_and_visibility(call, approved=False)
+        tool = self.tools.get(call.tool_name) if self.tools else None
+        ctx = self._build_tool_context(call, tool, allow_partial=False) if tool is not None else self.ctx
+        error = ModelRetry(
+            'The arguments of this tool call were cut off before they were complete, so it was not executed. '
+            'Call the tool again with its complete arguments.'
+        )
+        return self._make_validation_failure(call.tool_name, call, tool, ctx, error)
+
     async def validate_tool_call(
         self,
         call: ToolCallPart,

@@ -1395,27 +1395,31 @@ class GraphAgentState:
         self.pending_messages = _enqueue.PendingMessageQueue(self.pending_messages)
 
     def is_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> bool:
-        """Whether the last model response was truncated mid-tool-call.
+        """Whether the last model response was cut off mid-tool-call, or when `call` is given, whether it was cut off on it.
 
-        When `call` is given, only whether it is the tool call that was truncated.
+        See `_output.is_tool_call_cut_off`.
         """
         return bool(
             self.message_history
             and isinstance(model_response := self.message_history[-1], _messages.ModelResponse)
-            and model_response.finish_reason == 'length'
-            and model_response.parts
-            and isinstance(tool_call := model_response.parts[-1], _messages.ToolCallPart)
-            and (call is None or call.tool_call_id == tool_call.tool_call_id)
-            and _output.are_tool_call_args_cut_off(tool_call)
+            and _output.is_tool_call_cut_off(model_response, call)
+        )
+
+    def incomplete_tool_call_error(self) -> exceptions.IncompleteToolCall:
+        """The `IncompleteToolCall` for a response that `is_incomplete_tool_call`."""
+        last = self.message_history[-1] if self.message_history else None
+        stream_ended = isinstance(last, _messages.ModelResponse) and last.finish_reason != 'length'
+        return exceptions.IncompleteToolCall(
+            _output.incomplete_tool_call_message(self.last_max_tokens, stream_ended=stream_ended)
         )
 
     def check_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> None:
-        """Raise `IncompleteToolCall` if the last model response was truncated mid-tool-call.
+        """Raise `IncompleteToolCall` if the last model response was cut off mid-tool-call.
 
-        When `call` is given, only raise if it is the tool call that was truncated.
+        When `call` is given, only raise if it is the tool call that was cut off.
         """
         if self.is_incomplete_tool_call(call):
-            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.last_max_tokens))
+            raise self.incomplete_tool_call_error()
 
     def consume_output_retry(
         self,

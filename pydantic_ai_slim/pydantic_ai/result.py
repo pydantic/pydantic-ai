@@ -24,9 +24,9 @@ from ._output import (
     OutputValidatorFunc,
     TextFunctionOutputProcessor,
     TextOutputSchema,
-    are_tool_call_args_cut_off,
     incomplete_tool_call_message,
     is_incomplete_json,
+    is_tool_call_cut_off,
     output_pipeline_scope,
     run_image_process_hooks,
     run_output_with_hooks,
@@ -371,8 +371,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 )
             return await self._validate_tool_output(
                 tool_call,
-                # As in `CallToolsNode`, only the tool call the response ended on can have been cut off.
-                cut_off=message.finish_reason == 'length' and message.parts[-1] is tool_call,
+                # As in `CallToolsNode`, decided before the arguments are validated.
+                cut_off=is_tool_call_cut_off(message, tool_call),
+                stream_ended=message.finish_reason != 'length',
                 allow_partial=allow_partial,
             )
         elif deferred_tool_requests := _get_deferred_tool_requests(message.tool_calls, self._tool_manager):
@@ -404,21 +405,20 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             )
 
     async def _validate_tool_output(
-        self, tool_call: _messages.ToolCallPart, *, cut_off: bool, allow_partial: bool
+        self, tool_call: _messages.ToolCallPart, *, cut_off: bool, stream_ended: bool, allow_partial: bool
     ) -> OutputDataT:
-        """Validate an output tool call, whose arguments the token limit may have `cut_off`."""
-        try:
-            return await self._tool_manager.handle_output_tool_call(
-                tool_call,
-                schema=self._output_schema,
-                allow_partial=allow_partial,
-                wrap_validation_errors=False,
+        """Validate an output tool call, which the token limit or the end of the stream may have `cut_off`."""
+        if cut_off and not allow_partial:
+            # Say it was cut off, as `CallToolsNode` does, and don't validate (so no hook repairs) a call known to be.
+            raise exceptions.IncompleteToolCall(
+                incomplete_tool_call_message(self._max_tokens_getter(), stream_ended=stream_ended)
             )
-        except ValidationError as e:
-            # Say that the token limit cut the arguments off, as `CallToolsNode` does, rather than only that they're invalid.
-            if cut_off and not allow_partial and are_tool_call_args_cut_off(tool_call):
-                raise exceptions.IncompleteToolCall(incomplete_tool_call_message(self._max_tokens_getter())) from e
-            raise
+        return await self._tool_manager.handle_output_tool_call(
+            tool_call,
+            schema=self._output_schema,
+            allow_partial=allow_partial,
+            wrap_validation_errors=False,
+        )
 
     async def _validate_text_output(
         self, text_processor: BaseOutputProcessor[OutputDataT], text: str, *, cut_off: bool, allow_partial: bool
