@@ -8,8 +8,8 @@ latest messages from before it that Claude Code kept, and sent after the summary
 
 Besides the user's and the model's messages, the chain holds what Claude Code's harness added to the
 conversation: `attachment` entries with the text it `rendered` for the model (files, reminders, and
-messages queued while the model worked; its configuration listings shrink to a one-line note), and `isMeta` user messages (skill bodies, command output,
-sub-agent reports). Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
+messages queued while the model worked), and `isMeta` user messages (skill bodies, command output,
+sub-agent reports). Listings of Claude Code's own setup, such as its skills and tools, become a one-line note. Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
 """
 
 from __future__ import annotations
@@ -499,7 +499,9 @@ def _attachment(history: HistoryBuilder, entry: JsonObject, *, at: datetime) -> 
         return
     # Attachments with nothing rendered were Claude Code's own bookkeeping, never sent to the model.
     if rendered and kind in _CONFIGURATION:
-        rendered = f"Claude Code's harness listed {_CONFIGURATION[kind]} here; they don't apply in Pax."
+        rendered = (
+            f"Claude Code's harness listed {_CONFIGURATION[kind]} here, for its own setup; none of it applies in Pax."
+        )
     if rendered:
         history.request(imported_context(rendered, source=SOURCE, kind=kind, at=at), at=at)
 

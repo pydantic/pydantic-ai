@@ -732,22 +732,37 @@ def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) 
     assert [kind for kind, _ in imported] == [*kinds, 'instructions']
     assert imported == (
         [
-            ('skill_listing', "Claude Code's harness listed its skills here; they don't apply in Pax."),
-            ('agent_listing_delta', "Claude Code's harness listed its sub-agent types here; they don't apply in Pax."),
-            ('deferred_tools_delta', "Claude Code's harness listed its deferred tools here; they don't apply in Pax."),
+            (
+                'skill_listing',
+                "Claude Code's harness listed its skills here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'agent_listing_delta',
+                "Claude Code's harness listed its sub-agent types here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'deferred_tools_delta',
+                "Claude Code's harness listed its deferred tools here, for its own setup; none of it applies in Pax.",
+            ),
             (
                 'mcp_instructions_delta',
-                "Claude Code's harness listed its MCP servers' instructions here; they don't apply in Pax.",
+                "Claude Code's harness listed its MCP servers' instructions here, for its own setup; none of it applies in Pax.",
             ),
             (
                 'environment',
-                "Claude Code's harness listed its environment (working directory, platform) here; they don't apply in Pax.",
+                "Claude Code's harness listed its environment (working directory, platform) here, for its own setup; none of it applies in Pax.",
             ),
-            ('model', "Claude Code's harness listed the model it ran here; they don't apply in Pax."),
-            ('session_context', "Claude Code's harness listed its session context here; they don't apply in Pax."),
+            (
+                'model',
+                "Claude Code's harness listed the model it ran here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'session_context',
+                "Claude Code's harness listed its session context here, for its own setup; none of it applies in Pax.",
+            ),
             (
                 'remote_session_change',
-                "Claude Code's harness listed a remote session change here; they don't apply in Pax.",
+                "Claude Code's harness listed a remote session change here, for its own setup; none of it applies in Pax.",
             ),
             (
                 'instructions',
