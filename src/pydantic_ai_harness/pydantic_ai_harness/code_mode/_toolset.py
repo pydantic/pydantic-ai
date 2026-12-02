@@ -1005,7 +1005,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     Some tools always stay native rather than being sandboxed:
 
-    - Framework control tools (`tool_kind` of `'tool-search'` or `'capability-load'`).
+    - Tools annotated `model_facing=True` (such as `search_tools`, `load_capability`, and
+      `ComputerUse`'s `computer`; those kinds also stay native when `model_facing` is
+      unset, while `model_facing=False` lets them be sandboxed).
     - `defer_loading=True` tools, until tool search or capability loading reveals them.
     - `unless_native` tools, so `Model.prepare_request` can drop them when the
       provider supports the native tool.

@@ -90,9 +90,11 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     By default (`tools='all'`) every eligible regular tool the agent has is wrapped
     behind a single `run_code` tool -- the model writes Python that calls them as
-    functions instead of issuing tool calls directly. Framework control tools,
-    undiscovered deferred tools, `requires_approval=True` and external tools, native
-    fallbacks, and other code-execution tools remain native.
+    functions instead of issuing tool calls directly. Tools annotated
+    `model_facing=True` (such as `search_tools`, `load_capability`, and
+    `ComputerUse`'s `computer`), undiscovered deferred tools,
+    `requires_approval=True` and external tools, native fallbacks, and other
+    code-execution tools remain native.
 
     Pass a list of tool names or a callable predicate to `tools` to split the
     toolset: matching tools become callables inside the sandbox, and the rest
