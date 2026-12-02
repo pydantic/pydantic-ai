@@ -1084,10 +1084,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
-            # also accepts the three-shard `main` runs from before the split. It also accepts a run
-            # whose fourth shard is still going; raise this to 4 once `main` has four-shard runs.
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
+            # 3.11 runs four shards. `fetch` skips a run that has not uploaded all of them, such as
+            # one whose fourth shard is still going.
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
