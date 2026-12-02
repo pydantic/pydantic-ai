@@ -10,7 +10,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.conftest import try_import
 
-from ._delegation import delegate_once, worker
+from ._delegation import delegating, worker
 
 with try_import() as imports_successful:
     from prefect import flow
@@ -24,10 +24,9 @@ pytestmark = [
 ]
 
 
-def nesting(model: FunctionModel, nested: list[bool]) -> FunctionModel:
-    """`model`, appending whether each request runs in a task nested in another task to `nested`."""
-    assert model.function is not None
-    respond = model.function
+def nesting(agent_name: str, calls: list[str], nested: list[bool]) -> FunctionModel:
+    """`delegate_once(agent_name, calls)`, appending whether each request runs in a task nested in another to `nested`."""
+    respond = delegating(agent_name, calls)
 
     def recording(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         context = TaskRunContext.get()
@@ -42,9 +41,10 @@ async def test_delegation_runs_in_a_task(prefect_test_server: None) -> None:
     calls: list[str] = []
     nested: list[bool] = []
     agent = Agent(
-        nesting(delegate_once('worker', calls), nested),
+        nesting('worker', calls, nested),
         name='subagents_prefect_plain',
-        capabilities=[SubAgents(agents=[SubAgent(worker(calls))], agent_folders=None), PrefectDurability()],
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(worker(calls))], agent_folders=None), PrefectDurability[None]()],
     )
 
     @flow
@@ -61,9 +61,10 @@ async def test_delegation_to_self_runs_the_child_requests_in_the_flow(prefect_te
     calls: list[str] = []
     nested: list[bool] = []
     agent = Agent(
-        nesting(delegate_once('self', calls), nested),
+        nesting('self', calls, nested),
         name='subagents_prefect_self',
-        capabilities=[SubAgents(include_self=True, agent_folders=None), PrefectDurability()],
+        deps_type=type(None),
+        capabilities=[SubAgents[None](include_self=True, agent_folders=None), PrefectDurability[None]()],
     )
 
     @flow

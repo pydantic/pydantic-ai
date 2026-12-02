@@ -15,7 +15,11 @@ def test_delegation_runs_in_a_step() -> None:
     agent = Agent(
         delegate_once('worker', calls),
         name='lead',
-        capabilities=[SubAgents(agents=[SubAgent(worker(calls))], agent_folders=None), AWSLambdaDurability()],
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(worker(calls))], agent_folders=None),
+            AWSLambdaDurability[None](),
+        ],
     )
     first = FakeDurableContext()
 
@@ -39,7 +43,8 @@ def test_delegation_to_self_checkpoints_the_child_requests() -> None:
     agent = Agent(
         delegate_once('self', calls),
         name='lead',
-        capabilities=[SubAgents(include_self=True, agent_folders=None), AWSLambdaDurability()],
+        deps_type=type(None),
+        capabilities=[SubAgents[None](include_self=True, agent_folders=None), AWSLambdaDurability[None]()],
     )
     first = FakeDurableContext()
 

@@ -23,7 +23,8 @@ async def test_delegation_runs_in_a_step(pgtask_db: PGTaskDatabase) -> None:
     agent = Agent(
         delegate_once('worker', calls),
         name='lead',
-        capabilities=[SubAgents(agents=[SubAgent(worker(calls))], agent_folders=None), PGTaskDurability()],
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(worker(calls))], agent_folders=None), PGTaskDurability[None]()],
     )
     attempts: list[tuple[str, list[str]]] = []
 
@@ -47,7 +48,8 @@ async def test_delegation_to_self_replays_the_child_requests(pgtask_db: PGTaskDa
     agent = Agent(
         delegate_once('self', calls),
         name='lead',
-        capabilities=[SubAgents(include_self=True, agent_folders=None), PGTaskDurability()],
+        deps_type=type(None),
+        capabilities=[SubAgents[None](include_self=True, agent_folders=None), PGTaskDurability[None]()],
     )
     attempts: list[tuple[str, list[str]]] = []
 

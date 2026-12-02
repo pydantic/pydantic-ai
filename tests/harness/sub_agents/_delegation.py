@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -16,6 +18,11 @@ def delegate_once(agent_name: str, calls: list[str]) -> FunctionModel:
     A run started with `TASK`, such as the nested run a delegation to `self` starts, answers `'from the child'`.
     Each request appends `'lead'` or `'child'` to `calls`, so a test can tell which requests a replay made again.
     """
+    return FunctionModel(delegating(agent_name, calls))
+
+
+def delegating(agent_name: str, calls: list[str]) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    """The function behind `delegate_once`, for a test that wraps it."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         prompts = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
@@ -28,7 +35,7 @@ def delegate_once(agent_name: str, calls: list[str]) -> FunctionModel:
             return ModelResponse(parts=[TextPart(f'lead got: {returns[-1].model_response_str()}')])
         return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': agent_name, 'task': TASK})])
 
-    return FunctionModel(respond)
+    return respond
 
 
 def worker(calls: list[str]) -> Agent[None, str]:
