@@ -46,7 +46,6 @@ from pydantic_ai_pax.runtime.imported_history import (
     JsonObject,
     final_answer,
     framed,
-    imported_context,
     imported_summary,
     number,
     obj,
@@ -56,6 +55,12 @@ from pydantic_ai_pax.runtime.imported_history import (
     text,
     timestamp,
     title_text,
+)
+from pydantic_ai_pax.runtime.imported_parts import (
+    claude_code_attachment,
+    claude_code_meta,
+    claude_code_queued,
+    claude_code_tagged,
 )
 
 PROVIDER = 'anthropic'
@@ -150,7 +155,7 @@ def messages(path: Path) -> list[ModelMessage]:
         else ''
     )
     opening = _OPENING.format(subject='This conversation', session_id=path.stem)
-    return framed(_history(list(records(path)), agents), source=SOURCE, opening=opening, closing=closing)
+    return framed(_history(list(records(path)), agents), scope=path.stem, opening=opening, closing=closing)
 
 
 def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
@@ -182,7 +187,7 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
             replace(
                 task,
                 prompt=prompt or task.prompt,
-                messages=framed(history, source=SOURCE, opening=opening, closing=_CLOSING),
+                messages=framed(history, scope=task.id, opening=opening, closing=_CLOSING),
                 output=_STOPPED if output is None else output,
                 started_at=times[0].timestamp() if times else task.started_at,
                 finished_at=times[-1].timestamp() if times else None,
@@ -423,6 +428,10 @@ def _user(history: HistoryBuilder, content: object, *, at: datetime) -> None:
             prompt.append(item)
     if isinstance(content, str):
         prompt = [content]
+    if len(prompt) == 1 and isinstance(prompt[0], str) and (tagged := claude_code_tagged(prompt[0], at=at)):
+        # The user's slash commands and `!` lines, and what answered them, which Claude Code wrote.
+        history.request(tagged, at=at)
+        return
     history.prompt(prompt[0] if len(prompt) == 1 and isinstance(prompt[0], str) else prompt, at=at)
 
 
@@ -458,7 +467,7 @@ def _meta(
             replace(task, output=report.strip(), generation=generation).report(), timestamp=at
         )
     elif body or files:
-        part = imported_context(body, source=SOURCE, kind='meta', files=files, at=at)
+        part = claude_code_meta(body, files, at=at)
     else:
         return
     history.request(part, at=at)
@@ -478,12 +487,16 @@ def _attachment(history: HistoryBuilder, entry: JsonObject, *, at: datetime) -> 
             return
         # A background task's notification, or a message from another session.
         rendered = rendered or _prompt_text(prompt)
-        kind = f'queued_command:{text(attachment.get("commandMode"))}'
-    elif kind in _EPHEMERAL:
+        if rendered:
+            peer = obj(attachment.get('origin')).get('kind') == 'peer'
+            kind = f'queued_command:{text(attachment.get("commandMode"))}'
+            history.request(claude_code_queued(rendered, type=kind, from_peer=peer, at=at), at=at)
+        return
+    if kind in _EPHEMERAL:
         return
     # Attachments with nothing rendered were Claude Code's own bookkeeping, never sent to the model.
     if rendered:
-        history.request(imported_context(rendered, source=SOURCE, kind=kind, at=at), at=at)
+        history.request(claude_code_attachment(kind, rendered, at=at), at=at)
 
 
 def _assistant(history: HistoryBuilder, message: JsonObject, *, at: datetime) -> None:

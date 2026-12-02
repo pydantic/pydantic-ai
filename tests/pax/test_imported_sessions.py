@@ -8,6 +8,7 @@ import shutil
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
@@ -26,18 +27,24 @@ from termflow.tui.keys import Key
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     BinaryContent,
+    CapabilityPart,
     CompactionPart,
     ImageUrl,
+    ImportedSource,
+    InstructionCapabilityPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    OperatorSource,
     TextContent,
     TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
 )
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -60,12 +67,35 @@ from pydantic_ai_pax.runtime import claude_code_sessions, codex_sessions, worktr
 from pydantic_ai_pax.runtime.imported_history import (
     Header,
     HistoryBuilder,
+    imported_context,
     imported_kind,
     is_imported_context,
     is_typed_prompt,
     records,
     tail_records,
     timestamp,
+)
+from pydantic_ai_pax.runtime.imported_parts import (
+    ClaudeCodeAgentMessagePart,
+    ClaudeCodeCommandPart,
+    ClaudeCodeFilePart,
+    ClaudeCodeMemoryPart,
+    ClaudeCodeNoticePart,
+    ClaudeCodeReminderPart,
+    ClaudeCodeSetupPart,
+    ClaudeCodeShellPart,
+    ClaudeCodeSkillPart,
+    ClaudeCodeTaskNotificationPart,
+    CodexAgentNotificationPart,
+    CodexContextPart,
+    CodexDeveloperPart,
+    CodexEnvironmentPart,
+    CodexInstructionsPart,
+    CodexShellPart,
+    CodexSkillPart,
+    CodexTurnAbortedPart,
+    ImportedPart,
+    ImportNotePart,
 )
 from pydantic_ai_pax.runtime.imported_sessions import (
     ImportCatalog,
@@ -312,12 +342,19 @@ def parts(messages: Sequence[ModelMessage]) -> list[tuple[str, list[str]]]:
 
 
 def context(part: ModelRequestPart | ModelResponsePart) -> tuple[str, str]:
-    """The kind and text of imported context."""
-    assert isinstance(part, UserPromptPart) and is_imported_context(part) and not isinstance(part.content, str)
+    """The kind and text of imported context, whether a part from `imported_parts` or the metadata form."""
+    assert is_imported_context(part)  # type: ignore[arg-type]
+    kind = imported_kind(part)  # type: ignore[arg-type]
+    assert kind is not None
+    if isinstance(part, CapabilityPart):
+        content = part.model_content()
+        first = content if isinstance(content, str) else content[0]
+        assert isinstance(first, str)
+        return kind, first
+    assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     item = part.content[0]
     assert isinstance(item, TextContent)
-    metadata: dict[str, str] = item.metadata
-    return metadata['kind'], item.content
+    return kind, item.content
 
 
 class ClaudeCodeProvider(AnthropicProvider):
@@ -334,11 +371,11 @@ def test_claude_code_transcript_continues_the_last_branch(tmp_path: Path) -> Non
     path = claude_session(tmp_path)
     messages = claude_code_sessions.messages(path)
     assert parts(messages) == [
-        ('ModelRequest', ['UserPromptPart', 'UserPromptPart', 'UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart', 'UserPromptPart', 'ClaudeCodeNoticePart']),
         ('ModelResponse', ['ThinkingPart', 'TextPart', 'ToolCallPart', 'ThinkingPart', 'ToolCallPart']),
         ('ModelRequest', ['ToolReturnPart', 'ToolReturnPart', 'UserPromptPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart']),
     ]
     request, response, results, answer, end = messages
     start, typed, caveat = request.parts
@@ -512,14 +549,23 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     path = claude_agent_session(tmp_path)
     messages = claude_code_sessions.messages(path)
     assert parts(messages) == [
-        ('ModelRequest', ['UserPromptPart', 'CompactionPart', 'UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart', 'CompactionPart', 'UserPromptPart']),
         ('ModelResponse', ['ToolCallPart', 'ToolCallPart']),
-        ('ModelRequest', ['ToolReturnPart', 'ToolReturnPart', 'UserPromptPart', 'UserPromptPart', 'UserPromptPart']),
+        (
+            'ModelRequest',
+            [
+                'ToolReturnPart',
+                'ToolReturnPart',
+                'UserPromptPart',
+                'ClaudeCodeFilePart',
+                'ClaudeCodeTaskNotificationPart',
+            ],
+        ),
         ('ModelResponse', ['TextPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['TaskOutputPart', 'UserPromptPart']),
+        ('ModelRequest', ['TaskOutputPart', 'ClaudeCodeAgentMessagePart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart']),
     ]
     opening, calls, results, checked, second, reports, done, closing = messages
     # The model's history starts at the compaction, which Claude Code's summary stands in for.
@@ -592,11 +638,11 @@ def test_claude_code_import_starts_at_the_compaction_summary(tmp_path: Path, seg
     )
     messages = claude_code_sessions.messages(path)
     assert parts(messages) == [
-        ('ModelRequest', ['UserPromptPart', 'CompactionPart', 'UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart', 'CompactionPart', 'UserPromptPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['UserPromptPart', 'UserPromptPart']),
+        ('ModelRequest', ['ClaudeCodeFilePart', 'UserPromptPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart']),
     ]
     summary = messages[0].parts[1]
     assert is_summary_part(summary) and summary.content == 'Summary so far'
@@ -626,7 +672,7 @@ async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
     # Stopped before it reported: resumable, and delivered, so opening the session starts no turn by itself.
     assert (child.prompt, child.outcome, child.delivered, child.resumable) == ('Look deeper', 'cancelled', True, True)
     assert child.output.startswith('Stopped in Claude Code before it reported.')
-    assert parts(child.messages) == [('ModelRequest', ['UserPromptPart', 'UserPromptPart', 'UserPromptPart'])]
+    assert parts(child.messages) == [('ModelRequest', ['ImportNotePart', 'UserPromptPart', 'ImportNotePart'])]
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     async with DelegationTasks(directory=tmp_path / 'tasks').opened() as owner:
         conversation_id = await save_import(store, await run_sync(find_import, 'claude', CLAUDE_ID), delegations=owner)
@@ -744,11 +790,14 @@ def test_codex_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     path = codex_session(tmp_path)
     messages = codex_sessions.messages(path)
     assert parts(messages) == [
-        ('ModelRequest', ['UserPromptPart'] * 5),
+        (
+            'ModelRequest',
+            ['ImportNotePart', 'CodexDeveloperPart', 'CodexEnvironmentPart', 'CodexInstructionsPart', 'UserPromptPart'],
+        ),
         ('ModelResponse', ['ThinkingPart', 'ToolCallPart', 'ToolCallPart']),
         ('ModelRequest', ['ToolReturnPart', 'ToolReturnPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart']),
     ]
     request, response, results, answer, end = messages
     start, *harness, typed = request.parts
@@ -886,18 +935,18 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     )
     messages = codex_sessions.messages(path)
     assert parts(messages) == [
-        ('ModelRequest', ['UserPromptPart', 'UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart', 'UserPromptPart']),
         ('ModelResponse', ['TextPart']),
         ('ModelRequest', ['CompactionPart', 'UserPromptPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['UserPromptPart']),
+        ('ModelRequest', ['CodexContextPart']),
         ('ModelResponse', ['CompactionPart']),
-        ('ModelRequest', ['UserPromptPart'] * 6),
+        ('ModelRequest', ['CodexContextPart'] * 5 + ['UserPromptPart']),
         ('ModelResponse', ['TextPart']),
         # The summary comes ahead of the messages Codex kept, which every model continues from.
-        ('ModelRequest', ['UserPromptPart', 'CompactionPart', 'UserPromptPart', 'UserPromptPart']),
+        ('ModelRequest', ['CodexContextPart', 'CompactionPart', 'CodexContextPart', 'CodexContextPart']),
         ('ModelResponse', ['ToolCallPart']),
-        ('ModelRequest', ['ToolReturnPart', 'UserPromptPart']),
+        ('ModelRequest', ['ToolReturnPart', 'ImportNotePart']),
     ]
     requests = [part for m in messages if isinstance(m, ModelRequest) for part in m.parts]
     assert [p.content for p in requests if is_typed_prompt(p)] == ['first', 'second', 'third']
@@ -930,7 +979,7 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     # Images compaction kept come along.
     for body, image in (('See', 'https://example.com/d.png'), ('out', 'https://example.com/c.png')):
         [kept] = [p for p in requests if is_imported_context(p) and context(p)[1] == body]
-        assert isinstance(kept, UserPromptPart) and kept.content[1:] == [ImageUrl(image)]
+        assert isinstance(kept, CodexContextPart) and kept.model_content() == [body, ImageUrl(image)]
     # A boundary for OpenAI models, `openai-codex` or `openai`, which continue from the summary as Codex's did;
     # others read past it.
     compacted = messages[5]
@@ -1352,7 +1401,7 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         assert sorted(entry.tags for entry in browser.visible) == [(), ('claude',), ('claude',), ('codex',)]
         assert [browser.importing(entry) for entry in browser.visible if entry.tags == ('claude',)] == [False, True]
         browser.handle_key('f')
-        browser.query = 'other'
+        browser.query = 'parser'
         browser.reload()
         assert len(browser.visible) == 1
         return ''
@@ -1952,3 +2001,238 @@ def test_resume_completes_import_sources(tmp_path: Path) -> None:
         'codex',
     ]
     assert list(shell.commands.get_completions(Document('/resume claude '), CompleteEvent())) == []
+
+
+def chained(entries: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    """`entries` with each one's parent the entry before it."""
+    previous: str | None = None
+    chain: list[dict[str, object]] = []
+    for index, entry in enumerate(entries):
+        chain.append({**entry, 'uuid': f'e{index}', 'parentUuid': previous})
+        previous = f'e{index}'
+    return chain
+
+
+def flat(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
+    return [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
+
+
+CLAUDE_ATTACHMENT_CLASSES = [
+    ('date', ClaudeCodeReminderPart),
+    ('date_change', ClaudeCodeReminderPart),
+    ('task_status', ClaudeCodeReminderPart),
+    ('task_reminder', ClaudeCodeReminderPart),
+    ('auto_mode', ClaudeCodeReminderPart),
+    ('read_truncation_notice', ClaudeCodeReminderPart),
+    ('bash_output_audience_note', ClaudeCodeReminderPart),
+    ('critical_system_reminder', ClaudeCodeReminderPart),
+    ('hook_additional_context', ClaudeCodeReminderPart),
+    ('invoked_skills', ClaudeCodeReminderPart),
+    ('skill_mention', ClaudeCodeReminderPart),
+    ('command_permissions', ClaudeCodeReminderPart),
+    # Any attachment type not listed is state too.
+    ('some_future_attachment', ClaudeCodeReminderPart),
+    ('file', ClaudeCodeFilePart),
+    ('edited_text_file', ClaudeCodeFilePart),
+    ('compact_file_reference', ClaudeCodeFilePart),
+    ('directory', ClaudeCodeFilePart),
+    ('instructions', ClaudeCodeMemoryPart),
+    ('nested_memory', ClaudeCodeMemoryPart),
+    ('skill_listing', ClaudeCodeSetupPart),
+    ('agent_listing_delta', ClaudeCodeSetupPart),
+    ('deferred_tools_delta', ClaudeCodeSetupPart),
+    ('mcp_instructions_delta', ClaudeCodeSetupPart),
+    ('environment', ClaudeCodeSetupPart),
+    ('model', ClaudeCodeSetupPart),
+    ('session_context', ClaudeCodeSetupPart),
+    ('remote_session_change', ClaudeCodeSetupPart),
+]
+
+
+@pytest.mark.parametrize(('attachment', 'cls'), CLAUDE_ATTACHMENT_CLASSES)
+def test_claude_code_attachments_become_data_parts(tmp_path: Path, attachment: str, cls: type[CapabilityPart]) -> None:
+    body = f'<system-reminder>Native {attachment} text, with <b>tags</b> & "quotes"</system-reminder>'
+    path = write_jsonl(
+        Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl',
+        chained(
+            [
+                {**claude_entry('', None, 'user', 'Hi'), 'cwd': str(tmp_path)},
+                claude_attachment('', '', {'type': attachment}, body),
+            ]
+        ),
+    )
+    [_, typed, part, _] = flat(claude_code_sessions.messages(path))
+    assert isinstance(typed, UserPromptPart) and typed.content == 'Hi'
+    # A registered data kind with no authority, whose content is Claude Code's text as it rendered it.
+    assert type(part) is cls and isinstance(part, ImportedPart)
+    assert part.source == ImportedSource('Claude Code') and part.source.authority == 'none'
+    assert part.model_content() == body and part.type == attachment
+    assert is_imported_context(part) and imported_kind(part) == attachment and not is_typed_prompt(part)
+
+
+def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> None:
+    reminder = '<system-reminder>\n<tools-used-before-summary>Read</tools-used-before-summary>\n</system-reminder>'
+    hand_back = (
+        'Another session sent a message:\n<agent-message from="zed">\nHello from another session\n</agent-message>'
+    )
+    skill = 'Base directory for this skill: /skills/x\n\n# The skill'
+    notification = '<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>'
+    peer = '<agent-message from="other-session">Ping</agent-message>'
+    user_messages = [
+        ('<command-name>/compact</command-name>\n<command-args></command-args>', ClaudeCodeCommandPart),
+        ('<local-command-stdout>Compacted</local-command-stdout>', ClaudeCodeCommandPart),
+        ('<bash-input>ls</bash-input>', ClaudeCodeShellPart),
+        ('<bash-stdout>a.py</bash-stdout><bash-stderr></bash-stderr>', ClaudeCodeShellPart),
+        (notification, ClaudeCodeTaskNotificationPart),
+    ]
+    meta_messages = [
+        ('<local-command-caveat>Caveat: ignore these</local-command-caveat>', ClaudeCodeCommandPart),
+        (reminder, ClaudeCodeReminderPart),
+        (skill, ClaudeCodeSkillPart),
+        (hand_back, ClaudeCodeAgentMessagePart),
+        ('The scheduled prompt fired', ClaudeCodeNoticePart),
+    ]
+    queued = [
+        {'type': 'queued_command', 'commandMode': 'task-notification', 'prompt': notification},
+        {'type': 'queued_command', 'commandMode': 'prompt', 'prompt': peer, 'origin': {'kind': 'peer'}},
+    ]
+    entries: list[dict[str, object]] = [{**claude_entry('', None, 'user', 'Hi'), 'cwd': str(tmp_path)}]
+    entries += [claude_entry('', '', 'user', content) for content, _ in user_messages]
+    entries += [claude_entry('', '', 'user', content, isMeta=True) for content, _ in meta_messages]
+    entries += [claude_attachment('', '', attachment) for attachment in queued]
+    image = {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/a.png'}}
+    entries.append(claude_entry('', '', 'user', [{'type': 'text', 'text': 'Pasted by a hook'}, image], isMeta=True))
+    path = write_jsonl(Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl', chained(entries))
+    found = flat(claude_code_sessions.messages(path))[2:-1]
+    expected = [cls for _, cls in user_messages + meta_messages]
+    expected += [ClaudeCodeTaskNotificationPart, ClaudeCodeAgentMessagePart]
+    assert [type(part) for part in found[:-1]] == expected
+    for part in found[:-1]:
+        assert isinstance(part, ImportedPart) and part.source == ImportedSource('Claude Code')
+    contents = [part.model_content() for part in found[:-1]]
+    # Verbatim, native tags and all.
+    assert contents[:5] == [content for content, _ in user_messages]
+    assert contents[5:10] == [content for content, _ in meta_messages]
+    assert contents[10:] == [notification, peer]
+    # A meta message with an image is still one part, with its image.
+    assert isinstance(found[-1], ClaudeCodeNoticePart)
+    assert found[-1].model_content() == ['Pasted by a hook', ImageUrl('https://example.com/a.png')]
+
+
+CODEX_CLASSES = [
+    # By the tag Codex put the text in, in versions that did not tag its content with a kind.
+    ('user', '', '<environment_context>\n  <cwd>/x</cwd>\n</environment_context>', CodexEnvironmentPart),
+    ('user', '', '<user_instructions>Be brief</user_instructions>', CodexInstructionsPart),
+    ('user', '', '# AGENTS.md instructions for /x', CodexInstructionsPart),
+    ('user', 'agents_md.instructions', 'Rules', CodexInstructionsPart),
+    (
+        'developer',
+        'permissions.instructions',
+        '<permissions instructions>\nSandbox rules\n</permissions instructions>',
+        CodexDeveloperPart,
+    ),
+    ('developer', '', 'Plain developer text', CodexDeveloperPart),
+    ('user', '', '<skill>\n<name>x</name>\n</skill>', CodexSkillPart),
+    ('user', '', '<user_shell_command>\nls\n</user_shell_command>', CodexShellPart),
+    ('user', '', '<turn_aborted>\nThe user interrupted\n</turn_aborted>', CodexTurnAbortedPart),
+    ('user', '', '<subagent_notification>{"agent": "a"}</subagent_notification>', CodexAgentNotificationPart),
+    ('user', '', '<agent_message_board_notification>Hi</agent_message_board_notification>', CodexAgentNotificationPart),
+    ('user', '', '<goal_context>Ship it</goal_context>', CodexContextPart),
+    ('user', '', '<codex_internal_context version="2">x</codex_internal_context>', CodexContextPart),
+    ('user', '', '<external_tool_notice>x</external_tool_notice>', CodexContextPart),
+    ('user', '', '<recommended_plugins>x</recommended_plugins>', CodexContextPart),
+    ('user', '', '<image_resize_notice>x</image_resize_notice>', CodexContextPart),
+    ('user', '', '<user_verification_notice>x</user_verification_notice>', CodexContextPart),
+]
+
+
+@pytest.mark.parametrize(('role', 'kind', 'body', 'cls'), CODEX_CLASSES)
+def test_codex_context_becomes_data_parts(
+    tmp_path: Path, role: str, kind: str, body: str, cls: type[CapabilityPart]
+) -> None:
+    message: dict[str, object] = {'type': 'message', 'role': role, 'content': [{'type': 'input_text', 'text': body}]}
+    if kind:
+        message['internal_chat_message_metadata_passthrough'] = {'content_item_kinds': [kind]}
+    path = write_jsonl(
+        tmp_path / 'rollout.jsonl',
+        [
+            {'timestamp': AT, 'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': str(tmp_path)}},
+            {'timestamp': AT, 'type': 'response_item', 'payload': message},
+        ],
+    )
+    [_, part, _] = flat(codex_sessions.messages(path))
+    assert type(part) is cls and isinstance(part, ImportedPart)
+    assert part.source == ImportedSource('Codex') and part.source.authority == 'none'
+    assert part.model_content() == body
+    assert is_imported_context(part) and not is_typed_prompt(part)
+
+
+def test_codex_agent_messages_and_compaction_notes_become_data_parts(tmp_path: Path) -> None:
+    def item(payload: dict[str, object]) -> dict[str, object]:
+        return {'timestamp': AT, 'type': 'response_item', 'payload': payload}
+
+    sealed = {'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'sealed'}
+    path = write_jsonl(
+        tmp_path / 'rollout.jsonl',
+        [
+            {'timestamp': AT, 'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': str(tmp_path)}},
+            item(
+                {
+                    'type': 'agent_message',
+                    'author': '/root/x',
+                    'content': [{'type': 'input_text', 'text': 'Message Type: MESSAGE\nPayload:\nHello'}],
+                }
+            ),
+            {'timestamp': AT, 'type': 'compacted', 'payload': {'replacement_history': [sealed]}},
+        ],
+    )
+    _, message, note, _ = flat(codex_sessions.messages(path))
+    assert type(message) is CodexAgentNotificationPart and imported_kind(message) == 'agent_message:message'
+    assert message.model_content() == 'Message Type: MESSAGE\nPayload:\nHello'
+    assert type(note) is CodexContextPart and imported_kind(note) == 'compaction'
+    assert note.source == ImportedSource('Codex')
+
+
+def test_import_notes_are_the_application_s_own_instructions(tmp_path: Path) -> None:
+    for messages, harness in (
+        (claude_code_sessions.messages(claude_session(tmp_path)), 'Claude Code'),
+        (codex_sessions.messages(codex_session(tmp_path)), 'Codex'),
+    ):
+        first, last = messages[0].parts[0], messages[-1].parts[-1]
+        for note, moment in ((first, 'start'), (last, 'end')):
+            assert isinstance(note, InstructionCapabilityPart) and isinstance(note, ImportNotePart)
+            assert note.source == OperatorSource() and note.moment == moment
+            assert imported_kind(note) == f'import_{moment}' and not is_typed_prompt(note)
+            assert harness in note.content
+
+
+def test_imported_context_saved_as_metadata_is_still_recognized() -> None:
+    metadata = {'origin': 'pydantic-ai-harness.imported-context', 'source': 'claude-code', 'kind': 'file'}
+    saved = UserPromptPart([TextContent('<system-reminder>Contents</system-reminder>', metadata=metadata)])
+    assert is_imported_context(saved) and imported_kind(saved) == 'file' and not is_typed_prompt(saved)
+    assert is_typed_prompt(UserPromptPart('Typed'))
+    # Pax's own context, such as a recorded `/sandbox`, is still saved this way.
+    own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=datetime.now(UTC))
+    assert imported_kind(own) == 'sandbox' and not is_typed_prompt(own)
+
+
+def test_imported_history_round_trips_as_its_classes(tmp_path: Path) -> None:
+    for messages in (
+        claude_code_sessions.messages(claude_agent_session(tmp_path)),
+        codex_sessions.messages(codex_session(tmp_path)),
+    ):
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+        assert loaded == messages
+        found = [part for part in flat(loaded) if isinstance(part, CapabilityPart)]
+        assert found and all(type(part) is not UnknownCapabilityPart for part in found)
+        assert any(isinstance(part, ImportedPart) for part in found)
+        assert any(isinstance(part, ImportNotePart) for part in found)
+
+
+def test_reimporting_a_session_gives_the_same_record_ids(tmp_path: Path) -> None:
+    path = claude_session(tmp_path)
+    ids = [part.record_id for part in flat(claude_code_sessions.messages(path)) if isinstance(part, CapabilityPart)]
+    assert ids == [
+        part.record_id for part in flat(claude_code_sessions.messages(path)) if isinstance(part, CapabilityPart)
+    ]
+    assert len(set(ids)) == len(ids) > 1
