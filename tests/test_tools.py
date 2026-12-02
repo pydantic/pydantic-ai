@@ -6840,7 +6840,15 @@ def answered_by_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
             ]
         )
 
-    agent = Agent(FunctionModel(model), output_type=[str, DeferredToolRequests], **kwargs)
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = model(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args='{}', tool_call_id=part.tool_call_id)}
+            else:
+                yield 'done'
+
+    agent = Agent(FunctionModel(model, stream_function=stream), output_type=[str, DeferredToolRequests], **kwargs)
 
     @agent.tool_plain(requires_approval=True)
     def delete() -> str:
@@ -6880,6 +6888,20 @@ async def test_a_resumed_run_records_who_answered_each_call() -> None:
     assert answered_by_of(result.all_messages()) == snapshot(
         {'approval': ('success', 'alice'), 'external': ('success', 'bob')}
     )
+
+    streamed: list[Any] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.part async for event in stream if isinstance(event, FunctionToolResultEvent)])
+
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        ),
+        event_stream_handler=record,
+    )
+    assert answered_by_of([ModelRequest(parts=streamed)]).get('approval') == ('success', 'alice')
     restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
     assert answered_by_of(restored) == answered_by_of(result.all_messages())
 
@@ -6927,11 +6949,19 @@ async def test_an_in_run_handler_records_who_answered_each_call() -> None:
         )
 
     agent = answered_by_agent(capabilities=[HandleDeferredToolCalls(answer)])
-    result = await agent.run('go')
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    result = await agent.run('go', event_stream_handler=record)
 
     assert result.output == 'done'
     assert answered_by_of(result.all_messages()) == snapshot(
         {'approval': ('denied', 'alice'), 'external': ('success', None)}
+    )
+    assert answered_by_of([ModelRequest(parts=[e.part for e in events if isinstance(e, FunctionToolResultEvent)])]) == (
+        answered_by_of(result.all_messages())
     )
 
 

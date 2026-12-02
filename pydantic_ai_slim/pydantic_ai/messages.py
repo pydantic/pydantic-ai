@@ -2877,14 +2877,16 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     """
 
     answered_by: str | None = None
-    """Who answered the deferred call this return belongs to (an approval, a denial, or an external result).
+    """Who answered the deferred call this return belongs to: an approval, a denial, a question, an external result, a failure or a retry.
 
     Copied from [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by], so a
-    run resumed from stored history, or audited later, still knows who approved or denied the call. `None` when
-    the call wasn't deferred or nobody was named.
+    run resumed from stored history, or audited later, can still tell who answered. `None` when the call wasn't
+    deferred or nobody was named. Pydantic AI doesn't check the value, so authorize whoever answers before you
+    rely on it.
 
     Metadata for your code only: it is never sent to the model, so it doesn't change the request or
-    the provider's prompt cache.
+    the provider's prompt cache. It is only kept in server-held history: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    resets it on history a client sent.
     """
 
     part_kind: Literal['tool-return'] = 'tool-return'
@@ -7108,6 +7110,9 @@ def sanitize_messages(
       resetting it to `None`. It decides what a [UI adapter](../ui/overview.md#tool-visibility) sends a client of a
       tool's result, so only the server sets it: a call from this history that the run executes, such as one the
       user approved, is stamped again from its tool's definition before it runs.
+    - [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by], resetting it to `None`.
+      It says who answered a deferred tool call, so only the server records it: a client could otherwise name
+      itself or anyone else as the approver of a call.
     - The framework-reserved `__pydantic_ai__` key from
       [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
       [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
@@ -7682,11 +7687,15 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
+    # Only a server sets who answered a deferred call, so a client's claim is dropped along with `ui_visibility`.
+    reset: dict[str, None] = {'ui_visibility': None}
+    if isinstance(part, ToolReturnPart):
+        reset['answered_by'] = None
     if type(part) is base:
-        return replace(part, content=content, ui_visibility=None)
+        return replace(part, content=content, **reset)
     if content == part.content:
-        return part if part.ui_visibility is None else replace(part, ui_visibility=None)
-    return _narrow_return(_utils.copy_dataclass_fields(part, base, content=content, ui_visibility=None), None)
+        return replace(part, **reset) if any(getattr(part, name) is not None for name in reset) else part
+    return _narrow_return(_utils.copy_dataclass_fields(part, base, content=content, **reset), None)
 
 
 def _sanitize_tool_return_content(

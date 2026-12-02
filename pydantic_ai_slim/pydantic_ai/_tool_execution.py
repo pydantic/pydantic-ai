@@ -968,7 +968,23 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
         *,
         tool_call_result: DeferredToolResult | None,
-    ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
+    ) -> _FunctionCallResult:
+        """Run the call, and stamp who answered it, if anyone, on its return so the history and the result event agree."""
+        tool_parts, user_content = await self._run_call_tool(tool_call, tool_call_result=tool_call_result)
+        call = tool_call.call if isinstance(tool_call, ValidatedToolCall) else tool_call
+        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
+            tool_parts = [
+                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
+                for part in tool_parts
+            ]
+        return tool_parts, user_content
+
+    async def _run_call_tool(
+        self,
+        tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
@@ -1091,11 +1107,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ) -> None:
         """Record a settled function call's parts in `results`."""
         tool_parts, tool_user_content = result
-        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
-            tool_parts = [
-                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
-                for part in tool_parts
-            ]
         results.function_parts[index] = tool_parts
         if tool_user_content:
             results.user_parts[index] = self._tool_user_part(call, tool_user_content)

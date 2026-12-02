@@ -2836,7 +2836,10 @@ class RealtimeSession:
             for prerequisite in execution_prerequisites:
                 await prerequisite.wait()
 
+        answered_by: dict[str, str] = {}
+
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
+            answered_by.update(results.answered_by)
             self._queue_put(DeferredToolResultsEvent(results))
 
         # Replaced by the step-synchronized manager below, before the call runs.
@@ -2907,6 +2910,7 @@ class RealtimeSession:
             # every concurrent call.
             self._tool_calls_in_flight -= int(reserved_budget)
 
+        result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
         if isinstance(user_content, str):
             wire_content.append(user_content)
