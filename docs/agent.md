@@ -1247,7 +1247,7 @@ Each cumulative limit you set needs its matching [`RunUsage`][pydantic_ai.usage.
 
 ##### Capping tool calls
 
-If you need a limit on the number of successful tool invocations within a single run, use `tool_calls_limit`:
+If you need a limit on the number of successful tool invocations, use `tool_calls_limit`:
 
 ```py
 from pydantic_ai import Agent
