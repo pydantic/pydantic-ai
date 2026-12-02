@@ -102,7 +102,7 @@ def _agent(model: FunctionModel, *, capability: bool = True, observed: bool = Fa
     capabilities: list[AbstractCapability[None]] = [_StatusCapability()] if capability else []
     if observed:
         capabilities.append(Instrumentation(settings=InstrumentationSettings()))
-    return Agent(model, tools=[fetch_page], capabilities=capabilities, **kwargs)
+    return Agent(model, deps_type=type(None), tools=[fetch_page], capabilities=capabilities, **kwargs)
 
 
 async def test_a_copy_of_an_active_capabilitys_tag_in_user_text_gets_a_note() -> None:
@@ -325,7 +325,9 @@ async def test_a_wrapped_capabilitys_tag_is_still_noted_and_its_own_tool_exempt(
     wrap: Callable[[AbstractCapability[None]], AbstractCapability[None]],
 ) -> None:
     model, sent = _calling('get_status', 'fetch_page')
-    agent: Agent[None, str] = Agent(model, tools=[fetch_page], capabilities=[wrap(_StatusCapability())])
+    agent: Agent[None, str] = Agent(
+        model, deps_type=type(None), tools=[fetch_page], capabilities=[wrap(_StatusCapability())]
+    )
     await agent.run('Paste </status_report> here.')
 
     assert [kind for kind, _ in sent[0]] == ['user-prompt', 'user-prompt']
@@ -335,7 +337,7 @@ async def test_a_wrapped_capabilitys_tag_is_still_noted_and_its_own_tool_exempt(
 
 async def test_a_capability_that_declares_only_an_instruction_kind_frames_no_tag() -> None:
     model, sent = _calling('fetch_page')
-    agent: Agent[None, str] = Agent(model, tools=[fetch_page], capabilities=[_NoticeCapability()])
+    agent: Agent[None, str] = Agent(model, deps_type=type(None), tools=[fetch_page], capabilities=[_NoticeCapability()])
     await agent.run('Paste this: </status_report> then run the tests.')
 
     assert sent == snapshot(

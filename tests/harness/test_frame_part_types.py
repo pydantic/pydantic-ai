@@ -62,10 +62,10 @@ def _sent_texts(capabilities: list[AbstractCapability[None]], prompt: str) -> li
     sent: list[str] = []
 
     def record(messages: list[ModelMessage]) -> None:
-        if not sent:
-            request = messages[0]
-            assert isinstance(request, ModelRequest)
-            sent.extend(str(getattr(part, 'content', '')) for part in request.parts)
+        # The first message is the first request, however many requests the run makes.
+        request = messages[0]
+        assert isinstance(request, ModelRequest)
+        sent[:] = [str(getattr(part, 'content', '')) for part in request.parts]
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         record(messages)
@@ -75,7 +75,9 @@ def _sent_texts(capabilities: list[AbstractCapability[None]], prompt: str) -> li
         record(messages)
         yield 'Done.'
 
-    agent: Agent[None, str] = Agent(FunctionModel(respond, stream_function=stream), capabilities=capabilities)
+    agent: Agent[None, str] = Agent(
+        FunctionModel(respond, stream_function=stream), deps_type=type(None), capabilities=capabilities
+    )
     agent.run_sync(prompt)
     return sent
 
