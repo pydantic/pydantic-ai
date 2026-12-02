@@ -208,6 +208,38 @@ def incomplete_tool_call_message(max_tokens: int | None) -> str:
     )
 
 
+_OBJECT_ERROR_TYPES = frozenset({'dict_type', 'model_type', 'model_attributes_type', 'dataclass_type'})
+
+
+def _with_json_string_hints(errors: list[ErrorDetails]) -> list[ErrorDetails]:
+    """Add a hint to each error where the model sent a JSON string for an object or array field.
+
+    Pydantic's "Input should be a valid dictionary" doesn't tell a model that the string it sent
+    holds the right JSON, so it often resends the same call. The hint rides in that error's `msg`.
+    """
+    for detail in errors:
+        value = detail.get('input')
+        if not isinstance(value, str):
+            continue
+        if detail['type'] in _OBJECT_ERROR_TYPES:
+            noun, expected = 'object', dict
+        elif detail['type'] == 'list_type':
+            noun, expected = 'array', list
+        else:
+            continue
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(parsed, expected):
+            subject = f'`{".".join(map(str, detail["loc"]))}`' if detail['loc'] else 'The value'
+            detail['msg'] += (
+                f'. {subject} must be an {noun}; you sent a string containing JSON.'
+                f' Send the {noun} itself, not a string.'
+            )
+    return errors
+
+
 def build_retried_tool_return(
     error: ValidationError | ModelRetry,
     *,
@@ -235,7 +267,7 @@ def build_retried_tool_return(
     content: list[dict[str, Any]] | str
     if isinstance(error, ValidationError):
         content = _messages._dump_error_details(  # pyright: ignore[reportPrivateUsage]
-            error.errors(include_url=False, include_context=False)
+            _with_json_string_hints(error.errors(include_url=False, include_context=False))
         )
     else:
         content = error.message

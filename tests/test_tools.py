@@ -6892,3 +6892,72 @@ async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> N
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
     assert result.output.kind('approval') == 'question'
+
+
+class _JsonStringGroup(BaseModel):
+    name: str
+
+
+@pytest.mark.parametrize(
+    ('field', 'first', 'expected_hint'),
+    [
+        pytest.param(
+            'group',
+            '{"name": "x"}',
+            '`group` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='model',
+        ),
+        pytest.param(
+            'mapping',
+            '{"a": 1}',
+            '`mapping` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='dict',
+        ),
+        pytest.param(
+            'items',
+            '[1, 2]',
+            '`items` must be an array; you sent a string containing JSON. Send the array itself, not a string.',
+            id='list',
+        ),
+        pytest.param('mapping', 'not json', None, id='not-json'),
+        pytest.param('mapping', '[1]', None, id='json-wrong-type-for-object'),
+        pytest.param('items', '{"a": 1}', None, id='json-wrong-type-for-array'),
+        pytest.param('items', '3', None, id='json-scalar'),
+        pytest.param('mapping', [1], None, id='not-a-string'),
+        pytest.param('count', '{"a": 1}', None, id='other-error-type'),
+    ],
+)
+async def test_json_string_for_object_or_array_gets_a_retry_hint(field: str, first: Any, expected_hint: str | None):
+    valid: dict[str, Any] = {'group': {'name': 'x'}, 'mapping': {'a': 1}, 'items': [1, 2], 'count': 3}
+    state = {'calls': 0}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        state['calls'] += 1
+        if state['calls'] > 2:
+            return ModelResponse(parts=[TextPart('done')])
+        args = dict(valid)
+        if state['calls'] == 1:
+            args[field] = first
+        return ModelResponse(parts=[ToolCallPart('save', args)])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def save(group: _JsonStringGroup, mapping: dict[str, int], items: list[int], count: int) -> str:
+        return 'ok'
+
+    result = await agent.run('go')
+
+    retries = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    assert len(retries) == 1
+    assert isinstance(retries[0].content, list)
+    (detail,) = retries[0].content
+    if expected_hint is None:
+        assert detail['msg'].count('containing JSON') == 0
+    else:
+        assert detail['msg'].endswith(f'. {expected_hint}')
+        assert detail['loc'] == [field]
