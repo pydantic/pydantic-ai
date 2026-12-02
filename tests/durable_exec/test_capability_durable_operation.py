@@ -16,6 +16,7 @@ from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
+from pydantic_ai._model_request_attempts import response_end_event
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
@@ -56,6 +57,7 @@ from pydantic_ai.messages import (
     DocumentUrl,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
     TextPart,
     ToolCallPart,
     UserPromptPart,
@@ -865,6 +867,38 @@ async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prep
     durable = await final_result_tool_names_until_failure(agent([RecordingDurability()]))
     assert durable == await final_result_tool_names_until_failure(agent([]))
     assert durable == snapshot(['final_result'])
+
+
+async def test_durable_unit_end_event_response_carries_the_model_id_the_run_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unit builds its end event's response itself, so it carries the `model_id` the run records in history."""
+
+    async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+
+    unit_ends: list[ModelResponseEndEvent] = []
+    build_end = response_end_event
+
+    def capture_end(*args: Any, **kwargs: Any) -> ModelResponseEndEvent:
+        unit_ends.append(end := build_end(*args, **kwargs))
+        return end
+
+    monkeypatch.setattr('pydantic_ai.durable_exec._base.response_end_event', capture_end)
+    agent = Agent(
+        FunctionModel(stream_function=stream_hello), name='durability_end_event', capabilities=[RecordingDurability()]
+    )
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    result = await agent.run('hello', event_stream_handler=handler)
+
+    (unit_end,) = unit_ends
+    assert unit_end.response is not None
+    assert result.response.model_id == 'function:function::stream_hello'
+    assert unit_end.response.model_id == result.response.model_id
 
 
 async def test_durable_model_scope_manages_inferred_models(monkeypatch: pytest.MonkeyPatch) -> None:

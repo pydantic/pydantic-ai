@@ -267,7 +267,10 @@ def _framework_metadata(request: ModelRequest) -> dict[str, Any]:
 
 
 async def _response_boundary_events(
-    stream: StreamedResponse, origin: ModelResponseOrigin | None, run_context: RunContext[Any]
+    stream: StreamedResponse,
+    origin: ModelResponseOrigin | None,
+    run_context: RunContext[Any],
+    response_model_id: str | None = None,
 ) -> AsyncIterator[ModelResponseStreamEvent]:
     """A model unit's stream events stamped with `origin`, opened and closed by its response's start and end events.
 
@@ -287,7 +290,7 @@ async def _response_boundary_events(
         )
 
     def end(status: ModelResponseEndStatus, error: Exception | None = None) -> ModelResponseEndEvent:
-        return response_end_event(origin, status, stream.get(), run_context, error=error)
+        return response_end_event(origin, status, stream.get(), run_context, error=error, model_id=response_model_id)
 
     started = False
     events = aiter(stream)
@@ -1982,6 +1985,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
                     attempt=request.attempt,
+                    response_model_id=request_context.model_id or request.model.model_id,
                 )
             )
 
@@ -2138,7 +2142,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         async def events(stream: StreamedResponse) -> AsyncIterator[ModelResponseStreamEvent]:
             nonlocal produced_output
-            async for event in _response_boundary_events(stream, origin, params.run_context):
+            async for event in _response_boundary_events(stream, origin, params.run_context, params.response_model_id):
                 # Only a superseded predecessor's end comes before the stream's first event.
                 produced_output = produced_output or not isinstance(event, ModelResponseEndEvent)
                 yield event

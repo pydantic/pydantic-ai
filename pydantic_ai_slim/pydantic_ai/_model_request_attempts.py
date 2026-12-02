@@ -178,12 +178,15 @@ def response_end_event(
     run_context: RunContext[Any],
     *,
     error: Exception | None = None,
+    model_id: str | None = None,
 ) -> ModelResponseEndEvent:
     """The `ModelResponseEndEvent` with `status` of the response `origin` names, stamped with the run it belongs to.
 
     A stream that stopped before it finished leaves its response `'incomplete'`, which is recorded as `'interrupted'`,
     as the run records a partial response it stopped. The agent stream and the durable model streams both build their
     ends here, so the two can't drift apart.
+
+    A `model_id` fills the response's when it has none, as the agent stream does for the response it records.
     """
     state = response.state
     if status in ('failed', 'interrupted') and state == 'incomplete':
@@ -191,7 +194,13 @@ def response_end_event(
     return ModelResponseEndEvent(
         origin=origin,
         status=status,
-        response=replace(response, state=state, run_id=run_context.run_id, conversation_id=run_context.conversation_id),
+        response=replace(
+            response,
+            state=state,
+            model_id=response.model_id or model_id,
+            run_id=run_context.run_id,
+            conversation_id=run_context.conversation_id,
+        ),
         error=None if error is None else describe_error(error),
     )
 

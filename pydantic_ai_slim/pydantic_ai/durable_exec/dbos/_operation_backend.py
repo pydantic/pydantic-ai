@@ -314,6 +314,7 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
                     model_request_parameters: ModelRequestParameters,
                     run_context: RunContext[Any],
                     attempt: int = 1,
+                    response_model_id: str | None = None,
                 ) -> object:
                     params = ModelRequestParams(
                         model_id,
@@ -322,6 +323,7 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
                         model_request_parameters=model_request_parameters,
                         run_context=run_context,
                         attempt=attempt,
+                        response_model_id=response_model_id,
                     )
                     return operation.result_codec.dump(await operation.handler(cast(ParamsT, params)))
 
@@ -336,6 +338,7 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
                         model_params.model_request_parameters,
                         model_params.run_context,
                         model_params.attempt,
+                        model_params.response_model_id,
                     )
                     return operation.result_codec.load(payload)
 
