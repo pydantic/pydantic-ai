@@ -54,10 +54,8 @@ from pydantic_ai_harness.repo_context import (
 )
 from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
-    context_file_label,
     discover_autoload_files,
     find_dir_context_file,
-    render_context_file,
 )
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
@@ -449,12 +447,6 @@ class TestFindDirContextFile:
 
 
 class TestRender:
-    def test_label_outside_workspace_falls_back_to_posix(self, tmp_path: Path) -> None:
-        outside = _write(tmp_path / 'outer' / 'CLAUDE.md', 'x')
-        cf = ContextFile(directory=outside.parent, path=outside, content='x')
-        rendered = render_context_file(cf, label=context_file_label(cf.path, tmp_path / 'inner'))
-        assert outside.as_posix() in rendered
-
     async def test_walk_up_labels_ancestor_files_relative_to_the_working_dir(self, tmp_path: Path) -> None:
         _write(tmp_path / 'AGENTS.md', 'repo root')
         _write(tmp_path / 'packages' / 'AGENTS.md', 'packages')
@@ -476,13 +468,14 @@ foo package
 </context-file>\
 """)
 
-    def test_trailing_newline_does_not_open_a_gap_before_the_closing_tag(self, tmp_path: Path) -> None:
+    async def test_trailing_newline_does_not_open_a_gap_before_the_closing_tag(self, tmp_path: Path) -> None:
         # The terminator goes; the two spaces before it stay, being a hard line break in Markdown.
-        path = _write(tmp_path / 'CLAUDE.md', 'be nice  \n')
-        cf = ContextFile(directory=path.parent, path=path, content=path.read_text(encoding='utf-8'))
+        _write(tmp_path / 'CLAUDE.md', 'be nice  \n')
+        cap = RepoContext[object](nested_traversal=False)
+        ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        await cap.before_run(ctx)
         assert (
-            render_context_file(cf, label=context_file_label(cf.path, tmp_path))
-            == '<context-file path="CLAUDE.md">\nbe nice  \n</context-file>'
+            _render_capability_instructions(cap, ctx) == '<context-file path="CLAUDE.md">\nbe nice  \n</context-file>'
         )
 
 
@@ -2705,7 +2698,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         global_file = _write(home / '.claude' / 'CLAUDE.md', 'GLOBAL OPERATOR')
         other_a = _write(home / 'shared' / 'a.md', 'SHARED A1')
         other_b = _write(home / 'shared' / 'b.md', 'SHARED B1')
-        repo = tmp_path / 'repo'
+        parent = tmp_path / 'workspace-parent'
+        ancestor = _write(parent / 'AGENTS.md', 'LOWERED ANCESTOR')
+        repo = parent / 'repo'
         _write(repo / 'AGENTS.md', 'UNTRUSTED REPO')
 
         workspace = AuthorityWorkspace(
@@ -2714,6 +2709,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             path_authority={str(global_file): 'operator'},
         )
         cap = RepoContext[object](
+            home_dir=parent,
             extra_sources=(global_file, other_a, other_b),
             nested_traversal=False,
         )
@@ -2741,21 +2737,25 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert 'UNTRUSTED REPO' not in seen_instructions[0]
         assert 'SHARED A1' not in seen_instructions[0]
         assert 'SHARED B1' not in seen_instructions[0]
+        assert 'LOWERED ANCESTOR' not in seen_instructions[0]
+        # Extra sources carry sanitized `source.path` labels, while lowered walk-up ancestors preserve
+        # their absolute workspace `source.path` (matching nested-traversal attribution).
         assert data_parts(first.all_messages()) == [
             ('extra:shared/a.md', 'extra:shared/a.md', 'SHARED A1', 'none'),
             ('extra:shared/b.md', 'extra:shared/b.md', 'SHARED B1', 'none'),
+            ('../AGENTS.md', ancestor.as_posix(), 'LOWERED ANCESTOR', 'none'),
         ]
 
-        # Re-running with unchanged files does not duplicate either same-directory data part.
+        # Re-running with unchanged files does not duplicate any data part.
         second = await agent.run('turn 2', message_history=first.all_messages(), workspace=workspace)
-        assert len(data_parts(second.all_messages())) == 2
+        assert len(data_parts(second.all_messages())) == 3
 
-        # Editing only `other_a` re-sends `other_a` without re-sending `other_b`.
+        # Editing only `other_a` re-sends `other_a` without re-sending `other_b` or the ancestor.
         _write(other_a, 'SHARED A2')
         third = await agent.run('turn 3', message_history=second.all_messages(), workspace=workspace)
         third_parts = data_parts(third.all_messages())
         assert third_parts[-1] == ('extra:shared/a.md', 'extra:shared/a.md', 'SHARED A2', 'none')
-        assert len(third_parts) == 3
+        assert len(third_parts) == 4
 
     async def test_inventory_lists_loaded_files(self, tmp_path: Path) -> None:
         global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'GLOBAL')

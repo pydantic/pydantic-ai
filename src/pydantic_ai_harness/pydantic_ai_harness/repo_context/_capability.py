@@ -425,7 +425,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                     ContextFilePart(
                         content=context_file_part_content(context_file),
                         source=await WorkspaceSource.from_workspace(
-                            autoload_view, context_file.path.as_posix(), label=item.label
+                            autoload_view,
+                            context_file.path.as_posix(),
+                            label=item.label if item.source != 'walk_up' else None,
                         ),
                         path=item.label,
                         directory=str(context_file.directory),
