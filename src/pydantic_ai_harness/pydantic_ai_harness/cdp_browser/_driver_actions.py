@@ -223,8 +223,11 @@ def step_signature(step: Step) -> str:
 
 
 def page_fingerprint(snapshot: Snapshot) -> str:
-    el_sig = [(el.id, el.value, el.checked, el.selected, el.expanded) for el in snapshot.elements[:30]]
-    return f'{snapshot.url}|{snapshot.title}|{len(snapshot.text)}|{el_sig}'
+    """What has to stay the same for a repeated step to count as making no progress."""
+    el_sig = [
+        (el.id, el.role, el.label, el.value, el.checked, el.selected, el.expanded) for el in snapshot.elements[:30]
+    ]
+    return f'{snapshot.url}|{snapshot.title}|{snapshot.text}|{el_sig}'
 
 
 def extract_probabilities(provider_details: Mapping[str, object] | None) -> dict[str, float] | None:

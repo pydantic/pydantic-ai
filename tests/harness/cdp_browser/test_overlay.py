@@ -45,8 +45,7 @@ class TestOverlay:
 
     async def test_concurrent_commands_disarm_it_once_both_finish(self, chrome: FakeChrome) -> None:
         await _run([EVALUATE, EVALUATE])
-        assert chrome.overlay_ops.count('arm') == 2
-        assert chrome.overlay_ops.count('disarm') >= 1
+        assert [op for op in chrome.overlay_ops if op in ('arm', 'disarm')] == ['arm', 'arm', 'disarm']
 
     @pytest.mark.parametrize('quads', [None, [], [[1, 2]]], ids=['missing', 'none', 'short'])
     async def test_a_node_without_a_box_is_focused_without_being_shown(self, chrome: FakeChrome, quads: object) -> None:

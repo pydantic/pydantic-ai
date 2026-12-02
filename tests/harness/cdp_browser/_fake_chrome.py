@@ -119,9 +119,9 @@ class FakeChrome:
     overlay_cursor: object = field(default_factory=lambda: [12.0, 34.0])
     """What the overlay answers to `disarm`: where its cursor now is."""
     failing_overlay_ops: set[str] = field(default_factory=set[str])
+    """Overlay ops answered with a protocol error, as when a navigation destroys the page mid-call."""
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
     """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
-    """Overlay ops answered with a protocol error, as when a navigation destroys the page mid-call."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])

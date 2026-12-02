@@ -140,6 +140,31 @@ class TestDriveFailures:
         assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
         assert 'Page.stopLoading' in [m for _, m, _ in chrome.received]
 
+    async def test_a_navigation_chrome_refuses_ends_the_drive_with_a_report(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.errors['Page.navigate'] = 'Cannot navigate to invalid URL'
+        agent = Agent(
+            outer_agent_model('Open it', url='https://example.com/'), capabilities=[CDPBrowser(driver='test')]
+        )
+        report = drive_report(await agent.run('go'))
+        assert 'status: error' in report
+        assert 'Browser error: Page.navigate failed: Cannot navigate to invalid URL' in report
+
+    async def test_a_step_repeated_on_a_page_whose_text_changes_is_progress(self, chrome: FakeChrome) -> None:
+        pages = iter(['Page one', 'Page two', 'Page six', 'Page ten'])
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            if op == 'snapshot':
+                return base_snapshot(
+                    text=next(pages, 'Page end'), elements=[{'id': 1, 'role': 'link', 'label': 'Next'}]
+                )
+            return {'x': 5.0, 'y': 5.0} if op == 'locate' else {}
+
+        chrome.driver_op_handler = handle_op
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'click_1', 'click_1', 'done']))))
+        assert 'status: done' in report
+        assert report.count('Clicked link "Next"') == 3
+
     async def test_long_page_text_is_truncated(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']), max_page_chars=4)))

@@ -376,7 +376,7 @@ class TestCDPDriver:
         assert 'status: stuck' in report
         assert 'no request budget left' in report
 
-    async def test_drive_select_submit_scroll_stuck_and_describe(self, chrome: FakeChrome) -> None:
+    async def test_drive_selects_scrolls_presses_enter_then_gives_up(self, chrome: FakeChrome) -> None:
         ops: list[tuple[str, int | None, str | None]] = []
 
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
@@ -415,10 +415,17 @@ class TestCDPDriver:
                 )
             ],
         )
-        result = await agent.run('go')
-        assert 'status: stuck' in drive_report(result)
+        report = drive_report(await agent.run('go'))
+        assert (
+            'steps (4):\n  - Selected "UK" in "Country"\n  - Scrolled down\n  - Scrolled up\n  - Pressed Enter\n'
+            in report
+        )
+        assert 'status: stuck' in report
+        assert 'detail: The driver determined the goal cannot be completed from this page.' in report
         assert ('select', 1, 'uk') in ops
-        assert any(op == 'scroll' for op, _, _ in ops)
+        assert [(op, element_id) for op, element_id, _ in ops if op == 'scroll'] == [('scroll', 1), ('scroll', -1)]
+        keys = [(p['type'], p['key']) for _, m, p in chrome.received if m == 'Input.dispatchKeyEvent']
+        assert keys == [('keyDown', 'Enter'), ('keyUp', 'Enter')]
 
     async def test_tiebreak_error_falls_back_to_top_choice(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:

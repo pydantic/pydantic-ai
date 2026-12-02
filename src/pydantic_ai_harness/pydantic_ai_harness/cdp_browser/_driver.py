@@ -545,7 +545,10 @@ class PageDriver:
 
     async def _drive(self, url: str | None, limit: int) -> tuple[ReportStatus, str]:
         if url is not None:
-            await self._navigate(url)
+            try:
+                await self._navigate(url)
+            except BROWSER_ERRORS as exc:
+                return await self._finish('error', f'Browser error: {exc}')
             self._history.append(f'Navigated to {url}')
         for _ in range(limit):
             finished = await self._step()
