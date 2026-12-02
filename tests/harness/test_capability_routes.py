@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -26,6 +26,7 @@ from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ValidatedToolArgs
+from pydantic_ai.exceptions import SkipToolExecution, UserError
 from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
@@ -37,6 +38,7 @@ from pydantic_ai.messages import (
     OperatorText,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
@@ -164,7 +166,32 @@ _PLAN_IN_CARRIER = (
     'runs inside another carrier it records the plan again in a `<plan_reminder>`'
 )
 
+_CODE_MODE_TWICE = (
+    'a code mode capability inside another code mode: both register `run_code`, which a second one may not, so the '
+    'pair is refused as a configuration error rather than routed'
+)
+_DELEGATES_TO_SELF = (
+    "`Coder`'s `SubAgents(include_self=True)` delegates to the running agent, so a sub-agent that gets it from "
+    '`shared_capabilities`, rather than bound to its `Agent`, is refused as a configuration error'
+)
+_BACKGROUND_SKIP = (
+    "`BackgroundTools` ends the run with `SkipToolExecution` when a `before_tool_execute` hook, such as `Permissions`' "
+    'deny rule, skips a call it runs in the background, instead of delivering the skip result '
+    '(https://github.com/pydantic/pydantic-ai/issues/15919)'
+)
+
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
+    **{
+        pair: (_CODE_MODE_TWICE, UserError)
+        for pair in (
+            ('CodeMode', 'code_mode'),
+            ('CodeMode', 'ipython_code_mode'),
+            ('IPythonCodeMode', 'code_mode'),
+            ('IPythonCodeMode', 'ipython_code_mode'),
+        )
+    },
+    ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
+    ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
     ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
@@ -174,7 +201,11 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     ('Planning', 'background_tools'): (_PLAN_IN_CARRIER, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
-check fails with."""
+check fails with, or that refuses the case, with why."""
+
+_BRIDGED_BY_CODE_MODE = {('CodeMode', 'tool_bridge'), ('ToolBridge', 'code_mode')}
+"""Code Mode over `ToolBridge`, whose dispatcher tools declare no return schema, which Code Mode warns about."""
+_BRIDGE_RETURN_SCHEMAS = 'ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning'
 
 
 @dataclass(frozen=True)
@@ -194,13 +225,21 @@ class Seen:
     """What a capability part tells the model, compared only for the probes, whose content is fixed."""
 
 
+def _stable(capability_id: str) -> str:
+    """A capability id without the random suffix the framework gives one with no `id`, which differs every run."""
+    return re.sub(r'^<(\w+):[0-9a-f]{6}>$', r'<\1>', capability_id)
+
+
 def _seen(part: object, *, with_content: bool) -> Seen:
     if not isinstance(part, CapabilityPart):
         return Seen(type(part).__name__)
+    source = part.source
+    if isinstance(source, CapabilitySource):
+        source = replace(source, capability_id=_stable(source.capability_id))
     return Seen(
         part.kind,
-        part.source,
-        part.capability_id,
+        source,
+        None if part.capability_id is None else _stable(part.capability_id),
         part.source.authority,
         (part.rendering.voice, part.rendering.tag),
         part.scope,
@@ -295,6 +334,10 @@ async def _native(calls: Calls, directory: Path) -> RouteRun:
     return RouteRun(result.all_messages(), _ran(calls, observer))
 
 
+def _has_prompt(message: ModelMessage) -> bool:
+    return isinstance(message, ModelRequest) and any(isinstance(part, UserPromptPart) for part in message.parts)
+
+
 async def _through(
     route: Route, calls: Calls, native: RouteRun, directory: Path, kernel: IPythonKernel | None = None
 ) -> RouteRun:
@@ -311,13 +354,18 @@ async def _through(
         first = (await run_through_ui(protocol, agent, 'go')).all_messages()
         # The client sends the whole conversation back, and the server keeps the history it stored.
         second = await run_through_ui(protocol, agent, 'next', message_history=first)
-        return RouteRun(second.all_messages()[: len(first)], _ran(calls, observer))
+        kept = second.all_messages()
+        # Continuing a history merges adjacent requests, as on any route, so the second prompt can come sooner.
+        prompt = max(i for i, message in enumerate(kept) if _has_prompt(message))
+        return RouteRun(kept[: min(len(first), prompt)], _ran(calls, observer))
     if route == 'sub_agent':
-        child = Agent(script.model, deps_type=type(None), name='child', capabilities=[observer])
+        child = Agent(script.model, deps_type=type(None), name='child')
+        # Shared after the capabilities, as natively, so a hook of theirs that skips a call skips it before
+        # `observer` counts it.
         parent = Agent(
             OneCallPerResponse([('delegate_task', {'agent_name': 'child', 'task': 'go'})]).model,
             deps_type=type(None),
-            capabilities=[SubAgents(agents=[SubAgent(child)], shared_capabilities=capabilities)],
+            capabilities=[SubAgents(agents=[SubAgent(child)], shared_capabilities=[*capabilities, observer])],
         )
         await parent.run('go', event_stream_handler=drain_events)
         [history] = observer.histories
@@ -354,6 +402,11 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
                 marks.append(pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`'))
             if calls.moves_cache_prefix is not None:
                 marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
+            if calls.launches_python is not None:
+                # Conditional: a route that refuses the case may do so before the process starts.
+                marks.append(pytest.mark.subprocess(reason=calls.launches_python, conditional=True))
+            if (name, route) in _BRIDGED_BY_CODE_MODE:
+                marks.append(pytest.mark.filterwarnings(_BRIDGE_RETURN_SCHEMAS))
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
 
 
