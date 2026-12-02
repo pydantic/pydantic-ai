@@ -323,13 +323,14 @@ def function_schema(
     schema_validator = _schema_validator(schema, function, core_config, config_wrapper.plugin_settings)
     json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(schema, function, core_config, config_wrapper.plugin_settings)
+    arguments = _ArgumentSchemas.of(schema, single_arg_name)
     json_parameter_serializers, json_kwargs_serializer = _argument_serializers(
-        schema, single_arg_name, core_config, lambda node: node.get('type') == 'json'
+        arguments, core_config, lambda node: node.get('type') == 'json'
     )
     secret_parameter_serializers, secret_kwargs_serializer = _argument_serializers(
-        schema, single_arg_name, core_config, _is_secret_schema
+        arguments, core_config, _is_secret_schema
     )
-    secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(schema, single_arg_name)
+    secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(arguments)
 
     if single_arg_keys is not None:
         # For a single model-like arg the tool's JSON schema *is* the model's, so its property names
@@ -566,62 +567,69 @@ def _is_secret_schema(schema: dict[str, Any]) -> bool:
     return is_str_dict(serialization) and serialization.get('function') in _SECRET_SERIALIZERS
 
 
+@dataclass(frozen=True)
+class _ArgumentSchemas:
+    """A function's arguments core schema, split into each parameter's schema, `**kwargs`' and their definitions."""
+
+    parameters: dict[str, core_schema.CoreSchema]
+    kwargs: core_schema.CoreSchema | None
+    definitions: list[core_schema.CoreSchema]
+    definitions_by_ref: dict[str, Any]
+
+    @classmethod
+    def of(cls, schema: core_schema.CoreSchema, single_arg_name: str | None) -> _ArgumentSchemas:
+        definitions: list[core_schema.CoreSchema] = []
+        arguments_schema = schema
+        if schema['type'] == 'definitions':
+            definitions = schema['definitions']
+            arguments_schema = schema['schema']
+        parameters, kwargs = _argument_schemas(arguments_schema, single_arg_name)
+        definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
+        return cls(parameters, kwargs, definitions, definitions_by_ref)
+
+    def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool]) -> bool:
+        return _contains_schema(schema, matches, self.definitions_by_ref, set())
+
+
 def _argument_serializers(
-    schema: core_schema.CoreSchema,
-    single_arg_name: str | None,
+    arguments: _ArgumentSchemas,
     core_config: core_schema.CoreConfig,
     matches: Callable[[dict[str, Any]], bool],
 ) -> tuple[dict[str, SchemaSerializer], SchemaSerializer | None]:
-    """A serializer for each parameter, and for `**kwargs`, whose schema in `schema` contains one that `matches`."""
-    definitions: list[core_schema.CoreSchema] = []
-    arguments_schema = schema
-    if schema['type'] == 'definitions':
-        definitions = schema['definitions']
-        arguments_schema = schema['schema']
-    parameter_schemas, kwargs_schema = _argument_schemas(arguments_schema, single_arg_name)
-    definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
+    """A serializer for each parameter, and for `**kwargs`, whose schema contains one that `matches`."""
     parameter_serializers = {
-        name: _serializer(parameter_schema, definitions, core_config)
-        for name, parameter_schema in parameter_schemas.items()
-        if _contains_schema(parameter_schema, matches, definitions_by_ref, set())
+        name: _serializer(parameter_schema, arguments.definitions, core_config)
+        for name, parameter_schema in arguments.parameters.items()
+        if arguments.contains(parameter_schema, matches)
     }
     kwargs_serializer = (
-        _serializer(kwargs_schema, definitions, core_config)
-        if kwargs_schema is not None and _contains_schema(kwargs_schema, matches, definitions_by_ref, set())
+        _serializer(arguments.kwargs, arguments.definitions, core_config)
+        if arguments.kwargs is not None and arguments.contains(arguments.kwargs, matches)
         else None
     )
     return parameter_serializers, kwargs_serializer
 
 
-def _secret_moving_arguments(
-    schema: core_schema.CoreSchema, single_arg_name: str | None
-) -> tuple[frozenset[str], bool]:
+def _secret_moving_arguments(arguments: _ArgumentSchemas) -> tuple[frozenset[str], bool]:
     """The parameters, and whether `**kwargs`, whose schema has a serializer function of its own over a secret.
 
     That is a field, model or annotated serializer over a node that takes a secret or any value, which may hold one.
     """
-    definitions = schema['definitions'] if schema['type'] == 'definitions' else []
-    arguments_schema = schema['schema'] if schema['type'] == 'definitions' else schema
-    parameter_schemas, kwargs_schema = _argument_schemas(arguments_schema, single_arg_name)
-    definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
-
-    def takes_secret(node: dict[str, Any]) -> bool:
-        return _is_secret_schema(node) or node.get('type') == 'any'
 
     def moves_secrets(node: dict[str, Any]) -> bool:
         serialization = node.get('serialization')
         if not is_str_dict(serialization) or _is_secret_schema(node):
             return False
-        return serialization.get('type') in ('function-plain', 'function-wrap') and _contains_schema(
-            node, takes_secret, definitions_by_ref, set()
+        return serialization.get('type') in ('function-plain', 'function-wrap') and arguments.contains(
+            node, lambda n: _is_secret_schema(n) or n.get('type') == 'any'
         )
 
     parameters = frozenset(
         name
-        for name, parameter_schema in parameter_schemas.items()
-        if _contains_schema(parameter_schema, moves_secrets, definitions_by_ref, set())
+        for name, parameter_schema in arguments.parameters.items()
+        if arguments.contains(parameter_schema, moves_secrets)
     )
-    return parameters, _contains_schema(kwargs_schema, moves_secrets, definitions_by_ref, set())
+    return parameters, arguments.contains(arguments.kwargs, moves_secrets)
 
 
 def _argument_schemas(
