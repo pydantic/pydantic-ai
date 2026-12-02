@@ -439,7 +439,7 @@ class TestRepairToolArguments:
 
         @agent.tool_plain
         def take(group: Group) -> str:
-            return 'ok'
+            return 'ok'  # pragma: no cover - `'nope'` never validates
 
         result = await agent.run('Go')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
