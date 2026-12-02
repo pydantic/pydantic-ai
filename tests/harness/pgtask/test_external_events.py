@@ -5,8 +5,9 @@ that checkpoints its answer. When the handler answers, the run continues. Otherw
 a test emits with `resolve_external_event` or `fail_external_event`, suspending until it arrives or the timeout
 elapses, and the woken task replays its checkpoints without asking again.
 
-A test's `resolve` callback runs beside the task, once `ask` has handed out the token. The signal may land before
-or after the task suspends on the wait: pgtask delivers one emitted before it, so the outcome is the same.
+A test's `resolve` callback runs beside the task, once `ask` has handed out the token. One test emits the signal
+only once the task has suspended on the wait, so the signal wakes it, and another emits it from `ask`, before the
+task reaches the wait, which pgtask delivers too. Elsewhere the signal may land before or after the task suspends.
 
 These run a real pgtask worker against PostgreSQL rather than recorded requests: what is under test is pgtask's own
 signal delivery, suspension and replay, and its database-clock timeouts, which no recorded HTTP exchange can stand in for.
@@ -32,6 +33,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness.pgtask import PGTaskDurability, fail_external_event, resolve_external_event
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._task import PGTaskDatabase, checkpoints, run_in_task
 
@@ -54,11 +56,20 @@ def _delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelR
     return ModelResponse(parts=[TextPart(f'{returned.outcome}: {returned.content}')])
 
 
-def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None = None) -> Agent[None, str]:
+def _agent(
+    records: _Records,
+    *,
+    answer: bool = False,
+    timeout: timedelta | None = None,
+    resolve_before_suspending: Client | None = None,
+) -> Agent[None, str]:
     async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults | None:
         records.asked_about.append([call.tool_call_id for call in requests.approvals])
         records.tokens.append(token)
         records.asked.set()
+        if resolve_before_suspending is not None:
+            # The signal is emitted before `ask` returns, so before the task reaches the wait.
+            await resolve_external_event(resolve_before_suspending, token, {'approvals': {'call-1': True}})
         if answer:
             return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
         return None
@@ -106,10 +117,21 @@ async def _run(
     return task_id
 
 
+async def _until_suspended(client: Client, token: str) -> None:
+    """Wait until the task that handed out `token` has suspended on the wait."""
+    task_id = token.rpartition(':')[0]
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: the task suspends in the worker, on the database's schedule, and pgtask has no hook to await it
+        while (result := await client.task_result(task_id)) is None or result.state != 'waiting':
+            await anyio.sleep(0.01)
+
+
 async def test_an_approval_resumes_the_task_without_asking_again(pgtask_db: PGTaskDatabase) -> None:
+    """The approval is emitted only once the task has suspended, so the signal wakes it."""
     records = _Records()
 
     async def approve(client: Client, token: str) -> None:
+        await _until_suspended(client, token)
         await resolve_external_event(client, token, {'approvals': {'call-1': True}})
 
     task_id = await _run(pgtask_db, records, _agent(records), approve)
@@ -126,6 +148,18 @@ async def test_an_approval_resumes_the_task_without_asking_again(pgtask_db: PGTa
         ('approvals__function_toolset___agent_.call_tool:delete', 0),
         ('approvals__model.request', 1),
     ]
+
+
+async def test_an_approval_emitted_before_the_task_suspends_is_delivered(pgtask_db: PGTaskDatabase) -> None:
+    records = _Records()
+
+    task_id = await _run(pgtask_db, records, _agent(records, resolve_before_suspending=pgtask_db.client))
+
+    assert records.outputs[-1] == 'success: deleted a.txt'
+    assert records.asked_about == [['call-1']]
+    assert records.deleted == ['a.txt']
+    stored = await checkpoints(pgtask_db, task_id)
+    assert ('approvals__external_event.deferred_tool_calls.signal', 0) in stored
 
 
 async def test_a_failure_denies_the_call(pgtask_db: PGTaskDatabase) -> None:
