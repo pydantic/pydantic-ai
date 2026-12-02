@@ -67,12 +67,14 @@ from pydantic_ai_harness.experimental.acp._presentation import (
 )
 from pydantic_ai_harness.experimental.acp._serialize import bounded_jsonable, chunk_text, jsonable
 from pydantic_ai_harness.experimental.acp._session import (
+    ACPCommand,
     ACPSession,
     ACPSessionConfig,
     McpServers,
     SessionConfigFunc,
     SessionState,
     SessionUpdate,
+    UsageUpdateFunc,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 
@@ -237,6 +239,19 @@ class _ToolCallFields:
     locations: list[schema.ToolCallLocation] | None
 
 
+def _index_commands(commands: Sequence[ACPCommand]) -> dict[str, ACPCommand]:
+    indexed: dict[str, ACPCommand] = {}
+    for cmd in commands:
+        if not cmd.name or cmd.name.startswith('/') or any(ch.isspace() for ch in cmd.name):
+            raise ValueError(
+                f'Invalid ACPCommand name {cmd.name!r}: must be non-empty, without whitespace or leading "/"'
+            )
+        if cmd.name in indexed:
+            raise ValueError(f'Duplicate ACPCommand name: {cmd.name!r}')
+        indexed[cmd.name] = cmd
+    return indexed
+
+
 class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
     """An ACP agent backed by a Pydantic AI [`Agent`][pydantic_ai.Agent].
 
@@ -273,6 +288,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         models: Sequence[KnownModelName | str] | Literal['all'] | None = None,
         model_resolver: Callable[[str], Model | str] | None = None,
         usage_limits: UsageLimits | None = None,
+        commands: Sequence[ACPCommand] = (),
+        usage_update: UsageUpdateFunc | None = None,
     ) -> None:
         """Build the adapter.
 
@@ -328,6 +345,14 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 turn with a `max_tokens`/`max_turn_requests` stop reason, never a request error.
                 By default, no request limit is applied. Pass `UsageLimits` to bound requests,
                 tokens, tool calls, or cost.
+            commands: Optional slash commands advertised via `availableCommandsUpdate` after session
+                setup and dispatched directly when a prompt matches `/NAME ...`. If you serve this
+                adapter directly with `acp.run_agent(...)`, call `await adapter.close()` when the
+                connection ends so background `availableCommandsUpdate` tasks are drained
+                (`run_acp_stdio` calls it for you).
+            usage_update: Optional sync or async callback receiving `(session_id, usage)` after each
+                completed turn and returning a `schema.UsageUpdate` to send to the client, or `None`
+                to skip.
         """
         self._agent = agent
         self._deps = deps
@@ -348,11 +373,14 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._models: tuple[str, ...] = known_model_names() if models == 'all' else tuple(models) if models else ()
         self._model_resolver = model_resolver
         self._usage_limits = usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
+        self._commands: dict[str, ACPCommand] = _index_commands(commands)
+        self._usage_update = usage_update
         self._client_capabilities: schema.ClientCapabilities | None = None
         self._conn: Client | None = None
         # All live sessions, keyed by session id. Each owns its own turn lock (the dispatcher
         # delivers requests concurrently), so turns within a session are serialized.
         self._sessions: dict[str, SessionState[AgentDepsT]] = {}
+        self._session_tasks: dict[str, set[asyncio.Task[None]]] = {}
 
     def on_connect(self, conn: Client) -> None:
         """Capture the outbound connection used to stream updates and request permission."""
@@ -410,6 +438,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._sessions[session_id] = state
         # Persist the empty session so the client can reopen it even before its first turn.
         await self._persist(state)
+        self._schedule_available_commands(session_id)
         return schema.NewSessionResponse(session_id=session_id, config_options=self._model_config_options(state.model))
 
     async def load_session(
@@ -455,6 +484,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         # state over the transcript and history we are about to restore.
         prior = self._sessions.pop(session_id, None)
         if prior is not None:
+            await self._cancel_session_tasks(session_id)
             await self._cancel_active_turn(prior)
         config = await self._build_config(session_id, cwd, mcp_servers)
         state = SessionState(
@@ -468,6 +498,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._sessions[session_id] = state
         for update in stored.updates:
             await self._conn.session_update(session_id=session_id, update=update)
+        self._schedule_available_commands(session_id)
         return schema.LoadSessionResponse(config_options=self._model_config_options(state.model))
 
     async def _persist(self, state: SessionState[AgentDepsT]) -> None:
@@ -554,6 +585,75 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         result = self._session_config(session)
         return await result if isawaitable(result) else result
 
+    def _schedule_available_commands(self, session_id: str) -> None:
+        """Send `availableCommandsUpdate` after the session response is flushed, cancelled on close."""
+        if not self._commands or self._conn is None:
+            return
+        conn = self._conn
+        update = schema.AvailableCommandsUpdate(
+            session_update='available_commands_update',
+            available_commands=[
+                schema.AvailableCommand(name=cmd.name, description=cmd.description) for cmd in self._commands.values()
+            ],
+        )
+
+        async def _send() -> None:
+            # Yield once so the `session/new` or `session/load` response flushes before the update.
+            await anyio.sleep(0)
+            if session_id not in self._sessions:
+                return
+            try:
+                await conn.session_update(session_id=session_id, update=update)
+            except (acp.RequestError, ConnectionError, BrokenPipeError):
+                pass
+
+        task = asyncio.get_running_loop().create_task(_send())
+        bucket = self._session_tasks.setdefault(session_id, set())
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
+
+    async def _cancel_session_tasks(self, session_id: str) -> None:
+        tasks = list(self._session_tasks.pop(session_id, ()))
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def close(self) -> None:
+        """Cancel and drain any background session tasks held by this adapter."""
+        for session_id in list(self._session_tasks):
+            await self._cancel_session_tasks(session_id)
+
+    def _match_command(self, prompt: list[PromptContentBlock]) -> tuple[ACPCommand, str] | None:
+        if not self._commands or len(prompt) != 1 or not isinstance(prompt[0], schema.TextContentBlock):
+            return None
+        text = prompt[0].text.strip()
+        if not text.startswith('/'):
+            return None
+        name = text.split(maxsplit=1)[0][1:]
+        cmd = self._commands.get(name)
+        return (cmd, text) if cmd is not None else None
+
+    async def _run_command(
+        self,
+        state: SessionState[AgentDepsT],
+        cmd: ACPCommand,
+        prompt: list[PromptContentBlock],
+        text: str,
+    ) -> schema.PromptResponse:
+        output = await cmd.handler(text)
+        if self._sessions.get(state.session_id) is state:
+            chunk = acp.update_agent_message_text(output) if output else None
+            if chunk is not None and self._conn is not None:
+                await self._conn.session_update(session_id=state.session_id, update=chunk)
+            if self._session_store is not None:
+                state.transcript.extend(acp.update_user_message(block) for block in prompt)
+                if chunk is not None:
+                    state.transcript.append(chunk)
+                await self._persist(state)
+        return schema.PromptResponse(stop_reason='end_turn')
+
     async def prompt(
         self,
         session_id: str,
@@ -573,7 +673,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         if state is None:
             raise _session_not_found(session_id)
 
-        user_content = prompt_blocks_to_user_content(prompt)
+        matched_command = self._match_command(prompt)
+        user_content = [] if matched_command is not None else prompt_blocks_to_user_content(prompt)
         async with state.lock:
             if self._sessions.get(session_id) is not state:
                 # The session was closed or reloaded while this prompt waited its turn on the
@@ -582,7 +683,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 # live session.
                 raise _session_not_found(session_id, reason='session was closed while the prompt was queued')
             state.cancel_requested = False
-            turn = asyncio.ensure_future(self._run_turn(state, prompt, user_content))
+            coro = (
+                self._run_command(state, matched_command[0], prompt, matched_command[1])
+                if matched_command is not None
+                else self._run_turn(state, prompt, user_content)
+            )
+            turn = asyncio.ensure_future(coro)
             state.active_turn = turn
             try:
                 # Shielded so this coroutine's *own* cancellation (connection teardown) surfaces
@@ -630,6 +736,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         Closing an unknown (or already-closed) session is a no-op.
         """
+        await self._cancel_session_tasks(session_id)
         state = self._sessions.pop(session_id, None)
         if state is not None:
             await self._cancel_active_turn(state)
@@ -771,7 +878,16 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                     'persisting ACP session %s was cancelled; durable state is now behind', state.session_id
                 )
                 stop_reason = 'cancelled'
+        await self._emit_usage_update(conn, state.session_id, usage)
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
+
+    async def _emit_usage_update(self, conn: Client, session_id: str, usage: RunUsage) -> None:
+        if self._usage_update is None:
+            return
+        result = self._usage_update(session_id, usage)
+        update = await result if isawaitable(result) else result
+        if update is not None:
+            await conn.session_update(session_id=session_id, update=update)
 
     async def _forward_events(
         self, turn: _TurnState, stream: AsyncIterable[AgentStreamEvent | AgentRunResultEvent[object]]

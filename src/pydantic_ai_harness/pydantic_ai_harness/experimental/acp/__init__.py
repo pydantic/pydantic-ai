@@ -18,16 +18,18 @@ from pydantic_ai_harness.experimental.acp._client_toolsets import (
 from pydantic_ai_harness.experimental.acp._permission import ToolCallPermission, default_permission_scope
 from pydantic_ai_harness.experimental.acp._presentation import (
     ToolCallPresentation,
+    ToolCallPresenter,
     chain_presenters,
     default_coding_presenter,
 )
 from pydantic_ai_harness.experimental.acp._server import run_acp_stdio, run_acp_stdio_sync
-from pydantic_ai_harness.experimental.acp._session import ACPSession, ACPSessionConfig, McpServer
+from pydantic_ai_harness.experimental.acp._session import ACPCommand, ACPSession, ACPSessionConfig, McpServer
 from pydantic_ai_harness.experimental.acp._store import InMemorySessionStore, SessionStore, StoredSession
 
 warn_experimental('acp')
 
 __all__ = [
+    'ACPCommand',
     'ACPFileSystemToolset',
     'ACPSession',
     'ACPSessionConfig',
@@ -39,6 +41,7 @@ __all__ = [
     'StoredSession',
     'ToolCallPermission',
     'ToolCallPresentation',
+    'ToolCallPresenter',
     'acp_filesystem',
     'acp_terminal',
     'chain_presenters',

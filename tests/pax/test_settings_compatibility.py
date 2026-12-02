@@ -2046,3 +2046,51 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+def test_acp_settings_round_trip_and_survive_older_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    defaults = store.load()
+    assert (
+        defaults.acp_approval,
+        defaults.acp_sub_agents,
+        defaults.acp_prompt_image,
+        defaults.acp_prompt_audio,
+        defaults.acp_prompt_embedded_context,
+        defaults.acp_models,
+        defaults.acp_connect_client_mcp_servers,
+    ) == ('read-only', False, False, False, True, 'saved', False)
+
+    store.set('acp.approval', 'auto')
+    store.set('acp.sub_agents', True)
+    store.set('acp.prompt.image', True)
+    store.set('acp.prompt.audio', True)
+    store.set('acp.prompt.embedded_context', False)
+    store.set('acp.models', 'all')
+    store.set('acp.connect_client_mcp_servers', True)
+
+    reopened = SettingsStore(store.path)
+    loaded = reopened.load()
+    assert (
+        loaded.acp_approval,
+        loaded.acp_sub_agents,
+        loaded.acp_prompt_image,
+        loaded.acp_prompt_audio,
+        loaded.acp_prompt_embedded_context,
+        loaded.acp_models,
+        loaded.acp_connect_client_mcp_servers,
+    ) == ('auto', True, True, True, False, 'all', True)
+    saved = reopened.overrides()
+    with pytest.raises(ValidationError):
+        reopened.set('acp.models', 'invalid')
+    assert reopened.overrides() == saved
+
+    older = {key: field for key, field in SETTING_FIELDS.items() if not key.startswith('acp.')}
+    with monkeypatch.context() as build:
+        build.setattr('pydantic_ai_pax.config.SETTING_FIELDS', older)
+        build.setattr('pydantic_ai_pax.config.settings_store.SETTING_FIELDS', older)
+        older_store = SettingsStore(store.path)
+        assert older_store.overrides() == {}
+        older_store.set('display.thinking', False)
+        older_store.reset('display.thinking')
+    assert SettingsStore(store.path).overrides() == saved

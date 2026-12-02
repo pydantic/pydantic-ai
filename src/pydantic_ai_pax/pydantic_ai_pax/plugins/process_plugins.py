@@ -374,11 +374,17 @@ class ProcessPlugins(Generic[DepsT]):
     """
 
     def __init__(
-        self, *, store: SettingsStore, builtin: Sequence[PluginSettings] = (), launch: Iterable[str] = ()
+        self,
+        *,
+        store: SettingsStore,
+        builtin: Sequence[PluginSettings] = (),
+        launch: Iterable[str] = (),
+        setting_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
     ) -> None:
         """`builtin` ships with Pax; the store overrides it, as it does each session's project declarations.
 
         `launch` names plugins every session loads at start even when disabled, as `pax -x NAME` asks for.
+        `setting_overrides` merges per-plugin setting values over resolved declarations without changing precedence.
         """
         self.store = store
         self.builtin = canonical_plugin_declarations(builtin)
@@ -386,6 +392,9 @@ class ProcessPlugins(Generic[DepsT]):
         """Plugins loaded at start for this launch only, enabled or not; nothing saved says they are enabled."""
         self.staged: dict[str, PluginSettings] = {}
         """A `/plugins add` declaration being tried before it is saved, so rejected settings never reach the store."""
+        self._setting_overrides: dict[str, dict[str, JsonValue]] = {
+            canonical_plugin_id(name): dict(values) for name, values in (setting_overrides or {}).items()
+        }
         self.editing: set[str] = set()
         """Plugins whose settings menu is open, in the terminal or for an edit from elsewhere, so one edits at a time."""
         self.changing = Lock()
@@ -424,6 +433,13 @@ class ProcessPlugins(Generic[DepsT]):
             for name in shipped.keys() - declared.keys():
                 declared[name] = shipped[name]
         return declared
+
+    def apply_setting_overrides(self, declaration: PluginSettings) -> PluginSettings:
+        """Merge process-level `setting_overrides` onto a declaration at load time."""
+        override = self._setting_overrides.get(declaration.id)
+        if override is None:
+            return declaration
+        return declaration.model_copy(update={'settings': {**declaration.settings, **override}})
 
     def check_launch(self, project: Mapping[str, PluginSettings], *, console: Console) -> None:
         """Fail on a `launch` name that no declaration a session with `project` sees has, listing the ones it has.

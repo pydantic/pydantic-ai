@@ -55,6 +55,8 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+ACPModels = Literal['saved', 'all', 'none']
+ACP_MODELS: tuple[ACPModels, ...] = get_args(ACPModels)
 
 
 def _validate_user_path(value: str) -> str:
@@ -255,6 +257,43 @@ class Settings(BaseModel):
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
+    acp_approval: PermissionMode = Field(
+        default='read-only',
+        description=(
+            'Tool approval policy for `pax acp`: read-only asks the client before every file write and shell command; '
+            'auto asks only before commands that delete, push, install, or reach the network; full runs without asking.'
+        ),
+    )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description='Allow Coder sub-agent delegation in `pax acp`. Off while delegated approvals cannot reach an ACP client.',
+    )
+    acp_prompt_image: bool = Field(
+        default=False,
+        description='Advertise image prompt block support in `pax acp` so clients may attach images.',
+    )
+    acp_prompt_audio: bool = Field(
+        default=False,
+        description='Advertise audio prompt block support in `pax acp` so clients may attach audio.',
+    )
+    acp_prompt_embedded_context: bool = Field(
+        default=True,
+        description='Advertise embedded context resource support in `pax acp` so clients may inline resource blocks.',
+    )
+    acp_models: ACPModels = Field(
+        default='saved',
+        description=(
+            'Models `pax acp` advertises for client switching: saved advertises the launch model and your saved '
+            'non-chain models, all advertises every known model, and none advertises no picker.'
+        ),
+    )
+    acp_connect_client_mcp_servers: bool = Field(
+        default=False,
+        description=(
+            'Connect MCP servers offered by the ACP client: starts client stdio commands in the session folder and '
+            'connects HTTP/SSE servers.'
+        ),
+    )
 
     @field_validator('footer_fields')
     @classmethod
@@ -334,6 +373,13 @@ SETTING_FIELDS = {
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.approval': 'acp_approval',
+    'acp.sub_agents': 'acp_sub_agents',
+    'acp.prompt.image': 'acp_prompt_image',
+    'acp.prompt.audio': 'acp_prompt_audio',
+    'acp.prompt.embedded_context': 'acp_prompt_embedded_context',
+    'acp.models': 'acp_models',
+    'acp.connect_client_mcp_servers': 'acp_connect_client_mcp_servers',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -350,6 +396,13 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_autoload_symlink_roots',
         'worktree_remove_commands',
         'update_channel',
+        'acp_approval',
+        'acp_sub_agents',
+        'acp_prompt_image',
+        'acp_prompt_audio',
+        'acp_prompt_embedded_context',
+        'acp_models',
+        'acp_connect_client_mcp_servers',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""
@@ -367,6 +420,8 @@ STRING_SETTINGS = frozenset(
         'display.spinner',
         'display.tool_calls',
         'updates.channel',
+        'acp.approval',
+        'acp.models',
     }
 )
 """Keys whose typed value is taken as text rather than parsed as JSON."""
