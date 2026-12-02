@@ -6923,6 +6923,7 @@ class _JsonStringGroup(BaseModel):
         pytest.param('mapping', '[1]', None, id='json-wrong-type-for-object'),
         pytest.param('items', '{"a": 1}', None, id='json-wrong-type-for-array'),
         pytest.param('items', '3', None, id='json-scalar'),
+        pytest.param('items', '[' * 100_000 + ']' * 100_000, None, id='json-too-deep'),
         pytest.param('mapping', [1], None, id='not-a-string'),
         pytest.param('count', '{"a": 1}', None, id='other-error-type'),
     ],

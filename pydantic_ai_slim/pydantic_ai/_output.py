@@ -229,7 +229,7 @@ def _with_json_string_hints(errors: list[ErrorDetails]) -> list[ErrorDetails]:
             continue
         try:
             parsed = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, expected):
             subject = f'`{".".join(map(str, detail["loc"]))}`' if detail['loc'] else 'The value'
