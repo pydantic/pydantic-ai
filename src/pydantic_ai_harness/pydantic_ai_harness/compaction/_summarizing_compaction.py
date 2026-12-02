@@ -57,7 +57,11 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -637,6 +641,21 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
     return fields == {'messages'}
 
 
+@positional_args_deprecated(
+    'model',
+    'max_messages',
+    'max_tokens',
+    'keep_messages',
+    'keep_tokens',
+    'summary_prompt',
+    'tokenizer',
+    'preserve_first_user_message',
+    'incremental',
+    'bridge_prefix',
+    'keep_user_messages',
+    'keep_user_messages_max_chars',
+    'receipts',
+)
 @dataclass
 class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Compact the conversation by summarizing older messages with a model call.
@@ -675,6 +694,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     `ModelRequestContext.model`; set this explicitly to pin the summarizer regardless.
     """
 
+    _: KW_ONLY
     model_settings: ModelSettings | None = field(default=None, kw_only=True)
     """Settings for the dedicated summary model call.
 
@@ -836,7 +856,6 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'summarizing_compaction'
 
     def __post_init__(self) -> None:
@@ -858,7 +877,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 '`summary_prompt` must contain a `{messages}` placeholder and no other replacement field; '
                 'write a literal brace as `{{` or `}}`. This will raise `ValueError` in a future release.',
                 HarnessDeprecationWarning,
-                stacklevel=3,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
 
     def with_focus(self, focus: str) -> SummarizingCompaction[AgentDepsT]:
