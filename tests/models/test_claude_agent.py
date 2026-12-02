@@ -385,6 +385,46 @@ class Capital(BaseModel):
     city: str
 
 
+async def test_a_function_tool_named_structured_output_is_called():
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'StructuredOutput', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    calls: list[str] = []
+    agent = Agent(model)
+
+    @agent.tool_plain(name='StructuredOutput')
+    def structured() -> str:
+        calls.append('called')
+        return 'ok'
+
+    result = await agent.run('Go.')
+
+    assert result.output == 'Done.'
+    assert calls == ['called']
+    assert len(fake.sessions) == 1
+
+
+async def test_native_output_alongside_another_tool_call_continues_the_turn():
+    answer = {'name': 'Paris', 'country': 'France'}
+    model, fake = claude_agent(
+        FakeResponse([structured_output('toolu_1', answer), tool_use('toolu_2', 'lookup', {})], stop_reason='tool_use'),
+        FakeResponse([structured_output('toolu_3', answer)], stop_reason='tool_use'),
+    )
+    calls: list[str] = []
+    agent = Agent(model, output_type=NativeOutput(Place))
+
+    @agent.tool_plain
+    def lookup() -> str:
+        calls.append('lookup')
+        return 'Paris, France'
+
+    result = await agent.run('Where is the Eiffel Tower?')
+
+    assert result.output == Place(name='Paris', country='France')
+    assert calls == ['lookup']
+
+
 async def test_native_output_is_the_json_of_claude_codes_structured_output_tool():
     answer = {'name': 'Paris', 'country': 'France'}
     model, fake = claude_agent(FakeResponse([structured_output('toolu_1', answer)], stop_reason='tool_use'))

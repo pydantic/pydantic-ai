@@ -200,6 +200,10 @@ class _WebSearchTool(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
     type: Annotated[str, StringConstraints(pattern=r'^web_search_')]
+    # Claude Code's `WebSearch` can't apply these, so a request that sets one is refused rather than run unrestricted.
+    allowed_domains: None = None
+    blocked_domains: None = None
+    max_uses: None = None
 
 
 class _TextBlock(BaseModel):
@@ -398,9 +402,14 @@ def _response_projection(blocks: Sequence[Mapping[str, JsonValue]]) -> list[dict
 
 
 def _content_projection(content: JsonValue) -> JsonValue:
-    """An MCP result's content, compared by its text: an edited or redacted result is a different history."""
+    """A result's content, compared by its text and its links: an edited or redacted result is a different history."""
     blocks = content if isinstance(content, list) else [content]
-    return [{key: block.get(key) for key in ('type', 'text')} if isinstance(block, dict) else block for block in blocks]
+    return [
+        {key: block.get(key) for key in ('type', 'text', 'url', 'title', 'error_code')}
+        if isinstance(block, dict)
+        else block
+        for block in blocks
+    ]
 
 
 def _mcp_content(content: JsonValue) -> list[JsonValue] | None:
@@ -988,7 +997,8 @@ class _TurnStream(httpx2.AsyncByteStream):
             yield _stream_error(message.result or f'Claude Code ended with `{message.subtype}`.')
 
     def _event(self, event: dict[str, JsonValue]) -> Iterator[bytes]:
-        for out in self._events.stream_event(self._structured.as_text(_with_pydantic_ai_tool_name(event))):
+        # Claude Code's own `StructuredOutput` is told apart from a function tool of that name before the prefix goes.
+        for out in self._events.stream_event(_with_pydantic_ai_tool_name(self._structured.as_text(event))):
             self._turn.record(out)
             if out.get('type') == 'message_stop':
                 self._finish()

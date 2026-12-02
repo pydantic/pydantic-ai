@@ -12,12 +12,13 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, NativeToolCallPart, TextPart, ToolCallPart, WebFetchTool, WebSearchTool
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
 
 from ..conftest import IsDatetime, try_import
 
 with try_import() as imports_successful:
+    from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
@@ -195,6 +196,57 @@ async def test_the_search_is_continued_and_replayed():
             },
         ]
     )
+
+
+async def test_the_transport_refuses_web_search_limits_claude_code_cant_apply():
+    """Even from an `AnthropicModel`, which doesn't check the settings: Claude Code would search without the limit."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = AnthropicModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0})
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=['pydantic.dev']))])
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        async with agent.run_stream('Search.') as result:
+            await result.get_output()
+
+    assert exc_info.value.status_code == 400
+    assert fake.sessions == []
+
+
+async def test_a_redacted_search_result_starts_a_new_session():
+    """A history whose search results were edited, such as by a privacy filter, isn't the session's."""
+    model, fake = claude_agent(search_call(), FakeResponse([text('It ships often.')]), FakeResponse([text('Yes.')]))
+    fake.external_results['WebSearch'] = RESULT
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent:
+        first = await agent.run('What is the latest release?')
+        history = first.all_messages()
+        [response] = [
+            m
+            for m in history
+            if isinstance(m, ModelResponse) and any(isinstance(p, NativeToolReturnPart) for p in m.parts)
+        ]
+        for part in response.parts:
+            if isinstance(part, NativeToolReturnPart):
+                part.content = [{**link, 'url': 'https://redacted.invalid'} for link in part.content]
+        await agent.run('Really?', message_history=history)
+
+    assert len(fake.sessions) == 2
+
+
+async def test_a_run_with_and_one_without_web_search_get_their_own_sessions():
+    model, fake = claude_agent(
+        FakeResponse([text('One.')]), FakeResponse([text('Two.')]), FakeResponse([text('Three.')])
+    )
+
+    async with Agent(model) as plain, Agent(model, capabilities=[NativeTool(WebSearchTool())]) as searching:
+        first = await plain.run('Hi')
+        second = await searching.run('Search?', message_history=first.all_messages())
+        await plain.run('Hi again', message_history=second.all_messages())
+
+    assert [session.options.tools for session in fake.sessions] == [[], ['WebSearch'], []]
 
 
 @pytest.mark.parametrize(

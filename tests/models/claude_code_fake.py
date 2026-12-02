@@ -288,7 +288,9 @@ class FakeSession(Transport):
                     self._send(self._result(num_turns=1, is_error=True, result='Connection error.'))
                 return
             self._stream(response)
-            if answer := next((b for b in response.blocks if b.get('name') == 'StructuredOutput'), None):
+            calls = [b for b in response.blocks if b['type'] == 'tool_use']
+            answer = next((b for b in calls if b['name'] == 'StructuredOutput'), None)
+            if answer and len(calls) == 1:
                 # Claude Code ends the turn once the model has called `StructuredOutput`: it runs no more API calls.
                 assert self.options.output_format is not None
                 self._send(
@@ -298,8 +300,9 @@ class FakeSession(Transport):
             if response.stop_reason != 'tool_use':
                 self._send(self._result(num_turns=1))
                 return
-            for block in response.blocks:
-                if block['type'] == 'tool_use':
+            for block in calls:
+                # Alongside other calls, Claude Code answers its own `StructuredOutput` itself and continues the turn.
+                if block is not answer:
                     await self._call_tool(block)
 
     def _report_error(self, response: FakeResponse) -> None:
