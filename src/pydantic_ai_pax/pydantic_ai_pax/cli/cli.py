@@ -164,6 +164,11 @@ def run(*, splash: Splash | None = None) -> None:
         metavar='NAME[@PROFILE]',
         help='Sign in to NAME, or pick a sign-in, then exit; also after acp, which ACP clients run to sign in',
     )
+    parser.add_argument(
+        '--stock',
+        action='store_true',
+        help='With acp, serve the stock agent alone without saved or drop-in plugins',
+    )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
@@ -353,9 +358,10 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 
 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
-    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
+    """`pax acp`: serve Pax over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
 
-    Like `open_stock_agent`, it reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    Reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    With `--stock`, serves `open_stock_agent` without saved or drop-in plugins.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
@@ -367,15 +373,20 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
-    if chain_name(settings.model) is not None:
+    if args.stock and chain_name(settings.model) is not None:
         # `open_stock_agent` resolves models without your settings database, where chains are saved.
-        raise ValueError(f'{command_name()} acp cannot run {settings.model}; choose a model with -m PROVIDER:NAME')
+        raise ValueError(
+            f'{command_name()} acp --stock cannot run {settings.model}; choose a model with -m PROVIDER:NAME'
+        )
     asyncio.run(
         serve_acp(
             workspace=Path.cwd(),
             model=settings.model,
             store=store,
             usage_limits=UsageLimits(request_limit=settings.request_limit),
+            settings=settings,
+            stock=args.stock,
+            launch_plugins=args.plugin,
         )
     )
 
@@ -798,7 +809,9 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
 
 
 def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`pax acp` takes the model, request limit, and settings database; the client opens and runs every session."""
+    """`pax acp` takes the model, request limit, settings database, `--plugin`, and `--stock`."""
+    if args.stock and args.command != 'acp':
+        parser.error('--stock can only be combined with acp')
     if args.command == 'acp' and (
         args.prompt is not None
         or args.web
@@ -809,16 +822,17 @@ def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser
         or args.fork_session
         or args.worktree is not None
         or args.agent is not None
-        or args.plugin
     ):
         parser.error(
             '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
-            '--fork-session, --worktree, --agent, or --plugin'
+            '--fork-session, --worktree, or --agent'
         )
+    if args.stock and args.plugin:
+        parser.error('--plugin cannot be combined with --stock')
 
 
 def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--login` alone, or after `acp`, whose `-m` and `--request-limit` it ignores, as a client may append it."""
+    """`--login` alone, or after `acp`, whose options it ignores, as a client may append it."""
     if args.login is not None and (
         args.command not in (None, 'acp')
         or args.prompt is not None
@@ -830,10 +844,11 @@ def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         or args.fork_session
         or args.worktree is not None
         or args.agent is not None
-        or args.plugin
+        or (args.plugin and args.command != 'acp')
     ):
         parser.error(
-            '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
+            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+            ' --database: it signs in and exits'
         )
 
 
@@ -841,14 +856,18 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     _validate_login_args(args, parser)
     _validate_acp_args(args, parser)
     _validate_session_listing(args, parser)
-    if args.command and (
-        args.resume is not None
-        or args.continue_session
-        or args.worktree is not None
-        or args.agent is not None
-        or args.session_id is not None
-        or args.fork_session
-        or args.plugin
+    if (
+        args.command
+        and args.command != 'acp'
+        and (
+            args.resume is not None
+            or args.continue_session
+            or args.worktree is not None
+            or args.agent is not None
+            or args.session_id is not None
+            or args.fork_session
+            or args.plugin
+        )
     ):
         parser.error(
             '--resume, --continue, --session-id, --fork-session, --worktree, --agent, and --plugin cannot be combined'

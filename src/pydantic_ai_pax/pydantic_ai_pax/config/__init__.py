@@ -255,6 +255,14 @@ class Settings(BaseModel):
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description=(
+            'Let Coder delegate tasks to itself in pax acp. Delegated tasks cannot ask the ACP client for '
+            'approval, so a delegated file write or command fails instead of running, and named sub-agents '
+            'are refused.'
+        ),
+    )
 
     @field_validator('footer_fields')
     @classmethod
@@ -334,6 +342,7 @@ SETTING_FIELDS = {
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.sub_agents': 'acp_sub_agents',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -350,6 +359,7 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_autoload_symlink_roots',
         'worktree_remove_commands',
         'update_channel',
+        'acp_sub_agents',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""

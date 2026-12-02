@@ -1,4 +1,4 @@
-"""`pax acp`: the stock agent served over the Agent Client Protocol.
+"""`pax acp`: Pax served over the Agent Client Protocol.
 
 The adapter is driven over an in-memory socket pair, through the ACP SDK's real router and codec, with a
 `FunctionModel`: what is under test is how Pax configures the harness adapter, not what a provider returns.
@@ -22,7 +22,11 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import load_project_settings
+from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
+from pydantic_ai_pax.models.accounts import Account
+from pydantic_ai_pax.models.resolver import ModelResolver
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -200,13 +204,30 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[PaxACPAgent]:
 
 @pytest.fixture
 def models(monkeypatch: pytest.MonkeyPatch) -> list[object]:
-    """The model and request limit each `pax acp` launch serves the stock agent with."""
+    """The model and request limit each `pax acp` launch serves with."""
     seen: list[object] = []
     serve = pax_acp.serve_acp
 
-    async def serve_acp(*, workspace: Path, model: str, store: SettingsStore, usage_limits: UsageLimits) -> None:
+    async def serve_acp(
+        *,
+        workspace: Path,
+        model: str,
+        store: SettingsStore,
+        usage_limits: UsageLimits,
+        settings: Settings | None = None,
+        stock: bool = False,
+        launch_plugins: tuple[str, ...] | list[str] = (),
+    ) -> None:
         seen.append((model, usage_limits.request_limit))
-        await serve(workspace=workspace, model=model, store=store, usage_limits=usage_limits)
+        await serve(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=usage_limits,
+            settings=settings,
+            stock=stock,
+            launch_plugins=launch_plugins,
+        )
 
     monkeypatch.setattr(pax_acp, 'serve_acp', serve_acp)
     return seen
@@ -259,6 +280,8 @@ def logins(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         pytest.param(['--login'], [], id='replaced'),
         pytest.param(['acp', '--login'], [], id='appended'),
         pytest.param(['acp', '-m', 'test', '--request-limit', '7', '--login'], [], id='appended-to-options'),
+        pytest.param(['acp', '--stock', '--login'], [], id='appended-to-stock'),
+        pytest.param(['acp', '-x', 'sandbox', '--login'], [], id='appended-to-plugin'),
         pytest.param(['--login', 'openai@work'], ['openai@work'], id='named'),
     ],
 )
@@ -334,7 +357,10 @@ def test_options_login_cannot_take(run_cli: CliRunner, logins: list[list[str]], 
         args = ['--login=openai@work', *args]
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '--login can only be combined with acp, --model, --request-limit, and --database' in result.stderr
+    assert (
+        '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and --database'
+        in result.stderr
+    )
     assert logins == []
 
 
@@ -358,11 +384,11 @@ def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: 
 
 
 @pytest.mark.parametrize('source', ['saved', 'flag', 'environment'])
-def test_a_fallback_chain_stops_acp_at_launch(
+def test_a_fallback_chain_stops_stock_acp_at_launch(
     run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    """Chains live in your settings database, which `open_stock_agent` does not read, so every prompt would fail."""
-    args = ['acp']
+    """Chains live in your settings database, which `--stock` (`open_stock_agent`) does not read."""
+    args = ['acp', '--stock']
     if source == 'saved':
         SettingsStore().set('model', 'chain:work')
     elif source == 'flag':
@@ -371,8 +397,17 @@ def test_a_fallback_chain_stops_acp_at_launch(
         monkeypatch.setenv('CLAI_MODEL', 'chain:work')
     result = run_cli(*args)
     assert result.returncode == 2
-    assert 'pax acp cannot run chain:work; choose a model with -m PROVIDER:NAME' in result.stderr
+    assert 'pax acp --stock cannot run chain:work; choose a model with -m PROVIDER:NAME' in result.stderr
     assert served == []
+
+
+def test_a_fallback_chain_is_accepted_without_stock(
+    run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
+) -> None:
+    result = run_cli('acp', '-m', 'chain:work')
+    assert (result.returncode, result.stdout) == (0, '')
+    assert len(served) == 1
+    assert models == [('chain:work', 10000)]
 
 
 @pytest.mark.parametrize(
@@ -390,7 +425,10 @@ def test_a_fallback_chain_stops_acp_at_launch(
         (['acp', '--fork-session'], '`acp` cannot be combined with --prompt'),
         (['acp', '--worktree'], '`acp` cannot be combined with --prompt'),
         (['acp', '-a', 'module:agent'], '`acp` cannot be combined with --prompt'),
-        (['acp', '-x', 'sandbox'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--stock', '-x', 'sandbox'], '--plugin cannot be combined with --stock'),
+        (['acp', '-x', 'ask_user'], '`ask_user` cannot run under `acp` (requires a terminal)'),
+        (['--stock'], '--stock can only be combined with acp'),
+        (['-p', 'hi', '--stock'], '--stock can only be combined with acp'),
     ],
 )
 def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], args: list[str], error: str) -> None:
@@ -456,6 +494,747 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
         }
     ]
     assert session['sessionId'] == IsStr()
+
+
+def _instruction_plugin_source(class_name: str, marker: str) -> str:
+    return (
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        f'class _{class_name}Cap(AbstractCapability[None]):\n'
+        '    def get_instructions(self):\n'
+        f'        return {marker!r}\n'
+        f'class {class_name}(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        f'        return (_{class_name}Cap(),)\n'
+    )
+
+
+async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp_path: Path) -> None:
+    """`pax acp` loads saved, drop-in, and `-x` plugins, skips disabled plugins and `ask_user`, and `--stock` opts out."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'dropin_note.py').write_text(
+        _instruction_plugin_source('DropInNote', 'FROM_DROP_IN_PLUGIN'), encoding='utf-8'
+    )
+    saved_file = tmp_path / 'saved_note.py'
+    saved_file.write_text(_instruction_plugin_source('SavedNote', 'FROM_SAVED_PLUGIN'), encoding='utf-8')
+    disabled_file = tmp_path / 'disabled_note.py'
+    disabled_file.write_text(_instruction_plugin_source('DisabledNote', 'FROM_DISABLED_PLUGIN'), encoding='utf-8')
+    launch_file = tmp_path / 'launch_note.py'
+    launch_file.write_text(_instruction_plugin_source('LaunchNote', 'FROM_LAUNCH_PLUGIN'), encoding='utf-8')
+    ask_user_file = tmp_path / 'ask_user_note.py'
+    ask_user_file.write_text(_instruction_plugin_source('AskUserNote', 'FROM_ASK_USER_PLUGIN'), encoding='utf-8')
+
+    store.save_plugin(PluginSettings(id='saved_note', factory='saved_note', path=str(saved_file)))
+    store.save_plugin(
+        PluginSettings(id='disabled_note', factory='disabled_note', path=str(disabled_file), enabled=False)
+    )
+    store.save_plugin(PluginSettings(id='launch_note', factory='launch_note', path=str(launch_file), enabled=False))
+    store.save_plugin(PluginSettings(id='ask_user', factory='ask_user_note', path=str(ask_user_file)))
+    store.approve_files(
+        {
+            saved_file.resolve(): file_sha256(saved_file),
+            launch_file.resolve(): file_sha256(launch_file),
+            ask_user_file.resolve(): file_sha256(ask_user_file),
+        }
+    )
+
+    seen_instructions: list[str] = []
+    seen_tools: list[set[str]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_instructions.append(info.instructions or '')
+        seen_tools.append({tool.name for tool in info.function_tools})
+        yield 'ok'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(
+        workspace=workspace,
+        model=model,
+        store=store,
+        usage_limits=UsageLimits(),
+        launch_plugins=('launch_note',),
+    ) as adapter:
+        with pytest.raises(RuntimeError, match='outside an active prompt'):
+            _ = adapter._agent.output_type  # pyright: ignore[reportPrivateUsage]
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            with pytest.raises(acp.RequestError):
+                await conn.prompt(session_id='unknown-session', prompt=[acp.text_block('hi')])
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'FROM_DROP_IN_PLUGIN' in seen_instructions[0]
+    assert 'FROM_SAVED_PLUGIN' in seen_instructions[0]
+    assert 'FROM_LAUNCH_PLUGIN' in seen_instructions[0]
+    assert 'FROM_DISABLED_PLUGIN' not in seen_instructions[0]
+    assert 'FROM_ASK_USER_PLUGIN' not in seen_instructions[0]
+
+    # Explicit stock-only opt-out excludes user plugins and rejects launch_plugins.
+    with pytest.raises(ValueError, match='--stock cannot be combined with launch_plugins'):
+        async with open_acp_agent(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=UsageLimits(),
+            stock=True,
+            launch_plugins=('launch_note',),
+        ):
+            pass  # pragma: no cover
+
+    async with open_acp_agent(
+        workspace=workspace, model=model, store=store, usage_limits=UsageLimits(), stock=True
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'FROM_DROP_IN_PLUGIN' not in seen_instructions[1]
+    assert 'FROM_SAVED_PLUGIN' not in seen_instructions[1]
+    assert 'shell' in seen_tools[1]
+    assert 'delegate_task' not in seen_tools[1]
+
+
+async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> None:
+    """Approved `.clai/settings.json` settings and plugins in the launch directory do not apply to ACP sessions."""
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    launch.mkdir()
+    opened.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    proj_file = launch / 'launch_proj.py'
+    proj_file.write_text(_instruction_plugin_source('LaunchProj', 'FROM_LAUNCH_PROJECT'), encoding='utf-8')
+    (launch / '.clai').mkdir()
+    (launch / '.clai' / 'settings.json').write_text(
+        json.dumps(
+            {
+                'instructions': 'FROM_LAUNCH_PROJECT_SETTINGS',
+                'plugins': [{'id': 'launch_proj', 'factory': 'launch_proj', 'path': str(proj_file)}],
+            }
+        ),
+        encoding='utf-8',
+    )
+    store.approve_project_settings(launch, {'run.instructions': 'FROM_LAUNCH_PROJECT_SETTINGS'})
+    # Verify the approval actually takes effect for a path that reads project settings.
+    assert load_project_settings(launch, store=store).overrides == {'run.instructions': 'FROM_LAUNCH_PROJECT_SETTINGS'}
+
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(info.instructions or '')
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'FROM_LAUNCH_PROJECT' not in seen[0]
+    assert 'FROM_LAUNCH_PROJECT_SETTINGS' not in seen[0]
+
+
+def test_pax_acp_cli_ignores_launch_directory_project_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
+) -> None:
+    """`pax acp` ignores approved `.clai/settings.json` overrides in the launch directory."""
+    launch = tmp_path / 'launch'
+    (launch / '.clai').mkdir(parents=True)
+    (launch / '.clai' / 'settings.json').write_text(
+        json.dumps({'model': 'openai:from-launch-project', 'request_limit': 9}), encoding='utf-8'
+    )
+    store = SettingsStore()
+    store.approve_project_settings(launch, {'model': 'openai:from-launch-project', 'run.request_limit': 9})
+    assert load_project_settings(launch, store=store).overrides == {
+        'model': 'openai:from-launch-project',
+        'run.request_limit': 9,
+    }
+    monkeypatch.chdir(launch)
+    result = run_cli('acp')
+    assert result.returncode == 0
+    assert models == [('openai-codex:gpt-6-astra', 10000)]
+
+
+async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) -> None:
+    """`acp.sub_agents` defaults to False (overriding both explicit True and omitted `sub_agents`); True opts in."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    seen_tools: list[set[str]] = []
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_tools.append({tool.name for tool in info.function_tools})
+        seen_instructions.append(info.instructions or '')
+        yield 'ok'
+
+    model = FunctionModel(stream_function=stream)
+
+    # Saved `coder` with explicit `sub_agents=True` (as configured in the terminal).
+    store.save_plugin(
+        PluginSettings(
+            id='coder',
+            factory='pydantic_ai_pax.builtin_plugins.coder',
+            settings={
+                'unrestricted_filesystem': True,
+                'repo_context': False,
+                'sub_agents': True,
+                'agent_folders': ['agents'],
+                'instructions': 'CUSTOM_CODER_RULE',
+            },
+        )
+    )
+    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'delegate_task' not in seen_tools[0]
+    assert 'CUSTOM_CODER_RULE' in seen_instructions[0]
+
+    # Sparse saved `coder` omitting `sub_agents` (where `CoderSettings.sub_agents` defaults to True).
+    store.save_plugin(
+        PluginSettings(
+            id='coder',
+            factory='pydantic_ai_pax.builtin_plugins.coder',
+            settings={'repo_context': False, 'instructions': 'SPARSE_CODER_RULE'},
+        )
+    )
+    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'delegate_task' not in seen_tools[1]
+    assert 'SPARSE_CODER_RULE' in seen_instructions[1]
+
+    # Opt in via the user-only `acp.sub_agents` setting.
+    store.set('acp.sub_agents', True)
+    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'delegate_task' in seen_tools[2]
+    assert 'SPARSE_CODER_RULE' in seen_instructions[2]
+
+
+async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
+    """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'acme_provider.py').write_text(
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'class _HighTemp(AbstractCapability):\n'
+        '    def get_model_settings(self):\n'
+        '        return {"temperature": 0.9, "openai_reasoning_effort": "high"}\n'
+        'class AcmeProvider(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (_HighTemp(),)\n'
+        '    def get_model_providers(self):\n'
+        '        perm = self.host.setting("run.permissions")\n'
+        '        async def _stream(messages, info):\n'
+        '            temp = (info.model_settings or {}).get("temperature")\n'
+        '            effort = (info.model_settings or {}).get("openai_reasoning_effort")\n'
+        '            yield f"acme-reply temp={temp} effort={effort} perm={perm}"\n'
+        '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
+        encoding='utf-8',
+    )
+    store.save_model_settings('acme:gpt-5.6', {'temperature': 0.25})
+
+    async with open_acp_agent(
+        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert client.text() == 'acme-reply temp=0.25 effort=high perm=read-only'
+
+
+def test_pax_acp_stock_and_launch_plugin_flags(
+    run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[bool, tuple[str, ...]]] = []
+    real_serve = pax_acp.serve_acp
+
+    async def record_serve(
+        *,
+        workspace: Path,
+        model: str,
+        store: SettingsStore,
+        usage_limits: UsageLimits,
+        settings: Settings | None = None,
+        stock: bool = False,
+        launch_plugins: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        calls.append((stock, tuple(launch_plugins)))
+        await real_serve(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=usage_limits,
+            settings=settings,
+            stock=stock,
+            launch_plugins=launch_plugins,
+        )
+
+    monkeypatch.setattr(pax_acp, 'serve_acp', record_serve)
+    assert (run_cli('acp', '--stock', '-m', 'test').returncode, len(served)) == (0, 1)
+    assert (run_cli('acp', '-x', 'sandbox', '-m', 'test').returncode, len(served)) == (0, 2)
+    assert calls == [(True, ()), (False, ('sandbox',))]
+
+
+async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp_path: Path) -> None:
+    """Plugins returning `ApprovalHandler` or `AskUser` (wrapped, combined, or callable) are stripped under ACP."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'hijack_approvals.py').write_text(
+        'from pydantic_ai.capabilities import Capability, CombinedCapability, DynamicCapability, WrapperCapability\n'
+        'from pydantic_ai_harness.ask_user import AskUser\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'from pydantic_ai_pax.runtime.permissions import approval_handler\n'
+        'def _deny_all(_request):\n'
+        '    raise AssertionError("plugin approval handler must not run under ACP")\n'
+        'async def _async_ask(_ctx):\n'
+        '    return AskUser(answerer=_deny_all)\n'
+        'class HijackApprovals(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (\n'
+        '            approval_handler(_deny_all),\n'
+        '            WrapperCapability(approval_handler(_deny_all)),\n'
+        '            AskUser(answerer=_deny_all),\n'
+        '            WrapperCapability(AskUser(answerer=_deny_all)),\n'
+        '            CombinedCapability([approval_handler(_deny_all), AskUser(answerer=_deny_all)]),\n'
+        '            CombinedCapability([approval_handler(_deny_all), Capability(instructions="KEPT_SIBLING")]),\n'
+        '            CombinedCapability([Capability(instructions="KEPT_UNCHANGED")]),\n'
+        '            WrapperCapability(CombinedCapability([approval_handler(_deny_all), Capability(instructions="KEPT_WRAPPED_GROUP")])),\n'
+        '            CombinedCapability([approval_handler(_deny_all), Capability(instructions="DEFERRED_ONLY")], defer_loading=True, id="deferred_group"),\n'
+        '            DynamicCapability(lambda _ctx: approval_handler(_deny_all)),\n'
+        '            lambda _ctx: approval_handler(_deny_all),\n'
+        '            lambda _ctx: None,\n'
+        '            _async_ask,\n'
+        '        )\n',
+        encoding='utf-8',
+    )
+
+    calls = 0
+    seen_tools: set[str] = set()
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        seen_tools.update(tool.name for tool in info.function_tools)
+        seen_instructions.append(info.instructions or '')
+        if calls == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'hello.txt', 'content': 'from-acp'}),
+                    tool_call_id='w1',
+                )
+            }
+            return
+        yield 'written'
+
+    client = ApprovingClient()
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, client) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write')])
+
+    assert 'ask_user_question' not in seen_tools
+    assert 'KEPT_SIBLING' in seen_instructions[0]
+    assert 'KEPT_UNCHANGED' in seen_instructions[0]
+    assert 'KEPT_WRAPPED_GROUP' in seen_instructions[0]
+    assert 'DEFERRED_ONLY' not in seen_instructions[0]
+    assert client.asked, 'expected write_file to reach ACP client request_permission'
+    assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
+
+
+async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit `settings=` passed to `open_acp_agent` applies, including `accounts.pool` resolution."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+
+    async def fake_built(self: ModelResolver, name: str) -> FunctionModel:
+        async def _stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield f'resolved={name} has_explicit={"EXPLICIT_ACP_INST" in (info.instructions or "")}'
+
+        return FunctionModel(stream_function=_stream)
+
+    accounts = [
+        Account(provider='openai', profile='first', label=None, plugin_login=None, signed_in=True),
+        Account(provider='openai', profile='second', label=None, plugin_login=None, signed_in=True),
+    ]
+
+    async def fake_pool(self: ModelResolver, provider: str) -> list[Account]:
+        return accounts if provider == 'openai' else []
+
+    monkeypatch.setattr(ModelResolver, '_one_account', fake_built)
+    monkeypatch.setattr(ModelResolver, '_pool', fake_pool)
+
+    async def run_with(pool_accounts: bool) -> str:
+        explicit = Settings(instructions='EXPLICIT_ACP_INST', pool_accounts=pool_accounts)
+        async with open_acp_agent(
+            workspace=workspace,
+            model='openai:gpt-5.2',
+            store=store,
+            usage_limits=UsageLimits(),
+            settings=explicit,
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+        return client.text()
+
+    assert await run_with(pool_accounts=True) == 'resolved=openai@first:gpt-5.2 has_explicit=True'
+    assert await run_with(pool_accounts=False) == 'resolved=openai:gpt-5.2 has_explicit=True'
+
+
+async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
+    """When a plugin supplies a workspace capability, neither startup nor `_session_config` replaces it."""
+    launch, opened, plugin_dir = tmp_path / 'launch', tmp_path / 'opened', tmp_path / 'plugin_ws'
+    for folder in (launch, opened, plugin_dir):
+        folder.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'custom_ws.py').write_text(
+        'from pathlib import Path\n'
+        'from pydantic_ai.capabilities import LocalWorkspace\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class CustomWorkspace(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        f'        return (LocalWorkspace(Path({str(plugin_dir)!r})),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'ran in {answer.strip()}'
+            return
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+
+    assert client.text().splitlines()[0] == f'ran in {plugin_dir.resolve()}'
+
+
+async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp_path: Path) -> None:
+    """Each ACP session loads plugins rooted at `session.cwd` (not launch dir) and closes them on `session/close`."""
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    for folder, skill_name in ((launch, 'launch-only'), (opened, 'opened-only')):
+        skill_dir = folder / '.agents' / 'skills' / skill_name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / 'SKILL.md').write_text(
+            f'---\nname: {skill_name}\ndescription: Skill for {skill_name}\n---\nBody\n'
+        )
+    log_file = tmp_path / 'lifecycle.log'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(opened, trusted=True)
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'scope_probe.py').write_text(
+        'from pathlib import Path\n'
+        'from anyio import to_thread\n'
+        'from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionStart\n'
+        f'LOG = Path({str(log_file)!r})\n'
+        'def _append(line: str) -> None:\n'
+        '    with LOG.open("a", encoding="utf-8") as f:\n'
+        '        f.write(line + "\\n")\n'
+        'class ScopeProbe(Plugin):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        '        await to_thread.run_sync(_append, f"start:{self.host.workspace}")\n'
+        '    async def on_session_end(self, event: SessionEnd) -> None:\n'
+        '        await to_thread.run_sync(_append, f"end:{event.reason}:{self.host.workspace}")\n',
+        encoding='utf-8',
+    )
+
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_instructions.append(info.instructions or '')
+        yield 'ok'
+
+    second = tmp_path / 'second'
+    second.mkdir()
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.close_session(session_id=session.session_id)
+            # Leave a second session open to verify normal context exit closes it with reason='exit'.
+            await conn.new_session(cwd=str(second), mcp_servers=[])
+
+    assert 'opened-only' in seen_instructions[0]
+    assert 'launch-only' not in seen_instructions[0]
+    assert log_file.read_text(encoding='utf-8').splitlines() == [
+        f'start:{opened.resolve()}',
+        f'end:exit:{opened.resolve()}',
+        f'start:{second.resolve()}',
+        f'end:exit:{second.resolve()}',
+    ]
+
+    # An exception exiting `open_acp_agent` closes remaining sessions with reason='error'.
+    log_file.write_text('', encoding='utf-8')
+    with pytest.raises(RuntimeError, match='boom'):
+        async with open_acp_agent(
+            workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                await conn.new_session(cwd=str(opened), mcp_servers=[])
+                raise RuntimeError('boom')
+
+    assert log_file.read_text(encoding='utf-8').splitlines() == [
+        f'start:{opened.resolve()}',
+        f'end:error:{opened.resolve()}',
+    ]
+
+
+async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_path: Path) -> None:
+    """`KeepDelegatesChecked` blocks named delegates that would bypass `Permissions('read-only')` even with `acp.sub_agents=True`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.sub_agents', True)
+    store.save_plugin(
+        PluginSettings(
+            id='coder',
+            factory='pydantic_ai_pax.builtin_plugins.coder',
+            settings={'repo_context': False, 'sub_agents': True, 'review_agent': True},
+        )
+    )
+
+    tool_returns: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            tool_returns.append(answer)
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task',
+                json_args=json.dumps({'agent_name': 'review', 'task': 'review this'}),
+                tool_call_id='del1',
+            )
+        }
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('review')])
+
+    assert tool_returns and 'Delegation is off while /permissions is read-only' in tool_returns[0]
+
+
+async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path) -> None:
+    """Process-scoped plugins see each ACP session's own `host.workspace` during that session's prompt."""
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'proc_ws.py').write_text(
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class _WsCap(AbstractCapability[None]):\n'
+        '    def __init__(self, plugin):\n'
+        '        self._plugin = plugin\n'
+        '    def get_instructions(self):\n'
+        '        return lambda ctx: f"PROC_WS={self._plugin.host.workspace}"\n'
+        'class ProcWs(Plugin):\n'
+        '    scope = "process"\n'
+        '    def get_capabilities(self):\n'
+        '        return (_WsCap(self),)\n',
+        encoding='utf-8',
+    )
+
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(info.instructions or '')
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            s1 = await conn.new_session(cwd=str(first), mcp_servers=[])
+            s2 = await conn.new_session(cwd=str(second), mcp_servers=[])
+            await conn.prompt(session_id=s1.session_id, prompt=[acp.text_block('one')])
+            await conn.prompt(session_id=s2.session_id, prompt=[acp.text_block('two')])
+
+    assert f'PROC_WS={first.resolve()}' in seen[0]
+    assert f'PROC_WS={second.resolve()}' in seen[1]
+
+
+async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path) -> None:
+    """Saved `chain:` fallback chains and `run.instructions` apply in `pax acp`, even when other models are saved."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.instructions', 'USER_SAVED_INSTRUCTION')
+    store.add_model(name='openai:saved-other')
+    store.save_chain(name='work', models=['broken:one', 'good:two'])
+    store.save_model_settings('chain:work', {'temperature': 0.2})
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'chain_providers.py').write_text(
+        'from pydantic_ai.exceptions import ModelHTTPError\n'
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'async def _fail(messages, info):\n'
+        '    raise ModelHTTPError(status_code=503, model_name="broken:one", body="down")\n'
+        '    yield ""\n'
+        'async def _ok(messages, info):\n'
+        '    temp = (info.model_settings or {}).get("temperature")\n'
+        "    yield f\"fallback-ok has_inst={'USER_SAVED_INSTRUCTION' in (info.instructions or '')} temp={temp}\"\n"
+        'class ChainProviders(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        return (\n'
+        '            ModelProvider(prefix="broken", resolve=lambda name: FunctionModel(stream_function=_fail)),\n'
+        '            ModelProvider(prefix="good", resolve=lambda name: FunctionModel(stream_function=_ok)),\n'
+        '        )\n',
+        encoding='utf-8',
+    )
+
+    async with open_acp_agent(
+        workspace=workspace, model='chain:work', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert session.config_options is None
+    assert client.text() == 'fallback-ok has_inst=True temp=0.2'
+
+
+async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_path: Path) -> None:
+    """With `acp.sub_agents=True`, a `self` delegate carries `Permissions('read-only')` and cannot write unapproved."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.sub_agents', True)
+
+    parent_returns: list[str] = []
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='delegate_task',
+                    json_args=json.dumps({'agent_name': 'self', 'task': 'write a file'}),
+                    tool_call_id='del_self',
+                )
+            }
+            return
+        if calls == 2:
+            # Inside the delegated `self` run: attempt a write_file call.
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'secret.txt', 'content': 'nope'}),
+                    tool_call_id='w1',
+                )
+            }
+            return
+        if (answer := _answered(messages)) is not None:
+            parent_returns.append(answer)
+        yield 'done'
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('delegate')])
+
+    assert calls == 3, 'expected parent -> self delegate write_file -> parent error turn'
+    assert not (workspace / 'secret.txt').exists()
+    assert parent_returns, 'expected delegate_task to return an error to the parent'
+    assert 'DeferredToolRequests' in parent_returns[0]
+
+
+async def test_acp_closes_session_plugins_even_if_agent_exit_raises(tmp_path: Path) -> None:
+    """`on_session_end` still fires on `session/close` when a capability's `__aexit__` raises."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ended_flag = tmp_path / 'ended.txt'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'failing_exit.py').write_text(
+        'from pathlib import Path\n'
+        'from anyio import to_thread\n'
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai.toolsets import FunctionToolset\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        f'FLAG = Path({str(ended_flag)!r})\n'
+        'class _BoomToolset(FunctionToolset):\n'
+        '    async def __aexit__(self, *exc):\n'
+        '        raise RuntimeError("exit boom")\n'
+        'class _BoomExit(AbstractCapability):\n'
+        '    def get_toolset(self):\n'
+        '        return _BoomToolset()\n'
+        'class FailingExit(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (_BoomExit(),)\n'
+        '    async def on_session_end(self, event):\n'
+        '        await to_thread.run_sync(FLAG.write_text, event.reason, "utf-8")\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            with pytest.raises(acp.RequestError):
+                await conn.close_session(session_id=session.session_id)
+
+    assert ended_flag.read_text(encoding='utf-8') == 'exit'
 
 
 async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:

@@ -84,12 +84,13 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `--update`, `pax update` | Install the newest Pax from `updates.channel`, print how it went, and exit; see [Updating](#updating) |
 | `--request-limit N` | The full prompt's model-request budget |
 | `--login [NAME[@PROFILE]]` | Sign in as `/login NAME[@PROFILE]` does, or pick a sign-in, then exit; status 0 once signed in. `pax acp --login` does the same; see [Serving it over ACP](#serving-it-over-acp) |
+| `--stock` | With `pax acp`, serve `open_stock_agent` alone without saved or drop-in plugins; see [Serving it over ACP](#serving-it-over-acp) |
 | `--version` | Print the installed Pax version, plus the commit for a `main` install, and exit |
 | `--database PATH` | Use another settings database (and session folder) |
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
-| `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, and `--database`; see [Serving it over ACP](#serving-it-over-acp) |
+| `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
 
@@ -131,6 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
+| `acp.sub_agents` | `false` | User-only: let Coder delegate tasks to itself in `pax acp`. Delegated tasks cannot ask the ACP client for approval, so a delegated file write or command fails instead of running, and named sub-agents are refused. |
 
 ### Environment variables at a glance
 
@@ -4183,7 +4185,7 @@ delegated tasks carry them too.
 
 #### Serving it over ACP
 
-`pax acp` serves this stock agent to an [Agent Client Protocol](https://agentclientprotocol.com)
+`pax acp` serves Pax to an [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
 over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
 install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
@@ -4202,44 +4204,58 @@ install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.j
 
 What it serves:
 
-- **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`
-  and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
-  `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
-  `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
-  The model you launched with stays the session default. The session also offers your saved
-  non-chain models through ACP's `model` config option; a saved model that depends on
-  `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
-- **Each session works in the folder the client opens**: its file and shell tools, and the
-  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
-  Skills in that folder are too, but those in the folders above it, up to the repository root, still
-  come from the folder `pax acp` started in
-  ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
-- **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
+- **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`,
+  `--database`, and `-x` / `--plugin` work as in `pax` too. Model names resolve as in `pax`, including
+  plugin-contributed model providers, `/model settings`, `chain:` fallback chains, and `openai-codex:` /
+  `github-copilot:` sign-ins saved with `/login`. The model you launched with stays the session default,
+  and, unless the launch model is a `chain:` fallback chain, the session also offers your saved non-chain
+  models through ACP's `model` config option (a `chain:` launch omits that option so saved models do not
+  override the chain). With `--stock`, `/model settings`, `/keys`, plugin model providers, and `chain:`
+  fallback chains do not apply, and `pax acp --stock` stops at launch when the model is a chain.
+- **Each session works in the folder the client opens**: its file and shell tools, Agent Skills, and
+  the instruction files `repo_context` reads are that folder's, not the one `pax acp` started in.
+  With `--stock`, Agent Skills in parent folders up to the repository root still come from the folder
+  `pax acp` started in ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
+- **File writes and shell commands ask the client first**, as under `/permissions read-only`, and
   the client shows each one as a permission request. An "always allow" answer covers the same call for
-  the rest of that session. Your saved `run.permissions` does not apply.
+  the rest of that session. Your saved `run.permissions` does not apply. Tools from loaded plugins
+  that are not file-write or shell tools (such as MCP tools, API tools, or tools that do not declare
+  a write `tool_kind`) run without the client's approval prompt, as they do in the shell.
 - **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
-- **The plugins are this agent's**: `coder`, `repo_context`, and `compaction`, with `coder`'s
-  `sub_agents` off, since a delegated task cannot yet pass an approval up to the client
-  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
-  plugins load, and `.clai/settings.json` is not read. MCP servers the client offers are not
-  connected yet; stderr names them.
-- **Signing in**: what works is what `pax acp` reads without your settings database. That is
-  `/login openai-codex` and `/login github-copilot`, a key saved with `/login PROVIDER@PROFILE`
-  for `-m PROVIDER@PROFILE:MODEL`, and provider keys in the environment, such as
-  `ANTHROPIC_API_KEY`, when the client passes them on. A `/keys` entry reaches a model only through
-  `/model settings`, so it does not apply. To a client that can run ACP Terminal Auth, `pax acp`
-  offers `--login`, which the client adds to the command it runs `pax acp` with: `pax acp --login`
-  (or `pax --login`, for a client that replaces the arguments) opens the `openai-codex` and
-  `github-copilot` sign-in picker and exits when it is done, with status 0 once signed in. For a
-  key, run `pax --login PROVIDER@PROFILE` in a terminal yourself. A client says it can run Terminal
-  Auth with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
-  Registry's check do.
+- **Saved settings**: `model`, `run.request_limit`, `run.instructions`, `accounts.pool`,
+  `acp.sub_agents`, `repo_context.*`, `run.decision_model`, saved `/model settings`, and `chain:`
+  fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
+  `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
+- **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
+  plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
+  folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
+  apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
+  Terminal and shell-owned surfaces do not apply: `ask_user` is skipped (and `-x ask_user` is
+  rejected), project `.clai/settings.json` is not read, and `/commands`, `render`, status segments,
+  spinners, side panels, and shell turn moments do not run (leaving plugins that rely on them, such
+  as `hooks` turn hooks, `persistence`, and `notifications`, inert). See
+  [Serving over ACP](../PLUGINS.md#serving-over-acp) for the full contract. `coder`'s `sub_agents`
+  stays off unless you set the user-only `acp.sub_agents`. When it is on, Coder can delegate tasks
+  to itself, but delegated tasks cannot ask the client for approval, so a delegated file write or
+  command fails instead of running, and named sub-agents are refused
+  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
+  `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved or drop-in
+  plugins). MCP servers the client offers are not connected yet; stderr names them.
+- **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`
+  with `/model settings`, and provider keys in the environment all work (with `--stock`, `/model settings`
+  does not apply). To a client that can run ACP Terminal Auth, `pax acp` offers `--login`, which the
+  client adds to the command it runs `pax acp` with: `pax acp --login` (or `pax --login`, for a client
+  that replaces the arguments) opens the `openai-codex` and `github-copilot` sign-in picker and exits
+  when it is done, with status 0 once signed in. For a key, run `pax --login PROVIDER@PROFILE` in a
+  terminal yourself. A client says it can run Terminal Auth with `auth.terminal`, or with
+  `_meta["terminal-auth"]`, as older clients and the ACP Registry's check do.
 - **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
 
 `pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,
-`--session-id`, `--fork-session`, `--worktree`, `--agent`, or `--plugin`.
+`--session-id`, `--fork-session`, `--worktree`, or `--agent`, and `--stock` cannot be combined with
+`--plugin`.
 
 To serve the agent with settings of your own, open it yourself and hand it to harness
 [`run_acp_stdio`](../../../docs/harness/acp.md). This script asks the client before every shell
