@@ -6,7 +6,7 @@ description: "Fix malformed JSON tool call arguments from the model, such as tra
 # Repair Tool Arguments
 
 Repair malformed JSON tool arguments when a model produces trailing commas, single-quoted keys,
-or incomplete JSON. Use this capability on its own or through [Coder](coder.md), which includes it.
+or incomplete JSON, and decode objects and arrays a model sent as strings of JSON. Use this capability on its own or through [Coder](coder.md), which includes it.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
@@ -52,9 +52,21 @@ print(result.output)
 
 `RepairToolArguments` uses `json-repair` in `before_tool_validate`, before normal Pydantic AI tool
 schema validation. It applies to all tools on the agent, including tools supplied by other capabilities.
-Valid JSON strings and already-parsed arguments pass through unchanged. Missing fields and invalid
+Valid arguments pass through unchanged, unless they hit the second repair below. Missing fields and invalid
 field types still follow normal validation and retry behavior. If the repair parser raises `ValueError`
 or `RecursionError`, the original arguments go through normal validation.
+
+Some models and hosts send an object or array argument as a string of JSON, such as
+`{"group": "{\"name\": \"x\"}"}` for a `group` parameter typed as a model. The JSON is valid, so it
+reaches validation, which fails with "Input should be a valid dictionary" and often repeats on every
+retry. `RepairToolArguments` also decodes these, with no option: it walks the tool's parameter schema,
+and where a field's schema says `object` or `array` and the value is a string holding JSON of that
+kind, it uses the decoded value. Nested fields are decoded the same way through `properties`, `items`
+and local `$ref`s, one level per schema node. This is on by default because such a call could never
+validate, so a call that would have worked is never changed. Fields typed `string`, untyped fields, a
+string that is not JSON of the expected kind, and `anyOf` unions where any branch could take a string
+are left to normal validation. A union is decoded only when no branch takes a string and exactly one
+branch is an object or array, such as an optional model.
 
 Repair is heuristic: malformed input can be ambiguous, and inferred strings may differ from the model's
 intent. The capability does not supply a schema to the repair library or bypass tool validation,
@@ -70,8 +82,8 @@ that keeps that ID, so the repaired arguments would otherwise never reach the mo
 
 ## Telemetry
 
-Each repair attempt emits a `repair_tool_arguments` span through `ctx.tracer`. Valid JSON and parsed
-arguments do not emit this span. The span contains no arguments or tool contents, including when
+Each repair, of either kind, emits a `repair_tool_arguments` span through `ctx.tracer`. Arguments that need no repair do not
+emit this span. The span contains no arguments or tool contents, including when
 `trace_include_content` is enabled. Core still emits its normal tool spans.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/repair_tool_arguments/).

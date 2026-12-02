@@ -1,12 +1,15 @@
 import importlib
+import json
 import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Annotated
 
 import json_repair
 import pytest
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
+from pydantic import BaseModel
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
@@ -17,11 +20,22 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.tools import Tool
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from tests.conftest import IsStr
+
+
+class Group(BaseModel):
+    name: str
+    tags: list[str] = []
+
+
+class Outer(BaseModel):
+    group: Group
+    groups: list[Group]
 
 
 def model_for(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
@@ -244,6 +258,192 @@ class TestRepairToolArguments:
         result = await agent.run('Echo')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
         assert calls == [ToolCallPart('echo', arguments, tool_call_id='call-1', id='fc_1', provider_name='openai')]
+
+    @pytest.mark.parametrize('stream', [False, True])
+    @pytest.mark.parametrize('raw', [True, False], ids=['raw-string-args', 'parsed-dict-args'])
+    async def test_json_string_object_is_decoded(self, raw: bool, stream: bool) -> None:
+        arguments: str | dict[str, object] = {'group': '{"name": "x", "tags": ["a"]}', 'n': 1}
+        sent = json.dumps(arguments) if raw else arguments
+        received: list[Group] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('take', sent, tool_call_id='call-1', id='fc_1', provider_name='openai')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group, n: int) -> str:
+            received.append(group)
+            return 'ok'
+
+        if stream:
+            async with agent.run_stream('Go') as result:
+                await result.get_output()
+            history = result.all_messages()
+        else:
+            history = (await agent.run('Go')).all_messages()
+        assert received == [Group(name='x', tags=['a'])]
+        assert not any(
+            isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+            for message in history
+            for part in message.parts
+        )
+        calls = [part for message in history for part in message.parts if isinstance(part, ToolCallPart)]
+        fixed = {'group': {'name': 'x', 'tags': ['a']}, 'n': 1}
+        if stream:
+            assert [call.args for call in calls] == [json.dumps(fixed)]
+        else:
+            assert calls == [
+                ToolCallPart(
+                    'take',
+                    json.dumps(fixed) if raw else fixed,
+                    tool_call_id='call-1',
+                    provider_name='openai',
+                    provider_details={'original_args': sent, 'original_id': 'fc_1'},
+                )
+            ]
+
+    async def test_json_string_list_and_nested_model_are_decoded(self) -> None:
+        received: list[tuple[list[int], Outer]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                outer = {'group': '{"name": "x"}', 'groups': ['{"name": "y"}', {'name': 'z'}]}
+                return ModelResponse(parts=[ToolCallPart('take', {'numbers': '[1, 2]', 'outer': json.dumps(outer)})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(numbers: list[int], outer: Outer) -> str:
+            received.append((numbers, outer))
+            return 'ok'
+
+        result = await agent.run('Go')
+        assert received == [([1, 2], Outer(group=Group(name='x'), groups=[Group(name='y'), Group(name='z')]))]
+        assert not any(
+            isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+            for message in result.all_messages()
+            for part in message.parts
+        )
+
+    async def test_optional_model_and_malformed_json_are_both_repaired(self) -> None:
+        received: list[Group | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', '{"group": "{\\"name\\": \\"x\\"}",}')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group | None) -> str:
+            received.append(group)
+            return 'ok'
+
+        result = await agent.run('Go')
+        assert received == [Group(name='x')]
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == ['{"group": {"name": "x"}}']
+
+    @pytest.mark.parametrize(
+        ('field', 'value'),
+        [
+            ('text', '{"name": "x"}'),
+            ('either', '{"name": "x"}'),
+            ('untyped', '{"name": "x"}'),
+            ('group', 'not json'),
+            ('group', '[1]'),
+            ('group', '"{}"'),
+            ('group', '[' * 100_000),
+            ('numbers', '{"a": 1}'),
+        ],
+    )
+    async def test_non_decodable_strings_are_left_to_validation(self, field: str, value: str) -> None:
+        arguments: dict[str, object] = {
+            'text': 'a',
+            'either': 'a',
+            'untyped': 'a',
+            'group': {'name': 'x'},
+            'numbers': [],
+        }
+        arguments[field] = value
+        seen: list[dict[str, object]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            seen.extend(
+                part.args_as_dict() for message in messages for part in message.parts if isinstance(part, ToolCallPart)
+            )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(
+            text: str, either: str | Group, untyped: Annotated[object, 'any'], group: Group, numbers: list[int]
+        ) -> str:
+            return 'ok'
+
+        result = await agent.run('Go')
+        # Strings in `text`, `either` and `untyped` are valid input; the rest are retried by normal validation.
+        retried = any(
+            isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+            for message in result.all_messages()
+            for part in message.parts
+        )
+        assert retried == (field in ('group', 'numbers'))
+        assert seen == [arguments]
+
+    @pytest.mark.parametrize('ref', ['#/$defs/Missing', '#/$defs/Loop', 'https://example.com/schema'])
+    async def test_unresolvable_refs_are_left_alone(self, ref: str) -> None:
+        schema = {
+            'type': 'object',
+            'properties': {'group': {'$ref': ref}},
+            '$defs': {'Loop': {'$ref': '#/$defs/Loop'}},
+        }
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'group': '{"name": "x"}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+        assert received == [{'group': '{"name": "x"}'}]
+
+    async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(json_repair, 'repair_json', lambda *args, **kwargs: 'nope')  # pyright: ignore[reportUnknownLambdaType]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', '{bad')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group) -> str:
+            return 'ok'
+
+        result = await agent.run('Go')
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == ['nope']
 
     async def test_written_back_call_replays_to_openai_responses_without_its_item_id(self) -> None:
         """OpenAI Responses replays its stored copy of a call sent with its item ID, so the repaired one is sent without.

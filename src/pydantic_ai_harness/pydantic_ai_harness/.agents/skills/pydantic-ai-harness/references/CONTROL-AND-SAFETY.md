@@ -46,6 +46,10 @@ judge model, and have the agent revise its answer before the run ends. All are
 Runs `json-repair` on raw tool-call argument strings in `before_tool_validate`, for every tool on the
 agent. Needs the `repair-tool-arguments` extra, which installs `json-repair`
 (`uv add "pydantic-ai-harness[repair-tool-arguments]"`; `[coder]` includes it); no options.
+It also decodes a string argument whose schema expects an object or array (a model sent
+`{"group": "{...}"}`) when the string holds JSON of that kind, through `properties`, `items` and local `$ref`s;
+this is always on because such a call could never validate. `string`/untyped fields and `anyOf` unions where any
+branch takes a string are left alone.
 A repair is written back to the `ToolCallPart` in history (original args in
 `provider_details['original_args']`), so later requests replay the repaired arguments.
 
