@@ -1814,8 +1814,8 @@ async def test_openrouter_mid_conversation_system_prompt_rendering(
     """Each route family renders the same history its own way.
 
     A unit test because the claim is the exact message order sent, which a recorded test only checks when re-recorded.
-    OpenAI routes keep the system message where it was authored. Anthropic routes keep it native only right before
-    generation, so it moves past the user message after it. Other routes get the `<system>`-wrapped fallback.
+    OpenAI routes keep the system message where it was authored. On Anthropic routes it goes right before generation,
+    as on Anthropic's API, so it moves past the user message after it. Other routes get the `<system>`-wrapped fallback.
     """
     client = MockOpenAI.create_mock(_openrouter_completion('Done.'))
     model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=client))
