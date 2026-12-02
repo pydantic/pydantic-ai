@@ -80,35 +80,114 @@ def _family_fields(family_profile: ModelProfile | None) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'family_profile'),
+    ('model_name', 'family_profile', 'pinned'),
     [
-        ('openai/gpt-4o', openai_model_profile('gpt-4o')),
-        ('openai/gpt-oss-120b', harmony_model_profile('gpt-oss-120b')),
-        ('anthropic/claude-sonnet-4-5', anthropic_model_profile('claude-sonnet-4-5')),
-        ('Anthropic/claude-sonnet-4-5', anthropic_model_profile('claude-sonnet-4-5')),
-        ('bedrock/anthropic.claude-sonnet-4-5', amazon_model_profile('anthropic.claude-sonnet-4-5')),
-        ('cohere/command-r-plus', cohere_model_profile('command-r-plus')),
-        ('deepseek/deepseek-chat', deepseek_model_profile('deepseek-chat')),
+        (
+            'openai/gpt-4o',
+            openai_model_profile('gpt-4o'),
+            {'supports_image_output': True, 'supports_json_schema_output': True},
+        ),
+        (
+            'openai/gpt-oss-120b',
+            harmony_model_profile('gpt-oss-120b'),
+            {'supports_forced_tool_choice': False, 'ignore_streamed_leading_whitespace': True},
+        ),
+        (
+            'anthropic/claude-sonnet-4-5',
+            anthropic_model_profile('claude-sonnet-4-5'),
+            {'supports_thinking': True, 'anthropic_max_output_tokens': 64000},
+        ),
+        (
+            'Anthropic/claude-sonnet-4-5',
+            anthropic_model_profile('claude-sonnet-4-5'),
+            {'supports_thinking': True, 'anthropic_max_output_tokens': 64000},
+        ),
+        (
+            'bedrock/anthropic.claude-sonnet-4-5',
+            amazon_model_profile('anthropic.claude-sonnet-4-5'),
+            {'json_schema_transformer': InlineDefsJsonSchemaTransformer},
+        ),
+        (
+            'cohere/command-r-plus',
+            cohere_model_profile('command-r-plus'),
+            {'may_tokenize_special_tokens_in_content': False},
+        ),
+        (
+            'deepseek/deepseek-chat',
+            deepseek_model_profile('deepseek-chat'),
+            {'ignore_streamed_leading_whitespace': False},
+        ),
         # The suffix after the first `/` keeps its own `openai/gpt-oss` prefix, which is what `groq_model_profile` gates on
-        ('groq/openai/gpt-oss-120b', groq_model_profile('openai/gpt-oss-120b')),
-        ('mistral/mistral-large', mistral_model_profile('mistral-large')),
-        ('moonshotai/kimi-k3', moonshotai_model_profile('kimi-k3')),
-        ('vertex/gemini-1.5-pro', google_cloud_model_profile('gemini-1.5-pro')),
-        ('xai/grok-beta', grok_model_profile('grok-beta')),
-        ('zai/glm-5.3', _glm_5_3_schema_profile('glm-5.3')),
-        ('google/gemma-4-31b-it', google_model_profile('gemma-4-31b-it')),
-        ('google/gemini-3-pro', google_model_profile('gemini-3-pro')),
-        ('amazon/nova-pro', amazon_model_profile('nova-pro')),
-        ('alibaba/qwen3-max', qwen_model_profile('qwen3-max')),
-        ('minimax/minimax-m2', minimax_model_profile('minimax-m2')),
-        ('meta/llama-4-scout', meta_model_profile('llama-4-scout')),
+        (
+            'groq/openai/gpt-oss-120b',
+            groq_model_profile('openai/gpt-oss-120b'),
+            {'supports_thinking': True, 'thinking_always_enabled': True},
+        ),
+        ('mistral/mistral-large', mistral_model_profile('mistral-large'), {'tool_call_id_length': 9}),
+        (
+            'moonshotai/kimi-k3',
+            moonshotai_model_profile('kimi-k3'),
+            {'supports_thinking': True, 'ignore_streamed_leading_whitespace': True},
+        ),
+        (
+            'vertex/gemini-1.5-pro',
+            google_cloud_model_profile('gemini-1.5-pro'),
+            {'json_schema_transformer': GoogleJsonSchemaTransformer, 'supports_video_input': True},
+        ),
+        (
+            'xai/grok-beta',
+            grok_model_profile('grok-beta'),
+            {'supports_json_schema_output': True, 'grok_supports_stop_sequences': False},
+        ),
+        (
+            'zai/glm-5.3',
+            _glm_5_3_schema_profile('glm-5.3'),
+            {'json_schema_transformer': InlineDefsJsonSchemaTransformer},
+        ),
+        (
+            'google/gemma-4-31b-it',
+            google_model_profile('gemma-4-31b-it'),
+            {'supports_thinking': True, 'google_supports_thinking_level': True},
+        ),
+        (
+            'google/gemini-3-pro',
+            google_model_profile('gemini-3-pro'),
+            {'supports_thinking': True, 'supports_json_schema_output': True},
+        ),
+        (
+            'amazon/nova-pro',
+            amazon_model_profile('nova-pro'),
+            {'json_schema_transformer': InlineDefsJsonSchemaTransformer, 'supports_video_input': True},
+        ),
+        (
+            'alibaba/qwen3-max',
+            qwen_model_profile('qwen3-max'),
+            {'json_schema_transformer': InlineDefsJsonSchemaTransformer, 'ignore_streamed_leading_whitespace': True},
+        ),
+        (
+            'minimax/minimax-m2',
+            minimax_model_profile('minimax-m2'),
+            {'supports_thinking': True, 'thinking_always_enabled': True},
+        ),
+        (
+            'meta/llama-4-scout',
+            meta_model_profile('llama-4-scout'),
+            {'json_schema_transformer': InlineDefsJsonSchemaTransformer},
+        ),
     ],
 )
-def test_vercel_provider_model_profile(model_name: str, family_profile: ModelProfile | None):
-    """A `vendor/model` name gets the family profile for that vendor, on top of Vercel's OpenAI transformer baseline."""
+def test_vercel_provider_model_profile(model_name: str, family_profile: ModelProfile | None, pinned: dict[str, Any]):
+    """A `vendor/model` name gets the family profile for that vendor, on top of Vercel's OpenAI transformer baseline.
+
+    `pinned` holds fields the family profile sets differently from the unknown-vendor fallback, so a route that
+    falls back fails even when the family helper itself changes.
+    """
     profile = _vercel_profile(model_name)
     expected = _family_fields(family_profile)
     assert {key: profile[key] for key in expected} == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert {key: profile.get(key) for key in pinned} == pinned
+    fallback = _vercel_profile('unknown/model')
+    assert {key: fallback.get(key) for key in pinned} != pinned
 
 
 def test_vercel_provider_family_transformers():
