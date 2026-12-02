@@ -364,9 +364,9 @@ def tool_result_otel_value(value: Any, settings: InstrumentationSettings) -> obj
     messages renders it here too. The part honors `include_binary_content` itself, so the result needs no
     separate redaction.
 
-    Walked to the depth `redact_binary_content` walks: containers and `ToolReturn`, not a user's own model. A tool
-    return part keeps its own serialization, with its binary content redacted as `redact_binary_content` does when
-    binary content is excluded.
+    Walked to the depth `redact_binary_content` walks: containers, `ToolReturn` and tool return parts, not a user's
+    own model. A tool return part keeps its own serialization, with its binary content redacted as
+    `redact_binary_content` does when binary content is excluded.
     """
     from pydantic_ai.messages import multi_modal_otel_part
 
@@ -444,6 +444,7 @@ def _replace_binary_content(
                 # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
                 # `ToolReturn.metadata`, MCP Apps records included. A part keeps its own serialization, so
                 # its media is only redacted, never turned into message parts.
+                # `value` narrows to `BaseToolReturnPart[Unknown, Unknown]`; the annotation types the rest of the branch.
                 part: BaseToolReturnPart[object, object] = value  # pyright: ignore[reportUnknownVariableType]
                 if not redact:
                     return part
