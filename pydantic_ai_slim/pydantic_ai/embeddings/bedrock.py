@@ -208,7 +208,7 @@ class BedrockEmbeddingSettings(EmbeddingSettings, total=False):
 
     When embedding multiple texts with models that only support single-text requests,
     this controls how many requests run in parallel. Cohere models accept up to 96 texts per request,
-    so a longer input is sent as requests of 96 texts under the same limit.
+    so a longer input is sent as requests of 96 texts, run under this setting.
     Defaults to 5 and must be at least 1.
     """
 
