@@ -15432,7 +15432,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     assert called_revealed_tool
 
 
-_DEFERRED_TOOLS_PLACEHOLDER = {
+_DEFERRED_TOOLS_PLACEHOLDER: dict[str, Any] = {
     'name': 'pydantic_ai_deferred_tools',
     'description': 'Placeholder that lets deferred tools be added later; never callable.',
     'input_schema': {'type': 'object', 'properties': {}},

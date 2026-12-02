@@ -2,7 +2,6 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import dataclasses
-import functools
 import inspect
 import time
 import weakref
@@ -3557,6 +3556,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             )
         else:
             wrap_awaitable = _tracked_handler(wrap_request_context)
+
+        # Bound before the task below starts, since an eager task factory runs the handler before `wrap` is assigned.
+        # `wrap` is only looked up once the consumer, which is handed the stream after that, has the model's response.
+        def rejection(
+            streamed: _messages.ModelResponse, cut_short: bool, attempt: int
+        ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
+            return self._stream_rejection(
+                ctx, streamed, cut_short, attempt, stream_done=stream_done, handler=handler_verdict, wrap=wrap
+            )
+
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short.
         wrap = ScopedTask(_outside_attempts(wrap_awaitable))
@@ -3574,10 +3583,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return e.response
             except exceptions.ModelRetry:
                 return None
-
-        rejection = functools.partial(
-            self._stream_rejection, ctx, stream_done=stream_done, handler=handler_verdict, wrap=wrap
-        )
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
