@@ -18,8 +18,9 @@ import anyio
 import httpx
 import pytest
 from prompt_toolkit.history import InMemoryHistory
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
+from termflow.tui.completion import Completion
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability
@@ -70,11 +71,23 @@ from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import AgentMessageSession, Conversation, ConversationChanged, LiveSession, PluginHost
+from pydantic_ai_pax.plugins import (
+    AgentMessageSession,
+    Conversation,
+    ConversationChanged,
+    ForkInfo,
+    LiveSession,
+    PluginHost,
+    QueuedInput,
+    SessionCatalog,
+    TaskCatalog,
+)
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime.agent_voice import AgentMessagesPart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.rendering.status import Status
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .test_web import HOSTS, TOKEN, static_dir
@@ -1086,6 +1099,35 @@ async def test_an_agents_message_recalled_for_editing_never_steers_as_the_users(
     assert steered == []
 
 
+async def test_an_agents_message_kept_as_a_draft_is_submitted_as_the_agents(tmp_path: Path) -> None:
+    """Once the queue empties, a recalled agent message is only a draft, yet Enter still sends it as the agent's."""
+    steered: list[str] = []
+    ran: list[str] = []
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: steered.append(text) is None,
+        run_now=lambda text: ran.append(text) is None,
+    )
+    shell.send_agent_message('please run the tests', source='orchestrating agent')
+    [entry] = shell.editor.queued_prompts()
+    shell.editor.edit_queue_entry(entry)
+    # The queue is empty, so the edit is now just the draft.
+    shell.editor.discard(entry)
+    assert shell.editor.buffer.text == 'please run the tests'
+    assert shell.editor.queued_prompts() == []
+    shell.editor.buffer.replace('please run the tests twice')
+    shell.editor.accept()
+    [sent] = shell.editor.queued_prompts()
+    assert (sent.text, sent.source) == ('please run the tests twice', 'orchestrating agent')
+    assert steered == ran == []
+
+
 def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> None:
     host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
     with pytest.raises(RuntimeError, match='has no prompt to enter input at'):
@@ -1104,23 +1146,105 @@ def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> Non
 
 
 class OlderSession(LiveSession):
-    """A `LiveSession` written before `send_agent_message` existed: it takes input only through `send_input`."""
+    """A `LiveSession` written before `send_agent_message` existed: it takes input only through `send_input`.
 
-    def __init__(self, conversation: Conversation) -> None:
-        self._conversation = conversation
+    It is a `HostSession` without that method, so every other member is the host session's.
+    """
+
+    def __init__(self, host: PluginHost[None]) -> None:
+        self._inner = HostSession(host)
         self.entered: list[str] = []
 
     @property
+    def id(self) -> str:
+        return self._inner.id
+
+    @property
+    def session_id(self) -> str | None:
+        return self._inner.session_id
+
+    @property
+    def workspace(self) -> Path:
+        return self._inner.workspace
+
+    @property
     def conversation(self) -> Conversation:
-        return self._conversation
+        return self._inner.conversation
+
+    @property
+    def status(self) -> Status:
+        return self._inner.status
+
+    @property
+    def sessions(self) -> SessionCatalog | None:
+        return self._inner.sessions
+
+    @property
+    def tasks(self) -> TaskCatalog | None:
+        return self._inner.tasks
+
+    @property
+    def forks(self) -> tuple[ForkInfo, ...]:
+        return self._inner.forks
+
+    @property
+    def running(self) -> bool:
+        return self._inner.running
+
+    @property
+    def busy(self) -> bool:
+        return self._inner.busy
+
+    @property
+    def waiting_for(self) -> str | None:
+        return self._inner.waiting_for
+
+    def wait_for_user(self, reason: str, /) -> Callable[[], None]:
+        return self._inner.wait_for_user(reason)
+
+    def setting(self, key: str, /) -> JsonValue:
+        return self._inner.setting(key)
+
+    def command_menu(self, name: str, /) -> SettingsMenu | None:
+        return self._inner.command_menu(name)
+
+    @property
+    def queued(self) -> int:
+        return self._inner.queued
+
+    @property
+    def queue(self) -> list[QueuedInput]:
+        return self._inner.queue
+
+    def edit_queued(self, input_id: str, text: str, /) -> None:
+        self._inner.edit_queued(input_id, text)
+
+    def remove_queued(self, input_id: str, /) -> None:
+        self._inner.remove_queued(input_id)
+
+    def steer(self, text: str, /) -> bool:
+        return self._inner.steer(text)
+
+    @property
+    def watchers(self) -> int:
+        return self._inner.watchers
+
+    def watch(self) -> Callable[[], None]:
+        return self._inner.watch()
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         self.entered.append(text)
 
+    def interrupt(self) -> bool:
+        return self._inner.interrupt()
+
+    async def complete(self, text: str, /) -> list[Completion]:
+        return await self._inner.complete(text)
+
 
 def older_channel() -> tuple[SessionChannel, OlderSession]:
     host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
-    session = OlderSession(host.conversation)
+    session = OlderSession(host)
     assert not isinstance(session, AgentMessageSession)
     return SessionChannel(session=session, service=WebService(host=host)), session
 
