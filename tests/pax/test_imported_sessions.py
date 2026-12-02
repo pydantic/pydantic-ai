@@ -1469,6 +1469,8 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         assert sorted(entry.tags for entry in browser.visible) == [(), ('claude',), ('claude',), ('codex',)]
         assert [browser.importing(entry) for entry in browser.visible if entry.tags == ('claude',)] == [False, True]
         browser.handle_key('f')
+        # Back to Pax's own sessions, where a query searches what Pax saved: only the imported copy is titled
+        # `Fix the parser`, as the Claude Code session not imported yet is not listed here.
         browser.query = 'parser'
         browser.reload()
         assert len(browser.visible) == 1
