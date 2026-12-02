@@ -24,6 +24,7 @@ from temporalio.client import WorkflowHistory
 from temporalio.worker import Replayer
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
+from pydantic_ai.exceptions import UserError
 
 from ._temporal_cases import AGENTS, RUNNER, ReplayedCaseWorkflow, case_agent, history_case_directory
 
@@ -42,7 +43,18 @@ pytestmark = [
 async def test_recorded_histories_replay_on_the_current_code(name: str) -> None:
     assert name in CASES, f'a release recorded a history for `{name}`, which is no longer a case: keep its case'
     skip_unless_installed(name, CASES[name].requires)
-    AGENTS[name] = agent = case_agent(name, history_case_directory(name))
+    assert CASES[name].calls is not None, (
+        f'a release recorded a history for `{name}`, which no longer makes calls: keep its calls '
+        '(agent_docs/capability-conformance.md, "Durable execution")'
+    )
+    try:
+        agent = case_agent(name, history_case_directory(name))
+    except UserError as error:  # pragma: no cover - only a regression in a recorded case gets here
+        pytest.fail(
+            f'a release recorded a history for `{name}`, whose agent Temporal now refuses, so its workflows in '
+            f'flight across an upgrade fail (agent_docs/capability-conformance.md, "Durable execution"): {error}'
+        )
+    AGENTS[name] = agent
     replayer = Replayer(
         workflows=[ReplayedCaseWorkflow], plugins=[PydanticAIPlugin(), AgentPlugin(agent)], workflow_runner=RUNNER
     )
