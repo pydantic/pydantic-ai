@@ -687,12 +687,12 @@ the `PR Review Checks` cases included:
   - The job log and the `OpenCode run` span give a failed Vibe run the error type OpenCode 2.2.5 gives the same HTTP
     status: `provider.quota` for a 402, `provider.rate-limit` for a 429, `provider.internal` for a 5xx, and
     `provider.transport` for a failure without a response. They read the status and Mistral's code from the failed call
-    Vibe's session journal records. Vibe retries a 429, a 5xx or a transport failure for up to 5 minutes before it
-    gives up, and never retries a 402. The job log leaves out Vibe's own stderr, which repeats the provider's response
-    body. A Mistral link hands a run on after `provider.quota` or `provider.rate-limit` before the run's first step,
-    and restarts it after a `provider.rate-limit` once it took steps, as the Coding Plan does. It also restarts a run
-    after the `PR Review Checks` failures that restart a Go link. Vibe exports no telemetry of its own; the runner's
-    spans record its runs.
+    Vibe's session journal records. Vibe retries a 408, 409, 425, 429, 500, 502, 503, 504, 520 or 529, or a transport
+    failure, for up to 5 minutes before it gives up, and never retries a 402. The job log leaves out Vibe's own stderr,
+    which repeats the provider's response body. A Mistral link hands a run on after `provider.quota` or
+    `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit` once it took steps,
+    as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that restart a Go link. Vibe
+    exports no telemetry of its own; the runner's spans record its runs.
   - Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral the same content
     a Go run sends Go. Before a chain names a Mistral link, turn model training off in the key's Mistral org, in both
     its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel → Privacy), which are

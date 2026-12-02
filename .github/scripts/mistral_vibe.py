@@ -233,7 +233,8 @@ def failure(home: Path, stream: Path) -> Failure:
 
     Vibe 3.2.0 records each failed model call as an `action_result` whose result is `completion_failed`, with the
     response's `httpStatus` and the provider's `apiErrorCode` in the error's details. Vibe retries a 408, 409, 425, 429,
-    5xx or transport failure for up to 5 minutes before it records one, and never retries a 402.
+    500, 502, 503, 504, 520 or 529, or a transport failure, for up to 5 minutes before it records one, and never
+    retries a 402.
     """
     details: dict[str, object] = {}
     for journal in sorted((home / 'run' / 'session' / 'journal').glob('*.jsonl')):
