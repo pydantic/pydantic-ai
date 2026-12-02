@@ -249,7 +249,7 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
 
 
 async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
-    """`Session.clear(id)` and `Session._fork(id)` drop any plan left under an ID deleted outside Pax."""
+    """`Session.clear(id)` and `--fork-session --session-id` drop any plan left under an ID deleted outside Pax."""
     script = Script()
     settings_database = tmp_path / 'config.db'
     database = tmp_path / PLAN_DATABASE
@@ -273,57 +273,47 @@ async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
     await shell.session.prompt('read')
     assert 'No plan yet.' in script.results[-1]
 
-    # Forking into an explicit unused ID also clears any stale plan left under that ID.
-    seen.clear()
-    other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
-    await SqlitePlanStore(str(database), session=other_id).set_items([PlanItem(id='stale', content='Stale step')])
-    await shell.session._fork(other_id)  # pyright: ignore[reportPrivateUsage]
-    assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused')]
-    assert await SqlitePlanStore(str(database), session=other_id).get_items() == []
-    await shell.session.prompt('read')
-    assert 'No plan yet.' in script.results[-1]
-
-
-async def test_deferred_startup_claim_fires_once(tmp_path: Path) -> None:
-    """`Sessions.start(defer_notify=True)` holds `ConversationDeleted(reason='reused')` until `finish_start()`."""
-    store = SettingsStore(tmp_path / 'config.db')
-    shell = create_shell(
-        Agent(TestModel()),
+    # Forking into an explicit unused ID (`--fork-session --session-id`) also clears any stale plan left under that ID.
+    planning_builtin = PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=True)
+    fork_shell = create_shell(
+        script.agent(),
         deps=None,
         plugins=(),
         usage_limits=None,
         console=Console(file=io.StringIO()),
-        settings=Settings(model=None, session_namer=False),
-        store=store,
-        builtin_plugins=(),
+        settings=Settings(model=None, session_namer=False, code_mode=False),
+        store=SettingsStore(settings_database),
+        builtin_plugins=(planning_builtin,),
         project=ProjectSettings(),
         workspace=tmp_path,
         headless=True,
     )
-    seen: list[ConversationDeleted] = []
-
-    async def record(event: ConversationDeleted) -> None:
-        seen.append(event)
-
-    shell.session.on_delete = record
+    await fork_shell.loader.load_all()
     try:
-        # Deferred startup claim: silent before plugins load, then fires once in `finish_start()`.
-        await shell.sessions.start(resume=None, session_id=REUSED_ID, defer_notify=True)
-        assert seen == []
-        await shell.sessions.finish_start()
-        assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused')]
-        await shell.sessions.finish_start()
-        assert len(seen) == 1
+        fork_shell.session.plugins = fork_shell.loader.capabilities()
+        await fork_shell.session.prompt('plan')
+        saved_id = fork_shell.session.conversation_id
 
-        # Non-deferred claim (as after startup plugins load): fires immediately and leaves nothing for `finish_start()`.
         seen.clear()
+        original_on_delete = fork_shell.session.on_delete
+        assert original_on_delete is not None
+
+        async def record_fork_delete(event: ConversationDeleted) -> None:
+            seen.append(event)
+            await original_on_delete(event)
+
+        fork_shell.session.on_delete = record_fork_delete
+
         other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
-        await shell.sessions.start(resume=None, session_id=other_id)
+        await SqlitePlanStore(str(database), session=other_id).set_items([PlanItem(id='stale', content='Stale step')])
+        await fork_shell.sessions.start(resume=saved_id, session_id=other_id, fork=True)
         assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused')]
-        await shell.sessions.finish_start()
-        assert len(seen) == 1
+        assert await SqlitePlanStore(str(database), session=other_id).get_items() == []
+        assert len(await SqlitePlanStore(str(database), session=saved_id).get_items()) == len(PLAN)
+        await fork_shell.session.prompt('read')
+        assert 'No plan yet.' in script.results[-1]
     finally:
-        await shell.close('exit')
+        await fork_shell.close('exit')
 
 
 async def test_startup_session_id_clears_a_stale_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
