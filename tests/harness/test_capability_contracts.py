@@ -24,7 +24,7 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai._capability_parts import effective_authority  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, Toolset
 from pydantic_ai.capabilities.abstract import (
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
@@ -770,7 +770,7 @@ def _stream_breaks(
         if not matching:
             breaks.append(f'it sends `{author}` text in `{channel}`, which it does not declare')
         elif _RANK[authority] > max(_RANK[stream.authority] for stream in matching):
-            declared_authority = max((stream.authority for stream in matching), key=_RANK.__getitem__)
+            declared_authority = max(matching, key=lambda stream: _RANK[stream.authority]).authority
             breaks.append(
                 f'it sends `{author}` text in `{channel}` with {authority!r} authority, '
                 f'above the declared {declared_authority!r}'
