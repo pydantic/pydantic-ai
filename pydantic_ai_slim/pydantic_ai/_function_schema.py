@@ -452,20 +452,18 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
 def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
     """`dumped`, a JSON-mode dump, with each secret the Python-mode dump `kept` of the same value holds replaced by its value.
 
-    Both dumps list a model's fields, a dict's items and a sequence's items in the same order, so they're paired by
-    position. Where the two dumps differ in shape, as a serializer that reads the mode may make them, `dumped` is kept.
+    A model's fields and a dict's items are paired by key, as `round_trip` may leave a model's computed fields out of
+    `dumped`. A dict whose keys aren't strings has them as strings in `dumped` only, so its items are paired by
+    position, as are a sequence's items. Where the two dumps differ in shape, as a serializer that reads the mode may
+    make them, `dumped` is kept.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
         return kept.get_secret_value()
-    if is_str_dict(dumped) and is_str_dict(kept):
-        if len(dumped) == len(kept):
-            # By position, as a dict's keys are strings in `dumped` only.
-            return {
-                key: _with_revealed_secrets(value, kept_value)
-                for (key, value), kept_value in zip(dumped.items(), kept.values())
-            }
-        # `round_trip` left a model's computed fields out of `dumped`, and the fields it kept have the same names.
-        return {key: _with_revealed_secrets(value, kept.get(key)) for key, value in dumped.items()}
+    if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
+        return {
+            key: _with_revealed_secrets(value, kept_value)
+            for (key, value), kept_value in zip(dumped.items(), kept_values)
+        }
     if (
         is_list(dumped)
         and isinstance(kept, list | tuple)
@@ -474,6 +472,13 @@ def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
     ):
         return [_with_revealed_secrets(item, kept_item) for item, kept_item in zip(dumped, kept_items)]
     return dumped
+
+
+def _paired_values(dumped: dict[str, Any], kept: dict[str, Any]) -> Sequence[Any] | None:
+    """`kept`'s values in the order of `dumped`'s items, for `_with_revealed_secrets`, or `None` when they don't pair."""
+    if dumped.keys() <= kept.keys():
+        return [kept[key] for key in dumped]
+    return list(kept.values()) if len(dumped) == len(kept) else None
 
 
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})

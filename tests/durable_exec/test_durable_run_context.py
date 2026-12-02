@@ -489,6 +489,7 @@ def login(
     pin: Secret[int],
     logins: list[Creds],
     keys: dict[str, SecretBytes],
+    pins: dict[int, SecretStr],
     vault: Vault,
     note: Note,
     grant: Grant,
@@ -520,8 +521,8 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
 
     Pydantic dumps `SecretStr`, `SecretBytes` and `Secret[T]` as the mask in JSON mode, and the worker would validate
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
-    value: at the top level, nested in a model with an aliased field, in a list, a dict, a dataclass and a `TypedDict`,
-    next to `Json` fields and a computed field, and taken by `**kwargs`. A secret inside a `Json` value is part of a
+    value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
+    keys, in a dataclass and a `TypedDict`, next to `Json` fields and a computed field, and taken by `**kwargs`. A secret inside a `Json` value is part of a
     JSON string by then, so it stays masked, as before. Engines dump with `by_alias=True`, and Azure Durable Task with
     `round_trip=True`, which leaves the computed field out. Not a VCR test: no model request is involved.
     """
@@ -536,6 +537,7 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
             'pin': 1234,
             'logins': [creds, {'token': 'swordfish', 'apiKey': 'k4y'}],
             'keys': {'primary': 'k5y'},
+            'pins': {7: 'p1n'},
             'vault': {'pin': 5678},
             'note': {'text': 'memo'},
             'grant': {'token': 'g0', 'scopes': '["read"]', 'sealed': '{"token": "s3aled"}'},
@@ -559,6 +561,7 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
             'pin': 1234,
             'logins': [{'token': 'hunter2', 'apiKey': b'k3y'}, {'token': 'swordfish', 'apiKey': b'k4y'}],
             'keys': {'primary': b'k5y'},
+            'pins': {'7': 'p1n'},
             'vault': {'pin': 5678},
             'note': {'text': 'memo'},
             'grant': {'token': 'g0', 'scopes': '["read"]', 'sealed': '{"token":"**********"}', 'scope_count': 1},
