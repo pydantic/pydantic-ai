@@ -317,6 +317,7 @@ async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_s
     assert 'Interrupted session' in captured.err
     assert 'No tools were replayed' in captured.err
     assert 'success' in captured.out
+    assert 'Interrupted session' not in captured.out
 
 
 async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_on_stderr(
@@ -343,6 +344,7 @@ async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_o
     captured = capsys.readouterr()
     assert 'Interrupted session' in captured.err
     assert 'success' in captured.out
+    assert 'Interrupted session' not in captured.out
 
 
 async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
@@ -366,6 +368,7 @@ async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
     assert result == 0
     captured = capsys.readouterr()
     assert 'success' in captured.out
+    assert 'Resumed' not in captured.out
     assert 'Resumed' not in captured.err
 
 
@@ -392,6 +395,7 @@ async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
     assert f'Session is busy in process {os.getpid()}.' in captured.err
     assert 'Resumed a fork of it instead' in captured.err
     assert 'success' in captured.out
+    assert 'Resumed a fork of it instead' not in captured.out
 
 
 async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warning_on_stderr(
@@ -422,6 +426,7 @@ async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warni
     captured = capsys.readouterr()
     assert 'Resumed its existing fork instead' in captured.err
     assert 'success' in captured.out
+    assert 'Resumed its existing fork instead' not in captured.out
 
 
 @pytest.mark.parametrize(
