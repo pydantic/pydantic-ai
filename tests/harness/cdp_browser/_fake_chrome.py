@@ -242,6 +242,24 @@ class FakeChrome:
             else:
                 await self._reply(message, {'frameId': PAGE_TARGET_ID})
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
+        elif method == 'Target.createTarget':
+            target_id = f'extra-target-{len(self.received)}'
+            await self._reply(message, {'targetId': target_id})
+        elif method == 'Target.attachToTarget':
+            target_id = str(params['targetId'])
+            extra_session = f'session-{target_id}'
+            child: dict[str, object] = {
+                'targetId': target_id,
+                'type': 'page',
+                'title': '',
+                'url': 'about:blank',
+                'sessionId': extra_session,
+            }
+            self.child_targets.append(child)
+            await self._attach(child, None)
+            await self._reply(message, {'sessionId': extra_session})
+        elif method == 'Target.closeTarget':
+            await self._reply(message, {'success': True})
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
         elif method == 'Runtime.callFunctionOn':
@@ -266,7 +284,8 @@ class FakeChrome:
         raw_args = params.get('arguments')
         args: list[object] = []
         if isinstance(raw_args, list):
-            for item in raw_args:
+            items: list[object] = list(raw_args)  # pyright: ignore[reportUnknownArgumentType]
+            for item in items:
                 if is_object_dict(item):
                     args.append(item.get('value'))
         op = str(args[0]) if len(args) > 0 and args[0] is not None else ''

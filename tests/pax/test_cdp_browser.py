@@ -409,6 +409,7 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert list(rows) == [
         'headless',
         'chrome_path',
+        'download_chrome',
         'chrome_sandbox',
         'user_data_dir',
         'allowed_domains',
@@ -440,8 +441,53 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.current(rows['block_private_addresses']) == 'false'
 
     for row in rows.values():
+        if row.key == 'download_chrome':
+            continue
         source.reset(row)
     assert source.settings == CDPBrowserSettings()
+
+
+async def test_download_chrome_for_testing_extracts_binary(tmp_path: Path) -> None:
+    import io as _io
+    import zipfile
+
+    import httpx
+
+    from pydantic_ai_pax.builtin_plugins._chrome_download import (
+        _binary_relative_path,  # pyright: ignore[reportPrivateUsage]
+        chrome_for_testing_platform,
+        download_chrome_for_testing,
+    )
+
+    plat = chrome_for_testing_platform()
+    rel_bin = _binary_relative_path(plat)
+    buf = _io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+        info = zipfile.ZipInfo(rel_bin.as_posix())
+        info.external_attr = 0o100755 << 16
+        zf.writestr(info, b'#!/bin/sh\necho ok\n')
+    zip_bytes = buf.getvalue()
+
+    manifest = {
+        'channels': {
+            'Stable': {
+                'version': '135.0.0.0',
+                'downloads': {'chrome': [{'platform': plat, 'url': 'https://dl.example/chrome.zip'}]},
+            }
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith('.json'):
+            return httpx.Response(200, json=manifest)
+        return httpx.Response(200, content=zip_bytes)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        binary = await download_chrome_for_testing(tmp_path, client=client, manifest_url='https://dl.example/m.json')
+
+    assert binary == tmp_path / '135.0.0.0' / rel_bin
+    assert binary.is_file()
+    assert binary.read_bytes() == b'#!/bin/sh\necho ok\n'
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

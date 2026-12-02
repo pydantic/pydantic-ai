@@ -136,6 +136,64 @@ async def launch_chrome(
             await remove_profile(profile_path)
 
 
+async def _try_existing_devtools_url(profile: Path) -> str | None:
+    """Return the browser websocket URL from an existing `DevToolsActivePort`, or `None` if absent/invalid."""
+    port_file = anyio.Path(profile / 'DevToolsActivePort')
+    if not await port_file.exists():
+        return None
+    try:
+        lines = (await port_file.read_text()).splitlines()
+    except OSError:
+        return None
+    if len(lines) < 2 or not lines[0].isdigit():
+        return None
+    return f'ws://127.0.0.1:{lines[0]}{lines[1]}'
+
+
+@asynccontextmanager
+async def _attach_existing(ws_url: str) -> AsyncGenerator[CDPClient]:
+    """Connect to an already-running Chrome without closing it on exit."""
+    async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
+        client = CDPClient(ws)
+        async with client.run():
+            yield client
+
+
+@asynccontextmanager
+async def connect_or_launch_chrome(
+    *,
+    extra_args: Sequence[str] = (),
+    headless: bool = True,
+    chrome_path: str | None = None,
+    sandbox: bool = True,
+    user_data_dir: str | Path | None = None,
+) -> AsyncGenerator[tuple[CDPClient, bool]]:
+    """Attach to an already-running Chrome on `user_data_dir`, or launch a new one.
+
+    Yields `(client, attached)`. When `attached` is `True`, Chrome was already running for `user_data_dir` and is left
+    running on exit; the caller should open its own tab (`Target.createTarget`) and close only that tab on exit.
+    """
+    if user_data_dir is not None:
+        profile_path = Path(user_data_dir).expanduser()
+        ws_url = await _try_existing_devtools_url(profile_path)
+        if ws_url is not None:
+            try:
+                async with _attach_existing(ws_url) as client:
+                    yield client, True
+                    return
+            except (OSError, *CLOSED_ERRORS):
+                # Stale DevToolsActivePort from a dead Chrome; fall through to a fresh launch.
+                pass
+    async with launch_chrome(
+        extra_args=extra_args,
+        headless=headless,
+        chrome_path=chrome_path,
+        sandbox=sandbox,
+        user_data_dir=user_data_dir,
+    ) as client:
+        yield client, False
+
+
 def find_chrome() -> str:
     """Locate a Chrome or Chromium binary: `CHROME_PATH` if set, otherwise the usual install locations."""
     if path := os.environ.get('CHROME_PATH'):

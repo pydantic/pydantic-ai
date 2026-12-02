@@ -382,6 +382,33 @@ class TestCDPDriver:
         assert marker.exists()
         assert any(f'--user-data-dir={profile_dir}' in args for args in chrome.launches)
 
+    async def test_attaches_to_existing_chrome_on_shared_profile(self, chrome: FakeChrome, tmp_path: Path) -> None:
+        profile_dir = tmp_path / 'shared-profile'
+        profile_dir.mkdir()
+        assert chrome.port is not None
+        (profile_dir / 'DevToolsActivePort').write_text(f'{chrome.port}\n/devtools/browser/fake\n')
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            return (
+                _base_snapshot()
+                if op == 'snapshot'
+                else {'url': 'https://example.com/', 'title': 'Example', 'text': 'ok'}
+            )
+
+        chrome.driver_op_handler = handle_op
+        agent = Agent(
+            _outer_agent_model('Finish'),
+            capabilities=[CDPBrowser(user_data_dir=profile_dir, driver=_choice_model(['done']))],
+        )
+        await agent.run('go')
+        # Attached to existing Chrome rather than launching a second one.
+        assert chrome.launches == []
+        methods = [m for _, m, _ in chrome.received]
+        assert 'Target.createTarget' in methods
+        assert 'Target.attachToTarget' in methods
+        assert 'Target.closeTarget' in methods
+        assert 'Browser.close' not in methods
+
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
             return _base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Go'}]) if op == 'snapshot' else {}
