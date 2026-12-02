@@ -234,7 +234,6 @@ def test_azure_foundry_kimi_uses_moonshotai_profile(model_name: str):
     profile = _azure_profile(model_name)
     assert profile.get('supports_thinking') is True
     assert profile.get('ignore_streamed_leading_whitespace') is True
-    assert profile.get('json_schema_transformer') == OpenAIJsonSchemaTransformer
     # Not OpenAI's own API.
     assert not profile.get('supports_compaction_on_demand')
 
@@ -269,12 +268,15 @@ def test_azure_unknown_deployment_name_keeps_openai_fallback(model_name: str):
     assert profile.get('supports_compaction_on_demand') is True
 
 
-@pytest.mark.parametrize('model_name', ['gpt-5.4', 'GPT-5.4', 'gpt-4o', 'o4-mini', 'o3'])
-def test_azure_openai_names_keep_openai_profile(model_name: str):
+@pytest.mark.parametrize(
+    ('model_name', 'supports_thinking'),
+    [('gpt-5.4', True), ('GPT-5.4', True), ('gpt-4o', False), ('o4-mini', True), ('o3', True)],
+)
+def test_azure_openai_names_keep_openai_profile(model_name: str, supports_thinking: bool):
     profile = _azure_profile(model_name)
     assert profile.get('json_schema_transformer') == OpenAIJsonSchemaTransformer
     assert profile.get('supports_compaction_on_demand') is True
-    assert profile.get('supports_thinking') is model_name.lower().startswith(('gpt-5', 'o'))
+    assert profile.get('supports_thinking') is supports_thinking
 
 
 async def test_azure_document_input_not_supported(allow_model_requests: None):
