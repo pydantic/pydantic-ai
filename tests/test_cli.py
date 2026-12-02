@@ -350,6 +350,7 @@ def test_list_models(capfd: CaptureFixture[str]):
         'anthropic',
         'bedrock',
         'cerebras',
+        'cloudflare',
         'crusoe',
         'google',
         'google-cloud',
@@ -932,6 +933,17 @@ async def test_ask_agent_counts_usage_on_failed_turn(env: TestEnv):
 
     # The model request that produced the failing tool call was billed, so it is reflected in the total.
     assert session_usage == snapshot(RunUsage(input_tokens=51, output_tokens=2, requests=1))
+
+
+async def test_ask_agent_streaming_leaves_the_name_to_the_caller():
+    """A streaming turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name."""
+    cli_agent_var = Agent(TestModel())
+
+    await ask_agent(cli_agent_var, 'hello', True, Console(file=StringIO()), 'monokai')
+    assert cli_agent_var.name is None
+
+    await cli_agent_var.run('later')
+    assert cli_agent_var.name == 'cli_agent_var'
 
 
 def test_code_theme_unset(mocker: MockerFixture, env: TestEnv):

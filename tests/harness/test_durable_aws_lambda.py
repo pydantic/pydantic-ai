@@ -29,6 +29,9 @@ from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 
 from .aws_lambda.conftest import FakeDurableContext, Operation
 
+# A sequential engine runs `BackgroundTools`' calls in the foreground, which it warns about; its cell says so.
+pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the foreground:UserWarning')
+
 _RAN_AGAIN = ' (ran again)'
 """What a recovered run's unit is suffixed with when its step's body ran instead of returning its recorded result."""
 

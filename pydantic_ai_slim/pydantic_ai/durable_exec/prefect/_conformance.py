@@ -27,12 +27,13 @@ _ID_LESS = Support(
     match='need to have a unique `id` in order to be used with Prefect',
     issue=9233,
 )
-_CACHE_KEY_DIFFERS = Support(
+
+_PART_TIMESTAMP_IN_KEY = Support(
     'broken',
-    'a retry runs again the tool calls and model requests of a capability without an `id`, as their cache keys differ '
-    'every run',
+    "a retry runs again the tasks after a workspace read, as the read's tool part, defined outside `pydantic_ai`, "
+    'keeps its timestamp in their cache keys',
     match=r'\(ran again\)',
-    issue=13345,
+    issue=15909,
 )
 
 RECOVERY = Recovery()
@@ -40,41 +41,24 @@ RECOVERY = Recovery()
 result."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BackgroundTools': _CACHE_KEY_DIFFERS,
     'BrowserUse': _ID_LESS,
-    'ClearToolResults': _CACHE_KEY_DIFFERS,
-    'CodeMode': _CACHE_KEY_DIFFERS,
-    'Coder': _CACHE_KEY_DIFFERS,
-    'CompactOnRequest': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which Prefect refuses as one added at run time',
-        match='cannot be added at runtime with Prefect',
-        issue=14403,
-    ),
-    'DeduplicateFileReads': _CACHE_KEY_DIFFERS,
-    'FileSystem': _CACHE_KEY_DIFFERS,
+    'Coder': _PART_TIMESTAMP_IN_KEY,
+    'DeduplicateFileReads': _PART_TIMESTAMP_IN_KEY,
+    'FileSystem': _PART_TIMESTAMP_IN_KEY,
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
         match='`IPythonCodeMode` is not supported under durable execution',
         issue=14494,
     ),
-    'IncludeToolReturnSchemas': _CACHE_KEY_DIFFERS,
-    'Instrumentation': _CACHE_KEY_DIFFERS,
-    'MCP': _CACHE_KEY_DIFFERS,
     'ModelFallback': Support(
         'broken',
-        "a fallback model named by a string that `ResolveModelId` builds isn't carried across the boundary by name",
-        match=r"The model instance '[^']+' was not registered with `PrefectDurability`",
-        issue=13249,
+        "a retry runs the tool call after a failed attempt again, as the attempt's duration stays in its cache key",
+        match=r'Call Tool: echo \(ran again\)',
+        issue=15910,
     ),
-    'Permissions': _CACHE_KEY_DIFFERS,
-    'PrefixTools': _CACHE_KEY_DIFFERS,
-    'PromptInjectionDefender': _CACHE_KEY_DIFFERS,
     'PydanticAIDocs': _ID_LESS,
-    'RepairToolArguments': _CACHE_KEY_DIFFERS,
-    'RepoContext': _CACHE_KEY_DIFFERS,
-    'ReportToolErrors': _CACHE_KEY_DIFFERS,
+    'RepoContext': _PART_TIMESTAMP_IN_KEY,
     'RunContext.emit_from_tool': Support(
         'broken',
         "an event emitted in a task is not emitted again when recovery returns the task's recorded result",
@@ -94,23 +78,6 @@ SUPPORT: Mapping[str, Support] = {
         issue=7971,
     ),
     'RunContext.enqueue_in_unit': _ENQUEUE_IN_UNIT,
-    'SetToolMetadata': _CACHE_KEY_DIFFERS,
-    'Shell': _CACHE_KEY_DIFFERS,
-    'StepPersistence': _CACHE_KEY_DIFFERS,
-    'SummarizingCompaction': _CACHE_KEY_DIFFERS,
-    'SystemReminders': _CACHE_KEY_DIFFERS,
-    'ToolBridge': _CACHE_KEY_DIFFERS,
-    'ToolBudgets': _CACHE_KEY_DIFFERS,
-    'ToolGuardrail': _CACHE_KEY_DIFFERS,
-    'Toolset': _CACHE_KEY_DIFFERS,
-    'TrajectoryJudge': _CACHE_KEY_DIFFERS,
-    'WorkLog': Support(
-        'broken',
-        "a retry runs `append` again, as each record's timestamp, read from the clock in flow code, changes its "
-        'cache key',
-        match=r'work_log\.append \(ran again\)',
-        issue=15573,
-    ),
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
 }
 """The cells that aren't `supported`, by case or scenario name."""
