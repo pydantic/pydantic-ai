@@ -7,6 +7,7 @@ import logging
 import operator
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock
 
@@ -18,6 +19,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
+    InstructionBaselinePart,
     InstructionPart,
     ModelMessage,
     ModelRequest,
@@ -2204,12 +2206,43 @@ class TestRestateChangedInstructions:
         assert [(part.content, part.scope) for part in reminders] == [('B', 'request'), ('B', 'request')]
 
     async def test_a_provider_resume_turn_is_left_alone(self):
-        ctx = _ctx(messages=[])
-        request_context = ModelRequestContext(
-            model=TestModel(),
-            messages=[ModelRequest(parts=[UserPromptPart('hi')]), ModelResponse(parts=[TextPart('ok')])],
-            model_settings=None,
-            model_request_parameters=ModelRequestParameters(),
+        """A resume turn's history ends in the suspended `ModelResponse` and is echoed to the provider verbatim.
+
+        This calls the hook directly, not through `agent.run`/`FunctionModel`: the resume path
+        (`_prepare_resume_request`) needs a provider that suspends a response, which can't be simulated offline.
+        The history is a real one, with its instruction baseline, and an instruction that has since changed, so only
+        the `ModelResponse` tail separates this from a request that is restated.
+        """
+        rules = {'rule': 'Reply only in English.'}
+        agent, _ = self._agent(rules)
+        history = (await agent.run('one')).all_messages()
+        baseline = next(
+            part for message in history for part in message.parts if isinstance(part, InstructionBaselinePart)
         )
-        assert await RestateChangedInstructions().before_model_request(ctx, request_context) is request_context
+        changed = [
+            replace(item, content='From now on, reply only in German.')
+            for item in baseline.instructions
+            if isinstance(item, InstructionPart)
+        ]
+        assert changed
+
+        def request_context(messages: list[ModelMessage]) -> ModelRequestContext:
+            return ModelRequestContext(
+                model=TestModel(),
+                messages=messages,
+                model_settings=None,
+                model_request_parameters=ModelRequestParameters(instruction_parts=changed),
+            )
+
+        capability = RestateChangedInstructions[None]()
+        # Control: the same history ending in a request, which is not a resume turn, is restated.
+        request_ctx = _ctx(messages=[])
+        await capability.before_model_request(
+            request_ctx, request_context([*history, ModelRequest(parts=[UserPromptPart('two')])])
+        )
+        assert len(request_ctx.enqueued) == 1
+
+        resume = request_context([*history, ModelResponse(parts=[TextPart('ok')])])
+        ctx = _ctx(messages=[])
+        assert await capability.before_model_request(ctx, resume) is resume
         assert ctx.enqueued == []
