@@ -683,11 +683,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
     @property
     def _run_durability(self) -> BaseDurabilityCapability[object] | None:
         # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
-        durable_exec = sys.modules.get('pydantic_ai.durable_exec._base')
-        if durable_exec is None or self.root_capability is None:
-            return self._durability
-        base: type[BaseDurabilityCapability[object]] = durable_exec.BaseDurabilityCapability
-        return base._find_in(self.root_capability)  # pyright: ignore[reportPrivateUsage]
+        return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
     def last_attempt(self) -> bool:
