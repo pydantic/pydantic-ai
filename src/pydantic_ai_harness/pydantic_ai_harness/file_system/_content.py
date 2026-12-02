@@ -71,7 +71,7 @@ def is_binary(data: bytes, sample_size: int = 8192) -> bool:
 
 
 MAX_MEDIA_BYTES = 5_000_000
-"""Largest file `read_file` returns as file content.
+"""Default for the largest file `read_file` returns as file content (`FileSystem.max_media_bytes`).
 
 File content bypasses the textual `max_read_chars` budget, and 5 MB is the
 strictest per-image limit among mainstream providers. A larger file gets the

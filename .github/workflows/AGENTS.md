@@ -147,15 +147,20 @@ what a same-repository run may trust:
   with the repository's secrets through a `push` trigger.
 - `pydanty[bot]` lacks the `workflows` permission, so it cannot change a workflow file.
 - `pydanty[bot]` can push `.github/scripts/`, `.github/actions/` and the root `scripts/`. So every
-  job that runs a script or a local action checks out the default branch, or fetches the script
-  from it.
+  privileged job checks out the default branch, or fetches each script from it.
 
-Give every `actions/checkout` step `ref: ${{ github.event.repository.default_branch }}`, except one
-that checks out the head as data. Without `ref:`, the checkout is the PR's merge commit. Never use
-`github.sha` as the default branch either: under `pull_request` it is the merge commit.
+A privileged job holds a secret, a write or `id-token` permission, or has no `permissions:` block
+at the job or workflow level. On every event, it runs scripts and local actions only from the
+default branch. A job with only a read-only token and no secret, such as the test and check jobs of
+`ci.yml`, runs the PR's own scripts and local actions. That job exists to test them.
 
-A PR that changes a workflow and a script it runs therefore runs its own workflow with `main`'s
-script. Expect the script change's first real run to be on `main`.
+In a privileged job, give every `actions/checkout` step
+`ref: ${{ github.event.repository.default_branch }}`, except one that checks out the head as data.
+Without `ref:`, the checkout is the PR's merge commit. Never use `github.sha` as the default
+branch either: under `pull_request` it is the merge commit.
+
+A PR that changes a privileged job and a script the job runs therefore runs its own copy of the
+job with `main`'s script. Expect the script change's first real run to be on `main`.
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
 before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
