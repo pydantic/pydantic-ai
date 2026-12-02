@@ -5057,6 +5057,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._settle_streamed_failure",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_HistoryObjects.of",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_keep_parts"
       ]
@@ -5080,6 +5081,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._settle_streamed_failure",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._withdraw_unreturned_response"
       ]
     },
@@ -6704,6 +6706,41 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_model.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_model.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>"
+      ]
+    }
+  },
+  "pydantic_ai_slim/pydantic_ai/models/_streamed_before_failing.py": {
+    "mark_streamed_before_failing": {
+      "engines": [
+        "durable_exec",
+        "hatchet",
+        "temporal"
+      ],
+      "kinds": [
+        "annotation_only",
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_operation_backend.py::<module>"
+      ]
+    },
+    "streamed_before_failing": {
+      "engines": [
+        "durable_exec",
+        "hatchet",
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>"
       ]
     }
   },
