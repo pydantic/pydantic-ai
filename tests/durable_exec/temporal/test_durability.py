@@ -509,6 +509,45 @@ async def test_durability_activity_tool_runs_inherit_user_id(client: Client):
     assert output == 'user: u-42'
 
 
+model_request_user_ids: list[str | None] = []
+
+
+def _record_model_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    from pydantic_ai import _run_user
+
+    model_request_user_ids.append(_run_user.resolve_user_id(None))
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+user_id_model_agent = Agent(
+    FunctionModel(_record_model_request_user_id),
+    name='durability_user_id_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdModelWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_model_agent.run('Hi', user_id=user_id)).output
+
+
+async def test_durability_model_request_activity_sees_user_id(client: Client):
+    """A model request in an activity, outside the run's own context, gets the run's `user_id` from the serialized context."""
+    model_request_user_ids.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdModelWorkflow],
+        plugins=[AgentPlugin(user_id_model_agent)],
+    ):
+        await client.execute_workflow(
+            UserIdModelWorkflow.run, args=['u-42'], id=UserIdModelWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert model_request_user_ids == ['u-42']
+
+
 async def test_durability_run_sync_in_workflow_fails_the_workflow(client: Client):
     """`agent.run_sync()` inside a workflow fails the workflow with a clear error instead of hanging.
 
