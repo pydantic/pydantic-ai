@@ -470,9 +470,9 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
 def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str]) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
-    A model's fields and a dict's items are paired by key, as `round_trip` may leave a model's computed fields out of
-    `dumped`. A dict whose keys aren't strings has them as strings in `dumped` only, so its items are paired by
-    position, as are a sequence's items. Where the two dumps differ in shape, as a `Json` value or a serializer that
+    A model's fields and a dict's items are paired by their keys' JSON form, as `round_trip` may leave a model's
+    computed fields out of `dumped`, and a serializer may reorder a dict. A sequence's items are paired by position.
+    Where the two dumps differ in shape, as a `Json` value or a serializer that
     reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
@@ -516,10 +516,10 @@ def _holds_secret(kept: Any) -> bool:
 
 def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | None:
     """`kept`'s values in the order of `dumped`'s items, or `None` when they don't pair."""
-    if dumped.keys() <= kept.keys():
-        return [kept[key] for key in dumped]
-    if len(dumped) == len(kept) and not any(isinstance(key, str) for key in kept):
-        return list(kept.values())
+    # A dict whose keys aren't strings has them in their JSON form in `dumped` only.
+    by_json_key: dict[Any, Any] = dict(zip(to_jsonable_python(dict.fromkeys(kept)), kept.values()))
+    if len(by_json_key) == len(kept) and dumped.keys() <= by_json_key.keys():
+        return [by_json_key[key] for key in dumped]
     return None
 
 

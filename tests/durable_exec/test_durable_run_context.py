@@ -693,6 +693,33 @@ async def test_dump_json_function_args_keeps_a_secret_a_serializer_writes_its_ow
         assert dumped == snapshot({'referenced': {'token': 'vault:provider-token'}, 'label': 'x'})
 
 
+class Accounts(BaseModel):
+    keys: dict[int, SecretStr]
+
+    @field_serializer('keys', when_used='json')
+    def newest_first(self, keys: dict[int, SecretStr]) -> dict[int, SecretStr]:
+        return dict(reversed(keys.items()))
+
+
+async def test_dump_json_function_args_pairs_a_reordered_dict_by_key():
+    """A dict that a serializer reorders in JSON mode gets each secret under its own key.
+
+    By position, account 2 would get account 1's key. Not a VCR test: no model request is involved.
+    """
+
+    def charge(accounts: Accounts) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([charge])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['charge']
+    validated = tool.args_validator.validate_python({'accounts': {'keys': {1: 'key1', 2: 'key2'}}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot({'accounts': {'keys': {'2': 'key2', '1': 'key1'}}})
+
+
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
     """A tool whose parameters take no secret or `Json` value gets back the arguments it was given, unchanged.
 
