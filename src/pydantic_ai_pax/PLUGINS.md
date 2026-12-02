@@ -2790,7 +2790,7 @@ Eleven `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` | `text` | yes: edit `event.text`, or `event.cancel()` |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -2815,11 +2815,13 @@ picked from the `--resume` browser arrives as this event. The event fires once p
 never for a background `/fork`, and a name from background naming waits until no turn or
 command is running.
 
-`on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id` after a
-saved conversation is deleted in `/resume` (once the browser closes) or through `host.sessions.delete`,
-and when `--session-id`, `Session.clear(id)`, or a fork with an explicit ID claims an unused ID
-(after startup plugins load when `--session-id` ran before them), so a plugin that keeps state per
-conversation can drop any rows left under that ID. A failure is printed and Pax goes on.
+`on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id` and
+`reason`: `'deleted'` after a saved conversation is deleted in `/resume` (once the browser closes)
+or through `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a
+fork with an explicit ID claims an unused ID (after startup plugins load when `--session-id` ran
+before them), so a plugin that keeps state per conversation can drop any rows left under that ID
+while plugins tracking real deletions can check `event.reason == 'deleted'`. A failure is printed
+and Pax goes on.
 
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`

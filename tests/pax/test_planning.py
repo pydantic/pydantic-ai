@@ -192,22 +192,25 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
     )
     await shell.loader.load_all()
     try:
-        # `host.sessions.delete` dispatches `ConversationDeleted` and removes only the deleted session's plan.
+        seen_deleted: list[ConversationDeleted] = []
+        original_on_delete = shell.session.on_delete
+        assert original_on_delete is not None
+
+        async def record_delete(event: ConversationDeleted) -> None:
+            seen_deleted.append(event)
+            await original_on_delete(event)
+
+        shell.session.on_delete = record_delete
+
+        # `host.sessions.delete` dispatches `ConversationDeleted(reason='deleted')` and removes only that plan.
         await shell.sessions.delete(first_id)
+        assert seen_deleted == [ConversationDeleted(conversation_id=first_id, reason='deleted')]
         assert await SqlitePlanStore(str(database), session=first_id).get_items() == []
         kept = await SqlitePlanStore(str(database), session=second_id).get_items()
         assert [item.id for item in kept] == ['migrate', 'endpoint', 'tests']
 
         # Deleting from the `/resume` browser notifies plugins only once the browser closes.
-        seen_deleted: list[str] = []
-        original_on_delete = shell.session.on_delete
-        assert original_on_delete is not None
-
-        async def record_delete(event: ConversationDeleted) -> None:
-            seen_deleted.append(event.conversation_id)
-            await original_on_delete(event)
-
-        shell.session.on_delete = record_delete
+        seen_deleted.clear()
 
         def delete_in_browser(browser: SessionBrowser) -> str:
             browser.reload()
@@ -218,7 +221,7 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
 
         monkeypatch.setattr(SessionBrowser, 'run', delete_in_browser)
         assert await shell.sessions.browse(None) == ''
-        assert seen_deleted == [second_id]
+        assert seen_deleted == [ConversationDeleted(conversation_id=second_id, reason='deleted')]
         assert await SqlitePlanStore(str(database), session=second_id).get_items() == []
     finally:
         await shell.close('exit')
@@ -253,20 +256,74 @@ async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
     shell = Shell(tmp_path, script, settings_database=settings_database)
     await shell.start()
 
+    seen: list[ConversationDeleted] = []
+    dispatch = shell.plugin.dispatch
+
+    async def record(event: ConversationDeleted) -> None:
+        seen.append(event)
+        await dispatch(event)
+
+    shell.session.on_delete = record
+
     # Write a stale plan under `REUSED_ID` with no saved session row in `sessions.db`.
     await SqlitePlanStore(str(database), session=REUSED_ID).set_items([PlanItem(id='old', content='Old step')])
     await shell.session.clear(REUSED_ID)
+    assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused')]
     assert await SqlitePlanStore(str(database), session=REUSED_ID).get_items() == []
     await shell.session.prompt('read')
     assert 'No plan yet.' in script.results[-1]
 
     # Forking into an explicit unused ID also clears any stale plan left under that ID.
+    seen.clear()
     other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
     await SqlitePlanStore(str(database), session=other_id).set_items([PlanItem(id='stale', content='Stale step')])
     await shell.session._fork(other_id)  # pyright: ignore[reportPrivateUsage]
+    assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused')]
     assert await SqlitePlanStore(str(database), session=other_id).get_items() == []
     await shell.session.prompt('read')
     assert 'No plan yet.' in script.results[-1]
+
+
+async def test_deferred_startup_claim_fires_once(tmp_path: Path) -> None:
+    """`Sessions.start(defer_notify=True)` holds `ConversationDeleted(reason='reused')` until `finish_start()`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, session_namer=False),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        headless=True,
+    )
+    seen: list[ConversationDeleted] = []
+
+    async def record(event: ConversationDeleted) -> None:
+        seen.append(event)
+
+    shell.session.on_delete = record
+    try:
+        # Deferred startup claim: silent before plugins load, then fires once in `finish_start()`.
+        await shell.sessions.start(resume=None, session_id=REUSED_ID, defer_notify=True)
+        assert seen == []
+        await shell.sessions.finish_start()
+        assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused')]
+        await shell.sessions.finish_start()
+        assert len(seen) == 1
+
+        # Non-deferred claim (as after startup plugins load): fires immediately and leaves nothing for `finish_start()`.
+        seen.clear()
+        other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+        await shell.sessions.start(resume=None, session_id=other_id)
+        assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused')]
+        await shell.sessions.finish_start()
+        assert len(seen) == 1
+    finally:
+        await shell.close('exit')
 
 
 async def test_startup_session_id_clears_a_stale_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -65,7 +65,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
-from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
@@ -792,30 +792,32 @@ class Session(Generic[DepsT, OutputT]):
         if self.on_change is not None:
             await self.on_change(ConversationChanged(conversation_id=identity[0], title=identity[1]))
 
-    async def deleted(self, conversation_id: str) -> None:
+    async def deleted(self, conversation_id: str, *, reason: ConversationDeletedReason = 'deleted') -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
-            await self.on_delete(ConversationDeleted(conversation_id=conversation_id))
+            await self.on_delete(ConversationDeleted(conversation_id=conversation_id, reason=reason))
 
-    async def clear(self, conversation_id: str | None = None) -> None:
+    async def clear(self, conversation_id: str | None = None, *, notify: bool = True) -> None:
         """Start a new conversation without replacing the agent or plugins.
 
         It is saved under `conversation_id` once its first prompt is, or under a random ID by default.
-        Raises `ValueError` when a saved conversation already uses `conversation_id`.
+        Raises `ValueError` when a saved conversation already uses `conversation_id`. `notify=False`
+        leaves `ConversationDeleted(reason='reused')` to the caller once startup plugins have loaded.
         """
         if conversation_id is not None:
             await self._ensure_unused(conversation_id)
             if self.repl_states is not None:
                 # A REPL left by a session deleted outside Pax must not reach the new conversation.
                 await to_thread.run_sync(self.repl_states.delete, conversation_id)
-            await self.deleted(conversation_id)
+            if notify:
+                await self.deleted(conversation_id, reason='reused')
         cleared = len(self._messages)
         self.replace_messages(())
         telemetry.record('conversation cleared', messages=cleared)
         self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         await self._publish()
 
-    async def _fork(self, conversation_id: str | None = None) -> str:
+    async def _fork(self, conversation_id: str | None = None, *, notify: bool = True) -> str:
         """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
 
         The original is left as it was saved. Raises `ValueError` when a saved conversation already
@@ -840,8 +842,8 @@ class Session(Generic[DepsT, OutputT]):
         )
         self.summary = await self.conversations.save(summary=await self._with_checkout(copy), messages=self._messages)
         await self._copy_repl(source.id, self.summary.id)
-        if conversation_id is not None:
-            await self.deleted(conversation_id)
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         telemetry.record('conversation forked', messages=len(self._messages))
         await self._publish()
         return f'Forked {source.title} ({source.id}) into {self.summary.id}.'

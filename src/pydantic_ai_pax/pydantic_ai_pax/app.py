@@ -449,7 +449,9 @@ async def _start_session(
     restored = bool(resume)
     notice = ''
     if not browse and (resume is not None or session_id is not None):
-        notice = await shell.sessions.start(resume=resume, resume_from=resume_from, session_id=session_id, fork=fork)
+        notice = await shell.sessions.start(
+            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
+        )
     with shell.defer_identity() if browse else nullcontext():
         await shell.loader.load_all(fresh=fresh)
         _report_project_plugins(shell.loader, console)

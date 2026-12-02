@@ -165,7 +165,11 @@ async def _serve_web(
             notice = ''
             if resume is not None or session_id is not None:
                 notice = await shell.sessions.start(
-                    resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                    resume=resume,
+                    resume_from=resume_from,
+                    session_id=session_id,
+                    fork=fork_session,
+                    defer_notify=True,
                 )
             await shell.loader.load_all()
             if _loaded_web(shell.loader) is None:

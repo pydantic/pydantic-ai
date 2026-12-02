@@ -232,6 +232,7 @@ class Sessions(Generic[DepsT, OutputT]):
         resume_from: ImportSource | None = None,
         session_id: str | None = None,
         fork: bool = False,
+        defer_notify: bool = False,
     ) -> str:
         """Apply the launch options and return the notice to show.
 
@@ -240,6 +241,8 @@ class Sessions(Generic[DepsT, OutputT]):
         ID; otherwise `session_id` names the new conversation. Raises `ValueError` for options
         Claude Code would refuse, before changing anything.
         A named `resume` is not shown yet: the caller records and shows it once plugins have loaded.
+        `defer_notify=True` holds back `ConversationDeleted(reason='reused')` for an explicit `session_id`
+        until `finish_start()` runs after startup plugins load.
         """
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
         if resume:
@@ -254,10 +257,10 @@ class Sessions(Generic[DepsT, OutputT]):
             notice = ''
         if fork and notice:
             # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
-            notice = f'{notice}\n{await self.session._fork(session_id)}'  # pyright: ignore[reportPrivateUsage]
+            notice = f'{notice}\n{await self.session._fork(session_id, notify=not defer_notify)}'  # pyright: ignore[reportPrivateUsage]
         elif session_id is not None:
-            await self.session.clear(session_id)
-        if session_id is not None:
+            await self.session.clear(session_id, notify=not defer_notify)
+        if defer_notify and session_id is not None:
             self._claimed_id = self.session.conversation_id
         if notice or session_id is not None:
             self.launched = self.session.conversation_id
@@ -268,7 +271,7 @@ class Sessions(Generic[DepsT, OutputT]):
         self.session.record_resumed()
         if (claimed := self._claimed_id) is not None:
             self._claimed_id = None
-            await self.session.deleted(claimed)
+            await self.session.deleted(claimed, reason='reused')
 
     @property
     def chosen(self) -> bool:
@@ -327,7 +330,7 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
         await self._delete(source)
-        await self.session.deleted(source.id)
+        await self.session.deleted(source.id, reason='deleted')
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
@@ -425,7 +428,7 @@ class Sessions(Generic[DepsT, OutputT]):
         if (title := retitled.get(self.session.conversation_id)) is not None:
             await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
         for deleted_id in deleted:
-            await self.session.deleted(deleted_id)
+            await self.session.deleted(deleted_id, reason='deleted')
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:

@@ -45,6 +45,7 @@ _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
+ConversationDeletedReason = Literal['deleted', 'reused']
 
 
 class Conversation(Protocol):
@@ -643,12 +644,14 @@ class ConversationChanged:
 class ConversationDeleted:
     """A saved conversation was deleted, or a new conversation claimed an explicit unused ID.
 
-    Fires after a delete in `/resume` (once the browser closes) or `host.sessions.delete`, and when
-    `--session-id`, `Session.clear(id)`, or a fork with an explicit ID claims an unused ID that may
-    still hold stale plugin state from a conversation deleted outside Pax.
+    `reason` is `'deleted'` after a delete in `/resume` (once the browser closes) or `host.sessions.delete`,
+    and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an explicit ID claims an unused ID
+    that may still hold stale plugin state from a conversation deleted outside Pax.
     """
 
     conversation_id: str
+    reason: ConversationDeletedReason = 'deleted'
+    """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
 
 
 @dataclass(kw_only=True)
