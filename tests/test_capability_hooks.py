@@ -28,6 +28,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     ToolSearch,
     UseThreadExecutor,
+    WrapperCapability,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, AgentNode, NodeResult, WrapNodeRunHandler
 from pydantic_ai.capabilities.hooks import Hooks
@@ -2903,6 +2904,75 @@ class TestModelRequestErrorHooks:
         agent = Agent(FunctionModel(failing_model), capabilities=[MinimalCap()])
         with pytest.raises(RuntimeError, match='model exploded'):
             await agent.run('hello')
+
+    async def test_on_model_request_error_returning_none_raises_user_error(self):
+        """An on_model_request_error hook returning None should raise UserError naming the hook."""
+
+        @dataclass
+        class BrokenErrorCap(AbstractCapability[Any]):
+            async def on_model_request_error(
+                self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+            ) -> Any:
+                return None
+
+        @dataclass
+        class PassthroughWrapper(WrapperCapability[Any]):
+            pass
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('provider down')
+
+        async def failing_stream(messages: list[ModelMessage], info: AgentInfo):  # pragma: no cover
+            raise RuntimeError('provider down')
+            yield ''
+
+        model = FunctionModel(failing_model, stream_function=failing_stream)
+
+        # Single capability on run() and run_stream()
+        agent = Agent(model, capabilities=[BrokenErrorCap()])
+        with pytest.raises(
+            UserError, match=r'BrokenErrorCap\.on_model_request_error.*ModelResponse.*NoneType'
+        ) as exc_info:
+            await agent.run('hello')
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == 'provider down'
+
+        with pytest.raises(UserError, match=r'BrokenErrorCap\.on_model_request_error.*ModelResponse.*NoneType'):
+            async with agent.run_stream('hello') as result:
+                await result.get_output()
+
+        # Combined capability should name the failing capability directly without falling through to outer hooks
+        outer_called = False
+        outer_hooks = Hooks()
+
+        @outer_hooks.on.model_request_error
+        async def outer_error_hook(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:  # pragma: no cover
+            nonlocal outer_called
+            outer_called = True
+            raise error
+
+        combined_agent = Agent(model, capabilities=[outer_hooks, BrokenErrorCap()])
+        with pytest.raises(UserError, match=r'BrokenErrorCap\.on_model_request_error.*ModelResponse.*NoneType'):
+            await combined_agent.run('hello')
+        assert not outer_called
+
+        # Wrapped capability should name the wrapped capability
+        wrapped_agent = Agent(model, capabilities=[PassthroughWrapper(BrokenErrorCap())])
+        with pytest.raises(UserError, match=r'BrokenErrorCap\.on_model_request_error.*ModelResponse.*NoneType'):
+            await wrapped_agent.run('hello')
+
+        # Decorator hook returning None should name the hook function
+        bad_hooks = Hooks()
+
+        @bad_hooks.on.model_request_error
+        async def log_only_hook(ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception) -> Any:
+            return None
+
+        hooks_agent = Agent(model, capabilities=[bad_hooks])
+        with pytest.raises(UserError, match=r'on_model_request_error.*log_only_hook.*ModelResponse.*NoneType'):
+            await hooks_agent.run('hello')
 
     async def test_default_on_model_request_error_reraises_streaming(self):
         """Default on_model_request_error re-raises in streaming path (wrap.task error after stream consumed)."""

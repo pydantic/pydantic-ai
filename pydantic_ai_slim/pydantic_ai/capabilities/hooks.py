@@ -37,6 +37,7 @@ from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 
+from ._error_hooks import InvalidModelRequestErrorHookReturn, validate_model_request_error_result
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
     AbstractCapability,
@@ -1151,14 +1152,21 @@ class Hooks(AbstractCapability[AgentDepsT]):
     ) -> ModelResponse:
         for entry in self._get('on_model_request_error'):
             try:
-                return await _call_entry(
+                result = await _call_entry(
                     entry, 'on_model_request_error', ctx, request_context=request_context, error=error
                 )
-            except RetryModelRequest:
-                # Control flow, not a replacement error: see `CombinedCapability.on_model_request_error`.
+            except (RetryModelRequest, InvalidModelRequestErrorHookReturn):
+                # Control flow or invalid-return UserError: see `CombinedCapability.on_model_request_error`.
                 raise
             except Exception as new_error:
                 error = new_error
+                continue
+            func_name = getattr(entry.func, '__qualname__', getattr(entry.func, '__name__', repr(entry.func)))
+            return validate_model_request_error_result(
+                result,
+                hook_label=f'`on_model_request_error` hook `{func_name}`',
+                cause=error,
+            )
         raise error
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:

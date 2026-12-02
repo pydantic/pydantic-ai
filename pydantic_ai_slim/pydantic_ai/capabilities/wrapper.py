@@ -28,6 +28,7 @@ from pydantic_ai.tools import (
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
+from ._error_hooks import validate_model_request_error_result
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
     AbstractCapability,
@@ -542,7 +543,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         error: Exception,
     ) -> ModelResponse:
-        return await self.wrapped.on_model_request_error(ctx, request_context=request_context, error=error)
+        return validate_model_request_error_result(
+            await self.wrapped.on_model_request_error(ctx, request_context=request_context, error=error),
+            hook_label=f'`{type(self.wrapped).__name__}.on_model_request_error`',
+            cause=error,
+        )
 
     # --- Tool validate lifecycle hooks ---
 

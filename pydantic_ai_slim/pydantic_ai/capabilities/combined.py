@@ -34,6 +34,7 @@ from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
+from ._error_hooks import InvalidModelRequestErrorHookReturn, validate_model_request_error_result
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -843,16 +844,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if cap_ctx is None or not capability._handles_model_request_error(cap_ctx, request_context):
                     continue
                 try:
-                    return await capability.on_model_request_error(
+                    result = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
                     )
-                except RetryModelRequest:
-                    # Control flow, not a replacement error: a capability asking for another attempt has
-                    # answered for the whole chain. Handing it to the next capability as `error` would let
-                    # an outer one recover from — or re-wrap — the request for another attempt.
+                except (RetryModelRequest, InvalidModelRequestErrorHookReturn):
+                    # Control flow or invalid-return UserError: do not hand off to outer error hooks as `error`.
                     raise
                 except Exception as new_error:
                     error = new_error
+                    continue
+                return validate_model_request_error_result(
+                    result,
+                    hook_label=f'`{type(capability).__name__}.on_model_request_error`',
+                    cause=error,
+                )
             raise error
         finally:
             # The raised error's traceback holds this frame; retaining error would keep ctx.deps in a cycle.

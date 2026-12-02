@@ -74,6 +74,7 @@ from pydantic_ai._utils import (
 )
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._error_hooks import validate_model_request_error_result
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.models import (
@@ -5454,8 +5455,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if not root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
                 raise error
             # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
-            return _stamp_ui_visibility(
+            recovered = validate_model_request_error_result(
                 await root_capability.on_model_request_error(run_context, request_context=request_context, error=error),
+                hook_label=f'`{type(root_capability).__name__}.on_model_request_error`',
+                cause=error,
+            )
+            return _stamp_ui_visibility(
+                recovered,
                 request_context.model_request_parameters,
             )
         except exceptions.RetryModelRequest as retry:
