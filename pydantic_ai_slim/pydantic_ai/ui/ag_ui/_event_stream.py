@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import re
 import warnings
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
+from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
 
@@ -26,6 +28,7 @@ from ...messages import (
     EnqueuedMessagesEvent,
     FilePart,
     FunctionToolResultEvent,
+    ModelResponseRejectedEvent,
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -41,11 +44,12 @@ from ...messages import (
 )
 from ...output import OutputDataT
 from ...tools import AgentDepsT, DeferredToolRequests
-from .. import SSE_CONTENT_TYPE, NativeEvent, UIEventStream
+from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, UIEventStream
 from .._adapter import (
     capability_load_delta_payload,
     compaction_payload,
     enqueued_messages_for_client,
+    model_response_rejected_payload,
     model_settings_delta_payload,
     tool_availability_delta_payload,
 )
@@ -71,6 +75,7 @@ from ._utils import (
     ENQUEUED_MESSAGES_ACTIVITY_TYPE,
     INTERRUPTS_VERSION,
     LIFECYCLE_1_0_VERSION,
+    MODEL_RESPONSE_REJECTED_EVENT_NAME,
     MODEL_SETTINGS_DELTA_ACTIVITY_TYPE,
     REASONING_VERSION,
     TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE,
@@ -228,7 +233,8 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
             return False
         # The spec's grammar is `MAJOR.MINOR`; `parse_ag_ui_version` is too lenient, as it tolerates suffixes.
         match = re.fullmatch(r'(\d+)\.(\d+)', declared)
-        return match is None or (int(match[1]), int(match[2])) >= LIFECYCLE_1_0_VERSION
+        # `Decimal`, not `int`: `int` refuses a string of more than 4,300 digits.
+        return match is None or tuple(map(Decimal, match.groups())) >= tuple(map(Decimal, LIFECYCLE_1_0_VERSION))
 
     @property
     def _event_encoder(self) -> EventEncoder:
@@ -319,6 +325,16 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
                 # Every call the run left for the client to execute has no `TOOL_CALL_RESULT` yet.
                 return RunFinishedSuccessOutcome(pending_tool_call_ids=[call.tool_call_id for call in output.calls])
         return RunFinishedSuccessOutcome()
+
+    async def _closing_events(
+        self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[BaseEvent] | None
+    ) -> AsyncGenerator[BaseEvent, None]:
+        async with aclosing(super()._closing_events(exc, cancelled, on_cancel)) as events:
+            async for event in events:
+                # `RUN_ERROR` is terminal whoever emits it, such as an `on_error` override that doesn't call `super()`.
+                if event.type == EventType.RUN_ERROR:
+                    self._error = True
+                yield event
 
     async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
         self._error = True
@@ -486,6 +502,16 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         async for e in self._handle_tool_result(event.part):
             yield e
 
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[BaseEvent]:
+        value = model_response_rejected_payload(event)
+        # Names the assistant message that streamed the rejected response, when it streamed one: a response with no
+        # text or tool calls announced none, and `message_id` may still name an earlier response's message. Every ID
+        # the stream references has to have been announced, so it's left out rather than pointing at a message the
+        # rejected response doesn't own. The next response gets a message of its own either way.
+        if self._turn == 'response' and self._started_message_id == self.message_id:
+            value = {'message_id': self.message_id, **value}
+        yield AGUICustomEvent(name=MODEL_RESPONSE_REJECTED_EVENT_NAME, value=value)
+
     async def handle_capability_load_delta(self, event: CapabilityLoadDeltaEvent) -> AsyncIterator[BaseEvent]:
         if parse_ag_ui_version(self.ag_ui_version) < ACTIVITY_EVENTS_VERSION:
             return
@@ -562,7 +588,10 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         if not enqueued:
             return
         messages = AGUIAdapter.dump_messages(
-            enqueued, ag_ui_version=self.ag_ui_version, preserve_file_data=self.preserve_file_data
+            enqueued,
+            ag_ui_version=self.ag_ui_version,
+            preserve_file_data=self.preserve_file_data,
+            default_ui_visibility=self.default_ui_visibility,
         )
         yield ActivitySnapshotEvent(
             message_id=event.enqueue_id,

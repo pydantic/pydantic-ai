@@ -1,4 +1,4 @@
-"""The plugin declarations CLAI ships, kept apart from the shell so `pax plugins` reads them without importing it."""
+"""The plugin declarations Pax ships, kept apart from the shell so `pax plugins` reads them without importing it."""
 
 from pydantic_ai_pax.config import PluginSettings
 
@@ -17,6 +17,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
+    PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
     PluginSettings(id='notifications', factory='pydantic_ai_pax.builtin_plugins.notifications'),

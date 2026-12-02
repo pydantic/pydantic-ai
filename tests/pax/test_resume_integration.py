@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from uuid import UUID, uuid5
 
 import anyio
 import pytest
@@ -20,7 +21,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, StepEvent, ToolEffectRecord
-from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
@@ -45,7 +46,7 @@ async def test_reload_keeps_saved_conversation(tmp_path: Path, monkeypatch: pyte
             console=Console(file=StringIO()),
             store=SettingsStore(tmp_path / 'settings.db'),
         )
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summaries = await store.listing()
     assert len(summaries) == 1
     saved = await store.get(conversation_id=summaries[0].id)
@@ -63,7 +64,7 @@ def cancel_browser(browser: SessionBrowser) -> str:
 
 
 async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
     context = CommandContext(
         settings=Settings(model=None),
@@ -107,8 +108,61 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
     assert context.settings.session_namer_model is None
 
 
+async def test_opening_resume_names_only_sessions_the_naming_model_already_saw(tmp_path: Path) -> None:
+    """Naming is on by default, so opening `/resume` must not send a session held with one model to another's provider.
+
+    Choosing `sessions.naming_model` is choosing where names are made, so then every untitled session is queued.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('saved turn')])]
+    local = await store.save(summary=ConversationSummary(workspace='/a', model='ollama:llama'), messages=messages)
+    same = await store.save(summary=ConversationSummary(workspace='/b', model='openai:gpt-5'), messages=messages)
+    session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
+    session.model = 'openai:gpt-5'
+    context = CommandContext(
+        settings=Settings(model=None), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda key, s: None
+    )
+    service = Sessions(session=session, store=store, context=context)
+    await service.listing()
+    # The namer queues a conversation once, so a refused `submit` shows the listing queued it.
+    assert not service.namer.submit(same.id, client=service.naming)
+    assert service.namer.submit(local.id, client=service.naming)
+    # Judged again when the worker reaches it, so switching `/model` after queueing sends nothing.
+    session.model = 'anthropic:claude-sonnet-4-5'
+    assert not await service.namer.name(conversation_id=same.id, client=service.naming)
+    session.model = 'openai:gpt-5'
+    # Saving the setting, even back to its default through off and on, is the choice the description names.
+    context.set_setting(['sessions.naming', 'false'])
+    context.set_setting(['sessions.naming', 'true'])
+    assert service.naming_may_see(local)
+    context.reset_setting('sessions.naming')
+    assert not service.naming_may_see(local)
+
+    chosen = Sessions(session=session, store=store, context=context, namer=SessionNamer(store=store))
+    context.set_setting(['sessions.naming_model', 'openai:gpt-5-mini'])
+    await chosen.listing()
+    assert not chosen.namer.submit(local.id, client=chosen.naming)
+
+    # On Pax's default model neither side records a model, but sessions from another agent still wait.
+    context.set_setting(['sessions.naming_model', 'null'])
+    session.model = None
+    native = ConversationSummary(workspace='/a')
+    imported = ConversationSummary(id=str(uuid5(UUID(int=0), 'claude:session')), workspace='/a', tags=('claude',))
+    forked = ConversationSummary(workspace='/a', tags=('claude', 'tests'))
+    assert [service.naming_may_see(s) for s in (native, imported, forked)] == [True, False, False]
+    session.model = 'openai:gpt-5'
+
+    # Turned on while naming was opt-in: that saved choice already covered every session, and still does.
+    settings = SettingsStore(tmp_path / 'opted-in.db')
+    settings.set('sessions.naming', True)
+    opted_in = CommandContext(settings=settings.load(), store=settings, apply_setting=lambda key, s: None)
+    kept = Sessions(session=session, store=store, context=opted_in, namer=SessionNamer(store=store))
+    await kept.listing()
+    assert not kept.namer.submit(local.id, client=kept.naming)
+
+
 async def test_browser_opened_mid_turn_defers_the_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     prior = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
     await prior.prompt('saved turn')
     started, release = anyio.Event(), anyio.Event()
@@ -148,7 +202,7 @@ async def test_browser_resumes_other_directory_without_confirmation(
     monkeypatch.chdir(tmp_path)
     previous_workspace = tmp_path / 'previous'
     previous_workspace.mkdir()
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     agent = Agent(TestModel(call_tools=[], custom_output_text='saved answer'))
     prior = Session(agent, deps=None, conversations=store, workspace=previous_workspace)
     await prior.prompt('saved turn')
@@ -176,7 +230,7 @@ async def test_browser_resumes_other_directory_without_confirmation(
 
 
 async def test_startup_restore_and_new_session_are_persisted(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     prior = Session(Agent(TestModel()), deps=None, conversations=store)
     await prior.prompt('earlier turn')
     output = StringIO()
@@ -230,7 +284,7 @@ def test_resume_cli_errors_are_normal_parser_errors(tmp_path: Path, run_cli: Cli
 
 async def test_empty_usage_missing_model_and_recovery_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(), deps=None, conversations=store, workspace=tmp_path)
     context = CommandContext(
         settings=Settings(model=None),
@@ -306,7 +360,7 @@ async def test_simultaneous_service_failures_remain_grouped(tmp_path: Path, monk
 async def test_archived_sessions_are_hidden_and_resuming_one_lists_it_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
     context = CommandContext(
         settings=Settings(model=None, session_namer=False),
@@ -353,7 +407,7 @@ async def test_archived_sessions_are_hidden_and_resuming_one_lists_it_again(
     assert (await store.get(conversation_id=old)).summary.archived_at is not None
     assert session.conversation_id != old
     await service.resume(old)
-    # Archived meanwhile by another CLAI, as it was open here between turns: the next turn lists it again.
+    # Archived meanwhile by another Pax, as it was open here between turns: the next turn lists it again.
     await store.set_archived(conversation_id=old, archived=True)
     await session.prompt('continued')
     assert old in [entry.id for entry in await service.listing()]
