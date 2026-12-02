@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal
@@ -27,7 +28,7 @@ from pydantic import (
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, _function_schema
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     DurabilityEngineSpec,
@@ -461,14 +462,9 @@ class Creds(BaseModel):
     key: SecretBytes = Field(alias='apiKey')
 
 
-class Sealed(BaseModel):
-    token: SecretStr
-
-
 class Grant(BaseModel):
     token: SecretStr
     scopes: Json[list[str]]
-    sealed: Json[Sealed]
 
     @computed_field
     @property
@@ -495,7 +491,6 @@ def login(
     vault: Vault,
     note: Note,
     grant: Grant,
-    sealed: Json[Sealed],
     label: str,
     **extra: SecretStr,
 ) -> str:
@@ -524,10 +519,9 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     Pydantic dumps `SecretStr`, `SecretBytes` and `Secret[T]` as the mask in JSON mode, and the worker would validate
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
     value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
-    keys, in a dataclass and a `TypedDict`, next to `Json` fields and a computed field, and taken by `**kwargs`. A
-    secret inside a `Json` value is part of a JSON string by then, so it stays masked, as before. Engines dump with
-    `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field out. Not a VCR
-    test: no model request is involved.
+    keys, in a dataclass and a `TypedDict`, next to a `Json` field and a computed field, and taken by `**kwargs`.
+    Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field
+    out. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([login])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -543,8 +537,7 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
             'pins': {7: 'p1n'},
             'vault': {'pin': 5678},
             'note': {'text': 'memo'},
-            'grant': {'token': 'g0', 'scopes': '["read"]', 'sealed': '{"token": "s3aled"}'},
-            'sealed': '{"token": "s3aled"}',
+            'grant': {'token': 'g0', 'scopes': '["read"]'},
             'label': 'work',
             'otp': '000111',
         }
@@ -567,8 +560,7 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
             'pins': {'7': 'p1n'},
             'vault': {'pin': 5678},
             'note': {'text': 'memo'},
-            'grant': {'token': 'g0', 'scopes': '["read"]', 'sealed': '{"token":"**********"}', 'scope_count': 1},
-            'sealed': '{"token":"**********"}',
+            'grant': {'token': 'g0', 'scopes': '["read"]', 'scope_count': 1},
             'label': 'work',
             'otp': '000111',
         }
@@ -578,9 +570,16 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
     params = ToolsetCallToolParams('login', tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
-    masked = {'token': '**********'}
-    expected = _revealed(validated)
-    assert _revealed(revalidated) == expected | {'grant': expected['grant'] | {'sealed': masked}, 'sealed': masked}
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class Sealed(BaseModel):
+    token: SecretStr
+
+
+class Mixed(BaseModel):
+    token: SecretStr
+    sealed: Json[Sealed]
 
 
 class Renamed(BaseModel):
@@ -593,23 +592,71 @@ class Renamed(BaseModel):
         return {'note': dumped['note'], 'access_token': dumped['token']}
 
 
-async def test_dump_json_function_args_keeps_a_json_dump_it_cant_pair_with_the_secrets():
-    """Where a serializer gives the JSON-mode dump other keys than the Python-mode one, no value is revealed in it.
+def unseal(mixed: Mixed, label: str) -> str:
+    return 'ok'  # pragma: no cover
 
-    Paired by position, `note` would get the secret. Not a VCR test: no model request is involved.
+
+def save(renamed: Renamed, label: str) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@dataclass
+class MaskedCase:
+    function: Callable[..., str]
+    model_args: dict[str, Any]
+    dumped: dict[str, Any]
+    warning: str
+
+
+MASKED_CASES = [
+    pytest.param(
+        MaskedCase(
+            unseal,
+            {'mixed': {'token': 'hunter2', 'sealed': '{"token": "s3aled"}'}, 'label': 'x'},
+            snapshot({'mixed': {'token': 'hunter2', 'sealed': '{"token":"**********"}'}, 'label': 'x'}),
+            snapshot(
+                "Tool 'unseal' will receive `'**********'` in place of the secret at `mixed.sealed` in its arguments, as its value can't be sent to the durable unit. See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments"
+            ),
+        ),
+        id='json-value',
+    ),
+    pytest.param(
+        MaskedCase(
+            save,
+            {'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'},
+            snapshot({'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}),
+            snapshot(
+                "Tool 'save' will receive `'**********'` in place of the secret at `renamed` in its arguments, as its value can't be sent to the durable unit. See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments"
+            ),
+        ),
+        id='renamed-keys',
+    ),
+]
+
+
+@pytest.mark.parametrize('case', MASKED_CASES)
+async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(
+    case: MaskedCase, monkeypatch: pytest.MonkeyPatch
+):
+    """A secret whose place in the JSON-mode dump can't be found is sent masked, and a warning says so, once per tool.
+
+    A secret inside a `Json` value is part of a JSON string by then; the secret next to it is still sent. A serializer
+    that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by position, `note`
+    would get the secret. Not a VCR test: no model request is involved.
     """
-
-    def save(renamed: Renamed, label: str) -> str:
-        return 'ok'  # pragma: no cover
-
-    toolset = FunctionToolset[None]([save])
+    monkeypatch.setattr(_function_schema, '_tools_warned_of_masked_secrets', set())
+    toolset = FunctionToolset[None]([case.function])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['save']
-    validated = tool.args_validator.validate_python({'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'})
+    tool = (await toolset.get_tools(ctx))[case.function.__name__]
+    validated = tool.args_validator.validate_python(case.model_args)
 
-    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == snapshot(
-        {'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}
-    )
+    with pytest.warns(UserWarning) as record:
+        assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+    assert [str(warning.message) for warning in record] == [case.warning]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():

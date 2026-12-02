@@ -6,7 +6,7 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
@@ -160,7 +160,8 @@ class FunctionSchema:
 
         A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
-        replaced by its value. Every other argument is returned as it is.
+        replaced by its value. A secret whose place in the JSON-mode dump can't be found, like one inside a `Json`
+        value, stays masked, and a warning says so, once per tool. Every other argument is returned as it is.
         """
         if not (
             self.json_parameter_serializers
@@ -169,12 +170,26 @@ class FunctionSchema:
             or self.secret_kwargs_serializer
         ):
             return args_dict
-        return {
-            name: self._dump_json_argument(name, value, by_alias=by_alias, round_trip=round_trip)
+        masked: list[str] = []
+        dumped = {
+            name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
             for name, value in args_dict.items()
         }
+        if masked and self.name not in _tools_warned_of_masked_secrets:
+            _tools_warned_of_masked_secrets.add(self.name)
+            warnings.warn(
+                f"Tool {self.name!r} will receive `'**********'` in place of the secret at "
+                f"{', '.join(f'`{path}`' for path in masked)} in its arguments, as its value can't be sent to the "
+                'durable unit. See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/'
+                '#secrets-in-tool-arguments',
+                UserWarning,
+                stacklevel=2,
+            )
+        return dumped
 
-    def _dump_json_argument(self, name: str, value: Any, *, by_alias: bool | None, round_trip: bool) -> Any:
+    def _dump_json_argument(
+        self, name: str, value: Any, masked: list[str], *, by_alias: bool | None, round_trip: bool
+    ) -> Any:
         """Dump one argument for `dump_json_parameters`."""
         if name in self.parameter_fields or name == self.single_arg_name:
             json_serializer = self.json_parameter_serializers.get(name)
@@ -190,7 +205,7 @@ class FunctionSchema:
             # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
             # JSON string in `dumped`, so the secrets inside one stay masked.
             kept = serializer.to_python(value, by_alias=by_alias, warnings=False)
-            dumped = _with_revealed_secrets(dumped, kept)
+            dumped = _with_revealed_secrets(dumped, kept, name, masked)
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
             dumped = _with_left_out_fields(dumped, plain)
@@ -452,19 +467,19 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
     return round_tripped
 
 
-def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
+def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str]) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
     A model's fields and a dict's items are paired by key, as `round_trip` may leave a model's computed fields out of
     `dumped`. A dict whose keys aren't strings has them as strings in `dumped` only, so its items are paired by
-    position, as are a sequence's items. Where the two dumps differ in shape, as a serializer that reads the mode may
-    make them, `dumped` is kept.
+    position, as are a sequence's items. Where the two dumps differ in shape, as a `Json` value or a serializer that
+    reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
         return kept.get_secret_value()
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
         return {
-            key: _with_revealed_secrets(value, kept_value)
+            key: _with_revealed_secrets(value, kept_value, f'{path}.{key}', masked)
             for (key, value), kept_value in zip(dumped.items(), kept_values)
         }
     if (
@@ -473,8 +488,25 @@ def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
         # `isinstance` leaves the item type unknown.
         and len(dumped) == len(kept_items := cast(Sequence[Any], kept))
     ):
-        return [_with_revealed_secrets(item, kept_item) for item, kept_item in zip(dumped, kept_items)]
+        return [
+            _with_revealed_secrets(item, kept_item, f'{path}[{index}]', masked)
+            for index, (item, kept_item) in enumerate(zip(dumped, kept_items))
+        ]
+    if _holds_secret(kept):
+        masked.append(path)
     return dumped
+
+
+def _holds_secret(kept: Any) -> bool:
+    """Whether the Python-mode dump `kept` holds a secret anywhere."""
+    if isinstance(kept, Secret | SecretStr | SecretBytes):
+        return True
+    if is_str_dict(kept):
+        return any(_holds_secret(value) for value in kept.values())
+    # `isinstance` leaves the item type unknown.
+    return isinstance(kept, list | tuple | set | frozenset) and any(
+        _holds_secret(item) for item in cast(Collection[Any], kept)
+    )
 
 
 def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | None:
@@ -485,6 +517,9 @@ def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | 
         return list(kept.values())
     return None
 
+
+_tools_warned_of_masked_secrets: set[str] = set()
+"""The tools `FunctionSchema.dump_json_parameters` warned about a masked secret for, so each warns once per process."""
 
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
