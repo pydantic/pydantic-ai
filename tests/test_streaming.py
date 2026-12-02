@@ -91,6 +91,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
     HandleDeferredToolCalls,
+    Hooks,
     WrapModelRequestHandler,
 )
 from pydantic_ai.direct import model_request_stream
@@ -7480,17 +7481,32 @@ async def test_run_stream_cancel_guard_suppresses_transport_error():
 
 @dataclass
 class _TransportErrorStream(models.StreamedResponse):
-    """Streams one text delta, then raises `error` as an unwrapped transport error would."""
+    """Streams one text delta, then raises `error` as an unwrapped transport error would.
 
-    error: Exception
+    With `block_until_closed` it holds the connection open after the delta (setting `blocked`) until `close_stream()`,
+    like a live HTTP stream. Without an `error` it just finishes (setting `finished`).
+    """
+
+    error: Exception | None = None
+    content: str = 'x'
+    block_until_closed: bool = False
+    blocked: anyio.Event = field(default_factory=anyio.Event)
+    closed: anyio.Event = field(default_factory=anyio.Event)
+    finished: anyio.Event = field(default_factory=anyio.Event)
 
     async def _get_event_iterator(self) -> AsyncIterator[Any]:
-        for event in self._parts_manager.handle_text_delta(vendor_part_id=0, content='x'):
+        for event in self._parts_manager.handle_text_delta(vendor_part_id=0, content=self.content):
             yield event
-        raise self.error
+        if self.block_until_closed:
+            self.blocked.set()
+            await self.closed.wait()
+        if self.error is None:
+            self.finished.set()
+        else:
+            raise self.error
 
     async def close_stream(self) -> None:
-        pass
+        self.closed.set()
 
     @property
     def model_name(self) -> str:
@@ -7541,6 +7557,190 @@ async def test_run_stream_cancel_after_complete():
         await result.cancel()
         assert result.cancelled
         assert result.response.state == 'complete'
+
+
+@dataclass
+class _TransportErrorModel(TestModel):
+    """Serves a `_TransportErrorStream` and keeps it as `stream` so tests can reach its events."""
+
+    error: Exception | None = None
+    content: str = 'x'
+    block_until_closed: bool = False
+    stream: _TransportErrorStream | None = field(default=None, init=False)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: models.ModelSettings | None,
+        model_request_parameters: models.ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[models.StreamedResponse]:
+        self.stream = _TransportErrorStream(
+            model_request_parameters,
+            error=self.error,
+            content=self.content,
+            block_until_closed=self.block_until_closed,
+        )
+        yield self.stream
+
+
+def _live_transport_model() -> _TransportErrorModel:
+    return _TransportErrorModel(error=httpx2.StreamClosed(), content='hello ', block_until_closed=True)
+
+
+_cancelled_models = pytest.mark.parametrize(
+    'model',
+    [_live_transport_model, lambda: TestModel(custom_output_text='hello world')],
+    ids=['live-transport', 'test-model'],
+)
+
+
+@_cancelled_models
+async def test_get_output_after_cancel_is_refused(model: Callable[[], models.Model]):
+    """An interrupted response has no output to validate, so `get_output()` refuses like `result` does."""
+    agent = Agent(model())
+
+    async with agent.run_stream('q') as streamed:
+        assert await anext(streamed.stream_text(delta=True, debounce_by=None)) == 'hello '
+        await streamed.cancel()
+        assert streamed.response.state == 'interrupted'
+
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            await streamed.get_output()
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            streamed.result
+        assert streamed.response.parts == snapshot([TextPart(content='hello ')])
+
+
+@_cancelled_models
+async def test_stream_output_cancelled_mid_loop_raises_at_next_step(model: Callable[[], models.Model]):
+    agent = Agent(model())
+
+    async with agent.run_stream('q') as streamed:
+        outputs: list[str] = []
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            async for output in streamed.stream_output(debounce_by=None):
+                outputs.append(output)
+                await streamed.cancel()
+
+        assert outputs == snapshot(['hello '])
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            streamed.result
+
+
+async def test_stream_output_after_cancel_is_refused():
+    agent = Agent(TestModel(custom_output_text='hello world'))
+
+    async with agent.run_stream('q') as streamed:
+        await anext(streamed.stream_text(delta=True, debounce_by=None))
+        await streamed.cancel()
+
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            [output async for output in streamed.stream_output(debounce_by=None)]
+
+
+async def test_stream_text_and_response_after_cancel_are_unchanged():
+    agent = Agent(TestModel(custom_output_text='hello world'))
+
+    async with agent.run_stream('q') as streamed:
+        await anext(streamed.stream_text(delta=True, debounce_by=None))
+        await streamed.cancel()
+
+        assert [text async for text in streamed.stream_text(debounce_by=None)] == snapshot(['hello ', 'hello world'])
+        assert [response async for response in streamed.stream_response(debounce_by=None)] == snapshot(
+            [
+                ModelResponse(
+                    parts=[TextPart(content='hello world')],
+                    usage=RequestUsage(input_tokens=51, output_tokens=2),
+                    model_name='test',
+                    model_id='test:test',
+                    timestamp=IsDatetime(),
+                    provider_name='test',
+                    state='interrupted',
+                )
+            ]
+        )
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            streamed.result
+
+
+async def test_get_output_cancelled_while_draining_is_refused():
+    model = _live_transport_model()
+    agent = Agent(model)
+
+    async with agent.run_stream('q') as streamed:
+        assert await anext(streamed.stream_text(delta=True, debounce_by=None)) == 'hello '
+        stream = model.stream
+        assert stream is not None
+
+        async def cancel_when_blocked() -> None:
+            await stream.blocked.wait()
+            await streamed.cancel()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(cancel_when_blocked)
+            with pytest.raises(UserError, match='cancelled before it produced an output'):
+                await streamed.get_output()
+
+
+async def test_cancel_after_the_provider_finished_then_get_output_completes_the_run():
+    """The provider had finished by the time `cancel()` arrived, so there's nothing to interrupt."""
+    model = _TransportErrorModel(content='hello world')
+    agent = Agent(model)
+
+    async with agent.run_stream('q') as streamed:
+        await anext(streamed.stream_text(delta=True))
+        assert model.stream is not None
+        await model.stream.finished.wait()
+        await streamed.cancel()
+        assert streamed.response.state == 'complete'
+        assert not streamed.is_complete
+
+        assert await streamed.get_output() == 'hello world'
+        assert streamed.result.output == 'hello world'
+        assert [m.state for m in streamed.all_messages() if isinstance(m, ModelResponse)] == snapshot(['complete'])
+
+
+async def test_cancel_after_the_provider_finished_still_completes_the_run():
+    """A response the provider had already finished isn't interrupted, so `cancel()` during the final validation is a no-op."""
+    entered = anyio.Event()
+    release = anyio.Event()
+    after_run_calls: list[str] = []
+
+    hooks = Hooks()
+
+    @hooks.on.after_run
+    async def record_after_run(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        after_run_calls.append(result.output)
+        return result
+
+    agent = Agent(TestModel(custom_output_text='answer'), capabilities=[hooks])
+
+    @agent.output_validator
+    async def slow_final_validator(ctx: RunContext[Any], output: str) -> str:
+        entered.set()
+        await release.wait()
+        return output
+
+    async with agent.run_stream('q') as streamed:
+        output: list[str] = []
+
+        async def get() -> None:
+            output.append(await streamed.get_output())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(get)
+            await entered.wait()
+            await streamed.cancel()
+            assert not streamed.is_complete
+            release.set()
+
+        assert output == ['answer']
+        assert streamed.response.state == 'complete'
+        assert streamed.result.output == 'answer'
+
+    assert after_run_calls == ['answer']
 
 
 async def test_testmodel_stream_cancel_reports_interrupted():

@@ -8497,6 +8497,35 @@ async def test_bedrock_zai_native_output(allow_model_requests: None, bedrock_pro
     assert not any(isinstance(part, ToolCallPart) for message in result.all_messages() for part in message.parts)
 
 
+async def test_bedrock_ergo_native_output(allow_model_requests: None, bedrock_provider: BedrockProvider) -> None:
+    class Answer(BaseModel):
+        code: str
+        count: int = Field(ge=0, le=8, multiple_of=2)
+        codes: list[str] = Field(max_length=2)
+
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, output_type=NativeOutput(Answer))
+    with _capture_bedrock_request_bodies(model, 'Converse') as sent_requests:
+        result = await agent.run('Return code ERGO-842, count 4, and a list of codes containing only ERGO.')
+
+    assert result.output == Answer(code='ERGO-842', count=4, codes=['ERGO'])
+    [sent] = sent_requests
+    text_format = sent['outputConfig']['textFormat']
+    assert text_format['type'] == 'json_schema'
+    assert json.loads(text_format['structure']['jsonSchema']['schema']) == snapshot(
+        {
+            'properties': {
+                'code': {'type': 'string'},
+                'count': {'maximum': 8, 'minimum': 0, 'multipleOf': 2, 'type': 'integer'},
+                'codes': {'items': {'type': 'string'}, 'maxItems': 2, 'type': 'array'},
+            },
+            'required': ['code', 'count', 'codes'],
+            'title': 'Answer',
+            'type': 'object',
+        }
+    )
+
+
 class _NestedInner(BaseModel):
     tags: list[str] = Field(json_schema_extra={'contains': {'type': 'string'}})
 
@@ -9396,6 +9425,52 @@ def test_bedrock_deepseek_default_output_mode_falls_back_while_thinking_on(bedro
 
     with pytest.raises(UserError, match='does not support thinking and output tools'):
         model.prepare_request(BedrockModelSettings(thinking=True), replace(params, output_mode='tool'))
+
+
+class _PickupAddress(BaseModel):
+    street: str
+    city: str
+
+
+async def test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+) -> None:
+    """DeepSeek V3.2 gets inline tool schemas, so it sends an object argument as an object, not a JSON string (#12273)."""
+    model = BedrockConverseModel('deepseek.v3.2', provider=bedrock_provider)
+    agent = Agent(model, instructions='Complete the request with the tools. All the details are given.', retries=0)
+    pickups: list[_PickupAddress] = []
+
+    @agent.tool_plain
+    def schedule_pickup(order_id: str, pickup: _PickupAddress) -> str:
+        """Schedule a return pickup for an order."""
+        pickups.append(pickup)
+        return 'scheduled'
+
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run(
+            'Schedule a return pickup for order A-1001. Pickup address: street 12 Main St, city Springfield.'
+        )
+
+    [tool] = sent_requests[0]['toolConfig']['tools']
+    assert tool['toolSpec']['inputSchema']['json'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'order_id': {'type': 'string'},
+                'pickup': {
+                    'properties': {'street': {'type': 'string'}, 'city': {'type': 'string'}},
+                    'required': ['street', 'city'],
+                    'title': '_PickupAddress',
+                    'type': 'object',
+                },
+            },
+            'required': ['order_id', 'pickup'],
+            'type': 'object',
+        }
+    )
+    [call] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolCallPart)]
+    assert isinstance(call.args_as_dict()['pickup'], dict)
+    assert pickups == snapshot([_PickupAddress(street='12 Main St', city='Springfield')])
 
 
 def test_bedrock_zai_default_output_mode_falls_back_while_thinking_on(bedrock_provider: BedrockProvider) -> None:
