@@ -556,6 +556,78 @@ CASES = [
         present={'reasoning_effort': 'low'},
         match_body=True,
     ),
+    # DeepSeek V4.1 Flash on Mistral reasons only when asked to, and accepts `'none'`/`'low'`/`'high'`/`'xhigh'`
+    # (and `'max'`, which the pinned `mistralai` can't send).
+    WireCase(
+        id='mistral-deepseek-v4-1-flash-thinking-true',
+        provider='mistral',
+        model_name='deepseek-v4-1-flash-1017',
+        thinking=True,
+        present={'reasoning_effort': 'high'},
+        thinks=True,
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-deepseek-v4-1-flash-disable',
+        provider='mistral',
+        model_name='deepseek-v4-1-flash-1017',
+        thinking=False,
+        present={'reasoning_effort': 'none'},
+        thinks=False,
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-deepseek-v4-1-flash-max',
+        provider='mistral',
+        model_name='deepseek-v4-1-flash-1017',
+        thinking='max',
+        present={'reasoning_effort': 'xhigh'},
+        thinks=True,
+        match_body=True,
+    ),
+    # GLM-5.3 on Mistral accepts `'low'`/`'high'` (and `'max'`) and rejects `'none'`, so like Large 4,
+    # `thinking=False` sends its lowest effort.
+    WireCase(
+        id='mistral-zai-glm-5-3-disable',
+        provider='mistral',
+        model_name='zai-glm-5-3',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-zai-glm-5-3-flash-disable',
+        provider='mistral',
+        model_name='zai-glm-5-3-flash',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    # `zai-glm-5`, `zai-glm-latest` and `glm-5-latest` alias `zai-glm-5-3`, so they get its lowest effort too.
+    WireCase(
+        id='mistral-zai-glm-5-disable',
+        provider='mistral',
+        model_name='zai-glm-5',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-zai-glm-latest-disable',
+        provider='mistral',
+        model_name='zai-glm-latest',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-glm-5-latest-disable',
+        provider='mistral',
+        model_name='glm-5-latest',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
     # OpenAI's API answers any `reasoning_effort` on `gpt-5-search-api` with a 400, so `thinking` sends none. The
     # model still counts as always reasoning, so `temperature`, which it rejects too, stays dropped.
     WireCase(
