@@ -256,12 +256,12 @@ orchestrator = Agent(
   Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
+  Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
 - Under durable execution, keep `self` as the only delegate: `delegate_task` then runs outside a durable unit on
   every engine, and the child's requests become the parent's own units. Next to other delegates, a delegation to
   `self` runs in a unit, which works on DBOS, Prefect and Render Workflows, and on Temporal with a `models` option.
   AWS Lambda and Azure Durable Task raise an error, and Absurd and pgtask replay the wrong results on a retry
   ([#13204](https://github.com/pydantic/pydantic-ai/issues/13204)).
-  Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
 
 ## DelegationReports
 
