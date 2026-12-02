@@ -11,7 +11,7 @@ from typing_extensions import override
 
 from .. import usage
 from .._framing import noting_transport_tags
-from ..exceptions import UnsupportedSettingWarning
+from ..exceptions import UnsupportedSettingWarning, UserError
 from ..messages import ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolReturnPart
 from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
@@ -19,17 +19,19 @@ from ..settings import ModelSettings
 from . import ModelRequestParameters
 
 try:
-    from anthropic.types.beta import BetaCompactionConfigParam
+    from anthropic import Omit
+    from anthropic.types.beta import BetaCompactionConfigParam, BetaContainerParams, BetaThinkingConfigParam
 
     from ..providers._claude_agent_sessions import (
         BETAS_HEADER,
         CONVERSATION_HEADER,
         INHERIT_MCP_SERVERS_HEADER,
         KEEP_TRANSCRIPTS_HEADER,
+        SERVED_REQUEST_FIELDS,
     )
     from ..providers.claude_agent import ClaudeAgentProvider
     from .anthropic import AnthropicModel, AnthropicModelName, AnthropicModelSettings
-    from .anthropic._request_params import PreparedMessagesCreate
+    from .anthropic._request_params import MessagesCreateArgs, PreparedMessagesCreate
 except ImportError as _import_error:
     raise ImportError(
         'Please install the `anthropic` and `claude-agent-sdk` packages to use the Claude Agent model, '
@@ -46,6 +48,10 @@ Claude Code builds the request itself and drops the other `anthropic_*` settings
 knobs, apart from those `AnthropicModel` already reports or rejects because the Claude Code profile turns them off
 (`anthropic_inference_geo` and `anthropic_speed`).
 """
+
+
+_IGNORED_ANTHROPIC_SETTINGS = frozenset({'anthropic_service_tier', 'anthropic_cache_diagnostics'})
+"""The tuning `anthropic_*` settings that would add a request field, left out silently like the others."""
 
 
 _CLAUDE_CODE_TAGS = ('system-reminder',)
@@ -147,6 +153,42 @@ class ClaudeAgentModel(AnthropicModel):
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
             prepared = super().prepare_messages(messages, model_request_parameters)
         return [_with_tool_files_downloaded(message) for message in prepared]
+
+    @override
+    def prepare_request(
+        self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
+    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        model_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
+        # Ignored, with a warning or silently, so they're left out of the request rather than refused by the check in
+        # `_messages_create_params`.
+        ignored = self.unsupported_settings | _WARNED_ANTHROPIC_SETTINGS | _IGNORED_ANTHROPIC_SETTINGS
+        settings = {name: value for name, value in (model_settings or {}).items() if name not in ignored}
+        return cast(ModelSettings, settings), model_request_parameters
+
+    @override
+    def _messages_create_params(
+        self,
+        messages: list[ModelMessage],
+        model_settings: AnthropicModelSettings,
+        prepared: PreparedMessagesCreate,
+        container: BetaContainerParams | str | None,
+        thinking: BetaThinkingConfigParam | Omit,
+        thinking_override: dict[str, object] | None,
+    ) -> MessagesCreateArgs:
+        params = super()._messages_create_params(
+            messages, model_settings, prepared, container, thinking, thinking_override
+        )
+        # A field Claude Code doesn't take would be dropped on the way to it, and with it what the request asked for.
+        extra_body = params['extra_body']
+        sent = {name for name, value in params.items() if name != 'extra_body' and not isinstance(value, Omit)}
+        if isinstance(extra_body, dict):
+            sent |= set(cast(dict[str, object], extra_body))
+        if unserved := sorted(sent - SERVED_REQUEST_FIELDS):
+            raise UserError(
+                f'Model {self.model_id!r} would send Claude Code the request field(s) {", ".join(map(repr, unserved))}, '
+                "which it doesn't apply: Claude Code builds the request itself."
+            )
+        return params
 
     @override
     def _warn_unsupported_settings(

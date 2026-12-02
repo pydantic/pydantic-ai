@@ -998,11 +998,47 @@ async def test_anthropic_settings_claude_code_doesnt_send_are_reported():
 async def test_tuning_settings_are_ignored_silently():
     """Claude Code always caches, and drops tuning knobs like `anthropic_cache_messages` without changing a guarantee."""
     model, _ = claude_agent(FakeResponse([text('Hi.')]))
-    settings = AnthropicModelSettings(cache=True, anthropic_cache_messages=True, anthropic_service_tier='auto')
+    settings = AnthropicModelSettings(
+        cache=True, anthropic_cache_messages=True, anthropic_service_tier='auto', anthropic_cache_diagnostics=True
+    )
 
     with warnings.catch_warnings():
         warnings.simplefilter('error', UnsupportedSettingWarning)
         await Agent(model, model_settings=settings).run('Hello')
+
+
+@pytest.mark.parametrize(
+    ('settings', 'field'),
+    [
+        (
+            AnthropicModelSettings(anthropic_context_management={'edits': [{'type': 'clear_tool_uses_20250919'}]}),
+            'context_management',
+        ),
+        (AnthropicModelSettings(anthropic_container={'id': 'container_1'}), 'container'),
+    ],
+)
+async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelSettings, field: str):
+    """A request field Claude Code doesn't take fails loudly, instead of the setting behind it being dropped silently."""
+    model, fake = claude_agent()
+
+    with pytest.raises(UserError, match=f"request field\\(s\\) '{field}', which it doesn't apply"):
+        await Agent(model, model_settings=settings).run('Hello')
+
+    assert fake.sessions == []
+
+
+async def test_the_transport_refuses_a_body_field_it_doesnt_serve():
+    """The transport's own check, for a request that doesn't come from `ClaudeAgentModel`: refused, and not retried."""
+    model, fake = claude_agent()
+    anthropic = AnthropicModel('claude-sonnet-5-5', provider=model._provider)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await Agent(anthropic).run('Hello', model_settings={'extra_body': {'speculative': True}})
+
+    assert exc_info.value.status_code == 400
+    assert "Claude Code can't serve this request" in str(exc_info.value.body)
+    assert 'speculative' in str(exc_info.value.body)
+    assert fake.sessions == []
 
 
 async def test_a_failed_request_is_retried():

@@ -276,9 +276,12 @@ class _ToolChoice(BaseModel):
 
 
 class _MessagesRequest(BaseModel):
-    """The parts of a Messages API request body that a Claude Code session can honor."""
+    """The parts of a Messages API request body that a Claude Code session can honor.
 
-    model_config = ConfigDict(extra='ignore')
+    Any other field is refused rather than ignored, so a setting Claude Code can't apply is never dropped silently.
+    """
+
+    model_config = ConfigDict(extra='forbid')
 
     model: str
     max_tokens: int
@@ -320,6 +323,11 @@ class _MessagesRequest(BaseModel):
     def inherited_servers(self) -> bool | list[str]:
         """The user's own MCP servers the session brings: none when the model may call no tools."""
         return self.inherit_mcp_servers if self.calls_tools else False
+
+
+_HEADER_FIELDS = frozenset({'inherit_mcp_servers', 'keep_transcripts', 'betas'})
+SERVED_REQUEST_FIELDS = frozenset(_MessagesRequest.model_fields) - _HEADER_FIELDS
+"""The request body fields a Claude Code session honors; the others on `_MessagesRequest` come from headers."""
 
 
 _stream_event_ta: TypeAdapter[BetaRawMessageStreamEvent] = TypeAdapter(BetaRawMessageStreamEvent)
@@ -1181,7 +1189,9 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         try:
             body = _MessagesRequest.model_validate_json(await request.aread())
         except ValidationError as e:
-            return _error_response(400, 'invalid_request_error', f"Claude Code can't serve this request: {e}")
+            return _error_response(
+                400, 'invalid_request_error', f"Claude Code can't serve this request: {e}", retry=False
+            )
         if not body.stream:
             # Only `ClaudeAgentModel` streams every request, so this is another model given a `ClaudeAgentProvider`.
             message = 'Claude Code only streams: use `ClaudeAgentModel` with a `ClaudeAgentProvider`.'
