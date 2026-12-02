@@ -1241,10 +1241,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """Whether this durable run dispatches workflow-side events in bursts, one durable unit per burst.
 
         A burst is the run of `FunctionToolCallEvent`s that became ready while the previous unit was in flight, so
-        its boundaries follow task scheduling; every other event still gets a unit of its own. Only an engine whose workflow code replays with the same scheduling, such as
-        Temporal's deterministic workflow event loop, may enable this: on any other engine a replay can form
-        different bursts and so a different sequence of durable units. Every other engine dispatches one unit per
-        event, in stream order.
+        its boundaries follow task scheduling; every other event still gets a unit of its own. Only an engine whose
+        workflow code replays with the same scheduling, such as Temporal's deterministic workflow event loop, may
+        enable this: on any other engine a replay can form different bursts and so a different sequence of durable
+        units. Every other engine dispatches one unit per event, in stream order.
         """
         return False
 
