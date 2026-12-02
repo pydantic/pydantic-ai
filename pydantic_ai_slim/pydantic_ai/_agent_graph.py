@@ -123,6 +123,7 @@ from ._deferred_capabilities import (
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
+from ._durable_replay import in_replay_scope, replaying
 from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
@@ -1454,14 +1455,23 @@ def _warn_near_default_request_limit(deps: GraphAgentDeps[Any, Any], usage: _usa
 
     There's no `stacklevel` that points at user code: this runs inside the agent graph, possibly in a task
     the caller didn't start.
+
+    In a durable run, a request the engine replays already warned when it first ran, so it doesn't warn again, where
+    the engine can tell (Temporal can; DBOS, Prefect and AWS Lambda can't, so a resumed run may warn again). And a
+    filter that turns the warning into an error doesn't fail a durable run: under Temporal, an error raised in
+    workflow code fails the workflow task, which is retried forever, so the run would hang instead of failing.
     """
     if not deps.warn_near_request_limit:
         return
     request_limit = deps.usage_limits.request_limit
     assert request_limit is not None, 'The default `UsageLimits` has a `request_limit`'
     threshold = request_limit * 4 // 5
-    if usage.requests + 1 >= threshold:
-        deps.warn_near_request_limit = False
+    if usage.requests + 1 < threshold:
+        return
+    deps.warn_near_request_limit = False
+    if replaying():
+        return
+    try:
         warnings.warn(
             f'This run is about to make model request {usage.requests + 1} of the {request_limit} the default '
             f'`UsageLimits(request_limit={request_limit})` allows, and will raise `UsageLimitExceeded` at the limit. '
@@ -1469,6 +1479,9 @@ def _warn_near_default_request_limit(deps: GraphAgentDeps[Any, Any], usage: _usa
             RequestLimitApproachingWarning,
             stacklevel=2,
         )
+    except RequestLimitApproachingWarning:
+        if not in_replay_scope():
+            raise
 
 
 @dataclasses.dataclass(kw_only=True)
