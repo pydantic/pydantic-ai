@@ -130,9 +130,10 @@ async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_pat
     names = [type(capability).__name__ for capability in coder.capabilities]
     assert names.index('SubAgents') == 5
     assert [capability for capability in coder.capabilities if isinstance(capability, SubAgents)] == [mine]
-    for kwargs in ({'agent_folders': 'agents'}, {'task_control': TaskControl()}):
-        with pytest.raises(ValueError, match='Pass `agent_folders` and `task_control` on the `SubAgents` instance'):
-            Coder[object](sub_agents=mine, **kwargs)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='Pass `agent_folders` and `task_control` on the `SubAgents` instance'):
+        Coder[object](sub_agents=mine, agent_folders='agents')
+    with pytest.raises(ValueError, match='Pass `agent_folders` and `task_control` on the `SubAgents` instance'):
+        Coder[object](sub_agents=mine, task_control=TaskControl())
     sent = await _sent_tools(tmp_path, coder)
     assert {name: tool.strict for name, tool in sent.items()} == {
         **dict.fromkeys({*FILE_TOOL_NAMES, 'shell', 'spawn_worker', *CONTROL_TOOLS, 'create_agent'}, False),

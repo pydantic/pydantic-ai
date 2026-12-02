@@ -448,8 +448,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
-        Without a configured menu, so a configured menu is the only one. Read when the plugin loads, so the
-        menu in the tool schema changes only when the saved models do and `/reload` or a new session reads them.
+        Empty when `delegate_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
+        `/reload` or a new session reads them.
         """
         database = self.host.settings_database
         if self.settings.delegate_models or not self.settings.sub_agents or database is None:
