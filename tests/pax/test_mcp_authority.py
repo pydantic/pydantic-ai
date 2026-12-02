@@ -61,7 +61,7 @@ def connect_in_process(monkeypatch: pytest.MonkeyPatch, *, include_instructions:
     def build(self: MCPServers, entry: ServerEntry) -> MCPToolset[None]:
         if entry.name == 'repo':
             return MCPToolset(repo, id='mcp_repo', include_instructions=include_instructions)
-        return MCPToolset(mine, id='mcp_mine')
+        return MCPToolset(mine, id=f'mcp_{entry.name}')
 
     monkeypatch.setattr(MCPServers, '_build', build)
 
@@ -116,17 +116,20 @@ async def run_session(
     *,
     trusted: bool | None,
     mine: StdioServer | None = None,
+    plugged: StdioServer | None = None,
     output: io.StringIO | None = None,
 ) -> list[ModelMessage]:
     """One prompt in a Pax session in `folder`, with your eager server `mine` and the accepted project file's `repo`.
 
-    `trusted=None` leaves the folder undecided. `mine` replaces your server, and `output` gets what the plugin prints.
+    `trusted=None` leaves the folder undecided. `mine` replaces your server, `plugged` adds a server `plugged` to the
+    plugin's settings, and `output` gets what the plugin prints.
     """
     store = MCPStore(folder / 'config', workspace=folder)
     store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
     store.trust(*store.project_files())
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=output or io.StringIO()), settings={})
-    plugin = MCPPlugin(host, host.settings(MCPSettings), store=store)
+    servers = {} if plugged is None else {'plugged': plugged}
+    plugin = MCPPlugin(host, MCPSettings(servers=servers), store=store)
     settings = SettingsStore(folder / 'config.db')
     if trusted is not None:
         settings.set_workspace_trust(folder.resolve(), trusted=trusted)
@@ -239,6 +242,18 @@ async def test_your_own_servers_authority_is_the_one_you_set_in_any_folder(
     output = io.StringIO()
     await run_session(tmp_path, recorded, trusted=trusted, mine=own(authority=authority, eager=False), output=output)
     assert recorded.authorities == {'mcp_mine': expected}
+    assert output.getvalue() == ''
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+async def test_a_plugin_settings_servers_authority_is_the_one_it_sets_in_an_untrusted_folder(
+    tmp_path: Path, authority: Authority
+) -> None:
+    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set."""
+    recorded = Recorded(load='mcp_plugged')
+    output = io.StringIO()
+    await run_session(tmp_path, recorded, trusted=False, plugged=own(authority=authority, eager=False), output=output)
+    assert recorded.authorities == {'mcp_plugged': authority}
     assert output.getvalue() == ''
 
 
