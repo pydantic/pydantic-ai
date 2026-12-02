@@ -467,6 +467,7 @@ async def process_tool_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
     output_final_result: deque[result.FinalResult[NodeRunEndT]] | None = None,
+    tool_call_answered_by: dict[str, str] | None = None,
 ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
     """Process a model response's tool calls, honoring the `end_strategy`.
 
@@ -520,6 +521,7 @@ async def process_tool_calls(
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
+        tool_call_answered_by=dict(tool_call_answered_by or {}),
     )
     async with aclosing(processor.run()) as events:
         async for event in events:
@@ -548,6 +550,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     output_parts: list[_messages.ModelRequestPart]
     final_result: result.FinalResult[NodeRunEndT] | None
+    tool_call_answered_by: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    """Who answered each deferred call, keyed by `tool_call_id`, recorded on its `ToolReturnPart.answered_by`."""
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -1087,6 +1091,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ) -> None:
         """Record a settled function call's parts in `results`."""
         tool_parts, tool_user_content = result
+        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
+            tool_parts = [
+                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
+                for part in tool_parts
+            ]
         results.function_parts[index] = tool_parts
         if tool_user_content:
             results.user_parts[index] = self._tool_user_part(call, tool_user_content)
@@ -1503,6 +1512,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         yield _messages.DeferredToolResultsEvent(handler_results)
         handler_tool_call_results = handler_results.to_tool_call_results()
+        self.tool_call_answered_by.update(handler_results.answered_by)
         resolved_calls = [
             call
             for call in [

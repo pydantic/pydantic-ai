@@ -1921,6 +1921,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             last_model_response,
             tool_call_results=tool_call_results,
             tool_call_metadata=deferred_tool_results.metadata or None,
+            tool_call_answered_by=deferred_tool_results.answered_by or None,
             user_prompt=self.user_prompt,
         )
 
@@ -5799,6 +5800,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None = None
     tool_call_metadata: dict[str, dict[str, Any]] | None = None
     """Metadata for deferred tool calls, keyed by `tool_call_id`."""
+    tool_call_answered_by: dict[str, str] | None = None
+    """Who answered each deferred tool call, keyed by `tool_call_id`."""
     user_prompt: str | Sequence[_messages.UserContent] | None = None
     """Optional user prompt to include alongside tool call results.
 
@@ -6200,6 +6203,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                     tool_calls=self._unanswered(tool_calls),
                     tool_call_results=self.tool_call_results,
                     tool_call_metadata=self.tool_call_metadata,
+                    tool_call_answered_by=self.tool_call_answered_by,
                     final_result=final_result,
                     ctx=ctx,
                     output_parts=output_parts,

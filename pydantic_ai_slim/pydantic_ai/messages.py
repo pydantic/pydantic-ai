@@ -2876,6 +2876,17 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     the provider's prompt cache.
     """
 
+    answered_by: str | None = None
+    """Who answered the deferred call this return belongs to (an approval, a denial, or an external result).
+
+    Copied from [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by], so a
+    run resumed from stored history, or audited later, still knows who approved or denied the call. `None` when
+    the call wasn't deferred or nobody was named.
+
+    Metadata for your code only: it is never sent to the model, so it doesn't change the request or
+    the provider's prompt cache.
+    """
+
     part_kind: Literal['tool-return'] = 'tool-return'
     """Part type identifier, this is available on all parts as a discriminator."""
 
