@@ -65,6 +65,7 @@ from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, stream
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
+    ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
@@ -4113,6 +4114,11 @@ def test_the_application_error_keeps_the_type_temporal_retries_on():
             id='context-window',
         ),
         pytest.param(ModelTimeoutError('gpt-test', 'timed out', phase='read'), 'ModelAPIError', id='timeout'),
+        pytest.param(
+            ModelConnectionError('gpt-test', 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'),
+            'ModelAPIError',
+            id='aws-credentials',
+        ),
         pytest.param(
             ModelServerError('gpt-test', 'server_error: failed', in_stream=True), 'ModelAPIError', id='server'
         ),

@@ -18,6 +18,7 @@ import anyio
 import anyio.from_thread
 import anyio.to_thread
 import pytest
+from _pytest.mark import ParameterSet
 from pydantic import BaseModel, ConfigDict, Field
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
@@ -136,7 +137,7 @@ with try_import() as imports_successful:
         _support_tool_forcing,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel, BedrockMantleResponsesModel
-    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.bedrock import BedrockModelProfile, BedrockProvider
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -856,7 +857,7 @@ async def test_bedrock_request_client_side_error_not_wrapped(
 
 _needs_anthropic = pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
 
-SIGV4_ROUTES = [
+SIGV4_ROUTES: list[ParameterSet] = [
     pytest.param(
         lambda: BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1')),
         id='converse',
@@ -973,10 +974,15 @@ async def test_bedrock_sso_token_refresh_error_not_wrapped(
     error = TokenRetrievalError(provider='sso', error_msg='Token has expired and refresh failed')
     _expire_aws_credentials(env, mocker, error)
 
+    model = make_model()
     with pytest.raises((TokenRetrievalError, OpenAIError)) as exc_info:
-        await make_model().request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+        await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
 
-    assert error in (exc_info.value, exc_info.value.__cause__)
+    if isinstance(model, OpenAIChatModel | OpenAIResponsesModel):
+        # The OpenAI SDK's Bedrock client raises an `OpenAIError` from botocore's error.
+        assert type(exc_info.value) is OpenAIError and exc_info.value.__cause__ is error
+    else:
+        assert exc_info.value is error
 
 
 def _bedrock_arn(resource: str) -> str:
