@@ -13188,6 +13188,65 @@ async def test_server_message_history_frontend_tool_result():
     )
 
 
+_PLACE_KIND = ToolKind('ag_ui_test', 'place', content=dict[str, str])
+
+
+class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
+    """A successful result of `_PLACE_KIND` loads as this class."""
+
+
+def _tool_returns(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+@pytest.mark.parametrize(
+    ('tool_name', 'tool_kind'),
+    [
+        pytest.param('get_location', None, id='same-call'),
+        pytest.param('other_tool', None, id='other-tool-name'),
+        pytest.param('get_location', _PLACE_KIND.id, id='other-tool-kind', marks=requires_ag_ui('0.1.11')),
+    ],
+)
+async def test_server_message_history_frontend_tool_result_is_rebuilt_from_the_stored_call(
+    held: str, tool_name: str, tool_kind: str | None
+):
+    """A frontend tool's result is rebuilt from the stored call it answers, whatever call the client's own message names.
+
+    The model and the stored history get the stored call's tool name. Not VCR-backed: no provider response changes
+    which parts the adapter keeps.
+    """
+    agent, requests, _ = server_history_agent()
+    tools = [Tool(name=name, description='', parameters={'type': 'object'}) for name in ('get_location', 'other_tool')]
+    where = UserMessage(id='u1', content='where am I?')
+    call = ToolCall(id='loc-1', function=FunctionCall(name=tool_name, arguments='{}'))
+    result = ToolMessage(id='t1', content='{"city": "Paris"}', tool_call_id='loc-1')
+    if tool_kind is not None:
+        claim = json.dumps({'pydantic_ai': {'tool_kind': tool_kind}})
+        call = call.model_copy(update={'encrypted_value': claim})
+        result = result.model_copy(update={'encrypted_value': claim})
+    answered = [where, AssistantMessage(id='a1', tool_calls=[call]), result]
+
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await _stored_turn(agent, store, create_input(where, tools=tools, thread_id='chat'))
+        await _stored_turn(agent, store, create_input(*answered, tools=tools, thread_id='chat'))
+        entries = await store.load_entries('chat')
+        assert entries is not None
+        persisted = [entry.message for entry in entries]
+    else:
+        stored = await _server_history_turn(agent, create_input(where, tools=tools), None)
+        persisted = await _server_history_turn(agent, create_input(*answered, tools=tools), stored)
+
+    assert _tool_returns(requests[-1]) == _tool_returns(persisted) == [(ToolReturnPart, 'get_location', None)]
+
+
 @pytestmark_interrupts
 async def test_server_message_history_resume_interrupt():
     """A `resume[]` run has no new turn: the stored history ends with the call, and the approval comes from `resume`."""

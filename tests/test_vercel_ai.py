@@ -15,7 +15,7 @@ import pytest
 from opentelemetry.trace import get_current_span
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolOutput, capture_run_messages
+from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolKind, ToolOutput, capture_run_messages
 from pydantic_ai._deferred_capabilities import (
     parse_loaded_capabilities,
 )
@@ -15065,6 +15065,74 @@ async def test_server_message_history_frontend_tool_output():
     assert conversation_view(stored) == snapshot(
         ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
     )
+
+
+_PLACE_KIND = ToolKind('vercel_ai_test', 'place', content=dict[str, str])
+
+
+class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
+    """A successful result of `_PLACE_KIND` loads as this class."""
+
+
+def _tool_returns(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+@pytest.mark.parametrize(
+    ('tool_name', 'tool_kind'),
+    [
+        pytest.param('get_location', None, id='same-call'),
+        pytest.param('other_tool', None, id='other-tool-name'),
+        pytest.param('get_location', _PLACE_KIND.id, id='other-tool-kind'),
+    ],
+)
+async def test_server_message_history_frontend_tool_output_is_rebuilt_from_the_stored_call(
+    held: str, tool_name: str, tool_kind: str | None
+):
+    """A frontend tool's output is rebuilt from the stored call it answers, whatever call the client's message names.
+
+    The model and the stored history get the stored call's tool name. Not VCR-backed: no provider response changes
+    which parts the adapter keeps.
+    """
+    agent, requests, _ = server_history_agent(
+        [ExternalToolset([ToolDefinition(name='get_location'), ToolDefinition(name='other_tool')])]
+    )
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(
+                tool_name=tool_name,
+                tool_call_id='loc-1',
+                input={},
+                output={'city': 'Paris'},
+                call_provider_metadata=None if tool_kind is None else {'pydantic_ai': {'tool_kind': tool_kind}},
+            )
+        ],
+    )
+
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        for messages in ([where], [where, answered]):
+            adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), conversation_store=store)
+            async for _ in adapter.run_stream():
+                pass
+        entries = await store.load_entries('chat')
+        assert entries is not None
+        persisted = [entry.message for entry in entries]
+    else:
+        stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+        persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+
+    assert _tool_returns(requests[-1]) == _tool_returns(persisted) == [(ToolReturnPart, 'get_location', None)]
 
 
 @pytest.mark.parametrize('approved', [True, False])
