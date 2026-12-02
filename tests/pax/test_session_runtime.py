@@ -3,8 +3,10 @@
 import asyncio
 import io
 import signal
+import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import ClassVar
 
 import anyio
 import pytest
@@ -22,10 +24,10 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
 )
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import TaskProgress
+from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import resolve_model_name
@@ -372,3 +374,33 @@ def test_a_runtime_takes_its_store_from_the_process(tmp_path: Path) -> None:
             headless=True,
             process=ClaiProcess.open(store),
         )
+
+
+class _EndRecorder(Plugin):
+    reasons: ClassVar[list[SessionEndReason]] = []
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        _EndRecorder.reasons.append(event.reason)
+
+
+async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-lock failure in `save_unsaved_turn` during `close` still closes plugins and cleans up the runtime."""
+    _EndRecorder.reasons.clear()
+    recorder = PluginSettings(id='end-recorder', factory=f'{__name__}:_EndRecorder')
+    process = ClaiProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    await runtime.loader.load_all()
+
+    async def fail_save() -> None:
+        raise sqlite3.OperationalError('disk I/O error')
+
+    monkeypatch.setattr(runtime.session, 'save_unsaved_turn', fail_save)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+        await runtime.close('exit')
+
+    assert _EndRecorder.reasons == ['exit']
+    assert process.live.runtime(runtime.session.summary.id) is None
+    assert runtime.sessions.named not in process.namer.listeners
+    assert runtime.tasks not in process.tasks.views

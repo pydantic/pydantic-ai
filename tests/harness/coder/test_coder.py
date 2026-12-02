@@ -29,7 +29,7 @@ from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
-from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
+from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
 
@@ -117,6 +117,43 @@ def test_coder_uses_a_given_repo_context_in_place_of_the_bundled_one() -> None:
     names = [type(capability).__name__ for capability in coder.capabilities]
     assert names.index('RepoContext') == 4
     assert [capability for capability in coder.capabilities if isinstance(capability, RepoContext)] == [mine]
+
+
+async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_path: Path) -> None:
+    mine = SubAgents[object](
+        include_self=True,
+        tool_name='spawn_worker',
+        task_control=TaskControl(),
+        dynamic_agents=DynamicAgents(),
+    )
+    coder = Coder[object](sub_agents=mine)
+    names = [type(capability).__name__ for capability in coder.capabilities]
+    assert names.index('SubAgents') == 5
+    assert [capability for capability in coder.capabilities if isinstance(capability, SubAgents)] == [mine]
+    with pytest.raises(ValueError, match='Pass `agent_folders` and `task_control` on the `SubAgents` instance'):
+        Coder[object](sub_agents=mine, agent_folders='agents')
+    with pytest.raises(ValueError, match='Pass `agent_folders` and `task_control` on the `SubAgents` instance'):
+        Coder[object](sub_agents=mine, task_control=TaskControl())
+    sent = await _sent_tools(tmp_path, coder)
+    assert {name: tool.strict for name, tool in sent.items()} == {
+        **dict.fromkeys({*FILE_TOOL_NAMES, 'shell', 'spawn_worker', *CONTROL_TOOLS, 'create_agent'}, False),
+        'strict_tool': True,
+        'inferred_tool': None,
+    }
+
+
+@pytest.mark.parametrize('delegates_unprompted', [False, True])
+async def test_coder_custom_sub_agents_keeps_delegation_guidance(tmp_path: Path, delegates_unprompted: bool) -> None:
+    model = TestModel(call_tools=[], profile={'delegates_unprompted': delegates_unprompted})
+    coder = Coder[object](
+        repo_context=False,
+        sub_agents=SubAgents[object](include_self=True, tool_name='spawn_worker'),
+    )
+    await Agent[object](model, capabilities=[LocalWorkspace(tmp_path), coder]).run('go')
+    assert model.last_model_request_parameters is not None
+    parts = model.last_model_request_parameters.instruction_parts or []
+    text = '\n'.join(part.content for part in parts)
+    assert ("Don't spawn sub-agents with `spawn_worker`" in text) is delegates_unprompted
 
 
 def test_coder_members_and_parameters() -> None:
