@@ -182,8 +182,8 @@ Then capabilities that shape the run without adding tools:
    instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
    `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
    the parent to raise. Pass `wrap_up_at_limits=False` to leave it out (including when you bind a capability that
-   makes model requests before a turn, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it), or
-   your own `WrapUpAtLimits` to use it in its place.
+   spends from the run's usage before a request, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it),
+   or your own `WrapUpAtLimits` to use it in its place.
 12. Prompt caching, the same as [`Caching()`](https://pydantic.dev/docs/ai/capabilities/caching/) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
 13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
