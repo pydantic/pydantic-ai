@@ -304,7 +304,12 @@ class ModelMenu:
 
     def run_decision_menu(self, runners: Runners) -> str | None:
         """Open the decision-model submenu using this menu's command context."""
-        return _run_decision_menu(self._context, runners)
+        choice = _pick_decision_model(self._context, runners)
+        if choice is None:
+            return None
+        if choice.configure:
+            raise _OpenDecisionSettings(messages=[choice.message], model=choice.model)
+        return choice.message
 
     def model_for(self, name: object) -> CatalogModel | None:
         """Look a model up by its qualified name."""
@@ -394,24 +399,50 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         return True
 
 
+@dataclass(frozen=True)
+class _DecisionChoice:
+    message: str
+    model: str | None = None
+    configure: bool = False
+
+
+class _OpenDecisionSettings(Exception):
+    """Release the menu worker so the custom decision model's settings (`base_url`, `api_key`) can open."""
+
+    def __init__(self, messages: list[str], *, model: str | None) -> None:
+        self.messages = messages
+        self.model = model
+        super().__init__()
+
+
 async def open_decision_model_menu(context: CommandContext, *, runners: Runners = TERMINAL) -> str:
     """Open the decision-model submenu (`/model decision`)."""
-    message = await run_worker(partial(_run_decision_menu, context, runners))
-    return message or 'No changes.'
+    choice = await run_worker(partial(_pick_decision_model, context, runners))
+    if choice is None:
+        return 'No changes.'
+    messages = [choice.message]
+    if choice.configure and choice.model is not None:
+        messages += await run_settings_menu(
+            model_settings_menu(context.store, choice.model, settings_as=context.settings_model(choice.model)),
+            runners,
+        )
+    return '\n'.join(messages)
 
 
-def _run_decision_menu(context: CommandContext, runners: Runners) -> str | None:
-    """Pick or clear `run.decision_model`; returns the status message, or `None` when cancelled."""
+def _pick_decision_model(context: CommandContext, runners: Runners) -> _DecisionChoice | None:
+    """Pick or clear `run.decision_model`; returns the choice, or `None` when cancelled."""
     current = context.settings.decision_model
     presets = list(_DECISION_PRESETS)
     if current is not None and current not in {name for name, _ in presets}:
         presets.insert(0, (current, 'Currently configured decision model'))
     items = [MenuItem(f'{name}{" (current)" if name == current else ""}', value=name) for name, _ in presets]
-    items.append(MenuItem('Custom decision model...', value=_DECISION_CUSTOM))
+    items.append(MenuItem('Custom decision model (URL & API key)...', value=_DECISION_CUSTOM))
     if current is not None:
         items.append(MenuItem('Disable decision model (unset)', value=_DECISION_CLEAR))
     descriptions = {name: desc for name, desc in presets}
-    descriptions[_DECISION_CUSTOM] = 'Enter a decision model such as typesafe:jev-latest or system-one:nimble.'
+    descriptions[_DECISION_CUSTOM] = (
+        'Enter a decision model (e.g. system-one:nimble or typesafe:jev-latest), then configure its base_url and api_key.'
+    )
     descriptions[_DECISION_CLEAR] = (
         'Turn off the decision model for smart_search, compaction, cdp_browser, and system_one.'
     )
@@ -432,22 +463,28 @@ def _run_decision_menu(context: CommandContext, runners: Runners) -> str | None:
         return None
     choice = result.item.value
     if choice == _DECISION_CLEAR:
-        return context.reset_setting('run.decision_model')
+        return _DecisionChoice(message=context.reset_setting('run.decision_model'))
+    configure = False
     if choice == _DECISION_CUSTOM:
         typed = runners.run_text(
-            TextInputBuilder('Decision model')
+            TextInputBuilder('Custom Decision Model')
             .style(markdown_style())
             .prompt('Model: ')
-            .initial(current or 'typesafe:jev-latest')
+            .initial(current or 'system-one:nimble')
             .validator(lambda text: _decision_problem(context, text.strip()))
-            .footer_hint('Enter save - Esc back')
+            .footer_hint('Enter next (configure base_url & api_key) - Esc back')
             .key_source(menu_key)
             .build()
         )
         if typed.cancelled or typed.value is None:
             return None
         choice = typed.value.strip()
-    return context.set_setting(['run.decision_model', choice])
+        configure = True
+    return _DecisionChoice(
+        message=context.set_setting(['run.decision_model', choice]),
+        model=choice,
+        configure=configure,
+    )
 
 
 def _decision_problem(context: CommandContext, text: str) -> str | None:
@@ -456,6 +493,17 @@ def _decision_problem(context: CommandContext, text: str) -> str | None:
     except ValueError as exc:
         return first_error(exc)
     return None
+
+
+async def _configure_decision_model(
+    context: CommandContext, model: str | None, runners: Runners, messages: list[str]
+) -> str:
+    if model is not None:
+        messages += await run_settings_menu(
+            model_settings_menu(context.store, model, settings_as=context.settings_model(model)),
+            runners,
+        )
+    return '\n'.join(messages) or 'No changes.'
 
 
 async def open_add_model_menu(
@@ -482,6 +530,9 @@ async def open_add_model_menu(
             if await _browse(request.menu, runners, accumulated, focus=request.model):
                 return '\n'.join(accumulated)
             continue
+        except _OpenDecisionSettings as request:
+            accumulated.extend(request.messages)
+            return await _configure_decision_model(context, request.model, runners, accumulated)
         except _ConnectProvider as request:
             accumulated.extend(request.messages)
             connected = await _connect(

@@ -10,6 +10,7 @@ from rich.console import Console
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.menu import Menu, MenuResult
+from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import Hooks
@@ -728,6 +729,25 @@ async def test_model_decision_command_and_submenu(tmp_path: Path) -> None:
     out = await model_command(context, ['add'], console=QUIET, runners=runners)
     assert 'run.decision_model' in out
     assert context.settings.decision_model == 'typesafe:jev-latest'
+
+    # Custom decision model opens its settings menu to configure base_url and api_key
+    custom_picks: list[str | None] = ['__decision_custom__', 'base_url', None]
+    text_inputs: list[str] = ['system-one:my-custom', 'https://s1.example.com/v1']
+
+    def fake_custom_list(menu: Menu) -> MenuResult:
+        target = custom_picks.pop(0)
+        if target is None:
+            return MenuResult(cancelled=True)
+        return MenuResult(item=MenuItem(target, value=target))
+
+    def fake_custom_text(widget: TextInput) -> TextInputResult:
+        return TextInputResult(value=text_inputs.pop(0))
+
+    custom_runners = Runners(run_list=fake_custom_list, run_text=fake_custom_text)
+    custom_out = await model_command(context, ['decision'], console=QUIET, runners=custom_runners)
+    assert 'run.decision_model' in custom_out
+    assert context.settings.decision_model == 'system-one:my-custom'
+    assert context.store.model_settings('system-one:my-custom')['base_url'] == 'https://s1.example.com/v1'
 
 
 async def test_startup_offers_typesafe_decision_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
