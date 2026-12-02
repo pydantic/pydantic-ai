@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import warnings
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import anyio
 import pytest
@@ -335,6 +336,17 @@ async def test_a_cancelled_close_still_removes_the_system_prompt_file():
             await session.close()
 
         assert not await anyio.Path(session.system_prompt_file).exists()
+
+
+async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Path):
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider(cwd=tmp_path)
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+
+    await Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider)).run('Hi')
+
+    [session] = fake.sessions
+    assert session.options.cwd == tmp_path
 
 
 async def test_a_failing_session_close_still_exits_the_provider():
