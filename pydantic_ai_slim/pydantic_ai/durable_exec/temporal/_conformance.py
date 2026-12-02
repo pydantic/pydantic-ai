@@ -34,8 +34,8 @@ SUPPORT: Mapping[str, Support] = {
     'BrowserUse': _ID_LESS,
     'CompactOnRequest': Support(
         'broken',
-        'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-        match='cannot be added at runtime with Temporal',
+        'its strategy runs in an activity, whose `RunContext` omits the `capabilities` it reads',
+        match="'capabilities' is not available on 'TemporalRunContext'",
         issue=14403,
     ),
     'IPythonCodeMode': Support(
