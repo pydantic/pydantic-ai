@@ -935,11 +935,12 @@ async def test_ask_agent_counts_usage_on_failed_turn(env: TestEnv):
     assert session_usage == snapshot(RunUsage(input_tokens=51, output_tokens=2, requests=1))
 
 
-async def test_ask_agent_streaming_leaves_the_name_to_the_caller():
-    """A streaming turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name."""
+@pytest.mark.parametrize('stream', [True, False])
+async def test_ask_agent_leaves_the_name_to_the_caller(stream: bool):
+    """A turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name."""
     cli_agent_var = Agent(TestModel())
 
-    await ask_agent(cli_agent_var, 'hello', True, Console(file=StringIO()), 'monokai')
+    await ask_agent(cli_agent_var, 'hello', stream, Console(file=StringIO()), 'monokai')
     assert cli_agent_var.name is None
 
     await cli_agent_var.run('later')
@@ -1510,6 +1511,7 @@ async def test_ask_agent_non_stream_forwards_run_kwargs(mocker: MockerFixture):
         usage_limits=usage_limits,
         toolsets=None,
         usage=IsInstance(RunUsage),
+        infer_name=False,
     )
     assert messages == []
 
