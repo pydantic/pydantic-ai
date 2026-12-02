@@ -298,14 +298,13 @@ secrets as workflow-side arguments; use a [payload codec](#large-payloads) to pr
 [Harness](../harness/index.md) workspace capabilities such as `Coder`, `Shell` and `FileSystem` work in a
 Temporal workflow, as they do on DBOS and Prefect. Three things are specific to Temporal.
 
-**Live events.** Tools that write files ask for approval and report the write from the workflow, so
+**Events.** Tools that write files ask for approval and report the write from the workflow, so
 `FileChangeRequestedEvent`, `FileWrittenEvent`, `FileEditedEvent` and `DirectoryCreatedEvent` reach your
-listeners as they happen. Other tools run in activities and their events are not delivered: `FileReadEvent`,
-`DirectoryListedEvent` and `FilesSearchedEvent` from the file tools, and `CommandStartedEvent`,
-`CommandOutputEvent` and `CommandFinishedEvent` from `shell`
-([#7971](https://github.com/pydantic/pydantic-ai/issues/7971)). The tools still work and return their
-results. When Temporal replays a workflow, approval listeners run again, so make their external effects
-idempotent. Keep the write tools in the workflow: one moved into an activity, for example with
+listeners as they happen. Other tools run in activities, and their events arrive when the activity completes,
+before the tool's result: `FileReadEvent`, `DirectoryListedEvent` and `FilesSearchedEvent` from the file
+tools, and `CommandStartedEvent`, `CommandOutputEvent` and `CommandFinishedEvent` from `shell`. A replay
+delivers the same events again from the activity's recorded result. When Temporal replays a workflow,
+approval listeners run again, so make their external effects idempotent. Keep the write tools in the workflow: one moved into an activity, for example with
 `SetToolMetadata(temporal=...)`, raises `UserError` rather than writing without asking listeners.
 
 **Delegation.** `Coder`'s delegate, `self`, runs in the workflow, so the child's model requests and tools
