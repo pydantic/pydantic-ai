@@ -65,7 +65,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
-from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage,
     AuxiliaryUsageStore,
@@ -723,6 +723,8 @@ class Session(Generic[DepsT, OutputT]):
         """The Git checkout `workspace` is in, read once, when a session is first saved here."""
         self.on_change: Callable[[ConversationChanged], Awaitable[None]] | None = None
         """Told when `conversation_id` or `title` changes; the shell fires it to plugins."""
+        self.on_delete: Callable[[ConversationDeleted], Awaitable[None]] | None = None
+        """Told when a conversation is deleted or an explicit unused ID is claimed; the shell fires it to plugins."""
         self.claim: Callable[[str], AbstractContextManager[None]] = lambda conversation_id: nullcontext()
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
@@ -883,11 +885,17 @@ class Session(Generic[DepsT, OutputT]):
         if self.on_change is not None:
             await self.on_change(ConversationChanged(conversation_id=identity[0], title=identity[1]))
 
-    async def clear(self, conversation_id: str | None = None) -> None:
+    async def deleted(self, conversation_id: str, *, reason: ConversationDeletedReason = 'deleted') -> None:
+        """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
+        if self.on_delete is not None:
+            await self.on_delete(ConversationDeleted(conversation_id=conversation_id, reason=reason))
+
+    async def clear(self, conversation_id: str | None = None, *, notify: bool = True) -> None:
         """Start a new conversation without replacing the agent or plugins.
 
         It is saved under `conversation_id` once its first prompt is, or under a random ID by default.
-        Raises `ValueError` when a saved conversation already uses `conversation_id`.
+        Raises `ValueError` when a saved conversation already uses `conversation_id`. `notify=False`
+        leaves `ConversationDeleted(reason='reused')` to the caller once startup plugins have loaded.
         """
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
@@ -908,9 +916,11 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
             self._running = False
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         await self._publish()
 
-    async def _fork(self, conversation_id: str | None = None) -> str:
+    async def _fork(self, conversation_id: str | None = None, *, notify: bool = True) -> str:
         """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
 
         The original is left as it was saved. Raises `ValueError` when a saved conversation already
@@ -944,6 +954,8 @@ class Session(Generic[DepsT, OutputT]):
             telemetry.record('conversation forked', messages=len(self._messages))
         finally:
             self._running = False
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         await self._publish()
         return f'Forked {source.title} ({source.id}) into {self.summary.id}.'
 

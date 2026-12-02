@@ -29,7 +29,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
 | Cap USD or tokens per day/month/run, per tenant, across workers | `SpendLimits(budgets=[Budget(...)])` |
-| Cap tokens/cost for one run only | core `UsageLimits` (no harness capability needed) |
+| Cap tokens/cost for one run, or for a conversation whose runs carry its usage with `conversation=` | core `UsageLimits` (no harness capability needed) |
 | Tell the model how much of its usage limits and spend budgets is left, every request | `ReportRemainingBudget(spend_limits=...)` |
 | Let the model ask the user multiple-choice questions and wait | `AskUser(answerer=...)` |
 | Counter instruction fade in long runs, cache-safe | `SystemReminders` |
