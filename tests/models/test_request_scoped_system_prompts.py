@@ -777,29 +777,26 @@ def test_request_scoped_prompt_round_trips_through_serialization():
 NATIVE_REQUEST_SCOPE = ModelProfile(supports_inline_system_prompts=True, supports_request_scoped_system_prompts=True)
 
 
-def sent_parts(messages: list[ModelMessage]) -> list[tuple[str, str, str]]:
-    """What a request sends, in order: each system prompt with its scope, each user prompt, each answer."""
-    sent: list[tuple[str, str, str]] = []
-    for message in messages:
-        for part in message.parts:
-            if isinstance(part, SystemPromptPart):
-                sent.append(('system', part.content, part.scope))
-            elif isinstance(part, UserPromptPart | TextPart):
-                sent.append((part.part_kind, str(part.content), ''))
-    return sent
-
-
 async def review_budget_runs(
     seed_scope: Literal['conversation', 'request'], profile: ModelProfile | None
 ) -> tuple[list[list[tuple[str, str, str]]], list[tuple[int, str, str]]]:
     """The issue's scenario: a run on a history holding a dynamic prompt with `seed_scope`, then a continuation.
 
-    Returns what each request sent and, after the continuation, each dynamic part in history with its index.
+    The continuation is given the first run's history as stored and loaded again. Returns what each request sent, in
+    order (each system prompt with its scope, each user prompt, each answer) and, after the continuation, each dynamic
+    part in history with its index.
     """
     sent: list[list[tuple[str, str, str]]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sent.append(sent_parts(messages))
+        request: list[tuple[str, str, str]] = []
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, SystemPromptPart):
+                    request.append(('system', part.content, part.scope))
+                elif isinstance(part, UserPromptPart | TextPart):
+                    request.append((part.part_kind, str(part.content), ''))
+        sent.append(request)
         return ModelResponse(parts=[TextPart('ok')])
 
     remaining = 2
@@ -814,7 +811,8 @@ async def review_budget_runs(
         message_history=[ModelRequest(parts=[replace(prompt, scope=seed_scope), UserPromptPart('Review invoice A.')])]
     )
     remaining = 1
-    second = await agent.run('Review invoice B.', message_history=first.all_messages())
+    stored = ModelMessagesTypeAdapter.dump_json(first.all_messages())
+    second = await agent.run('Review invoice B.', message_history=ModelMessagesTypeAdapter.validate_json(stored))
     dynamic_parts = [
         (index, part.content, part.scope)
         for index, message in enumerate(second.all_messages())
