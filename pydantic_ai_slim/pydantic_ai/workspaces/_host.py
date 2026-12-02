@@ -349,7 +349,13 @@ class HostWorkspaceBackend(
             except OSError as error:
                 if error.errno != errno.EXDEV:
                     raise
-                shutil.move(source, destination)
+                # Across filesystems, copy beside `dst` and replace it, as `copy` does, so a symlink at `dst` is
+                # replaced rather than written through; only then is `src` removed.
+                _replace_with_copy(source, destination)
+                if source.is_dir() and not source.is_symlink():
+                    shutil.rmtree(source)
+                else:
+                    source.unlink()
 
         async with self._file_lock(src, dst):
             await run_in_executor(move)
@@ -364,21 +370,7 @@ class HostWorkspaceBackend(
             source, destination = self._path(src), self._path(dst)
             self._ensure_alive()
             self._make_parents(destination, dst)
-            temporary = destination.with_name(f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
-            try:
-                if source.is_symlink():
-                    temporary.symlink_to(os.readlink(source))
-                elif source.is_dir():
-                    shutil.copytree(source, temporary, symlinks=True)
-                else:
-                    shutil.copy2(source, temporary)
-                os.replace(temporary, destination)
-            except BaseException:
-                if temporary.is_dir() and not temporary.is_symlink():
-                    shutil.rmtree(temporary, ignore_errors=True)
-                else:
-                    temporary.unlink(missing_ok=True)
-                raise
+            _replace_with_copy(source, destination)
 
         async with self._file_lock(src, dst):
             await run_in_executor(copy)
@@ -586,3 +578,41 @@ class HostWorkspaceBackend(
         with suppress(TimeoutError):
             await _shielded(self._close(process), anyio.current_time() + _REAP_GRACE)
         return denial, None
+
+
+def _refuse_non_regular_files(source: Path) -> None:
+    """Refuse a device, FIFO or socket at or inside `source`, as `read_bytes` does: reading one may never end."""
+    if source.is_symlink():
+        return
+    if source.is_dir():
+        entries = [Path(root, name) for root, _, files in os.walk(source) for name in files]
+    else:
+        entries = [source]
+    for entry in entries:
+        mode = entry.lstat().st_mode
+        if not (stat_module.S_ISREG(mode) or stat_module.S_ISLNK(mode)):
+            raise OSError(f'not a regular file: {str(entry)!r}')
+
+
+def _replace_with_copy(source: Path, destination: Path) -> None:
+    """Copy `source` beside `destination`, then `os.replace` it into place, so `destination` changes at once.
+
+    A symlink is copied as a symlink, at the top and inside a tree, and a symlink at `destination` is replaced
+    rather than written through.
+    """
+    _refuse_non_regular_files(source)
+    temporary = destination.with_name(f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+    try:
+        if source.is_symlink():
+            temporary.symlink_to(os.readlink(source))
+        elif source.is_dir():
+            shutil.copytree(source, temporary, symlinks=True)
+        else:
+            shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    except BaseException:
+        if temporary.is_dir() and not temporary.is_symlink():
+            shutil.rmtree(temporary, ignore_errors=True)
+        else:
+            temporary.unlink(missing_ok=True)
+        raise
