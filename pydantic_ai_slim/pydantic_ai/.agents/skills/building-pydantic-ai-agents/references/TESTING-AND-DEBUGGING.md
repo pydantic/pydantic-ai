@@ -42,7 +42,7 @@ Default split:
 `override` only replaces the model of the agent it is called on, so overriding the parent still sends the delegate's requests to the real provider. Keep each delegate reachable as an `Agent` (a module-level agent, or one passed in through `deps`) and override each one, giving the parent a `FunctionModel` that calls the delegating tool and each delegate a `TestModel` or `FunctionModel`.
 
 ```python
-from pydantic_ai import Agent, ModelResponse, RunContext, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
@@ -59,7 +59,9 @@ async def research(ctx: RunContext, topic: str) -> str:
 def parent_model(messages, info):
     if len(messages) == 1:
         return ModelResponse(parts=[ToolCallPart('research', {'topic': 'cats'})])
-    return ModelResponse(parts=[TextPart('done')])
+    # Second turn: repeat what the delegating tool returned
+    tool_return = next(p for p in messages[-1].parts if isinstance(p, ToolReturnPart))
+    return ModelResponse(parts=[TextPart(tool_return.content)])
 
 
 with (
@@ -67,6 +69,7 @@ with (
     researcher.override(model=TestModel(custom_output_text='cats are great')),
 ):
     result = parent.run_sync('Tell me about cats')
+    assert result.output == 'cats are great'
 ```
 
 Set `models.ALLOW_MODEL_REQUESTS = False` in the test suite so an agent you forgot to override fails loudly instead of calling a real model. See [Unit testing](https://pydantic.dev/docs/ai/guides/testing/).
