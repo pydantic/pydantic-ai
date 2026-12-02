@@ -392,14 +392,17 @@ decides after that request is counted:
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai_harness import DetectLoops
+from pydantic_ai_harness import DetectLoops, WrapUpAtLimits
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import SummarizingCompaction
 
 agent = Agent(
     '{{ anthropic:large }}',
     capabilities=[
         LocalWorkspace('.'),
         Coder(detect_loops=DetectLoops(action='error'), wrap_up_at_limits=False),
+        SummarizingCompaction(max_fraction=0.8),
+        WrapUpAtLimits(),
     ],
 )
 ```
