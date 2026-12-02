@@ -163,6 +163,8 @@ def test_coder_members_and_parameters() -> None:
     assert (delegation.include_self, delegation.agents, delegation.agent_folders) == (True, (), None)
     limits = next(item for item in coder.capabilities if isinstance(item, ToolOutputLimits))
     assert limits.id == 'coder_tool_output_limits'
+    loops = next(item for item in coder.capabilities if isinstance(item, DetectLoops))
+    assert (loops.action, loops.repeated_call_threshold) == ('nudge', None)
     assert isinstance(coder.for_agent(Agent(TestModel())), Coder)
 
 
@@ -419,6 +421,26 @@ async def test_coder_without_detect_loops_runs_into_the_request_limit(tmp_path: 
 
     with pytest.raises(UsageLimitExceeded):
         await agent.run('go', usage_limits=UsageLimits(request_limit=6))
+
+
+async def test_coder_edit_and_rerun_cycles_do_not_trigger_detect_loops(tmp_path: Path) -> None:
+    # Five edit-then-check cycles put five identical `read_file` calls in the 10-call window, each
+    # returning new content: `repeated_call_threshold=None` keeps `Coder` from nudging on progress.
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step >= 10:
+            return ModelResponse(parts=[TextPart('done')])
+        if step % 2 == 0:
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'b.txt', 'content': f'v{step // 2}\n'})])
+        return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'b.txt'})])
+
+    agent = Agent[object](
+        FunctionModel(respond), capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)]
+    )
+    result = await agent.run('go', usage_limits=UsageLimits(request_limit=15))
+
+    assert result.output == 'done'
+    assert not [part for message in result.all_messages() for part in message.parts if isinstance(part, LoopNudgePart)]
 
 
 def _keep_working(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

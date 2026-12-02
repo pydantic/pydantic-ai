@@ -177,9 +177,10 @@ Then capabilities that shape the run without adding tools:
    with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
    included, so consecutive delegate failures do not abort the parent. Running out on argument validation
    (see item 8) still ends the run, and usage limits still bound a model that never changes course.
-10. [`DetectLoops`](detect-loops.md)`()`, which asks the model to change its approach when it repeats the same calls or
-   text without progress (see [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in
-   `Coder().capabilities`. Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
+10. [`DetectLoops`](detect-loops.md)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
+   repeats the same calls with unchanged results or repeats text without progress (see
+   [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in `Coder().capabilities`.
+   Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
 11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
    instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
    `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
@@ -371,9 +372,10 @@ Provider-specific cache settings, such as `anthropic_cache`, take precedence ove
 and neither adds anything to a request or changes what the prompt cache sees until it acts, so a run that doesn't
 trigger them sends the same requests it would send without them.
 
-- [`DetectLoops`](detect-loops.md) notices when the agent repeats the same tool calls or text without making
-  progress, and adds a reminder to the conversation asking the model to change its approach. A false positive
-  costs one reminder, not the run.
+- [`DetectLoops`](detect-loops.md) notices when the agent repeats the same tool calls without changing results or
+  repeats text without making progress, and adds a reminder to the conversation asking the model to change its
+  approach. `Coder` sets `repeated_call_threshold=None` so edit-then-rerun test cycles don't false-positive while
+  `repeated_result` still catches stalled calls. A false positive costs one reminder, not the run.
 - [`WrapUpAtLimits`](wrap-up-at-limits.md) makes the run's last request a final answer when a `UsageLimits` limit,
   or the run's `timeout=`, is about to stop the run. That request keeps the tool definitions but lets the model
   call none of them, and asks it to answer with what it has and say what is left unfinished. Without it, the run
@@ -417,7 +419,7 @@ Recent releases changed these `Coder` defaults. Removed arguments still emit a `
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which creates the sandbox before the model's first request.
 - **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
-- **Loops and usage limits.** `Coder` bundles `DetectLoops` and `WrapUpAtLimits`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)).
+- **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` or `WrapUpAtLimits` next to `Coder`, move your instance into `Coder(detect_loops=..., wrap_up_at_limits=...)` or pass `False` so both copies don't run and enqueue duplicate prompts.
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
 - **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](../workspace.md#durable-execution) section.
 

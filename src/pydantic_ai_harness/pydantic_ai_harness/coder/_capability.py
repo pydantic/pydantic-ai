@@ -273,8 +273,10 @@ class Coder(CombinedCapability[AgentDepsT]):
         max_image_side: Longest side, in pixels, of an image `read_file` returns; a larger
             one is downscaled to it first. Needs Pillow, which the `coder` extra installs.
             `None` sends images at full size and drops the Pillow requirement.
-        detect_loops: Include `DetectLoops()`, which asks the model to change its approach when it
-            repeats the same calls or text without progress. It adds nothing to a request until it
+        detect_loops: Include `DetectLoops(repeated_call_threshold=None)`, which asks the model to change
+            its approach when it repeats the same calls with unchanged results or repeats text without
+            progress. `repeated_call_threshold` is off so edit-then-rerun test cycles don't false-positive
+            while `repeated_result` still catches stalled calls. It adds nothing to a request until it
             detects a loop. Pass a `DetectLoops` to use it in place of the bundled one, for example
             `DetectLoops(action='error')`, or `False` to leave it out, such as when the agent binds its own.
         wrap_up_at_limits: Include `WrapUpAtLimits()`, which makes the run's last allowed request give a
@@ -375,7 +377,7 @@ class Coder(CombinedCapability[AgentDepsT]):
             _ReportExhaustedRetries[AgentDepsT](),
         ]
         capabilities += [
-            *_bundled(detect_loops, DetectLoops[AgentDepsT]),
+            *_bundled(detect_loops, lambda: DetectLoops[AgentDepsT](repeated_call_threshold=None)),
             *_bundled(wrap_up_at_limits, WrapUpAtLimits[AgentDepsT]),
         ]
         if caching:

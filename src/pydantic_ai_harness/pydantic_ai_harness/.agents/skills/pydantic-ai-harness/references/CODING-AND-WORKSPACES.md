@@ -118,7 +118,7 @@ files as the agent reads, inlining up to 32,000 characters of them per conversat
 `RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True`,
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `caching=True`,
-`strict=False`.
+`strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
@@ -154,14 +154,16 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `cac
   `strict=None` leaves it to the provider. Tools bound next to Coder keep their own `strict`, but on
   Gemini a `strict=False` tool keeps the whole request on `AUTO`. See
   <https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode>.
-- **`DetectLoops` and `WrapUpAtLimits` are on by default**: a repeated call, result, or response gets
-  a nudge to change approach (`action='nudge'`), and the last request a usage limit or `timeout=` allows
-  gives a final answer instead of raising `UsageLimitExceeded` (a `delegate_task` child shares the
-  parent's budget, so reaching a limit inside a delegation still raises on the parent). Neither adds
-  anything to a request until it acts. `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)`
-  leave one out; pass an instance (`detect_loops=DetectLoops(action='error')`) to configure it rather
-  than binding a second copy next to `Coder`. `ReportRemainingBudget` is not bundled, since it adds a
-  status to every request.
+- **`DetectLoops` and `WrapUpAtLimits` are on by default**: `Coder` bundles
+  `DetectLoops(repeated_call_threshold=None)` (`action='nudge'`; `repeated_call_threshold` is off so
+  edit-then-rerun test cycles don't false-positive while `repeated_result` still catches stalled calls)
+  and `WrapUpAtLimits()`, so a stalled call or repeating response gets a nudge to change approach and
+  the last request a usage limit or `timeout=` allows gives a final answer instead of raising
+  `UsageLimitExceeded` (a `delegate_task` child shares the parent's budget, so reaching a limit inside a
+  delegation still raises on the parent). Neither adds anything to a request until it acts.
+  `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)` leave one out; pass an instance
+  (`detect_loops=DetectLoops(action='error')`) to configure it rather than binding a second copy next to
+  `Coder`. `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
   clash), each at its own trigger. List your `ToolOutputLimits` **after** `Coder` so it sees raw returns;
   listed before, it sees Coder's 64,000-char result. For `shell`, bands must sit under ~16,000 chars.
