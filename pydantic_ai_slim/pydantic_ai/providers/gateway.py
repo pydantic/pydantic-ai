@@ -142,16 +142,20 @@ def gateway_provider(
         route: The name of the provider or gateway endpoint to use to handle the request. If not provided, the default
             gateway endpoint for the API format will be used.
         api_key: The API key to use for authentication. If not provided, the `PYDANTIC_AI_GATEWAY_API_KEY`
-            environment variable will be used if available.
+            environment variable is used, then `LOGFIRE_API_KEY`: Gateway keys are Logfire API keys, so one
+            Logfire key can serve both, if it has Gateway access.
         base_url: The base URL to use for the Gateway. If not provided, the `PYDANTIC_AI_GATEWAY_BASE_URL`
             environment variable will be used if available. Otherwise, it is inferred from the API key's
             region, e.g. `https://gateway-us.pydantic.dev/proxy`.
         http_client: The HTTP client to use for the Gateway.
     """
-    api_key = api_key or os.getenv('PYDANTIC_AI_GATEWAY_API_KEY', os.getenv('PAIG_API_KEY'))
+    api_key = (
+        api_key or os.getenv('PYDANTIC_AI_GATEWAY_API_KEY', os.getenv('PAIG_API_KEY')) or os.getenv('LOGFIRE_API_KEY')
+    )
     if not api_key:
         raise UserError(
-            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or pass it via `gateway_provider(..., api_key=...)`'
+            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
+            ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)`'
             ' to use the Pydantic AI Gateway provider.'
         )
 

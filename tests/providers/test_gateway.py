@@ -147,13 +147,54 @@ def test_gateway_google_ws_bearer_auth_skips_unusable_clients():
 
 def test_init_gateway_without_api_key_raises_error(env: TestEnv):
     env.remove('PYDANTIC_AI_GATEWAY_API_KEY')
+    env.remove('PAIG_API_KEY')
+    env.remove('LOGFIRE_API_KEY')
     with pytest.raises(
         UserError,
         match=re.escape(
-            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or pass it via `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway provider.'
+            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
+            ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway'
+            ' provider.'
         ),
     ):
         gateway_provider('openai')
+
+
+@pytest.mark.parametrize(
+    ('variables', 'expected_key'),
+    [
+        pytest.param({'LOGFIRE_API_KEY': 'pylf_v1_us_logfire'}, 'pylf_v1_us_logfire', id='logfire-only'),
+        pytest.param(
+            {'PYDANTIC_AI_GATEWAY_API_KEY': 'pylf_v1_eu_gateway', 'LOGFIRE_API_KEY': 'pylf_v1_us_logfire'},
+            'pylf_v1_eu_gateway',
+            id='gateway-wins',
+        ),
+        pytest.param(
+            {'PAIG_API_KEY': 'pylf_v1_eu_paig', 'LOGFIRE_API_KEY': 'pylf_v1_us_logfire'},
+            'pylf_v1_eu_paig',
+            id='paig-wins',
+        ),
+    ],
+)
+async def test_gateway_api_key_from_environment(env: TestEnv, variables: dict[str, str], expected_key: str):
+    """The Gateway key comes from `PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`, else `LOGFIRE_API_KEY`.
+
+    The key's region still picks the base URL, so a Logfire key reaches its own region's Gateway.
+    """
+    for name in ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'LOGFIRE_API_KEY', 'PYDANTIC_AI_GATEWAY_BASE_URL'):
+        env.remove(name)
+    for name, value in variables.items():
+        env.set(name, value)
+
+    async with httpx2.AsyncClient() as http_client:
+        provider = gateway_provider('openai', http_client=http_client)
+        request = httpx2.Request('GET', f'{provider.base_url}models')
+        for hook in http_client.event_hooks['request']:
+            await hook(request)
+
+    assert request.headers['Authorization'] == f'Bearer {expected_key}'
+    region = expected_key.split('_')[2]
+    assert request.url.host == f'gateway-{region}.pydantic.dev'
 
 
 async def test_init_with_http_client():

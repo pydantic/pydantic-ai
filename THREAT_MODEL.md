@@ -223,6 +223,8 @@ Span attributes, both conversation IDs included, label telemetry; they don't pro
 
 Configuration also carries secrets. Request settings such as extra headers and bodies, native-tool credentials, and identifiers derived from a URL can hold credentials, because a URL can carry one in its user info, path or query. Keep them out of traces, frontend events, and durable activity names. A credential must reach only the service it was issued for. One that reaches another service, or an audience the application did not choose such as end users' browsers, breaks a boundary; one that reaches only the application's own traces or logs is a bug. A provider's `base_url` is part of that service: the provider sends its credentials there, OAuth subscription tokens included, and the Codex and ChatGPT providers inject theirs only over HTTPS and only to the `base_url` origin (host and port).
 
+With no Gateway key of its own (`api_key=`, `PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`), a `gateway/` model sends `LOGFIRE_API_KEY` to the Pydantic AI Gateway, which belongs to the platform that issues Logfire keys. It goes to the Gateway of the region the key names, or to `PYDANTIC_AI_GATEWAY_BASE_URL` when that is set, so an application that points that variable at its own proxy sends its Logfire key there too.
+
 Canonical guidance: [Logfire](docs/logfire.md), [instrumentation](docs/capabilities/instrumentation.md), [Pax telemetry](src/pydantic_ai_pax/docs/reference.md#telemetry-and-references), [Pax storage and authentication](src/pydantic_ai_pax/README.md), [tool output limits](docs/harness/tool-output-limits.md), and [work log stores](docs/harness/work-log.md#stores).
 
 ### Availability and resource lifetime
