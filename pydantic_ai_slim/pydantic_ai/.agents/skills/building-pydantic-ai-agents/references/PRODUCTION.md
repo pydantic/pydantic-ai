@@ -94,7 +94,29 @@ async def get_open_invoices(ctx: RunContext[Deps]) -> list[Invoice]:
 
 The Harness `Memory` capability is for the other case: a notebook the model itself writes and searches across runs, whose namespace is likewise resolved by your code (for example from `ctx.deps`), not by the model. See [Memory](https://pydantic.dev/docs/ai/harness/memory/).
 
-When several independent consumers (webhooks, queue workers, users) act on one account, key the `ConversationStore` conversation by the account or entity so they share one history: load it with the caller's scope, or create it the first time (`await store.load(account_id, scope=tenant) or Conversation(conversation_id=account_id)`), because `save` rejects a new `Conversation` whose ID already exists, and without a `scope=` two tenants with overlapping IDs would share one history. Expect the conflicts above: `save` raises `ConversationConflict` when another consumer saved first. Pydantic AI doesn't order runs per account, so if concurrent runs must not both act, serialize them per account yourself (a queue partitioned by account, or a lock) before the run.
+When several independent consumers (webhooks, queue workers, users) act on one account, key the `ConversationStore` conversation by the account or entity so they share one history. Make the conversation ID unique across tenants (`f'{tenant}:{account_id}'`), because `scope=` doesn't make overlapping IDs safe: it turns silent sharing into a permanent `ConversationConflict` for the tenant that saved second. Pass `scope=tenant` to both `load` and `save`, so it also checks that the caller owns the conversation; a `save` without it stores the conversation with no scope, and every later `load(..., scope=tenant)` then returns `None`. Create the conversation the first time, because `save` rejects a new `Conversation` whose ID already exists:
+
+```python {test="skip" lint="skip"}
+from pydantic_ai import Agent, Conversation
+from pydantic_ai.conversation_store import ConversationConflict, ConversationStore
+
+agent = Agent('openai:gpt-5.2')
+
+
+async def chat(store: ConversationStore, tenant: str, account_id: str, prompt: str) -> str:
+    conversation_id = f'{tenant}:{account_id}'
+    for _ in range(3):
+        conversation = await store.load(conversation_id, scope=tenant) or Conversation(conversation_id=conversation_id)
+        result = await agent.run(prompt, conversation=conversation)
+        try:
+            await store.save(result, scope=tenant)
+        except ConversationConflict:
+            continue  # another consumer saved first; run again only if repeating the turn's tool calls is safe
+        return result.output
+    raise ConversationConflict(conversation_id)
+```
+
+Pydantic AI doesn't order runs per account, so if concurrent runs must not both act, serialize them per account yourself (a queue partitioned by account, or a lock) before the run.
 
 ## Human approval that resumes later
 
