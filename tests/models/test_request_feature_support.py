@@ -264,12 +264,12 @@ async def test_request_features_match_the_profile(case: Case, allow_model_reques
     outcomes = {feature_id: outcome for feature_id, (_, outcome, _, _) in observed.items()}
     expected = {feature_id: _expected(case, feature, flag) for feature_id, (feature, _, flag, _) in observed.items()}
     assert outcomes == expected, f'{case.id}:\n' + '\n'.join(
-        f'{feature_id} (`{feature.flag}={flag}`): expected {expected[feature_id]}, got {outcome} {_describe(error)}'
+        f'{feature_id} (`{feature.flag}={flag}`): expected {expected[feature_id]}, got {outcome} {error!r}'
         for feature_id, (feature, outcome, flag, error) in observed.items()
         if outcome != expected[feature_id]
     )
     wrong_errors = {
-        feature_id: _describe(error)
+        feature_id: repr(error)
         for feature_id, (_, outcome, _, error) in observed.items()
         if outcome == 'raises'
         and (model_feature := MODEL_FEATURES.get(feature_id)) is not None
@@ -278,10 +278,6 @@ async def test_request_features_match_the_profile(case: Case, allow_model_reques
     assert not wrong_errors, (
         f'{case.id} refuses these without `ModelFeatureUnsupportedError` naming the feature: {wrong_errors}'
     )
-
-
-def _describe(error: BaseException | None) -> str:
-    return '' if error is None else f'{type(error).__name__}: {error}'
 
 
 def test_exceptions_name_known_cases_and_features():
