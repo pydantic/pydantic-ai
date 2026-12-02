@@ -64,6 +64,7 @@ class _StatusCapability(AbstractCapability[None]):
         return (_StatusPart,)
 
 
+@dataclass(kw_only=True)
 class _StatusNotice(InstructionCapabilityPart, namespace='test_frame_copies', name='notice'):
     pass
 
