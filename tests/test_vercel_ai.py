@@ -26,6 +26,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory, WrapModelRequestHandler
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
+from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -3039,8 +3040,9 @@ async def test_run_stream_native_tool_search_tool_kind_metadata(sdk_version: Lit
     assert tool_events == expectations[sdk_version]
 
 
-async def test_run_stream_tool_metadata_single_chunk():
-    """Test that a single data-carrying chunk in ToolReturnPart.metadata is yielded to the stream."""
+@pytest.mark.parametrize('durable_round_trip', [False, True], ids=['in-memory', 'durable'])
+async def test_run_stream_tool_metadata_single_chunk(durable_round_trip: bool):
+    """A metadata chunk is yielded both directly and after the `JSON_CODEC` round trip a durable engine journals it through."""
 
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo
@@ -3054,10 +3056,13 @@ async def test_run_stream_tool_metadata_single_chunk():
 
     @agent.tool_plain
     async def send_data() -> ToolReturn:
-        return ToolReturn(
+        result = ToolReturn(
             return_value='Data sent',
             metadata=DataChunk(type='data-custom', data={'key': 'value'}),
         )
+        if durable_round_trip:
+            result = JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+        return result
 
     request = SubmitMessage(
         id='foo',
@@ -3095,6 +3100,52 @@ async def test_run_stream_tool_metadata_single_chunk():
             {'type': 'finish-step'},
             {'type': 'finish'},
             '[DONE]',
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        ToolReturnPart(
+            tool_name='send_data', content={'type': 'data-custom', 'data': {'key': 'value'}}, tool_call_id='call_1'
+        ),
+        ToolReturnPart(
+            tool_name='send_data',
+            content={'type': 'data-custom', 'data': {'key': 'value'}},
+            tool_call_id='call_1',
+            metadata={'url': 'https://example.com/file.png', 'media_type': 'image/png'},
+        ),
+    ],
+    ids=['chunk-shaped-content', 'metadata-without-type'],
+)
+async def test_event_stream_does_not_interpret_non_chunks_as_serialized_metadata(part: ToolReturnPart):
+    """Tool content is never rehydrated, and a metadata dict without a chunk `type` is not a chunk.
+
+    Both are decided by the adapter's encoder alone, with no provider exchange involved, so the
+    tool result is fed to the event stream directly rather than through a recorded run.
+    """
+
+    async def event_generator():
+        yield FunctionToolResultEvent(part=part)
+
+    event_stream = VercelAIEventStream()
+    events = [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+        if '[DONE]' not in event
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {
+                'type': 'tool-output-available',
+                'toolCallId': 'call_1',
+                'output': {'type': 'data-custom', 'data': {'key': 'value'}},
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish'},
         ]
     )
 
@@ -3163,12 +3214,9 @@ async def test_run_stream_tool_metadata_multiple_chunks():
     )
 
 
-async def test_run_stream_tool_metadata_yields_data_chunks():
-    """Test that data-carrying chunks in ToolReturnPart.metadata are yielded to the stream.
-
-    Only data-carrying chunk types (DataChunk, SourceUrlChunk, SourceDocumentChunk,
-    FileChunk) are yielded; protocol-control chunks are filtered out by iter_metadata_chunks.
-    """
+@pytest.mark.parametrize('serialized', [False, True], ids=['instances', 'serialized'])
+async def test_run_stream_tool_metadata_yields_data_chunks(serialized: bool):
+    """Data-carrying metadata chunks are yielded, as instances or serialized dicts; protocol-control chunks are filtered out."""
 
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo
@@ -3182,17 +3230,18 @@ async def test_run_stream_tool_metadata_yields_data_chunks():
 
     @agent.tool_plain
     async def send_data() -> ToolReturn:
-        return ToolReturn(
-            return_value='Data sent',
-            metadata=[
-                SourceUrlChunk(source_id='src_1', url='https://example.com', title='Example'),
-                SourceDocumentChunk(source_id='doc_1', media_type='application/pdf', title='Doc', filename='doc.pdf'),
-                FileChunk(url='https://example.com/file.png', media_type='image/png'),
-                # Protocol-control chunk — filtered out by iter_metadata_chunks
-                ToolInputStartChunk(tool_call_id='call_x', tool_name='other'),
-                DataChunk(type='data-valid', data={'survived': True}),
-            ],
-        )
+        metadata = [
+            SourceUrlChunk(source_id='src_1', url='https://example.com', title='Example'),
+            SourceDocumentChunk(source_id='doc_1', media_type='application/pdf', title='Doc', filename='doc.pdf'),
+            FileChunk(url='https://example.com/file.png', media_type='image/png'),
+            # Protocol-control chunk — filtered out by iter_metadata_chunks
+            ToolInputStartChunk(tool_call_id='call_x', tool_name='other'),
+            # Non-default fields, so a rebuild that dropped one would change the output
+            DataChunk(type='data-valid', id='d1', data={'survived': True}, transient=True),
+        ]
+        if serialized:
+            return ToolReturn(return_value='Data sent', metadata=[chunk.model_dump(mode='json') for chunk in metadata])
+        return ToolReturn(return_value='Data sent', metadata=metadata)
 
     request = SubmitMessage(
         id='foo',
@@ -3226,7 +3275,7 @@ async def test_run_stream_tool_metadata_yields_data_chunks():
                 'filename': 'doc.pdf',
             },
             {'type': 'file', 'url': 'https://example.com/file.png', 'mediaType': 'image/png'},
-            {'type': 'data-valid', 'data': {'survived': True}},
+            {'type': 'data-valid', 'id': 'd1', 'data': {'survived': True}, 'transient': True},
             {'type': 'finish-step'},
             {'type': 'start-step'},
             {'type': 'text-start', 'id': IsStr()},
@@ -4594,6 +4643,57 @@ async def test_run_stream_cancelled():
         ]
     )
     assert not any(isinstance(event, dict) and event['type'] in {'error', 'finish'} for event in events)
+
+
+@pytest.mark.parametrize('sdk_version', [5, 6])
+async def test_run_stream_on_cancel_exception_mid_arguments(sdk_version: Literal[5, 6]):
+    """An exception `on_cancel` raises ends the stream with an `error` chunk in place of `abort`.
+
+    The run was still cancelled, so no `finish` chunk follows, as after `abort`.
+
+    The tool call the cancellation stopped mid-arguments is left as a cancelled run leaves it: `on_error` doesn't
+    announce it with `tool-input-available` on v5, which would have the client run it, or close it as failed on v6.
+    """
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        # Cancel once the adapter has taken the partial arguments, so the call is still streaming when the run stops.
+        yield {0: DeltaToolCall(name='get_weather', json_args='{"location": ', tool_call_id='call-weather')}
+        ctx = get_current_run_context()
+        assert ctx is not None
+        ctx.cancel()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+
+    @agent.tool_plain
+    def get_weather(location: str) -> str:
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    def on_cancel(cancelled: RunCancelled) -> None:
+        raise ValueError('Could not save the conversation')
+
+    adapter = VercelAIAdapter(
+        agent,
+        SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])]),
+        sdk_version=sdk_version,
+    )
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream(on_cancel=on_cancel))
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call-weather', 'toolName': 'get_weather'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call-weather', 'inputTextDelta': '{"location": '},
+            {'type': 'error', 'errorText': 'Could not save the conversation'},
+            {'type': 'finish-step'},
+            '[DONE]',
+        ]
+    )
 
 
 async def test_run_stream_native_cancellation_token():
@@ -7075,8 +7175,9 @@ async def test_adapter_tool_return_multimodal_always_serialized(tiny_image: Bina
     )
 
 
-async def test_adapter_dump_messages_with_tool_metadata_single_chunk():
-    """Test dumping messages where ToolReturnPart.metadata contains a single DataChunk."""
+@pytest.mark.parametrize('json_round_trip', [False, True], ids=['in-memory', 'persisted'])
+async def test_adapter_dump_messages_with_tool_metadata_single_chunk(json_round_trip: bool):
+    """A metadata chunk is dumped both directly and after documented history persistence."""
     messages = [
         ModelRequest(parts=[UserPromptPart(content='Send data')]),
         ModelResponse(
@@ -7101,6 +7202,9 @@ async def test_adapter_dump_messages_with_tool_metadata_single_chunk():
         ModelResponse(parts=[TextPart(content='Done')]),
     ]
 
+    if json_round_trip:
+        stored_messages = ModelMessagesTypeAdapter.dump_json(messages)
+        messages = ModelMessagesTypeAdapter.validate_json(stored_messages)
     ui_messages = VercelAIAdapter.dump_messages(messages)
     ui_message_dicts = [msg.model_dump() for msg in ui_messages]
 
@@ -10194,6 +10298,72 @@ async def test_adapter_load_filepart_ignores_non_dict_vendor_metadata():
     reloaded = VercelAIAdapter.load_messages(ui_messages)
     reloaded_part = message_part(reloaded, FilePart)
     assert reloaded_part.content.vendor_metadata is None
+
+
+def test_load_ignores_non_dict_provider_details():
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    forged: dict[str, Any] = {'pydantic_ai': {'provider_name': 'openai', 'provider_details': 'not-a-dict'}}
+    native_forged: dict[str, Any] = {
+        'pydantic_ai': {
+            'provider_name': 'openai',
+            'provider_details': 'not-a-dict',
+            'call_meta': {'provider_details': 'not-a-dict'},
+            'return_meta': {'provider_details': 'not-a-dict'},
+        }
+    }
+    ui_messages = [
+        UIMessage(
+            id='assistant-1',
+            role='assistant',
+            parts=[
+                ReasoningUIPart(text='Thinking', provider_metadata=forged),
+                FileUIPart(url='data:image/png;base64,iVBORw0K', media_type='image/png', provider_metadata=forged),
+                ToolOutputAvailablePart(
+                    type='tool-get_weather',
+                    tool_call_id='call-1',
+                    input={},
+                    output='Sunny',
+                    call_provider_metadata=forged,
+                ),
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-2',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata=native_forged,
+                ),
+                # A non-dict `call_meta`/`return_meta` value falls back to the valid top-level one.
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-3',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata={
+                        'pydantic_ai': {**native_forged['pydantic_ai'], 'provider_details': {'status': 'completed'}}
+                    },
+                ),
+            ],
+        )
+    ]
+
+    response = VercelAIAdapter.load_messages(ui_messages)[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [
+            ('ThinkingPart', None),
+            ('FilePart', None),
+            ('ToolCallPart', None),
+            ('NativeToolCallPart', None),
+            ('NativeToolReturnPart', None),
+            ('NativeToolCallPart', {'status': 'completed'}),
+            ('NativeToolReturnPart', {'status': 'completed'}),
+        ]
+    )
 
 
 async def test_adapter_builtin_tool_part_with_provider_metadata():
