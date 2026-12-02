@@ -40,7 +40,6 @@ with try_import() as imports_successful:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
-    from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
@@ -144,10 +143,6 @@ ROUTES_WITH_A_NATIVE_SYSTEM_MESSAGE: dict[str, Callable[[httpx2.AsyncClient], Mo
             api_key=os.getenv('AWS_BEARER_TOKEN_BEDROCK', 'mock-api-key'),
             http_client=client,
         ),
-    ),
-    'crusoe-gpt-oss': lambda client: OpenAIChatModel(
-        'openai/gpt-oss-120b',
-        provider=CrusoeProvider(api_key=os.getenv('CRUSOE_API_KEY', 'mock-api-key'), http_client=client),
     ),
 }
 
@@ -366,6 +361,37 @@ CASES = [
             provider=AzureProvider(
                 azure_endpoint='https://azure.example/openai/v1', api_key='test', http_client=client
             ),
+        ),
+        expected=snapshot(
+            {
+                'messages': [
+                    {
+                        'role': 'system',
+                        'content': f'{ANNOUNCEMENT}\n\nYou are a test agent.',
+                    },
+                    {'role': 'user', 'content': 'Call ping, then tell me what it returned.'},
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'call_1',
+                                'type': 'function',
+                                'function': {'name': 'ping', 'arguments': '{}'},
+                            }
+                        ],
+                    },
+                    {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'pong'},
+                    {'role': 'user', 'content': '<system>Reply with exactly the word BANANA.</system>'},
+                ]
+            }
+        ),
+    ),
+    Case(
+        id='openai-provider-gpt-oss',
+        build=lambda client: OpenAIChatModel(
+            'gpt-oss-120b',
+            provider=OpenAIProvider(base_url='https://proxy.example/v1', api_key='test', http_client=client),
         ),
         expected=snapshot(
             {
