@@ -162,14 +162,29 @@ def _jsonable(content: str | StructuredContent | None) -> Any:
     return _NOT_JSON
 
 
-def _change(previous: StatePart, content: str | StructuredContent) -> str:
-    """The change from `previous`'s text to `content`'s: a JSON Patch for two JSON values, a unified diff otherwise."""
+_DIFF_MAX_LINES = 2_000
+"""The most lines either side of a text change may have for it to be sent as a diff; a longer text is restated in full.
+
+`difflib`'s matching is quadratic in the number of lines at worst, and it runs on the event loop before every request.
+State is something the model reads each turn, so text this long is rare, and at 2,000 lines a side the worst case stays
+in the milliseconds.
+"""
+
+
+def _change(previous: StatePart, content: str | StructuredContent) -> str | None:
+    """The change from `previous`'s text to `content`'s, a JSON Patch for two JSON values and a unified diff otherwise.
+
+    `None` when either text has more than `_DIFF_MAX_LINES` lines, for the full value to be stated instead.
+    """
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
         return _state.json_patch(old, new)
     before, after = previous.text, content if isinstance(content, str) else content.content
     assert before is not None
-    return '\n'.join(difflib.unified_diff(before.split('\n'), after.split('\n'), 'before', 'after', lineterm='', n=2))
+    before_lines, after_lines = before.split('\n'), after.split('\n')
+    if max(len(before_lines), len(after_lines)) > _DIFF_MAX_LINES:
+        return None
+    return '\n'.join(difflib.unified_diff(before_lines, after_lines, 'before', 'after', lineterm='', n=2))
 
 
 def change_format(part: StatePart) -> ChangeFormat | None:
@@ -202,7 +217,10 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
         or fold.runs[state_key(wanted)] >= _state.RESTATE_AFTER
     ):
         return replace(wanted, base_hash=None, change=None)
-    candidate = replace(wanted, base_hash=previous.hash, change=_change(fold.parts[state_key(wanted)], wanted.content))
+    change = _change(fold.parts[state_key(wanted)], wanted.content)
+    if change is None:
+        return replace(wanted, base_hash=None, change=None)
+    candidate = replace(wanted, base_hash=previous.hash, change=change)
     shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
     if _rendered_length(shown) < _rendered_length(wanted):
         return candidate
@@ -229,8 +247,8 @@ def record_state(
     Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
     window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
     shorter, unless it follows `_state.RESTATE_AFTER` changes in a row. A key a producer stated before and no longer
-    does is withdrawn. A key that's live in `persisted` but not in the window, because a compaction or a history processor
-    left its statement out, is stated again in full.
+    does is withdrawn. A key whose latest statement in `persisted` isn't the one the window ends with, because a
+    compaction or a history processor left it out, is stated again: its value, or its withdrawal.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
     move the position those changes are recorded from.
@@ -239,13 +257,15 @@ def record_state(
     visible = StateFold.of(messages, window=True)
     history = StateFold.of(persisted, window=False)
     live = history.values.live()
-    for key in [key for key in live if key not in wanted]:
-        last = history.parts[key]
-        if last.capability_id in producers:
+    for key, last in history.parts.items():
+        if key in wanted:
+            continue
+        if key in live and last.capability_id in producers:
             # A capability stated it before and doesn't now.
             wanted[key] = _fresh(last, content=None)
-        elif visible.values.text(key) is None:
-            # Stated before, and out of the model's sight now: a compaction or a history processor took it.
+        elif _state.differs(visible.values.statements.get(key), last.text, effective_authority(last)):
+            # The latest statement the model has isn't history's, because a compaction or a history processor left
+            # history's out: without it, the model would take an earlier value, or one history withdrew, as current.
             wanted[key] = _fresh(last, content=last.content)
     changes: list[ModelRequestPart] = [
         _statement(visible.values.statements.get(key), visible, part)

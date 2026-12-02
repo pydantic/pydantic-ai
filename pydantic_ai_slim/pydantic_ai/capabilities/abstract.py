@@ -811,10 +811,22 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return None
 
     def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
-        """The state each capability in this tree states, with the authority it states it at, in dispatch order."""
-        if type(self).get_state is AbstractCapability.get_state:
+        """The state each capability in this tree states, with the authority it states it at, in composition order.
+
+        A capability that defers loading isn't asked until it's loaded: its `get_state` may need what loading sets up.
+        """
+        if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []
         return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, self._effective_authority)]  # pyright: ignore[reportPrivateUsage]
+
+    def _states_now(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this capability's tree may state its state this request: it doesn't defer loading, or it's loaded.
+
+        The gate every other hook of a deferred capability has, so a deferred group's members wait for the group.
+        """
+        return self.defer_loading is not True or (
+            self.id is not None and ctx._is_deferred_capability_dispatch_active(self.id)  # pyright: ignore[reportPrivateUsage]
+        )
 
     @property
     def _state_on_change(self) -> Literal['append', 'rewrite']:

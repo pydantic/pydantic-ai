@@ -313,7 +313,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         # A subclass that overrides `get_state` decides what the wrapper says. Otherwise the wrapped tree's state passes
-        # through, at no more authority than the wrapper has.
+        # through, at no more authority than the wrapper has. A wrapper that defers loading keeps the wrapped tree's state
+        # back until it's loaded.
+        if not self._states_now(ctx):
+            return []
         if type(self).get_state is not WrapperCapability.get_state:
             return super()._collect_state(ctx)
         return [

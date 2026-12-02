@@ -2258,16 +2258,14 @@ def _get_state(
     """The state the capabilities state this request, and the ids of the capabilities that state any.
 
     A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
-    authority; one that defers loading states it once it's loaded. `record_state` records what changed after the hooks,
-    naming each capability as `lowered_block_id` does, so a later run knows whose a key was.
+    authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
+    `record_state` records what changed after the hooks, naming each capability as `lowered_block_id` does, so a later
+    run knows whose a key was.
     """
     statements: dict[StateKey, StateStatement] = {}
     producers: set[str] = set()
     for source in ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
-        # A deferred capability has an `id`, which is how its load is recorded.
-        if capability.defer_loading is True and capability.id not in ctx.deps.loaded_capability_ids:
-            continue
         # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
         capability_id = lowered_block_id(capability)
         producers.add(capability_id)

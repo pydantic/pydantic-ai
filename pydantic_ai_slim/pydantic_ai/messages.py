@@ -5312,15 +5312,18 @@ class CapabilityPart:
         if self.rendering.voice == 'instruction':
             if not isinstance(content, str):
                 raise UserError(f"{owner} speaks in the application's voice, so its `content` must be a string.")
-            # Text read from a workspace never has more authority than that workspace, whatever source the part names.
-            origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
-            if (
-                origin is not None
-                and _lower_authority(origin.authority, self.source.authority) != self.source.authority
-            ):
-                self.source = origin
+            self._lower_to_text_origin(content)
         elif self.scope == 'request':
             raise UserError(f"{owner} is data; only an `InstructionCapabilityPart` can have `scope='request'`.")
+
+    def _lower_to_text_origin(self, content: object) -> None:
+        """Lower the source to the workspace `content` was read from, if it's an `OperatorText` with less authority.
+
+        Text read from a workspace never has more authority than that workspace, whatever source the part names.
+        """
+        origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
+        if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
+            self.source = origin
 
     def __init_subclass__(
         cls,
@@ -5705,6 +5708,12 @@ class _StateContentPart(CapabilityPart, _register=False):
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return '' if self.content is None else self.content
 
+    def _check_voice(self, owner: str) -> None:
+        super()._check_voice(owner)
+        # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
+        # workspace caps it the same way.
+        self._lower_to_text_origin(self.content)
+
 
 @dataclass(repr=False, kw_only=True)
 class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='state'):
@@ -5803,8 +5812,12 @@ class _RenderedStatePart(StatePart, _register=False):
     """A statement of a state key as `prepare_messages` renders it for one request: its change, or its full value.
 
     Never stored: it's made from a [`StatePart`][pydantic_ai.messages.StatePart] in the window the model sees, with the
-    form that statement takes given the earlier ones the model has.
+    form that statement takes given the earlier ones the model has. It keeps the statement's `kind`, which names the
+    stream in the application's voice, so a subclass's statements never read as the core kind's of the same key.
     """
+
+    _registered_kind: ClassVar[str | None] = None
+    """Unregistered: it takes the `kind` of the statement it renders, whichever kind that is."""
 
     form: Literal['full', 'diff', 'json-patch'] = 'full'
     """What the model is sent: the full value, a unified diff or a JSON Patch."""
@@ -5828,6 +5841,7 @@ class _RenderedStatePart(StatePart, _register=False):
             timestamp=part.timestamp,
             record_id=part.record_id,
             rendering=part.rendering,
+            kind=part.kind,
             form=form,
             inline_system=inline_system,
         )
