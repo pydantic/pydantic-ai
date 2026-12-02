@@ -22,7 +22,7 @@ For OpenAI web search, use the Responses API model prefix (`openai-responses:`),
 Set `external_web_access=False` on `WebSearch` or `WebSearchTool` to restrict OpenAI Responses web search to cached
 or indexed content.
 
-For DeepSeek native web search and fetch, use `DeepSeekResponsesModel` with `deepseek-flash`, and pass the complete history back to it to reuse signed page context.
+For DeepSeek native web search and fetch, use `DeepSeekChatModel` or `DeepSeekResponsesModel` with `deepseek-flash`, not the `deepseek:` prefix, and pass the complete history back to reuse signed page context. Beside function tools, DeepSeek can skip the search or the read; use a local fallback with `native=False` there.
 
 Restricting settings (`allowed_domains`, `blocked_domains`, `max_uses`, and `external_web_access=False` on web search;
 the first three on web fetch) are not dropped silently. On a model whose native tool can't apply one that is set
