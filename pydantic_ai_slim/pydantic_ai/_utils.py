@@ -1146,14 +1146,6 @@ def is_google_files_api_url(url: str) -> bool:
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
 
 
-def names_google_files_api_file(url: str) -> bool:
-    """Whether a URL starts with the `v1` or `v1beta` Google Files API file prefix, compared literally.
-
-    Matches every URL `is_google_files_api_url` does.
-    """
-    return is_google_files_api_url(url) or url.startswith('https://generativelanguage.googleapis.com/v1/files')
-
-
 def is_text_like_media_type(media_type: str) -> bool:
     """Check if a media type represents text-like content.
 

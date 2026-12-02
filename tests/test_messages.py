@@ -1413,7 +1413,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
         ImageUrl('https://example.com/chart.png', force_download=True),
         DocumentUrl('s3://bucket/report.pdf'),
         UploadedFile('file-1', 'openai'),
-        DocumentUrl('https://generativelanguage.googleapis.com/v1/files/abc123', media_type='application/pdf'),
+        DocumentUrl('https://generativelanguage.googleapis.com/v1beta/files/abc123', media_type='application/pdf'),
     ]
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=items, tool_call_id='c')])

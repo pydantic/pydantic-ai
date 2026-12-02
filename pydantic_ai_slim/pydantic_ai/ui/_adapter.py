@@ -218,9 +218,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     dropped with a warning before the messages are passed to the agent, mirroring how
     [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] filters
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. A `FileUrl` whose URL is a Google Files API
-    file (`https://generativelanguage.googleapis.com/v1/files/...` or `/v1beta/files/...`) is
-    treated as an uploaded file too. This applies both to uploaded files in user content and to
-    those nested in tool return parts.
+    file (`https://generativelanguage.googleapis.com/v1beta/files/...`) is treated as an uploaded
+    file too. This applies both to uploaded files in user content and to those nested in tool
+    return parts.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
@@ -354,9 +354,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
           Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model
           provider fetches using the server-side IAM role, so it should only be accepted
           from trusted frontends. A `FileUrl` whose URL is a Google Files API file
-          (`https://generativelanguage.googleapis.com/v1/files/...` or `/v1beta/files/...`)
-          is treated as an uploaded file. This applies both to uploaded files in user content
-          and to those nested in tool return parts.
+          (`https://generativelanguage.googleapis.com/v1beta/files/...`) is treated as an
+          uploaded file. This applies both to uploaded files in user content and to those
+          nested in tool return parts.
         - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart] and
           [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] entries at
           the end of the history that don't have a matching entry in
@@ -542,7 +542,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 if scheme and scheme not in self.allowed_file_url_schemes:
                     disallowed_schemes.add(scheme)
                     continue
-                if not self.preserve_file_data and _utils.names_google_files_api_file(item.url):
+                if not self.preserve_file_data and _utils.is_google_files_api_url(item.url):
                     dropped_uploaded_file_providers.add('google')
                     continue
                 item = self._sanitize_file_url(item, reset_force_download_values)
@@ -591,7 +591,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             if scheme and scheme not in self.allowed_file_url_schemes:
                 disallowed_schemes.add(scheme)
                 return False, content
-            if not self.preserve_file_data and _utils.names_google_files_api_file(content.url):
+            if not self.preserve_file_data and _utils.is_google_files_api_url(content.url):
                 dropped_uploaded_file_providers.add('google')
                 return False, content
             return True, self._sanitize_file_url(content, reset_force_download_values)

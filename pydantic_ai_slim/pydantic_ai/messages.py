@@ -1112,7 +1112,7 @@ def _check_file_provenance(value: Any) -> Any:
         if mapping.get('kind') == 'uploaded-file' or not (
             isinstance(url, str)
             and urlparse(url).scheme.lower() in ('http', 'https')
-            and not _utils.names_google_files_api_file(url)
+            and not _utils.is_google_files_api_url(url)
         ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
