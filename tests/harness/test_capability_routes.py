@@ -177,7 +177,7 @@ _DELEGATES_TO_SELF = (
 _BACKGROUND_SKIP = (
     "`BackgroundTools` ends the run with `SkipToolExecution` when a `before_tool_execute` hook, such as `Permissions`' "
     'deny rule, skips a call it runs in the background, instead of delivering the skip result '
-    '(`background_tools/_capability.py`, `wrap_tool_execute`)'
+    '(https://github.com/pydantic/pydantic-ai/issues/15919)'
 )
 
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
