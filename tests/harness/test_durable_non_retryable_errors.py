@@ -8,6 +8,7 @@ run the agent through the capability as a deployed worker would.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import timedelta
@@ -370,13 +371,21 @@ class TestAzureDurableTask:
         worker = InMemoryWorker()
         policy = task.RetryPolicy(first_retry_interval=timedelta(seconds=1), max_number_of_attempts=3)
         agent, calls = failing_tool_agent('tool-retry', AzureDurableTaskDurability(tool_options=policy), make_error)
+        original = make_error()
+        rebuilt_type, message = (
+            (UserError, f'{type(original).__name__}: {original}')
+            if isinstance(original, NOT_REBUILT_FROM_MESSAGE)
+            else (type(original), str(original))
+        )
 
         with registered_agent(worker, agent):
             handle = schedule_agent(worker, agent, 'Hi', deps=None)
             worker.run_until_idle()
             assert worker.timers == []
-            with pytest.raises(OrchestrationFailedError):
+            with pytest.raises(OrchestrationFailedError, match=f'failed: {re.escape(message)}$') as raised:
                 completed(worker, handle)
+        # The orchestration sees the tool's error rebuilt as its class, not `durabletask`'s `TaskFailedError`.
+        assert raised.value.failure_details.error_type == f'{rebuilt_type.__module__}.{rebuilt_type.__qualname__}'
         assert calls == ['act']
 
 
