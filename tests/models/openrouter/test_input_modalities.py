@@ -24,7 +24,10 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.providers import openrouter as openrouter_providers
-    from pydantic_ai.providers._openrouter_input_modalities import OPENROUTER_INPUT_MODALITIES
+    from pydantic_ai.providers._openrouter_input_modalities import (
+        OPENROUTER_INPUT_MODALITIES,
+        OPENROUTER_NO_FORCED_TOOL_CHOICE,
+    )
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
     from ..mock_openai import MockOpenAI, get_mock_chat_completion_kwargs
@@ -41,6 +44,8 @@ INPUT_MODALITIES = {
     'google/gemini-3-flash-preview': ('image',),
 }
 
+NO_FORCED_TOOL_CHOICE = frozenset({'acme/vision', 'acme/vision:free'})
+
 SCREENSHOT = BinaryContent(b'\x89PNG', media_type='image/png', identifier='screenshot')
 SCREENSHOT_NOTE = 'File screenshot (image/png, 4 bytes) was not sent: this model cannot read images.'
 
@@ -48,6 +53,11 @@ SCREENSHOT_NOTE = 'File screenshot (image/png, 4 bytes) was not sent: this model
 @pytest.fixture(autouse=True)
 def input_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(openrouter_providers, 'OPENROUTER_INPUT_MODALITIES', INPUT_MODALITIES)
+
+
+@pytest.fixture(autouse=True)
+def no_forced_tool_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(openrouter_providers, 'OPENROUTER_NO_FORCED_TOOL_CHOICE', NO_FORCED_TOOL_CHOICE)
 
 
 def file_input_flags(profile: ModelProfile) -> dict[str, bool | None]:
@@ -162,6 +172,29 @@ class TestOpenRouterInputModalities:
         assert ('image_url' in sent) is not noted
 
 
+class TestOpenRouterForcedToolChoice:
+    def test_listed_model_has_forced_tool_choice_off(self):
+        model = OpenRouterModel('acme/vision', provider=OpenRouterProvider(api_key='test'))
+        assert model.profile.get('supports_forced_tool_choice') is False
+
+    def test_listed_variant_has_forced_tool_choice_off(self):
+        model = OpenRouterModel('acme/vision:free', provider=OpenRouterProvider(api_key='test'))
+        assert model.profile.get('supports_forced_tool_choice') is False
+
+    @pytest.mark.parametrize('model_name', ['acme/omni', 'acme/vision:batch'])
+    def test_unlisted_model_keeps_forced_tool_choice(self, model_name: str):
+        model = OpenRouterModel(model_name, provider=OpenRouterProvider(api_key='test'))
+        assert model.profile.get('supports_forced_tool_choice') is True
+
+    def test_user_profile_wins_over_snapshot(self):
+        model = OpenRouterModel(
+            'acme/vision',
+            provider=OpenRouterProvider(api_key='test'),
+            profile=ModelProfile(supports_forced_tool_choice=True),
+        )
+        assert model.profile.get('supports_forced_tool_choice') is True
+
+
 def test_committed_snapshot_is_sorted_and_holds_only_file_kinds():
     """The snapshot is as `scripts/update_openrouter_input_modalities.py` writes it, so a refresh diffs line by line."""
     assert OPENROUTER_INPUT_MODALITIES
@@ -171,3 +204,8 @@ def test_committed_snapshot_is_sorted_and_holds_only_file_kinds():
         for model_id, kinds in OPENROUTER_INPUT_MODALITIES.items()
         if kinds != tuple(kind for kind in ('image', 'audio', 'video') if kind in kinds)
     ] == []
+
+
+def test_committed_no_forced_tool_choice_ids_are_listed_models():
+    assert OPENROUTER_NO_FORCED_TOOL_CHOICE
+    assert all('/' in model_id for model_id in OPENROUTER_NO_FORCED_TOOL_CHOICE)

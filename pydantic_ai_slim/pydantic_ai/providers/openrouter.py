@@ -26,7 +26,7 @@ from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModel
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.profiles.zai import _glm_5_3_schema_profile  # pyright: ignore[reportPrivateUsage]
 
-from ._openrouter_input_modalities import OPENROUTER_INPUT_MODALITIES
+from ._openrouter_input_modalities import OPENROUTER_INPUT_MODALITIES, OPENROUTER_NO_FORCED_TOOL_CHOICE
 
 try:
     from openai import AsyncOpenAI
@@ -337,6 +337,12 @@ class OpenRouterProvider(_OpenAISDKProvider):
         # Looked up by the full model ID, as OpenRouter lists it: aliases such as `~openai/gpt-sol-latest` and
         # variants such as `:free` are listed under their own IDs.
         input_modalities_profile = _input_modalities_profile(model_name)
+        # OpenRouter answers 404 "No endpoints found that can handle the requested parameters" for a forced tool choice
+        # on a model whose endpoints all lack `tool_choice`. `supported_parameters` covers all of a model's endpoints, so
+        # an `openrouter_provider` that pins one can still reach an endpoint that refuses a forced choice.
+        no_forced_tool_choice_profile = (
+            ModelProfile(supports_forced_tool_choice=False) if model_name in OPENROUTER_NO_FORCED_TOOL_CHOICE else None
+        )
 
         # OpenRouter exposes latest-model aliases as `~provider/model`; strip the
         # alias marker before using the provider prefix for profile selection.
@@ -395,8 +401,9 @@ class OpenRouterProvider(_OpenAISDKProvider):
         #    (e.g. `_openrouter_google_model_profile` installs `_OpenRouterGoogleJsonSchemaTransformer`), and video input
         #    is off unless a later layer turns it on.
         # 2. Upstream profile — model-specific traits from the lab's profile function.
-        # 3. OpenRouter's model list: the image, audio and video input flags from the snapshot in
-        #    `_openrouter_input_modalities`, for a model it lists. OpenRouter routes only to endpoints that take the
+        # 3. OpenRouter's model list: the image, audio and video input flags, and `supports_forced_tool_choice=False`
+        #    for a model with no `tool_choice` endpoint, from the snapshot in `_openrouter_input_modalities`, for a
+        #    model it lists. OpenRouter routes only to endpoints that take the
         #    request's kinds of file, so what it lists beats the upstream profile, which describes the lab's own API.
         # 4. Gateway-specific overrides — wins on every key it sets, because the upstream profile can't know what
         #    the OpenRouter gateway adds (web plugin, file URLs, custom thinking field, cache capabilities). OpenRouter
@@ -415,6 +422,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
             ),
             profile,
             input_modalities_profile,
+            no_forced_tool_choice_profile,
             OpenRouterModelProfile(
                 openai_chat_send_back_thinking_parts='field',
                 openai_chat_thinking_field='reasoning',
