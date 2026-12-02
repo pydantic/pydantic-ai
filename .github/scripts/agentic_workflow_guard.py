@@ -1932,6 +1932,38 @@ def check_at_claude_maintainer_threads(workflows_dir: Path = WORKFLOWS_DIR) -> l
     return violations
 
 
+def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
+    """Every checkout in `at-claude.yml` must take the default branch, so the setup steps after it run its code.
+
+    `claude-code-action` checks out the pull request itself, after the setup steps.
+    """
+    source = workflows_dir / 'at-claude.yml'
+    if not source.is_file():
+        return [Violation(str(source), 'at-claude-setup-checkout', '@claude workflow is missing.')]
+    jobs = _as_mapping(_as_mapping(yaml.safe_load(source.read_text(encoding='utf-8'))).get('jobs'))
+    offending: list[str] = []
+    for name, raw_job in jobs.items():
+        steps = _as_mapping(raw_job).get('steps')
+        for step in map(_as_mapping, steps if _is_object_sequence(steps) else ()):
+            if (
+                str(step.get('uses', '')).partition('@')[0] == 'actions/checkout'
+                and _as_mapping(step.get('with')).get('ref') != DEFAULT_BRANCH_REF
+            ):
+                offending.append(name)
+                break
+    if not offending:
+        return []
+    return [
+        Violation(
+            str(source),
+            'at-claude-setup-checkout',
+            f'Every `actions/checkout` step must set `ref: {DEFAULT_BRANCH_REF}`, so the setup steps after it run '
+            "the default branch's code; `claude-code-action` checks out the pull request itself. Jobs: "
+            f'{", ".join(f"`{name}`" for name in offending)}.',
+        )
+    ]
+
+
 def changed_files(base_ref: str) -> list[str]:
     """Return paths changed relative to `base_ref` (empty if git can't resolve it)."""
     try:
@@ -1990,6 +2022,7 @@ def run_checks(
     violations += check_provider_health_monitor(workflows_dir)
     violations += check_assigned_alert_metadata_gate(workflows_dir)
     violations += check_at_claude_maintainer_threads(workflows_dir)
+    violations += check_at_claude_setup_checkout(workflows_dir)
     if compatibility is not None:
         violations += check_compiler_version_compatibility(locks, compatibility)
     if changed:

@@ -31,6 +31,7 @@ from agentic_workflow_guard import (
     check_ai_credits_accounting,
     check_assigned_alert_metadata_gate,
     check_at_claude_maintainer_threads,
+    check_at_claude_setup_checkout,
     check_awf_binary_version,
     check_compiled_runner_contract,
     check_compiler_version_compatibility,
@@ -3337,3 +3338,26 @@ jobs:
     violations = check_at_claude_maintainer_threads(workflows)
 
     assert [violation.message for violation in violations] == expected
+
+
+@pytest.mark.parametrize(
+    ('ref', 'count', 'jobs'),
+    [
+        pytest.param('', 1, '`at-claude`', id='no-ref'),
+        pytest.param('ref: ${{ github.sha }}\n', 1, '`at-claude`', id='event-sha'),
+        pytest.param('ref: ${{ github.event.pull_request.head.sha }}\n', 1, '`at-claude`', id='pr-head'),
+        pytest.param('', -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
+    ],
+)
+def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, ref: str, count: int, jobs: str):
+    """Without `ref:`, a pull request review event checks out the merge commit, whose `Makefile` the setup steps run."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', source)
+    assert check_at_claude_setup_checkout(workflows) == []
+
+    default_branch = 'ref: ${{ github.event.repository.default_branch }}\n'
+    _write(workflows / 'at-claude.yml', source.replace(default_branch, ref, count))
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.check == 'at-claude-setup-checkout'
+    assert violation.message.endswith(f'Jobs: {jobs}.')
