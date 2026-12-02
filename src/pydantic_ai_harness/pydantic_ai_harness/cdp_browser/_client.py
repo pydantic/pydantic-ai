@@ -116,6 +116,8 @@ async def launch_chrome(
             '--remote-debugging-port=0',
             '--no-first-run',
             '--no-default-browser-check',
+            '--disable-blink-features=AutomationControlled',
+            '--window-size=1280,900',
             *extra_args,
             'about:blank',
         ]
