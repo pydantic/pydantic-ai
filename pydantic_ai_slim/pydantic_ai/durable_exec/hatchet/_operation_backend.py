@@ -58,7 +58,11 @@ from pydantic_ai.durable_exec._operation_names import (
     JournalOperationNamer,
 )
 from pydantic_ai.durable_exec._retry_after import model_error_retry_after
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    ResolvedOutputModeResult,
+    mark_streamed_before_failing,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -159,7 +163,10 @@ _RETRY_AFTER_MAXIMUM = 60.0
 _ERROR_PREFIX = 'pydantic_ai_error:'
 """Marks a task failure message that holds an encoded error, which the durable task rebuilds."""
 
-_response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
+# What a streamed request produced before failing: a response, with its resolved output mode when the run resolved one.
+_streamed_adapter: TypeAdapter[ModelResponse | ResolvedOutputModeResult] = TypeAdapter(
+    ModelResponse | ResolvedOutputModeResult
+)
 
 
 class TaskOutput(BaseModel):
@@ -196,7 +203,7 @@ def _model_error_message(error: ModelAPIError) -> str:
     streamed = streamed_before_failing(error)
     model_error: JsonValue = {
         'error': encoded,
-        'streamed': _response_adapter.dump_python(streamed, mode='json') if streamed is not None else None,
+        'streamed': _streamed_adapter.dump_python(streamed, mode='json') if streamed is not None else None,
     }
     return _encoded_error_message('model_error', model_error, str(error))
 
@@ -216,7 +223,7 @@ def _rebuild_error(error: TaskRunError) -> BaseException | None:
         model_error = cast(dict[str, Any], payload)
         rebuilt = decode_model_error(model_error['error'])
         if rebuilt is not None and (streamed := model_error.get('streamed')) is not None:
-            mark_streamed_before_failing(rebuilt, _response_adapter.validate_python(streamed))
+            mark_streamed_before_failing(rebuilt, _streamed_adapter.validate_python(streamed))
         return rebuilt
     if kind == 'retry_model_request':
         model = cast(dict[str, Any], payload).get('model') if isinstance(payload, dict) else None
