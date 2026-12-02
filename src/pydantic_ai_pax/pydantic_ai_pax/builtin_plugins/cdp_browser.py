@@ -196,6 +196,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 defer_loading=True,
                 headless=settings.headless,
                 allow_headless_override=True,
+                allow_keep_open=True,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
                 user_data_dir=profile_dir,
@@ -342,6 +343,8 @@ class CDPBrowserSource(Generic[DepsT]):
         return f'Saved {row.label}.'
 
     def reset(self, row: FieldRow) -> str:
+        if row.key in ('download_chrome', 'download_cloakbrowser'):
+            return 'Nothing to reset.'
         data = self.settings.model_dump(mode='json')
         del data[row.key]
         self.save(CDPBrowserSettings.model_validate(data))
@@ -364,12 +367,12 @@ class CDPBrowserSource(Generic[DepsT]):
         return CDPBrowserSettings.model_validate(data)
 
 
-async def _download_chrome_action(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> str:
+async def _download_chrome_action(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> list[str]:
     """Download Chrome for Testing for the current OS and save its path as `chrome_path`."""
     try:
         plat = chrome_for_testing_platform()
     except RuntimeError as exc:
-        return str(exc)
+        return [str(exc)]
     dest = state_dir() / 'chrome-for-testing'
     downloaded: list[Path] = []
 
@@ -383,21 +386,21 @@ async def _download_chrome_action(source: CDPBrowserSource[DepsT], dialogs: Dial
             task=task,
         )
     except (RuntimeError, httpx.HTTPError, OSError) as exc:
-        return f'Download failed: {exc}'
+        return [f'Download failed: {exc}']
     if not finished or not downloaded:
-        return 'Download cancelled.'
+        return ['Download cancelled.']
     binary = downloaded[0]
     updated = source.settings.model_copy(update={'chrome_path': str(binary), 'cloakbrowser': False})
     source.save(updated)
-    return f'Downloaded Chrome for Testing to {binary} and saved Chrome path.'
+    return [f'Downloaded Chrome for Testing to {binary} and saved Chrome path.']
 
 
-async def _download_cloakbrowser_action(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> str:
+async def _download_cloakbrowser_action(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> list[str]:
     """Download CloakBrowser for the current OS, save its path as `chrome_path`, and enable fingerprint flags."""
     try:
         plat = cloakbrowser_platform()
     except RuntimeError as exc:
-        return str(exc)
+        return [str(exc)]
     dest = state_dir() / 'cloakbrowser'
     downloaded: list[Path] = []
 
@@ -411,10 +414,10 @@ async def _download_cloakbrowser_action(source: CDPBrowserSource[DepsT], dialogs
             task=task,
         )
     except (RuntimeError, httpx.HTTPError, OSError) as exc:
-        return f'Download failed: {exc}'
+        return [f'Download failed: {exc}']
     if not finished or not downloaded:
-        return 'Download cancelled.'
+        return ['Download cancelled.']
     binary = downloaded[0]
     updated = source.settings.model_copy(update={'chrome_path': str(binary), 'cloakbrowser': True})
     source.save(updated)
-    return f'Downloaded CloakBrowser to {binary}, saved Chrome path, and enabled CloakBrowser flags.'
+    return [f'Downloaded CloakBrowser to {binary}, saved Chrome path, and enabled CloakBrowser flags.']

@@ -202,7 +202,7 @@ def _extract_tar_gz(archive: Path, dest: Path) -> None:
             target = (dest / member.name).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise RuntimeError(f'Refusing to extract path outside destination: {member.name}')
-        tf.extractall(dest, filter='fully_trusted')
+        tf.extractall(dest, filter='data')
 
 
 def _clear_macos_quarantine(path: Path) -> None:

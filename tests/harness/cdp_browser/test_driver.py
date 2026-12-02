@@ -1,4 +1,8 @@
-"""Tests for the decision-model browser driver (`CDPDriver` / `drive` tool) on `CDPBrowser`."""
+"""Tests for the decision-model browser driver (`CDPDriver` / `drive` tool) on `CDPBrowser`.
+
+No VCR cassettes are recorded here: Chrome is driven over a local websocket (`FakeChrome`), so no
+external LLM provider requests are made.
+"""
 
 from __future__ import annotations
 
@@ -97,22 +101,58 @@ def _drive_report(result: AgentRunResult[str]) -> str:
 
 
 class TestCDPDriver:
-    def test_no_driver_registers_only_browser_cdp(self) -> None:
-        cap: CDPBrowser[None] = CDPBrowser()
-        toolset = cap.get_toolset()
-        assert list(toolset.tools) == ['browser_cdp']
+    async def test_no_driver_registers_only_browser_cdp(self, chrome: FakeChrome) -> None:
+        _ = chrome
+        seen_tools: list[str] = []
+        seen_instructions: list[str | None] = []
 
-    def test_driver_shorthand_and_config_register_drive_tool(self) -> None:
-        cap_str: CDPBrowser[None] = CDPBrowser(driver='test')
-        assert list(cap_str.get_toolset().tools) == ['browser_cdp', 'drive']
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_tools.extend(t.name for t in info.function_tools)
+            seen_instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart(content='ok')])
 
-        cap_cfg: CDPBrowser[None] = CDPBrowser(driver=CDPDriver('test', max_steps=5))
-        assert list(cap_cfg.get_toolset().tools) == ['browser_cdp', 'drive']
-        assert 'drive' in cap_cfg.get_toolset()._describe_tool()  # pyright: ignore[reportPrivateUsage]
+        agent = Agent(FunctionModel(model), capabilities=[CDPBrowser()])
+        await agent.run('go')
+        assert seen_tools == ['browser_cdp']
+        assert seen_instructions[0] is not None
+        assert 'drive' not in seen_instructions[0]
 
-    def test_from_spec_accepts_driver_string(self) -> None:
+    async def test_driver_shorthand_and_config_register_drive_tool(self, chrome: FakeChrome) -> None:
+        _ = chrome
+        for cap in (
+            CDPBrowser(driver='test'),
+            CDPBrowser(driver=CDPDriver('test', max_steps=5)),
+        ):
+            seen_tools: list[str] = []
+            seen_instructions: list[str | None] = []
+
+            def model(
+                messages: list[ModelMessage],
+                info: AgentInfo,
+                _tools: list[str] = seen_tools,
+                _inst: list[str | None] = seen_instructions,
+            ) -> ModelResponse:
+                _tools.extend(t.name for t in info.function_tools)
+                _inst.append(info.instructions)
+                return ModelResponse(parts=[TextPart(content='ok')])
+
+            agent = Agent(FunctionModel(model), capabilities=[cap])
+            await agent.run('go')
+            assert seen_tools == ['browser_cdp', 'drive']
+            assert seen_instructions[0] is not None
+            assert 'drive' in seen_instructions[0]
+
+    async def test_from_spec_accepts_driver_string(self, chrome: FakeChrome) -> None:
+        _ = chrome
+        seen_tools: list[str] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_tools.extend(t.name for t in info.function_tools)
+            return ModelResponse(parts=[TextPart(content='ok')])
+
         cap: CDPBrowser[None] = CDPBrowser.from_spec(driver='system-one:nimble')
-        assert list(cap.get_toolset().tools) == ['browser_cdp', 'drive']
+        await Agent(FunctionModel(model), capabilities=[cap]).run('go')
+        assert seen_tools == ['browser_cdp', 'drive']
 
     async def test_drive_click_and_done(self, chrome: FakeChrome) -> None:
         clicked = False
@@ -440,6 +480,7 @@ class TestCDPDriver:
                 CDPBrowser(
                     headless=True,
                     allow_headless_override=True,
+                    allow_keep_open=True,
                     user_data_dir=profile_dir,
                     driver=_choice_model(['done']),
                 )
@@ -487,6 +528,62 @@ class TestCDPDriver:
             'headless override is disabled' in str(getattr(part, 'content', ''))
             for msg in result.all_messages()
             for part in getattr(msg, 'parts', ())
+        )
+
+    async def test_keep_open_refused_when_disabled(self, chrome: FakeChrome) -> None:
+        calls = 0
+
+        def outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='browser_cdp',
+                            args={
+                                'method': 'Page.navigate',
+                                'params': {'url': 'https://example.com/'},
+                                'keep_open': True,
+                            },
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content='refused')])
+
+        agent = Agent(FunctionModel(outer), capabilities=[CDPBrowser(headless=True)])
+        result = await agent.run('go')
+        assert result.output == 'refused'
+        assert any(
+            'keep_open is disabled' in str(getattr(part, 'content', ''))
+            for msg in result.all_messages()
+            for part in getattr(msg, 'parts', ())
+        )
+
+    async def test_overlay_explicit_override(self, chrome: FakeChrome) -> None:
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            return _base_snapshot() if op == 'snapshot' else {}
+
+        chrome.driver_op_handler = handle_op
+        # Headed with overlay=False: no overlay script installed.
+        await Agent(
+            _outer_agent_model('Check'),
+            capabilities=[CDPBrowser(headless=False, overlay=False, driver=_choice_model(['done']))],
+        ).run('go')
+        assert not any(
+            m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
+            for _, m, p in chrome.received
+        )
+
+        # Headless with overlay=True: overlay script IS installed.
+        chrome.received.clear()
+        await Agent(
+            _outer_agent_model('Check'),
+            capabilities=[CDPBrowser(headless=True, overlay=True, driver=_choice_model(['done']))],
+        ).run('go')
+        assert any(
+            m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
+            for _, m, p in chrome.received
         )
 
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:

@@ -171,6 +171,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         *,
         headless: bool = True,
         allow_headless_override: bool = False,
+        allow_keep_open: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | Path | None = None,
@@ -186,6 +187,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
         self.allow_headless_override = allow_headless_override
+        self.allow_keep_open = allow_keep_open
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.user_data_dir = user_data_dir
@@ -223,6 +225,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             allow_headless_override=self.allow_headless_override,
+            allow_keep_open=self.allow_keep_open,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
@@ -340,7 +343,6 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         client.on('Page.javascriptDialogOpening', self._dialog_opening)
         try:
             with anyio.fail_after(SETUP_TIMEOUT_SECONDS):
-                await client.send('Target.setAutoAttach', AUTO_ATTACH)
                 if create_tab:
                     created = await client.send('Target.createTarget', {'url': 'about:blank'})
                     target_id = created.get('targetId')
@@ -348,7 +350,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                         raise RuntimeError(f'Chrome did not return a targetId from Target.createTarget: {created!r}')
                     self._wanted_target_id = target_id
                     self._owned_target_id = target_id
+                    await client.send('Target.setAutoAttach', AUTO_ATTACH)
                     await client.send('Target.attachToTarget', {'targetId': target_id, 'flatten': True})
+                else:
+                    await client.send('Target.setAutoAttach', AUTO_ATTACH)
                 return await self._first_page
         except TimeoutError:
             raise RuntimeError(f'Chrome did not attach its first tab within {SETUP_TIMEOUT_SECONDS:g}s') from None
@@ -373,8 +378,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
         await session.send('Target.setAutoAttach', AUTO_ATTACH)
-        if not (self._wanted_target_id is not None and target.target_id == self._wanted_target_id):
-            await session.send('Runtime.runIfWaitingForDebugger')
+        await session.send('Runtime.runIfWaitingForDebugger')
         matches_wanted = self._wanted_target_id is None or target.target_id == self._wanted_target_id
         if target.type == 'page' and matches_wanted and self._first_page is not None and not self._first_page.done():
             self._first_page.set_result(session)
@@ -442,11 +446,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         assert self.driver is not None
         if url is not None:
             await self._check_navigation(url)
-        if keep_open:
-            self._keep_open = True
-        tab = await self._ensure_tab(headless=headless)
-        assert self._client is not None
+        self._check_keep_open(keep_open)
         async with self._drive_lock:
+            if keep_open:
+                self._keep_open = True
+            tab = await self._ensure_tab(headless=headless)
+            assert self._client is not None
             runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
             self._active_driver = runner
             try:
@@ -456,6 +461,43 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 return await runner.run(url=url, max_steps=max_steps)
             finally:
                 self._active_driver = None
+
+    def _check_keep_open(self, keep_open: bool) -> None:
+        if keep_open and (not self.allow_keep_open or self.user_data_dir is None):
+            raise ModelRetry('keep_open is disabled or requires user_data_dir')
+
+    async def _send_cdp(
+        self,
+        tab: CDPSession,
+        method: str,
+        params: dict[str, object],
+        wait_for_event: str | None,
+        timeout: float,
+    ) -> tuple[dict[str, object], dict[str, object] | None]:
+        event = tab.wait_for_event(wait_for_event) if wait_for_event is not None else None
+        result: dict[str, object] | None = None
+        event_params: dict[str, object] | None = None
+        try:
+            with anyio.fail_after(timeout):
+                result = await tab.send(method, params)
+                if event is not None:
+                    event_params = await event
+        except TimeoutError:
+            if result is None:
+                await self._stop_page_script(tab)
+                raise ModelRetry(
+                    f'{method} did not answer within {timeout:g}s, so the page script was stopped; '
+                    'try a simpler command or a longer timeout'
+                ) from None
+            raise ModelRetry(
+                f'Timed out after {timeout:g}s waiting for {wait_for_event!r}; the command returned {result!r}'
+            ) from None
+        except CDPError as e:
+            raise ModelRetry(str(e)) from None
+        finally:
+            if event is not None:
+                event.cancel()
+        return result, event_params
 
     async def browser_cdp(
         self,
@@ -492,35 +534,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
-        if keep_open:
-            self._keep_open = True
-        tab = await self._ensure_tab(headless=headless)
-        event = tab.wait_for_event(wait_for_event) if wait_for_event is not None else None
-        result: dict[str, object] | None = None
-        event_params: dict[str, object] | None = None
-        try:
-            with anyio.fail_after(timeout):
-                result = await tab.send(method, params)
-                if event is not None:
-                    event_params = await event
-        except TimeoutError:
-            if result is None:
-                await self._stop_page_script(tab)
-                raise ModelRetry(
-                    f'{method} did not answer within {timeout:g}s, so the page script was stopped; '
-                    'try a simpler command or a longer timeout'
-                ) from None
-            raise ModelRetry(
-                f'Timed out after {timeout:g}s waiting for {wait_for_event!r}; the command returned {result!r}'
-            ) from None
-        except CDPError as e:
-            raise ModelRetry(str(e)) from None
-        finally:
-            if event is not None:
-                event.cancel()
+        self._check_keep_open(keep_open)
+        async with self._drive_lock:
+            if keep_open:
+                self._keep_open = True
+            tab = await self._ensure_tab(headless=headless)
+            result, event_params = await self._send_cdp(tab, method, params, wait_for_event, timeout)
         if method == 'Page.captureScreenshot':
             return screenshot_return(result, params)
-        return result if event is None else {'result': result, 'event': event_params}
+        return result if wait_for_event is None else {'result': result, 'event': event_params}
 
     async def _check_navigation(self, url: str) -> None:
         """Refuse a navigation before it is sent, so the model learns why rather than reading a network error."""

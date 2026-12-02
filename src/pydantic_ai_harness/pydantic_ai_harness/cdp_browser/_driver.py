@@ -303,7 +303,7 @@ def _nested_limits(ctx: RunContext[Any]) -> UsageLimits:
     # Keep token limits if configured, and rely on `_has_request_room` for request_limit so we stop
     # gracefully with a partial report instead of aborting the outer run.
     return UsageLimits(
-        request_limit=None,
+        request_limit=limits.request_limit - 1 if limits.request_limit is not None else None,
         cost_limit=limits.cost_limit,
         per_request_input_tokens_limit=limits.per_request_input_tokens_limit,
         input_tokens_limit=limits.input_tokens_limit,

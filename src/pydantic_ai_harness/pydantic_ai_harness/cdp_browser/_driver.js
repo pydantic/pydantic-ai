@@ -312,8 +312,22 @@
         continue
       }
       if (elements.length >= MAX_CANDIDATES) {
+        const dist =
+          Math.max(0, rect.y + rect.height / 2 - innerHeight, -(rect.y + rect.height / 2)) +
+          (rect.x + rect.width / 2 < 0 || rect.x + rect.width / 2 >= innerWidth ? innerWidth : 0)
+        let worstIdx = -1
+        let worstDist = dist
+        for (let i = 0; i < elements.length; i++) {
+          const d = away.get(elements[i])
+          if (d > worstDist) {
+            worstDist = d
+            worstIdx = i
+          }
+        }
         omitted++
-        continue
+        if (worstIdx === -1) continue
+        elements.splice(worstIdx, 1)
+        listed.splice(worstIdx, 1)
       }
       const element = { id: identity(e), role: kind, label }
       // Off-screen controls are listed too, as clicking one scrolls to it, so the model needn't scroll to find them.

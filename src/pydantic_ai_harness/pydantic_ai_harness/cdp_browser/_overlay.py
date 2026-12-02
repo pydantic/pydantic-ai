@@ -96,7 +96,7 @@ class OverlaySession(CDPSession):
         self._armed += 1
         arm: tuple[object, ...] = (
             'arm',
-            self._delay > 0 and not real_input,
+            False,
             method == 'Input.dispatchMouseEvent',
             *(self._cursor or ()),
         )

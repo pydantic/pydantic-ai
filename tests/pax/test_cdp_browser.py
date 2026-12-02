@@ -427,23 +427,30 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.problem(rows['headless'], 'false') is None
     assert source.problem(rows['headless'], 'maybe') is not None
     assert source.problem(rows['chrome_path'], '   ') is not None
+    assert source.problem(rows['user_data_dir'], '   ') is not None
     assert source.problem(rows['allowed_domains'], 'example.com, docs.pydantic.dev') is None
     assert source.problem(rows['allowed_domains'], ', ,') is not None
 
     source.apply(rows['headless'], 'false')
     source.apply(rows['chrome_path'], '/usr/bin/chromium')
+    source.apply(rows['cloakbrowser'], 'true')
     source.apply(rows['chrome_sandbox'], 'false')
+    source.apply(rows['user_data_dir'], '/tmp/pax-chrome')
     source.apply(rows['allowed_domains'], 'example.com, docs.pydantic.dev')
     source.apply(rows['block_private_addresses'], 'false')
 
     assert source.current(rows['headless']) == 'false'
     assert source.current(rows['chrome_path']) == '/usr/bin/chromium'
+    assert source.current(rows['cloakbrowser']) == 'true'
     assert source.current(rows['chrome_sandbox']) == 'false'
+    assert source.current(rows['user_data_dir']) == '/tmp/pax-chrome'
     assert source.current(rows['allowed_domains']) == 'example.com, docs.pydantic.dev'
     assert source.current(rows['block_private_addresses']) == 'false'
 
     for row in rows.values():
         if row.key in ('download_chrome', 'download_cloakbrowser'):
+            # Action rows have no stored field; reset is a safe no-op.
+            assert source.reset(row) == 'Nothing to reset.'
             continue
         source.reset(row)
     assert source.settings == CDPBrowserSettings()
@@ -492,19 +499,22 @@ async def test_download_chrome_for_testing_extracts_binary(tmp_path: Path) -> No
     assert binary.read_bytes() == b'#!/bin/sh\necho ok\n'
 
 
-async def test_download_cloakbrowser_extracts_binary_and_enables_flags(tmp_path: Path) -> None:
+async def test_download_cloakbrowser_extracts_binary_and_enables_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import io as _io
     import tarfile
 
     import httpx
 
+    from pydantic_ai_pax.builtin_plugins import chrome_download
     from pydantic_ai_pax.builtin_plugins.chrome_download import (
         _CLOAK_BUILDS,  # pyright: ignore[reportPrivateUsage]
-        cloakbrowser_platform,
         download_cloakbrowser,
     )
 
-    plat = cloakbrowser_platform()
+    monkeypatch.setattr(chrome_download, 'cloakbrowser_platform', lambda: 'linux-x64')
+    plat = 'linux-x64'
     version, archive_name, rel_bin = _CLOAK_BUILDS[plat]
     assert archive_name.endswith('.tar.gz')
     buf = _io.BytesIO()

@@ -812,7 +812,10 @@ async def test_model_decision_command_and_submenu(tmp_path: Path) -> None:
     assert context.store.model_settings('system-one:my-custom')['base_url'] == 'https://s1.example.com/v1'
 
 
-async def test_startup_offers_typesafe_decision_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('choice', [True, False, None])
+async def test_startup_offers_typesafe_decision_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: bool | None
+) -> None:
     from pydantic_ai_pax.app import _offer_decision_model  # pyright: ignore[reportPrivateUsage]
 
     store = SettingsStore(tmp_path / 'config.db')
@@ -832,9 +835,50 @@ async def test_startup_offers_typesafe_decision_model(tmp_path: Path, monkeypatc
     console = Console(file=StringIO(), force_terminal=True)
     monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
 
-    async def accept() -> bool:
+    async def ask() -> bool | None:
+        return choice
+
+    await _offer_decision_model(shell, console=console, ask=ask)
+    expected = 'typesafe:jev-latest' if choice is True else None
+    assert shell.context.settings.decision_model == expected
+    assert store.load().decision_model == expected
+
+
+async def test_startup_decision_model_offer_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic_ai_pax.app import _offer_decision_model  # pyright: ignore[reportPrivateUsage]
+
+    called = False
+
+    async def ask() -> bool:
+        nonlocal called
+        called = True
         return True
 
-    await _offer_decision_model(shell, console=console, ask=accept)
-    assert shell.context.settings.decision_model == 'typesafe:jev-latest'
-    assert store.load().decision_model == 'typesafe:jev-latest'
+    console = Console(file=StringIO(), force_terminal=True)
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+
+    # No TYPESAFE_API_KEY -> no prompt
+    monkeypatch.delenv('TYPESAFE_API_KEY', raising=False)
+    store = SettingsStore(tmp_path / 'no_key.db')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='test'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await _offer_decision_model(shell, console=console, ask=ask)
+    assert not called
+    assert shell.context.settings.decision_model is None
+
+    # Existing decision_model -> no prompt and existing choice preserved
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'sk-test')
+    shell.context.settings = Settings(model='test', decision_model='system-one:nimble')
+    await _offer_decision_model(shell, console=console, ask=ask)
+    assert not called
+    assert shell.context.settings.decision_model == 'system-one:nimble'

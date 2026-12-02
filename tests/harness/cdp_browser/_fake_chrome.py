@@ -99,8 +99,9 @@ class FakeChrome:
     ignore_close: bool = False
     screenshot: bytes = b'\x89PNG fake image'
     driver_op_handler: Callable[[str, int | None, str | None], dict[str, object]] | None = None
-    mouse_dialog: str | None = None
     """Optional handler for `Runtime.callFunctionOn` driver JS ops: `(op, id, value) -> result dict`."""
+    mouse_dialog: str | None = None
+    """Dialog type `FakeChrome` opens on the first `mousePressed`, or `None` to open none."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])

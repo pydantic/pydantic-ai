@@ -72,6 +72,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     allow_headless_override: bool = False
     """Allow the model to override `headless` per tool call via the `headless` argument."""
 
+    allow_keep_open: bool = False
+    """Allow the model to leave Chrome open after a run via `keep_open=True` (requires `user_data_dir`)."""
+
     chrome_sandbox: bool = True
     """Run Chrome with its renderer sandbox, as `PlaywrightBrowser.chromium_sandbox` does.
 
@@ -192,6 +195,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             allow_headless_override=self.allow_headless_override,
+            allow_keep_open=self.allow_keep_open,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
@@ -211,6 +215,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         *,
         headless: bool = True,
         allow_headless_override: bool = False,
+        allow_keep_open: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | None = None,
@@ -228,6 +233,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return cls(
             headless=headless,
             allow_headless_override=allow_headless_override,
+            allow_keep_open=allow_keep_open,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
             user_data_dir=user_data_dir,
