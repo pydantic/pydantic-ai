@@ -2,7 +2,6 @@ import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import fields, is_dataclass
-from functools import cache
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from prefect.cache_policies import INPUTS, RUN_ID, TASK_SOURCE, CachePolicy
@@ -227,7 +226,6 @@ def _is_framework_class(cls: type) -> bool:
     return module == 'pydantic_ai' or module.startswith('pydantic_ai.')
 
 
-@cache
 def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
     """The dataclass fields of `cls` that a `pydantic_ai` class introduces.
 
