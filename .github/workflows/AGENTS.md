@@ -158,10 +158,15 @@ A PR that changes a workflow and a script it runs therefore runs its own workflo
 script. Expect the script change's first real run to be on `main`.
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
-before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets or
-a write token restores no cache on such an event. `setup-douwebot-tools` restores its cache only
+before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
+restores no cache on such an event. `setup-douwebot-tools` restores its cache only
 when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
+
+A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
+level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
+`CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
+use, and the inputs that turn their caches off.
 
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
@@ -494,6 +499,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
   [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
+- The provider answered 410 Gone before the run's first step, which OpenCode 2.2.5 types
+  `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
+  on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
+  of that type.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
@@ -647,7 +656,9 @@ the `PR Review Checks` cases included:
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
 - A Mistral link runs on `api.mistral.ai` with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe
-  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every
+  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`, which reasons only when
+  a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the model's
+  `MODEL_DECLARATIONS` entry sends `reasoning_effort: "high"`. OpenCode 2.2.5 types every
   Mistral 402, such as a spent Vibe budget (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit
   or a `3505` lack of capacity, and types one that outlasts its retries `provider.rate-limit`; see Mistral's
   [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after
@@ -797,9 +808,11 @@ such source with a comment naming that set. Every other workflow gets an unrestr
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.
 
-gh-aw labels the issues it opens itself `agentic-workflows`: the `[aw] Detection Runs` tracker and the
-`agentics-maintenance.yml` activity report. Its issue cleanup operation closes only issues with that label.
-gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository has no `aw.json`, so the name stays `agentic-workflows`.
+gh-aw labels the issues it opens itself `agentic-workflows`, such as the `[aw] Detection Runs` tracker.
+Its issue cleanup operation closes only issues with that label.
+gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository's `aw.json` does not set it, so the name stays `agentic-workflows`.
+`aw.json` leaves the `activity_report` and `forecast_report` jobs out of `agentics-maintenance.yml`, because both restore caches.
+gh-aw v1.3.1 still lists their operations, `activity_report` and `forecast`. Dispatching either one runs nothing.
 The repository's own automation, such as the provider-health controller, uses `area:agentic-workflows`.
 
 ## OpenCode threat detection

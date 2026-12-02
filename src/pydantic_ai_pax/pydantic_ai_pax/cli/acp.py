@@ -21,6 +21,7 @@ from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.runtime.session import local_workspace
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -103,6 +104,19 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
     return ACPSessionConfig(deps=None, capabilities=[workspace])
 
 
+_PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
+
+
+async def _advertised_models(model: Model | str | None, *, store: SettingsStore) -> tuple[str, ...] | None:
+    """Selectable models for ACP's `model` config option: the configured model first, then saved non-chain models."""
+    if isinstance(model, Model):
+        return None
+    saved = await to_thread.run_sync(store.models)
+    candidates = (model, *saved) if model is not None else saved
+    advertised = tuple(dict.fromkeys(name for name in candidates if chain_name(name) is None))
+    return advertised or None
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
@@ -115,6 +129,7 @@ async def open_acp_agent(
     is off: a delegated task cannot pass an approval up to the client yet
     (https://github.com/pydantic/pydantic-ai/issues/4302).
     """
+    models = await _advertised_models(model, store=store)
     async with open_stock_agent(
         workspace=workspace,
         model=model,
@@ -127,6 +142,8 @@ async def open_acp_agent(
             name=agent_name(),
             version=installed().version,
             session_config=lambda session: _session_config(session, store=store),
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=models,
             usage_limits=usage_limits,
         )
 
