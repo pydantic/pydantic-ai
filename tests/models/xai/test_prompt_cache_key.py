@@ -2,6 +2,10 @@
 
 The xAI SDK sets gRPC metadata per client only, so `XaiProvider` builds a client per key. These tests build real
 `xai_sdk.AsyncClient`s whose chat stub records the metadata of the client each request went out on.
+
+These are not VCR tests: xAI is gRPC, and the key exists only as per-client gRPC metadata that the SDK's
+`AsyncClient` can't be made to send over HTTP, so a recording could never contain it. It can only be observed by
+replacing the client, the same reason `tests/models/mock_xai.py` gives for not using VCR.
 """
 
 from __future__ import annotations as _annotations
@@ -98,6 +102,12 @@ class Clients:
 
 @pytest.fixture
 def clients(monkeypatch: pytest.MonkeyPatch) -> Clients:
+    """Replace `XaiProvider`'s `AsyncClient` with one that records the gRPC metadata of each request.
+
+    Not a VCR test: xAI is gRPC, and the conversation key exists only as per-client gRPC metadata that the SDK
+    `AsyncClient` can't be made to send over HTTP, so it can only be observed by replacing the client (the same
+    reason `tests/models/mock_xai.py` gives).
+    """
     clients = Clients(created=[], sent=[])
     monkeypatch.setattr(xai_provider_module, 'AsyncClient', clients.build)
     return clients
