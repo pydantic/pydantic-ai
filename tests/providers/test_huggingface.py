@@ -151,22 +151,23 @@ def test_huggingface_provider_base_url():
     assert provider.base_url == 'test-model'
 
 
-def test_huggingface_provider_base_url_from_provider_name():
-    mock_client = Mock(spec=AsyncInferenceClient)
-    mock_client.model = None
-    mock_client.provider = 'together'
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
-    assert provider.base_url == 'https://router.huggingface.co/together'
-
-
-@pytest.mark.parametrize('provider_name', [None, 'auto'])
-def test_huggingface_provider_base_url_is_the_router_when_it_picks_the_provider(provider_name: Literal['auto'] | None):
-    """The default route and `'auto'` go to the router's own endpoint, which a response reports after it arrives."""
+@pytest.mark.parametrize(
+    ('provider_name', 'base_url'),
+    [
+        pytest.param(None, 'https://router.huggingface.co', id='default'),
+        pytest.param('auto', 'https://router.huggingface.co', id='auto'),
+        pytest.param('together', 'https://router.huggingface.co/together', id='named'),
+    ],
+)
+def test_huggingface_provider_base_url_from_the_routed_provider(
+    provider_name: Literal['auto', 'together'] | None, base_url: str
+):
+    """The default route and `'auto'` report the router's own endpoint; a named provider reports its router path."""
     provider = HuggingFaceProvider(
         hf_client=AsyncInferenceClient(provider=provider_name, api_key='test-api-key'),
         api_key='test-api-key',
     )
-    assert provider.base_url == 'https://router.huggingface.co'
+    assert provider.base_url == base_url
 
 
 def test_huggingface_model_profile_without_base_url():
