@@ -7669,7 +7669,7 @@ def _sanitize_tool_return_part(
     dropped_uploaded_file_providers: set[str],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
-    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
+    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility` and `answered_by`.
 
     See `_sanitize_tool_return_content` for the content. Typed parts are sanitized too: neither a
     client-claimed `tool_kind` nor a declared content shape guarantees the content is free of file
@@ -7687,15 +7687,14 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
-    # Only a server sets who answered a deferred call, so a client's claim is dropped along with `ui_visibility`.
-    reset: dict[str, None] = {'ui_visibility': None}
-    if isinstance(part, ToolReturnPart):
-        reset['answered_by'] = None
+    # Only a server records who answered a deferred call, so a client's claim is dropped.
+    if isinstance(part, ToolReturnPart) and part.answered_by is not None:
+        part = replace(part, answered_by=None)
     if type(part) is base:
-        return replace(part, content=content, **reset)
+        return replace(part, content=content, ui_visibility=None)
     if content == part.content:
-        return replace(part, **reset) if any(getattr(part, name) is not None for name in reset) else part
-    return _narrow_return(_utils.copy_dataclass_fields(part, base, content=content, **reset), None)
+        return part if part.ui_visibility is None else replace(part, ui_visibility=None)
+    return _narrow_return(_utils.copy_dataclass_fields(part, base, content=content, ui_visibility=None), None)
 
 
 def _sanitize_tool_return_content(
