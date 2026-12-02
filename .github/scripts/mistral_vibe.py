@@ -52,6 +52,11 @@ name = "{model}"
 provider = "mistral"
 alias = "{alias}"
 """
+# The thinking level of each model that needs one. DeepSeek V4.1 Flash on Mistral reasons only when a request sets
+# `reasoning_effort` (`docs/capabilities/thinking.md`), and Vibe 3.2.0 sends a model's `thinking` level as that effort.
+# `high` is the lowest effort above `none` recorded as accepted for this model: the cassette of
+# `test_reasoning_wire_contract[mistral-deepseek-v4-1-flash-thinking-true]` in `tests/test_thinking_wire_contract.py`.
+THINKING = {'deepseek-v4-1-flash-1017': 'high'}
 # `--system-prompt-file` replaces Vibe's own coding-agent instructions.
 SYSTEM_PROMPT = (
     'You review pull requests. Your only tool is `read_file`, which reads a file, or lists a directory when given one. '
@@ -85,7 +90,10 @@ def configure(home: Path, model: str) -> None:
     """Write the config and system prompt a run with `VIBE_HOME` set to `home` reads, for Mistral's `model`."""
     home.mkdir(parents=True)
     # `ChainEntry` limits a model id to `[a-z0-9.-]`, so it needs no TOML escaping.
-    (home / 'config.toml').write_text(CONFIG.format(model=model, alias=MODEL_ALIAS), encoding='utf-8')
+    config = CONFIG.format(model=model, alias=MODEL_ALIAS)
+    if model in THINKING:
+        config += f'thinking = "{THINKING[model]}"\n'
+    (home / 'config.toml').write_text(config, encoding='utf-8')
     (home / 'system-prompt.md').write_text(SYSTEM_PROMPT, encoding='utf-8')
 
 

@@ -938,6 +938,9 @@ def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
     """The Vibe run names `model` in its own config, enables only `read_file`, approves nothing, loads nothing from the
     checkout, sends no telemetry, and holds only the Mistral key."""
     args = launch.args
+    name = model.partition('/')[2]
+    # DeepSeek V4.1 Flash on Mistral reasons only when asked to, so its runs ask for high effort.
+    thinking = {'thinking': 'high'} if name == 'deepseek-v4-1-flash-1017' else {}
     assert args[: args.index('--enabled-tools')] == [
         'vibe',
         '--prompt',
@@ -969,7 +972,7 @@ def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
         'include_project_context': False,
         'experiments': {'enable': False},
         'session_logging': {'generate_titles': False},
-        'models': [{'name': model.partition('/')[2], 'provider': 'mistral', 'alias': 'review'}],
+        'models': [{'name': name, 'provider': 'mistral', 'alias': 'review', **thinking}],
     }
     assert 'read_file' in launch.system_prompt
     assert launch.env == {
