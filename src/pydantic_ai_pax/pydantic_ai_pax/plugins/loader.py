@@ -69,7 +69,13 @@ from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, PromptInputs, handling, same_plugin
+from pydantic_ai_pax.plugins.process_plugins import (
+    DeclaredPlugin,
+    LiveRuntime,
+    ProcessPlugins,
+    PromptInputs,
+    handling,
+)
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
@@ -102,38 +108,22 @@ class PluginSettingsError(PluginError, ValueError):
 
 
 @dataclass(kw_only=True)
-class PluginEntry(Generic[DepsT]):
+class PluginEntry(DeclaredPlugin, Generic[DepsT]):
     """One `/plugins` row: the saved declaration plus what is loaded right now."""
 
-    declaration: PluginSettings
-    path: Path | None
-    builtin: bool = False
-    project: bool = False
     loaded: LoadedPlugin[DepsT] | None = None
     error: str | None = None
     ignored: str | None = None
     """The notice for saved settings this build ignored at the last load, if any."""
+    launched: bool = False
+    """Disabled but named by `pax -x` for this launch, which loads it anyway."""
     included_in: str | None = None
     """The loaded plugin that already includes this one, which keeps it off; see `compatibility.INCLUDED`."""
-
-    @property
-    def name(self) -> str:
-        """The plugin id used by `/plugins` commands."""
-        return self.declaration.id
 
     @property
     def shipped(self) -> bool:
         """Declared by Pax or the project file, so `add` replaces it and `remove` restores it."""
         return self.builtin or self.project
-
-    @property
-    def source(self) -> str:
-        """The file path for drop-in plugins, otherwise the import string."""
-        if self.path is not None:
-            return str(self.path)
-        if self.project:
-            return f'{self.declaration.factory} (project)'
-        return f'{self.declaration.factory} (built-in)' if self.builtin else self.declaration.factory
 
     @property
     def origin(self) -> PluginOrigin:
@@ -146,11 +136,11 @@ class PluginEntry(Generic[DepsT]):
 
     @property
     def own_status(self) -> Literal['on', 'off', 'idle', 'failed']:
-        """Loaded, turned off, on but not loaded, or on but failed to load, whether or not another plugin includes it."""
+        """Loaded, turned off, on but not loaded, or on (or named by `pax -x` for this launch) but failed to load, whether or not another plugin includes it."""
         if self.loaded is not None:
             return 'on'
         if not self.declaration.enabled:
-            return 'off'
+            return 'failed' if self.launched and self.error else 'off'
         return 'failed' if self.error else 'idle'
 
     @property
@@ -167,7 +157,7 @@ class PluginEntry(Generic[DepsT]):
             # Disabled but loaded only for this launch, as `pax -x NAME` loads it: off again next time.
             return 'enabled, loaded' if self.declaration.enabled else 'disabled, loaded for this launch'
         if not self.declaration.enabled:
-            return 'disabled'
+            return f'disabled, failed for this launch: {self.error}' if self.launched and self.error else 'disabled'
         return f'enabled, failed: {self.error}' if self.error else 'enabled, not loaded'
 
 
@@ -308,39 +298,38 @@ class SessionPlugins(Generic[DepsT]):
         """Folder scanned for drop-in plugin files."""
         return self._process.plugins_dir
 
-    def _kept_declarations(self, declared: dict[str, PluginSettings]) -> dict[str, PluginSettings]:
+    def _kept_entries(self, declared: Sequence[DeclaredPlugin]) -> list[DeclaredPlugin]:
         """The `kept` plugins of `declared`, never a declaration only the project makes, which needs approving first.
 
         A repository can declare a kept name with its own factory; the shipped plugin stands in for it, and a
         name only the project declares is left out.
         """
-        kept: dict[str, PluginSettings] = {}
-        for name in self.kept & declared.keys():
-            declaration = declared[name]
-            if declaration is self._project.get(name):
-                if (shipped := self._process.builtin.get(name)) is None:
+        kept: list[DeclaredPlugin] = []
+        for item in declared:
+            if item.name not in self.kept:
+                continue
+            if item.declaration is self._project.get(item.name):
+                if (shipped := self._process.builtin.get(item.name)) is None:
                     continue
-                declaration = shipped
-            kept[name] = declaration
+                item = DeclaredPlugin(declaration=shipped, path=None, builtin=True, project=False)
+            kept.append(item)
         return kept
 
     def entries(self) -> list[PluginEntry[DepsT]]:
         """Saved declarations plus drop-in files, keeping the loaded state of each."""
         if not (self.enabled or self.kept):
             return []
-        declared = self._process.declared(self._project, console=self._console)
+        declared = self._process.declared_entries(self._project, console=self._console)
         if not self.enabled:
-            declared = self._kept_declarations(declared)
-        builtin = self._process.builtin
+            declared = self._kept_entries(declared)
         refreshed: dict[str, PluginEntry[DepsT]] = {}
-        for name in sorted(declared):
-            previous = self._entries.get(name)
-            path = declared[name].path
-            refreshed[name] = PluginEntry(
-                declaration=declared[name],
-                path=Path(path) if path is not None else None,
-                builtin=same_plugin(declared[name], builtin.get(name)),
-                project=same_plugin(declared[name], self._project.get(name)),
+        for item in declared:
+            previous = self._entries.get(item.name)
+            refreshed[item.name] = PluginEntry(
+                declaration=item.declaration,
+                path=item.path,
+                builtin=item.builtin,
+                project=item.project,
                 loaded=previous.loaded if previous else None,
                 error=previous.error if previous else None,
                 ignored=previous.ignored if previous else None,
@@ -352,6 +341,7 @@ class SessionPlugins(Generic[DepsT]):
         includes = self._loaded_includes()
         for entry in refreshed.values():
             entry.included_in = included_by(entry.declaration.factory, includes)
+            entry.launched = not entry.declaration.enabled and self.wanted(entry)
         return list(refreshed.values())
 
     def _loaded_includes(self) -> dict[str, frozenset[str]]:
