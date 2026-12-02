@@ -75,6 +75,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
@@ -1021,6 +1022,8 @@ class Session(Generic[DepsT, OutputT]):
                 unarchive=unarchive,
                 busy=continuation.busy,
             )
+        # Restoring parsed the whole saved history, and the one it replaced is freed.
+        release_freed_memory_soon()
         await self._publish()
         if record and self.on_resumed is not None:
             await self.on_resumed()
@@ -1480,6 +1483,8 @@ class Session(Generic[DepsT, OutputT]):
                 self._run_context = None
                 self._pending_steering.clear()
                 self._running = False
+                # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
+                release_freed_memory_soon()
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
