@@ -19,7 +19,7 @@ Text after the object or the closing fence still fails.
 
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
-Cancellation keeps ordinary-label cleanup and ends without a failure notice. Report actual review or publisher failures.
+Cancellation keeps ordinary-label cleanup and comments that the review did not finish, naming no cause and saying per label how to run it again. Report actual review or publisher failures separately.
 
 The `douwebot:review-agent-config` label requests one review only from its first `labeled` event. The workflow checks the sender's current repository permission, the event's immutable head against the live PR head, and that the label is still present before each reviewer starts. API errors, non-`User` senders, reruns, stale heads, and removed labels deny the request. An ordinary `douwebot` event never inherits approval from the label. To retry or approve a new head, a maintainer removes and reapplies the label; do not rerun the old event. The workflow never removes this label automatically because an old run could consume a newer request.
 
@@ -499,6 +499,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
   [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
+- The provider answered 410 Gone before the run's first step, which OpenCode 2.2.5 types
+  `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
+  on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
+  of that type.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
@@ -652,7 +656,9 @@ the `PR Review Checks` cases included:
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
 - A Mistral link runs on `api.mistral.ai` with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe
-  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every
+  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`, which reasons only when
+  a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the model's
+  `MODEL_DECLARATIONS` entry sends `reasoning_effort: "high"`. OpenCode 2.2.5 types every
   Mistral 402, such as a spent Vibe budget (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit
   or a `3505` lack of capacity, and types one that outlasts its retries `provider.rate-limit`; see Mistral's
   [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after

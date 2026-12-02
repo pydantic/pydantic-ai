@@ -438,6 +438,10 @@ def bedrock_anthropic_model_profile(model_name: str) -> ModelProfile | None:
 def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
+    if model_name == 'ergo-1.0':
+        # Ergo accepts numeric and array bounds in native output schemas on Converse.
+        return merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+
     if 'nova' in model_name:
         # Bedrock-specific overrides apply on top of the upstream Amazon profile.
         # Nova is intentionally left at the default `bedrock_supported_media_kinds_in_tool_returns`
@@ -749,6 +753,11 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra and GPT-6.1
         # Sol reject `effort='none'` here too, verified with live requests).
         return BedrockModelProfile(
+            # All eight accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra (at low and high
+            # reasoning effort) and GPT-6 Luna (at low effort) answer wrong more often, and GPT-5.6 Luna take extra
+            # requests to finish runs with both function tools and an output tool, so those three don't force tool
+            # use. See https://github.com/pydantic/pydantic-ai/issues/15360.
+            bedrock_supports_tool_choice=model_name not in {'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'},
             bedrock_disallows_sampling_settings=True,
             bedrock_supports_stop_sequences=False,
             bedrock_thinking_variant='openai_responses',

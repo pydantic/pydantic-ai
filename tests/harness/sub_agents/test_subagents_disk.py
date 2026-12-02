@@ -64,9 +64,8 @@ def _write_agent(folder: Path, filename: str, content: str) -> None:
 def _user_warnings(record: pytest.WarningsRecorder) -> list[warnings.WarningMessage]:
     """The `UserWarning`s in `record`, which the loader and `SubAgents` raise.
 
-    `pytest.warns` records every warning, including ones the suite ignores, such as the
-    `coroutine '...' was never awaited` `RuntimeWarning` a garbage collection of another test's
-    leftovers can raise while the block runs.
+    `pytest.warns` records every warning, including ones the suite ignores, such as a
+    `ResourceWarning` a garbage collection of another test's leftovers can raise while the block runs.
     """
     return [warning for warning in record if issubclass(warning.category, UserWarning)]
 
