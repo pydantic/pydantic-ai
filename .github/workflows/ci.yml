@@ -1536,8 +1536,9 @@ jobs:
 
       # Without a database URL, the embedded Hatchet engine that `tests/durable_exec/test_hatchet.py`
       # starts downloads a bundled PostgreSQL from Maven Central, and any answer but 200 fails every
-      # test in the module at setup (#15947). The `run tests` step points it at the image's PostgreSQL
-      # instead, through `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`.
+      # test in the module at setup (https://github.com/pydantic/pydantic-ai/issues/15947). The
+      # `run tests` step points it at the image's PostgreSQL instead, through
+      # `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`.
       - name: start PostgreSQL for the embedded Hatchet engine
         id: postgres
         if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
