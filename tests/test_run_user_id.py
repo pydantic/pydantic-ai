@@ -320,6 +320,7 @@ async def test_user_id_never_reaches_the_anthropic_request(allow_model_requests:
         assert await result.get_output() == 'done'
 
     _assert_user_id_not_sent(request_capture, '/v1/messages')
+    assert 'metadata' not in request_capture.body('/v1/messages')
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -336,3 +337,6 @@ async def test_user_id_never_reaches_the_openai_responses_request(
         assert await result.get_output() == 'done'
 
     _assert_user_id_not_sent(request_capture, '/responses')
+    body = request_capture.body('/responses')
+    assert 'safety_identifier' not in body
+    assert 'user' not in body
