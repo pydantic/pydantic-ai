@@ -63,6 +63,8 @@ __all__ = (
     'ModelAuthenticationError',
     'ModelNotFoundError',
     'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
@@ -72,6 +74,8 @@ __all__ = (
     'MessageHistoryMutatedWarning',
     'UnsupportedSettingWarning',
     'DeprecatedModelWarning',
+    'PartialRubricWarning',
+    'EnumDocstringsUnavailableWarning',
     'CostCalculationFailedWarning',
     'CostNotFoundWarning',
     'UsageExtractionFailedWarning',
@@ -830,8 +834,9 @@ class ModelConnectionError(ModelAPIError):
     - `'read'`: receiving the response, including a stream that broke off. The request was sent, so the provider
       may have acted on it.
 
-    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, and for a timeout the
-    provider reports, which is not a transport error.
+    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, when retrieving
+    credentials fails before the request is sent, and for a timeout the provider reports, which is not a transport
+    error.
     """
 
     def __init__(
@@ -951,6 +956,47 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
     It's not the [`UserError`][pydantic_ai.exceptions.UserError] Pydantic AI raises before sending a schema whose
     `$ref`s expand too far when inlined: this is the provider rejecting a request that was sent.
     """
+
+
+ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice']
+"""A feature a request can ask of a model, which the model may not support; see
+[`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
+
+- `'tool_output'`: [Tool Output](../output.md#tool-output).
+- `'native_output'`: [Native Output](../output.md#native-output), which needs JSON schema output.
+- `'text_output'`: plain text output.
+- `'image_output'`: image output.
+- `'tool_choice'`: a `tool_choice` setting that forces tool use.
+"""
+
+
+class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
+    """Raised by Pydantic AI before sending a request that asks for something this model can't do, but another model might.
+
+    The model's profile or class says it doesn't support the
+    [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like Native
+    Output on a model without JSON schema output, so the request is never sent. As a
+    [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError],
+    [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] fall back on it by default, to a model that may
+    support the feature. It's also a [`UserError`][pydantic_ai.exceptions.UserError], as it was before it had a
+    class of its own, so an existing `except UserError` keeps catching it.
+
+    A request no model could serve, like one with an invalid setting, raises a plain `UserError` instead.
+    """
+
+    feature: ModelFeature | str
+    """The feature the request asks for that this model doesn't support.
+
+    One of the [`ModelFeature`][pydantic_ai.exceptions.ModelFeature] values, or one specific to a model class.
+    """
+
+    def __init__(self, model_name: str, feature: ModelFeature | str, message: str):
+        self.feature = feature
+        super().__init__(model_name, message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return self.__class__, (self.model_name, self.feature, self.message), self.__getstate__()
 
 
 class ModelRequestTimeout(ModelAPIError):
@@ -1524,6 +1570,9 @@ class UnsupportedSettingWarning(UserWarning):
 
     It's emitted wherever the setting comes from: the run, the agent, a capability or the model's own `settings`. The
     `stop_sequences` of an MCP server's sampling request don't warn, since the server chose them, not you.
+    Named in the `fallback_on` of [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], it's raised instead, as the attempt's error, so the
+    request moves on to the next model rather than being sent without the setting.
     To turn it into an error, use a warnings filter:
 
     ```python {test="skip"}
@@ -1558,5 +1607,46 @@ class DeprecatedModelWarning(UserWarning):
     from pydantic_ai import DeprecatedModelWarning
 
     warnings.filterwarnings('error', category=DeprecatedModelWarning)
+    ```
+    """
+
+
+class PartialRubricWarning(UserWarning):
+    """Warning emitted when a [decision model](../models/decision.md) asks a field that was likely meant as a rubric as a pick-one.
+
+    A field whose options are the whole numbers from 0 upwards is scored as a rubric only when every level is
+    described. When some levels are described and others are not, such as an `IntEnum` mixing in
+    [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] with a docstring missing under one member, the
+    field is asked as a pick-one instead, and this warning names it. Describe every level to have it scored.
+
+    If the pick-one is what you want, silence it with a warnings filter:
+
+    ```python {test="skip"}
+    import warnings
+
+    from pydantic_ai import PartialRubricWarning
+
+    warnings.filterwarnings('ignore', category=PartialRubricWarning)
+    ```
+    """
+
+
+class EnumDocstringsUnavailableWarning(UserWarning):
+    """Warning emitted when an enum mixing in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] has no source to read its member docstrings from.
+
+    The docstrings are read from the enum's source, or from the notebook cell it was defined in. An enum with
+    neither, such as one built by calling an opted-in enum class (`Priority('Urgency', {...})`) or defined in a
+    plain `python` REPL, is described to the model by its values alone, and this warning names it. Define it with a
+    `class` statement in a module or notebook cell, or describe the options with
+    [`Choices()`][pydantic_ai.output.Choices].
+
+    If the plain values are what you want, silence it with a warnings filter:
+
+    ```python {test="skip"}
+    import warnings
+
+    from pydantic_ai import EnumDocstringsUnavailableWarning
+
+    warnings.filterwarnings('ignore', category=EnumDocstringsUnavailableWarning)
     ```
     """

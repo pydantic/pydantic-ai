@@ -31,6 +31,8 @@ Falling back is not retrying: the next model usually can't use the prompt cache 
 
 By default, `ModelFallback` moves on when a request raises [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], the error a model raises when the provider's API fails, such as a 4xx or 5xx response, or sends a response the model can't use, such as an empty stream (see [Handling Model API Errors](../models/overview.md#handling-model-api-errors)), when the model [refuses](#refusals), and when the [output is cut off](#token-limit) by the token limit: `fallback_on` defaults to `(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)`.
 
+That includes a request the model can't serve. When the model's [profile](../models/overview.md#inspecting-a-models-profile) says it doesn't support what the request asks for, like [Native Output](../output.md#native-output) from a model without JSON schema output, [Tool Output](../output.md#tool-output) from one without tool calling, text or image output, or a [`tool_choice`](../tools-advanced.md#tool-choice) that forces tool use from one that can't force it, Pydantic AI raises [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] without sending the request, and `ModelFallback` moves on to the next model. The skipped model is recorded in the response's [`failed_attempts`](#failed-attempts-and-telemetry) like any other. When no model in the chain can serve the request, the run raises a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] of these errors. Each is also a [`UserError`][pydantic_ai.exceptions.UserError], which is what a model without a fallback raises, as before. Under [durable execution](../durable_execution/overview.md), AWS Lambda, Azure Durable Task and Render Workflows lose the error class, so `ModelFallback` doesn't move on there ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)); AWS Lambda also retries it first.
+
 The `fallback_on` parameter takes the same forms as [`FallbackModel`'s](../models/overview.md#fallback-model), whose default is `(ModelAPIError,)`:
 
 - a tuple of exception types
@@ -244,6 +246,53 @@ A few things to know about falling back on cut-off responses:
 - **A [streamed](#streaming) cut-off response isn't fallen back from.** Its finish reason is only known once it has been streamed, so it's accepted, without a warning, and the agent then handles it [as it would](../output.md#truncated-output) without `ModelFallback`.
 - **`IncompleteToolCall` doesn't stand for cut-off responses.** It's the `OutputTokenLimitExceeded` the agent raises for a tool call whose arguments were cut off; name `OutputTokenLimitExceeded` itself.
 
+## Falling back when a model would ignore a setting {#unsupported-settings}
+
+A model that doesn't support a setting the request relies on, such as `stop_sequences` or `parallel_tool_calls=False`, ignores it and emits an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] (tuning knobs like `temperature` are ignored silently). Settings chosen for one model then go to a fallback model that sends the request without them. To move on from such a model instead, name the warning in `fallback_on`:
+
+```python {title="model_fallback_on_unsupported_setting.py"}
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, UnsupportedSettingWarning
+from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import ContentFilterError, ModelAPIError, OutputTokenLimitExceeded
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+class NoStopSequences(FunctionModel):
+    # Stands in for a model that doesn't support `stop_sequences`.
+    unsupported_settings = frozenset({'stop_sequences'})
+
+
+def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Paris')])
+
+
+agent = Agent(
+    NoStopSequences(answer, model_name='primary'),
+    capabilities=[
+        ModelFallback(
+            FunctionModel(answer, model_name='backup'),
+            fallback_on=(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded, UnsupportedSettingWarning),
+        )
+    ],
+)
+result = agent.run_sync('What is the capital of France?', model_settings={'stop_sequences': ['\n']})
+print(result.response.model_name)
+#> backup
+for attempt in result.response.failed_attempts or []:
+    print(attempt.model_name, attempt.outcome)
+    #> primary error
+```
+
+A few things to know about falling back on settings a model would ignore:
+
+- **Nothing is sent.** The model raises the warning as the attempt's error instead of emitting it, before the request goes out, so it's recorded in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts] as an `error` and costs nothing.
+- **When every model would ignore a setting, the run raises** a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] of the warnings.
+- **Put a setting only some candidates honor on their own `settings`.** Settings on the agent or run reach every candidate, so a guarantee setting like `max_retries` with a Bedrock or xAI model in the chain makes every request skip that model. Put it on the `settings` of the candidates that honor it, so it only goes where it's honored.
+- **A nested `FallbackModel` is moved on from as a whole** when its own `fallback_on` doesn't name the warning, even if a later model in it honors the setting.
+- **Only `UnsupportedSettingWarning` itself turns this on.** A supertype like `Exception` doesn't, and a subclass raises a `UserError`. [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] takes it the same way.
+- **Under [durable execution](#durable-execution)**, the warning is raised inside the model's durable unit. On [Temporal](../durable_execution/temporal.md) it crosses the activity boundary as itself, and the activity isn't retried, since the same model would raise it again. On [DBOS](../durable_execution/dbos.md), [Prefect](../durable_execution/prefect.md), [Absurd](../harness/absurd.md), [pgtask](../harness/pgtask.md) and [AWS Lambda](../harness/aws-lambda.md), the step runs in the same process and the warning reaches `ModelFallback` directly. On [Azure Durable Task](../harness/azure-durable-task.md) it arrives as `durabletask.task.TaskFailedError`, and on [Render Workflows](../harness/render-workflows.md) as `render.client.errors.TaskRunError` with only the message, so `ModelFallback` can't match it there, as with a `ModelAPIError` today.
+- **Outside Temporal, a step or task retry policy retries the attempt first**, like one you've configured or Lambda's default one, before the warning reaches `ModelFallback`. That costs time but sends nothing.
+
 ## In agent specs {#agent-specs}
 
 `ModelFallback` can be declared in an [agent spec](../agent-spec.md), with its models as a list of model names:
@@ -256,7 +305,7 @@ capabilities:
 
 As in Python, the spec's `model:` is attempted first, and a spec without one uses the first of `ModelFallback`'s models for the first attempt.
 
-To choose when to fall back, give the models and `fallback_on` as keyword arguments. In a spec, `fallback_on` takes the names of [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] and its subclasses in [`pydantic_ai.exceptions`][pydantic_ai.exceptions], such as [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] and [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError], [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError] and [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded]. Exception and response handlers can only be passed in Python:
+To choose when to fall back, give the models and `fallback_on` as keyword arguments. In a spec, `fallback_on` takes the names of [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] and its subclasses in [`pydantic_ai.exceptions`][pydantic_ai.exceptions], such as [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] and [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError], [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError], [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded] and [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] (see [Falling back when a model would ignore a setting](#unsupported-settings)). Exception and response handlers can only be passed in Python:
 
 ```yaml {title="fallback_on_agent.yaml" test="skip"}
 model: {{ openai:medium }}

@@ -27,6 +27,8 @@ from pydantic_ai_harness.compaction import (
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
+from .._recording_durability import FunctionToolsetRejectingDurability
+
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
 
@@ -176,6 +178,34 @@ class TestCompactOnRequest:
         script.responses += [ModelResponse(parts=[_compact('c3')]), ModelResponse(parts=[TextPart('done')])]
         await agent.run('again')
         assert strategy.calls == [None, None]
+
+    async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self) -> None:
+        """Each run's copy contributes the toolset the engine registered, and still counts its own requests."""
+        strategy = Tail()
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+                ModelResponse(parts=[_compact('c3')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        durability = FunctionToolsetRejectingDurability()
+        agent = Agent(
+            script.model(),
+            name='durable',
+            deps_type=type(None),
+            capabilities=[CompactOnRequest(strategy, max_per_run=1), durability],
+        )
+
+        first = await agent.run('continue', message_history=_history())
+        await agent.run('again')
+
+        assert strategy.calls == [None, None]
+        assert _returns(first.all_messages())[-1] == (
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.'
+        )
 
     async def test_a_second_call_in_one_response_is_refused(self) -> None:
         strategy = Tail()

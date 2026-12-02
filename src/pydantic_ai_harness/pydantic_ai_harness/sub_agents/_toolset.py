@@ -633,21 +633,21 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Run-scoped delegation counts, keyed by run_id then sub-agent name.
         # Shared with the capability, which clears each run's entry in wrap_run.
         self._call_counts = call_counts
-        # A delegation to the running agent alone, on its own model or a menu option, runs the child on
-        # the same durable agent, so under Temporal it runs in the workflow, where the child's model
-        # requests and tools become activities; a tool activity cannot run it on the parent run's model
-        # (`ctx.model` is unavailable there). Any other delegate would make its model requests in
-        # workflow code, so it stays an activity. With `dynamic_agents`, the roster and the tools that read it
-        # stay in the workflow, and a delegation to any other agent runs in the `delegate` operation's activity,
-        # which carries the parent run's model across. With `task_control`, the tasks and the tools that read them
-        # stay in the workflow too.
+        # A delegation to the running agent alone, on its own model or a menu option, runs the child on the same
+        # durable agent, so on every engine it runs outside a durable unit, in the workflow, where the child's model
+        # requests and tools become units of their own. Inside a unit, the child would have no parent run's model
+        # (`ctx.model` is unavailable there), and its units would nest in the delegation's, which Lambda refuses and
+        # Absurd and pgtask replay out of order. Any other delegate would make its model requests in workflow code,
+        # so it stays in a unit. With `dynamic_agents`, the roster and the tools that read it stay in the workflow,
+        # and a delegation to any other agent runs in the `delegate` operation's activity, which carries the parent
+        # run's model across. With `task_control`, the tasks and the tools that read them stay in the workflow too.
         in_workflow = (include_self and not self._agents) or dynamic_agents is not None or task_control is not None
         self.add_function(
             self.delegate_task,
             name=tool_name,
             retries=tool_retries,
             prepare=self._prepare_delegate,
-            metadata={'temporal': False} if in_workflow else None,
+            durable=False if in_workflow else None,
         )
         if task_control is not None:
             self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})
@@ -748,6 +748,33 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             f'({sub_agent.max_calls} call(s)). Synthesize from existing evidence and '
             f'choose the next action; do not delegate to {agent_name!r} again.',
         )
+
+    def _admit_controlled(
+        self,
+        ctx: RunContext[AgentDepsT],
+        owner: DelegationTasks,
+        agent_name: str,
+        sub_agent: SubAgent[AgentDepsT] | None,
+        conversation_id: str,
+    ) -> str | None:
+        """Refuse a task over `max_running_tasks`, then charge a local delegate's `max_calls`.
+
+        The running limit is checked first, so a refused task costs nothing. Returns the budget-exhausted
+        steering message, or `None` to go ahead.
+        """
+        self._check_running_limit(ctx, owner, agent_name, conversation_id)
+        if sub_agent is None:
+            return None
+        return self._call_budget_message(ctx, agent_name, sub_agent)
+
+    def _refund_call(
+        self, ctx: RunContext[AgentDepsT], agent_name: str, sub_agent: SubAgent[AgentDepsT] | None
+    ) -> None:
+        """Give back the `max_calls` slot `_call_budget_message` charged for a delegation that never started."""
+        if sub_agent is None or sub_agent.max_calls is None:
+            return
+        counts = self._call_counts[ctx.run_id or '']
+        counts[agent_name] -= 1
 
     def _resolve_model_key(self, agent_name: str, sub_agent: SubAgent[AgentDepsT], key: str | None) -> str | None:
         """The menu key one delegation runs on, or `None` to leave the model as it was.
@@ -1044,10 +1071,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         else:
             sub_agent = self._resolve_agent(ctx, agent_name)
             key = self._resolve_model_key(agent_name, sub_agent, model)
-            if (exhausted := self._call_budget_message(ctx, agent_name, sub_agent)) is not None:
-                return exhausted
             resumable, can_ask = _local_abilities(ctx, sub_agent)
-        self._check_running_limit(ctx, owner, agent_name, conversation_id)
+        if (exhausted := self._admit_controlled(ctx, owner, agent_name, sub_agent, conversation_id)) is not None:
+            return exhausted
         task_id = resume or _new_task_id(ctx, owner)
         start_type = TaskAssignedEvent if previous is None else TaskResumedEvent
         # The task counts as running while listeners see it, so concurrent delegations can't overrun the limit.
@@ -1070,6 +1096,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 ),
             )
         if start.vetoed:
+            # The task never started, so it doesn't count against `max_calls`.
+            self._refund_call(ctx, agent_name, sub_agent)
             return _vetoed_reply('The task was not sent', start)
         run = partial(
             self._run_announced,

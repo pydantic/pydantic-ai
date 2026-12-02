@@ -40,6 +40,7 @@ from .exceptions import (
     CostCalculationFailedWarning,
     CostNotFoundWarning,
     DeprecatedModelWarning,
+    EnumDocstringsUnavailableWarning,
     FallbackExceptionGroup,
     IncompleteToolCall,
     MessageHistoryMutatedWarning,
@@ -48,6 +49,8 @@ from .exceptions import (
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeature,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelInvalidResponseError,
     ModelNotFoundError,
@@ -62,6 +65,7 @@ from .exceptions import (
     ModelTimeoutError,
     ModelUnavailableError,
     OutputTokenLimitExceeded,
+    PartialRubricWarning,
     PydanticAIDeprecationWarning,
     RequestTimeoutSetting,
     RetryModelRequest,
@@ -157,6 +161,7 @@ from .messages import (
     ModelResponseOrigin,
     ModelResponsePart,
     ModelResponsePartDelta,
+    ModelResponseRejectedEvent,
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaEvent,
@@ -245,7 +250,7 @@ from .profiles import (
     ModelProfile,
     ModelProfileSpec,
 )
-from .run import AgentRun, AgentRunResult, AgentRunResultEvent
+from .run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
 from .settings import ModelSettings, ToolChoice, ToolOrOutput
 from .template import TemplateStr
 from .tools import (
@@ -341,6 +346,8 @@ __all__: tuple[str, ...] = (
     'ModelAuthenticationError',
     'ModelNotFoundError',
     'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
@@ -351,6 +358,8 @@ __all__: tuple[str, ...] = (
     'RunTimedOut',
     'MessageHistoryMutatedWarning',
     'DeprecatedModelWarning',
+    'PartialRubricWarning',
+    'EnumDocstringsUnavailableWarning',
     'PydanticAIDeprecationWarning',
     'RetryModelRequest',
     'SkipModelRequest',
@@ -442,6 +451,7 @@ __all__: tuple[str, ...] = (
     'ModelResponseOrigin',
     'ModelResponsePart',
     'ModelResponsePartDelta',
+    'ModelResponseRejectedEvent',
     'ModelResponseState',
     'ModelResponseStreamEvent',
     'ModelSettingsDeltaEvent',
@@ -568,6 +578,7 @@ __all__: tuple[str, ...] = (
     'AgentRunEvents',
     'AgentRunResult',
     'AgentRunResultEvent',
+    'CompactionRunResult',
     'Conversation',
     'ConversationTypeAdapter',
 )
