@@ -6178,19 +6178,19 @@ wheels = [
 
 [[package]]
 name = "pgtask"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api" },
     { name = "psycopg" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/42/50/163df9cd15865d7245a33b6c790b13d1b287b2e36799084006ffaada449c/pgtask-0.3.0.tar.gz", hash = "sha256:bb7d3189e0d599ff0cfc9a82064c1a516b37bb1a1c6da536a930d230b3b06a6f", size = 206890, upload-time = "2026-09-11T10:36:00.545Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/85/645b268f8f6b15400b5a3baa4901e963703a870d19c0cdee5858918b726e/pgtask-0.4.0.tar.gz", hash = "sha256:6264fa78c75f3d0f169ecdd5b5ce08090c9393cce7eaa0e1c738f5818f3cd562", size = 239318, upload-time = "2026-10-07T02:00:03.448Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8a/9a/612f1995036126fac9e5af8eefe8cf373dc528086e19e144f178d703e030/pgtask-0.3.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:6eb051d7ccc6a4bd7e73afc9093188f390ab6cf7e0a1a5dbf40ba80e268ba215", size = 4168017, upload-time = "2026-09-11T10:35:50.85Z" },
-    { url = "https://files.pythonhosted.org/packages/89/9b/ab0b07ee9f7393580a09a61302588b7b6112159e05d9351f937fc5621018/pgtask-0.3.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:a4245161da2523b6dbfc223531494208399f73fbfcfcf596ec288d05c851cb11", size = 4030212, upload-time = "2026-09-11T10:35:52.97Z" },
-    { url = "https://files.pythonhosted.org/packages/77/0d/8a369ce96318e7a5fd22203d2a6273ce5301d82b8d85f9f824207f059674/pgtask-0.3.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f9d6098f357fbaf510a0f9c192088252906baaa354d9cc07bf8c1128be986969", size = 4420862, upload-time = "2026-09-11T10:35:55.195Z" },
-    { url = "https://files.pythonhosted.org/packages/fd/65/23031c09795f28e50f571108327350c959b674eb5f82c4cda73342aac224/pgtask-0.3.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:d43de8d01c4a568975f805149a5edcd3e2e5bba39dbed21c23af41ac33e4de0b", size = 4442585, upload-time = "2026-09-11T10:35:56.946Z" },
-    { url = "https://files.pythonhosted.org/packages/a3/f4/74bd9ee45535444eba5e7920c6ac093cd7fdd0312a412c1197ac7a139f5a/pgtask-0.3.0-cp310-abi3-win_amd64.whl", hash = "sha256:8d102537613ee4a5eeca7ff4cfc23c4d085da318ac10c836180577fa588023e1", size = 3751062, upload-time = "2026-09-11T10:35:58.972Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/35/6888ba8ce26ff85a4242a10f67c7db7a9e2a04ab665fdf7ab5f02d2310c2/pgtask-0.4.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:6b0dbe2ff788ddb0dabaf3b378b8b15b7fe11d6980384daf0cae96207a6f23f7", size = 4309193, upload-time = "2026-10-07T01:59:54.266Z" },
+    { url = "https://files.pythonhosted.org/packages/15/cc/c429c63be8503e8d251e3f9dda24e502cb81003cfd086d5e24b459e5fcb7/pgtask-0.4.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:633536d8df80cff48eedb8b7ca987020d880033ba093fcf547d8beb29548507d", size = 4164677, upload-time = "2026-10-07T01:59:56.294Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/8a/662120bedf4ebb7adaecbf2b79bd31d0fa28ee4229a6e3733fea87b86b4f/pgtask-0.4.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:4872defd7be392381899e1b5e9d640d46f99121d0c4e394acbef8b46c9bec7da", size = 4580446, upload-time = "2026-10-07T01:59:58.021Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/6c/1d86cf8c641340efd6c561a5367d443cd554cdf06c51f445582c4450bbe5/pgtask-0.4.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:bb13b2980ae90054eeb87a76374fc7776fdac8b515eed70901576382f10e4e10", size = 4592066, upload-time = "2026-10-07T01:59:59.683Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/b6/93767ff61a2cae27c0717c32c559eec066d368684161054e006d8d0471b7/pgtask-0.4.0-cp310-abi3-win_amd64.whl", hash = "sha256:e094b497acdc8eac3a39fd39094e8b26b8a50a657b3baf16ec43e4e4669750d4", size = 3873577, upload-time = "2026-10-07T02:00:01.399Z" },
 ]
 
 [[package]]
