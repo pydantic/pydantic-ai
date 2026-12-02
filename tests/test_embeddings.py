@@ -838,8 +838,8 @@ class TestVoyageAI:
 class BedrockCohereStub:
     """Answers `invoke_model` like Bedrock does for a Cohere model, and records each request.
 
-    It rejects a request with more than 96 texts, as Bedrock does. Otherwise it embeds `'text <i>'` as `[float(i)]`
-    and reports one input token per text.
+    It fails the test on a request with more than 96 texts, which Bedrock rejects. It embeds `'text <i>'` as
+    `[float(i)]` and reports one input token per text.
     """
 
     barrier: threading.Barrier | None = None
@@ -856,15 +856,7 @@ class BedrockCohereStub:
             self.in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
-            if len(texts) > 96:
-                error_response = {
-                    'Error': {
-                        'Code': 'ValidationException',
-                        'Message': 'Invalid parameter combination. Please check and try again.',
-                    },
-                    'ResponseMetadata': {'HTTPStatusCode': 400},
-                }
-                raise ClientError(error_response, 'InvokeModel')  # pyright: ignore[reportArgumentType]
+            assert len(texts) <= 96, f'Bedrock rejects a Cohere request with {len(texts)} texts'
             if self.barrier is not None:
                 self.barrier.wait()
             response_body = {'id': 'resp-id', 'embeddings': [[float(text.split()[-1])] for text in texts]}
