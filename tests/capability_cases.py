@@ -29,7 +29,7 @@ import pkgutil
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
@@ -364,9 +364,10 @@ ECHO_STEPS = DurableSteps(
     temporal=('toolset__echo__call_tool',),
     prefect=('Call Tool: echo',),
     aws_lambda=('function_toolset__echo.call_tool:echo',),
+    absurd=('function_toolset__echo.call_tool:echo',),
 )
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
-runs it in, the task Prefect does, and the step AWS Lambda does."""
+runs it in, the task Prefect does, and the step AWS Lambda and Absurd do."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -638,6 +639,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
             aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
@@ -672,7 +674,10 @@ CASES: dict[str, CapabilityCase] = {
         # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
-        durable_steps=ECHO_STEPS,
+        # Under Absurd the fallback model makes the first request under its own unit, ahead of the tool's.
+        durable_steps=replace(
+            ECHO_STEPS, absurd=('model.request.conformance:fallback', 'function_toolset__echo.call_tool:echo')
+        ),
     ),
     'RetryOnModelErrors': CapabilityCase(
         Anonymous(

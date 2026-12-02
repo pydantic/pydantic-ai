@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -30,14 +30,11 @@ from ._durable_cases import BuiltInEngineSuite, suite_cases
 pytest.importorskip('absurd_sdk')
 pytest.importorskip('psycopg')
 
-from absurd_sdk import AsyncAbsurd, AsyncTaskContext, JsonValue
+from absurd_sdk import AsyncAbsurd, AsyncTaskContext, JsonValue, StepHandle
 from psycopg import AsyncConnection, sql
 from psycopg.rows import TupleRow
 
-from pydantic_ai.durable_exec import DurableOperationId
 from pydantic_ai_harness.absurd import AbsurdDurability
-from pydantic_ai_harness.absurd._context import current_async_task_context
-from pydantic_ai_harness.absurd._operation_backend import AbsurdOperationBackend
 
 from .absurd.conftest import db_dsn  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
@@ -50,7 +47,11 @@ _RAN_AGAIN = ' (ran again)'
 
 _FAILED: dict[str, list[str]] = {}
 """The steps whose body raised in a task's latest attempt, by task id. Absurd stores no checkpoint for a step that
-raised, so the only record of one is the error that propagated out of it."""
+raised, so the only record of one is that it began and never completed."""
+
+_BEGUN: dict[str, dict[str, str]] = {}
+"""The steps a task has begun and not yet completed in its latest attempt, by task id and checkpoint name, with the step's
+name."""
 
 # A sequential engine runs `BackgroundTools`' calls in the foreground, which it warns about; its cell says so.
 pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the foreground:UserWarning')
@@ -61,31 +62,27 @@ _REPEAT = re.compile(r'#\d+$')
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_failed_steps() -> Iterator[None]:
-    execute = AbsurdOperationBackend.execute
+    """Record the steps that began and never completed, through the SDK's public `begin_step` and `complete_step`."""
+    begin_step = AsyncTaskContext.begin_step
+    complete_step = AsyncTaskContext.complete_step
 
-    async def recording(
-        self: AbsurdOperationBackend,
-        *,
-        operation_id: DurableOperationId,
-        name: str,
-        body: Callable[[], Awaitable[object]],
-        cache_key: tuple[object, ...],
-        config: None,
-    ) -> object:
-        try:
-            return await execute(
-                self, operation_id=operation_id, name=name, body=body, cache_key=cache_key, config=config
-            )
-        except Exception:
-            task = current_async_task_context()
-            assert task is not None
-            _FAILED.setdefault(task.task_id, []).append(name)
-            raise
+    async def begin(self: AsyncTaskContext, name: str) -> StepHandle:
+        handle = await begin_step(self, name)
+        if not handle.done:
+            _BEGUN.setdefault(self.task_id, {})[handle.checkpoint_name] = name
+        return handle
+
+    async def complete(self: AsyncTaskContext, handle: StepHandle, value: object) -> object:
+        result = await complete_step(self, handle, value)
+        _BEGUN.get(self.task_id, {}).pop(handle.checkpoint_name, None)
+        return result
 
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(AbsurdOperationBackend, 'execute', recording)
+        monkeypatch.setattr(AsyncTaskContext, 'begin_step', begin)
+        monkeypatch.setattr(AsyncTaskContext, 'complete_step', complete)
         yield
     _FAILED.clear()
+    _BEGUN.clear()
 
 
 class _Recover(Exception):
@@ -126,11 +123,12 @@ class AbsurdEngine:
     async def _handle(self, params: JsonValue, ctx: AsyncTaskContext) -> JsonValue:
         """The task's handler, which every attempt runs: the agent, then a failure that makes Absurd retry the task."""
         run = self.runs[ctx.task_id]
-        _FAILED[ctx.task_id] = []
+        _BEGUN[ctx.task_id] = {}
         try:
             output: str | BaseException = (await run.agent.run(run.prompt)).output
         except Exception as error:
             output = error
+        _FAILED[ctx.task_id] = list(_BEGUN.pop(ctx.task_id).values())
         run.outputs.append(output)
         raise _Recover
 
