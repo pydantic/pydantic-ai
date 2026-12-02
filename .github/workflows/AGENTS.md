@@ -716,8 +716,8 @@ run on `main` saves a uv cache, and the cache set `main` saves must fit in that 
 Give a new uv cache key only to an environment that no job caches yet. A job that installs another
 job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
-the first save fixes the key's contents. Below Python 3.14, `test-all-extras` saves the
-`all-extras` key, about 3 GB per Python, and `quality`, `docs-only`, `test-examples` and
+the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
+Python, about 3 GB each below Python 3.14, and `quality`, `docs-only`, `test-examples` and
 `test-harness-browser-use` restore it.
 
 # `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
