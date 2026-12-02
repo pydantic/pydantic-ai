@@ -39,6 +39,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
@@ -2169,14 +2170,33 @@ class TestRestateChangedInstructions:
         agent.run_sync('two', message_history=history)
         assert _request_scoped_texts(seen[-1]) == []
 
-    def test_capability_instructions_are_not_restated(self):
+    @pytest.mark.parametrize('source', ['capability', 'toolset'])
+    def test_capability_and_toolset_instructions_are_not_restated(self, source: Literal['capability', 'toolset']):
         text = {'value': 'A'}
 
-        class Source(AbstractCapability[None]):
+        class SourceCapability(AbstractCapability[None]):
             id = 'source'
 
             def get_instructions(self):
                 return lambda: InstructionPart(content=text['value'], name='cap', on_change='append')
+
+        class SourceToolset(AbstractToolset[None]):
+            id = 'source'
+
+            @property
+            def label(self) -> str:
+                return 'source'
+
+            async def get_instructions(self, ctx: RunContext[None]):
+                return InstructionPart(content=text['value'], name='ts', on_change='append')
+
+            async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+                return {}
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
+            ) -> Any:
+                raise NotImplementedError
 
         seen: list[list[ModelMessage]] = []
 
@@ -2184,15 +2204,42 @@ class TestRestateChangedInstructions:
             seen.append(list(messages))
             return ModelResponse(parts=[TextPart('ok')])
 
+        capabilities: list[AbstractCapability[None]] = [RestateChangedInstructions[None]()]
+        if source == 'capability':
+            capabilities.append(SourceCapability())
         agent = Agent[None, str](
             FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
             deps_type=type(None),
-            capabilities=[Source(), RestateChangedInstructions[None]()],
+            capabilities=capabilities,
+            toolsets=[SourceToolset()] if source == 'toolset' else None,
         )
         history = agent.run_sync('one').all_messages()
         text['value'] = 'B'
         agent.run_sync('two', message_history=history)
         assert _request_scoped_texts(seen[-1]) == []
+
+    def test_restates_a_changed_run_instruction(self):
+        text = {'value': 'A'}
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        seen: list[list[ModelMessage]] = []
+        agent = Agent[None, str](
+            FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
+            deps_type=type(None),
+            capabilities=[RestateChangedInstructions[None]()],
+        )
+
+        def run_instruction() -> InstructionPart:
+            # A run instruction is only addressed when it is a literal named part, not a function.
+            return InstructionPart(content=text['value'], name='run', on_change='append')
+
+        history = agent.run_sync('one', instructions=run_instruction()).all_messages()
+        text['value'] = 'B'
+        agent.run_sync('two', message_history=history, instructions=run_instruction())
+        assert _request_scoped_texts(seen[-1][-1:]) == ['B']
 
     def test_nothing_accumulates_in_history(self):
         rules = {'rule': 'A'}
