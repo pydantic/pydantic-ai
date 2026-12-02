@@ -208,6 +208,8 @@ jobs:
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
         run: python3 .github/scripts/review_gates.py
+      # `Log the merge queue's entries` records what the merge queue reports for each group; the change that reads those
+      # entries here removes the step.
       - name: Log the merge queue's entries
         if: github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''
         continue-on-error: true
