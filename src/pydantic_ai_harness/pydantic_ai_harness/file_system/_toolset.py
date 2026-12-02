@@ -709,9 +709,13 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         bounds = _Bounds(
             root=root, cwd=cwd, checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns)
         )
+        try:
+            # The entry goes when the workspace does, before its identity can be reused.
+            weakref.finalize(workspace, self._bounds.pop, key, None)
+        except TypeError:
+            # No telling when a workspace without weak references is gone, so it resolves on every call.
+            return _Scope(facade, bounds, workspace)
         self._bounds[key] = bounds
-        # The entry goes when the workspace does, before its identity can be reused.
-        weakref.finalize(workspace, self._bounds.pop, key, None)
         return _Scope(facade, bounds, workspace)
 
     @asynccontextmanager

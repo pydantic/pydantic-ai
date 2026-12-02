@@ -22,6 +22,7 @@ import anyio
 import anyio.lowlevel
 import pytest
 from PIL import Image
+from typing_extensions import get_protocol_members
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
@@ -44,6 +45,8 @@ from pydantic_ai.workspaces import (
     FileEntry,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
+    SupportsFilesystem,
+    SupportsRealpath,
     UnavailableWorkspace,
     Workspace,
     WorkspaceBackend,
@@ -98,6 +101,28 @@ class CountingWorkspace(LocalWorkspaceBackend):
     async def realpath(self, path: str) -> str:
         self.realpath_calls += 1
         return await super().realpath(path)
+
+
+class SlottedWorkspace:
+    """A structural backend that cannot be weakly referenced, delegating every protocol member to `inner`."""
+
+    __slots__ = ('_inner',)
+
+    def __init__(self, inner: LocalWorkspaceBackend) -> None:
+        self._inner = inner
+
+
+def _delegate(name: str) -> property:
+    return property(lambda self: getattr(self._inner, name))
+
+
+# Protocol checks look members up on the class, so `__getattr__` alone would not pass them.
+for _name in (
+    get_protocol_members(WorkspaceBackend)
+    | get_protocol_members(SupportsFilesystem)
+    | get_protocol_members(SupportsRealpath)
+):
+    setattr(SlottedWorkspace, _name, _delegate(_name))
 
 
 class SymlinkedWorkingDir(LocalWorkspaceBackend):
@@ -567,6 +592,16 @@ class TestRootDir:
         # The toolset holds no bounds for a backend that is gone.
         del first, second
         gc.collect()
+        assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
+
+    async def test_direct_calls_on_a_backend_without_weak_references_resolve_each_time(self, tmp_path: Path) -> None:
+        (tmp_path / 'a.txt').write_text('a\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        workspace = SlottedWorkspace(LocalWorkspaceBackend(tmp_path))
+        assert await toolset.read_file('a.txt', workspace=workspace) == await toolset.read_file(
+            'a.txt', workspace=workspace
+        )
         assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
 
     async def test_each_run_resolves_the_boundary_in_its_own_workspace(self, tmp_path: Path) -> None:
