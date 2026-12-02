@@ -4537,6 +4537,8 @@ async def test_run_stream_cancelled():
 async def test_run_stream_on_cancel_exception_mid_arguments(sdk_version: Literal[5, 6]):
     """An exception `on_cancel` raises ends the stream with an `error` chunk in place of `abort`.
 
+    The run was still cancelled, so no `finish` chunk follows, as after `abort`.
+
     The tool call the cancellation stopped mid-arguments is left as a cancelled run leaves it: `on_error` doesn't
     announce it with `tool-input-available` on v5, which would have the client run it, or close it as failed on v6.
     """
