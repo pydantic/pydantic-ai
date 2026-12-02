@@ -7772,8 +7772,8 @@ _UNSIGNED_REASONING: list[ModelResponsePart] = [ThinkingPart('Weighing', id='rs_
 
 async def _replayed_input(
     response: ModelResponse,
-    model_settings: OpenAIResponsesModelSettings | None = None,
-    profile: OpenAIModelProfile | None = None,
+    model_settings: 'OpenAIResponsesModelSettings | None' = None,
+    profile: 'OpenAIModelProfile | None' = None,
 ) -> object:
     """The input sent for a history that holds only `response`.
 
@@ -7981,20 +7981,20 @@ async def test_openai_responses_replays_cut_off_reasoning(
         ),
         pytest.param(
             ModelResponse(parts=_UNSIGNED_REASONING, provider_name='openai', state='interrupted'),
-            OpenAIResponsesModelSettings(openai_store=False),
+            {'openai_store': False},
             None,
             id='store-disabled-by-setting',
         ),
         pytest.param(
             ModelResponse(parts=_UNSIGNED_REASONING, provider_name='openai', state='interrupted'),
             None,
-            OpenAIModelProfile(openai_responses_requires_store_false=True),
+            {'openai_responses_requires_store_false': True},
             id='store-disabled-by-profile',
         ),
         pytest.param(
             ModelResponse(parts=_UNSIGNED_REASONING, provider_name='openai', state='interrupted'),
             None,
-            OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False),
+            {'openai_responses_rejects_cut_off_reasoning': False},
             id='flag-off',
         ),
     ],
@@ -8002,8 +8002,8 @@ async def test_openai_responses_replays_cut_off_reasoning(
 async def test_openai_responses_replays_unsigned_reasoning_item(
     allow_model_requests: None,
     response: ModelResponse,
-    model_settings: OpenAIResponsesModelSettings | None,
-    profile: OpenAIModelProfile | None,
+    model_settings: 'OpenAIResponsesModelSettings | None',
+    profile: 'OpenAIModelProfile | None',
 ) -> None:
     """Unsigned reasoning is still sent as an item when the response isn't a stored one whose stream was cut off."""
     assert await _replayed_input(response, model_settings, profile) == snapshot(
