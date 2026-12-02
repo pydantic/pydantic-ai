@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import math
 import os
 import shlex
@@ -755,3 +756,77 @@ async def test_parallel_access_to_one_file_waits_for_an_in_progress_write(
     else:
         assert read == [b'first']
     assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def _tree(root: Path) -> dict[str, str | None]:
+    """Every entry under `root`, hidden ones included, with a file's text and `None` for a directory."""
+    return {
+        path.relative_to(root).as_posix(): path.read_text() if path.is_file() else None
+        for path in sorted(root.rglob('*'))
+    }
+
+
+async def test_move_and_copy_keep_a_symlink_a_symlink(tmp_path: Path) -> None:
+    (tmp_path / 'target.txt').write_text('t')
+    (tmp_path / 'link').symlink_to('target.txt')
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+
+    await workspace.copy('link', 'copied')
+    await workspace.move('link', 'moved')
+
+    assert [os.readlink(tmp_path / name) for name in ('copied', 'moved')] == ['target.txt', 'target.txt']
+    assert not (tmp_path / 'link').is_symlink()
+
+
+async def test_copy_onto_a_link_to_its_source_takes_one_lock(tmp_path: Path) -> None:
+    """Both paths lead to one file, so the backend takes one lock for them, not the same lock twice."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'link').symlink_to('a.txt')
+    backend = LocalWorkspaceBackend(tmp_path)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Workspace(backend).copy('a.txt', 'link')
+
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path) == {'a.txt': 'a', 'link': 'a'}
+    assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_move_falls_back_to_shutil_move_across_filesystems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'a.txt').write_text('a')
+
+    def cross_device(src: str, dst: str) -> None:
+        raise OSError(errno.EXDEV, 'Invalid cross-device link')
+
+    monkeypatch.setattr(os, 'replace', cross_device)
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move('a.txt', 'b.txt')
+
+    assert _tree(tmp_path) == {'b.txt': 'a'}
+
+
+async def test_backend_move_raises_for_a_missing_source(tmp_path: Path) -> None:
+    backend = LocalWorkspaceBackend(tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        await backend.move(str(tmp_path / 'missing.txt'), str(tmp_path / 'b.txt'))
+
+
+@pytest.mark.parametrize('source', ['file.txt', 'dir'])
+async def test_copy_leaves_no_partial_copy_when_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    (tmp_path / 'file.txt').write_text('f')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    before = _tree(tmp_path)
+
+    def refuse(src: str, dst: str) -> None:
+        raise PermissionError(errno.EACCES, 'Permission denied', dst)
+
+    monkeypatch.setattr(os, 'replace', refuse)
+    with pytest.raises(PermissionError):
+        await Workspace(LocalWorkspaceBackend(tmp_path)).copy(source, 'copy')
+
+    assert _tree(tmp_path) == before

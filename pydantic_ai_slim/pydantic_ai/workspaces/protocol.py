@@ -248,7 +248,8 @@ class SupportsMove(Protocol):
 
         `Workspace.move` has resolved both paths and checked them: `src` exists and is not the working
         directory or one of its ancestors, `dst` is not `src` or inside it, and `dst` is not a directory,
-        nor a file when `src` is a directory. Create missing parents of `dst`. A symlink at `src` is moved itself.
+        nor a file when `src` is a directory. Create missing parents of `dst`. Move a symlink at `src` as itself,
+        where the environment allows: without this method, `Workspace.move` copies what it leads to instead.
         """
         ...
 
