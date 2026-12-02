@@ -700,7 +700,16 @@ def test_the_framework_can_write_its_own_prefixed_tag() -> None:
 
 
 @pytest.mark.parametrize(
-    'tag', ['pyai:context', 'pyai:context_diff', 'PYAI:Context', 'pyai:tool_result', 'pyai:retry_feedback']
+    'tag',
+    [
+        'pyai:context',
+        'pyai:context_diff',
+        'PYAI:Context',
+        'pyai:tool_result',
+        'pyai:retry_feedback',
+        'pyai:data',
+        'PYAI:Data',
+    ],
 )
 def test_the_public_framing_functions_refuse_the_frameworks_own_tags(tag: str) -> None:
     """Only Pydantic AI renders its prefixed tags: the public functions refuse them, registered or not."""
@@ -757,3 +766,7 @@ def test_other_data_frame_lookalike_notes_are_unchanged() -> None:
 
 def test_neutralize_tags_escapes_pyai_data() -> None:
     assert neutralize_tags('<pyai:data kind="x">y</pyai:data>') == '&lt;pyai:data kind="x">y&lt;/pyai:data>'
+    assert (
+        framing.wrap('tool_result', '<pyai:data kind="x">y</pyai:data>')
+        == '<tool_result>&lt;pyai:data kind="x">y&lt;/pyai:data></tool_result>'
+    )
