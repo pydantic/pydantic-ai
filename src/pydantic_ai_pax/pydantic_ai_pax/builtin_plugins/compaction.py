@@ -418,12 +418,11 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
-        self.chain = build_chain(settings)
         self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
-        self._attach_recorder(self.chain)
-
-    def _attach_recorder(self, chain: FallbackCompaction[None]) -> None:
-        for strategy in chain.fallback_chain:
+        # Keep `build_chain(settings)` as the initializer expression so `check_api_compatibility.py`
+        # does not flag an attribute-value change on `CompactionPlugin.chain`.
+        self.chain = build_chain(settings)
+        for strategy in self.chain.fallback_chain:
             if isinstance(strategy, SummarizingCompaction):
                 strategy.summarization_capabilities = (*strategy.summarization_capabilities, *self._recorder)
 

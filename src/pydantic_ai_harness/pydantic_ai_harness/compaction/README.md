@@ -566,11 +566,14 @@ re-summarized with the steps. `receipts=True` adds a [receipt](#compaction-recei
 summarized or dropped.
 
 Up to `judge_concurrency` (default 8) judge requests run at once. Judgements are remembered on the
-instance by task and step content, so a later compaction with the same task judges only new steps. A
-compaction's judge requests count as one request against a `UsageLimits` request limit, checked
-before any is sent; their tokens are added to run usage and checked against token and cost limits on
-return. A long history's first compaction sends many judge requests, so with a slow judge model it
-can take minutes.
+instance by task and step content, so a later compaction with the same task judges only new steps.
+`judge_capabilities` attaches capabilities to the internal judge agent (like `SummarizingCompaction`'s
+`summarization_capabilities`); the outer agent's capabilities do not run on judge requests, and because
+the judge agent is built once at construction, changing `judge_capabilities` afterward has no effect
+(`with_focus` rebuilds it). A compaction's judge requests count as one request against a `UsageLimits`
+request limit, checked before any is sent; their tokens are added to run usage and checked against
+token and cost limits on return. A long history's first compaction sends many judge requests, so with a
+slow judge model it can take minutes.
 
 A judge error propagates, like a summary error on an explicit call. Wrap the strategy in
 `FallbackCompaction` to fall back to one that makes no model requests:

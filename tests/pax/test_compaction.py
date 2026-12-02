@@ -1289,7 +1289,7 @@ async def test_a_saved_window_applies_to_the_model_another_resolver_builds(tmp_p
 
 
 async def test_compaction_records_auxiliary_usage_in_cost_usage_and_footer(tmp_path: Path) -> None:
-    """Manual `/compact`, automatic compaction, and background compaction record `compaction` usage without double counting."""
+    """Manual `/compact` (with `/new`/`/resume` persistence), discarded summaries, and truncation record compaction usage."""
 
     def summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(

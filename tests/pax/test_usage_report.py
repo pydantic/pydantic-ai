@@ -233,7 +233,7 @@ async def test_shell_commands_and_footer(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_auxiliary_usage_in_cost_line_and_usage_table() -> None:
-    """Auxiliary usage merges by source, adds to totals and cache columns, and labels each source."""
+    """Auxiliary usage adds to totals and cache columns and labels each source in `/cost` and `/usage`."""
     messages = [
         ModelRequest(parts=[UserPromptPart('hi')]),
         ModelResponse(
@@ -243,16 +243,11 @@ def test_auxiliary_usage_in_cost_line_and_usage_table() -> None:
         ),
     ]
     auxiliary = [
-        AuxiliaryUsage(source='empty', usage=RunUsage()),
         AuxiliaryUsage(
             source='compaction',
             usage=RunUsage(
-                requests=1, input_tokens=500, cache_read_tokens=200, output_tokens=50, cost=Decimal('0.004')
+                requests=2, input_tokens=1100, cache_read_tokens=200, output_tokens=110, cost=Decimal('0.010')
             ),
-        ),
-        AuxiliaryUsage(
-            source='compaction',
-            usage=RunUsage(requests=1, input_tokens=600, output_tokens=60, cost=Decimal('0.006')),
         ),
         AuxiliaryUsage(
             source='naming',

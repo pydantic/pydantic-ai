@@ -128,17 +128,11 @@ class SessionNamer:
     Revision/version checks reject late results after content or manual edits.
     """
 
-    def __init__(
-        self,
-        *,
-        store: SqliteSessionStore,
-        timeout: float = 60,
-        auxiliary_usage: AuxiliaryUsageStore | None = None,
-    ) -> None:
+    def __init__(self, *, store: SqliteSessionStore, timeout: float = 60) -> None:
         """Bind dependencies without spawning a task."""
         self.store = store
         self.timeout = timeout
-        self.auxiliary_usage = auxiliary_usage or AuxiliaryUsageStore(database=store.database)
+        self.auxiliary_usage = AuxiliaryUsageStore(database=store.database)
         self.listeners: list[Callable[[str, str], Awaitable[None]]] = []
         """Told each saved conversation ID and title: every live session, which retitles the one it holds."""
         self.usage_listeners: list[Callable[[str], Awaitable[None]]] = []

@@ -1030,14 +1030,13 @@ class Session(Generic[DepsT, OutputT]):
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
             messages = saved.messages
             interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
             if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
                 snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
                 if snapshot is not None:
                     messages = snapshot.messages
+            warning = ''
             if interrupted:
+                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
                 messages = interrupted_history(messages)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
@@ -1060,10 +1059,11 @@ class Session(Generic[DepsT, OutputT]):
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
                 )
-            loaded_auxiliary = await self._load_auxiliary(summary.id, forking=forking is not None)
+            assert self.auxiliary_store is not None
+            loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self.summary = summary
-            self._auxiliary_usage = loaded_auxiliary
+            self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1078,11 +1078,6 @@ class Session(Generic[DepsT, OutputT]):
             return notice
         finally:
             self._running = False
-
-    async def _load_auxiliary(self, conversation_id: str, *, forking: bool) -> dict[str, AuxiliaryUsage]:
-        if forking or self.auxiliary_store is None:
-            return {}
-        return {entry.source: entry for entry in await self.auxiliary_store.get(conversation_id)}
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""

@@ -534,7 +534,7 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
     async def broken_usage(conversation_id: str) -> None:
         raise RuntimeError('usage listener failed')
 
-    namer = SessionNamer(store=store, auxiliary_usage=aux_store)
+    namer = SessionNamer(store=store)
     namer.usage_listeners.extend([on_usage, broken_usage])
 
     # Background worker records usage and notifies listeners (containing failures).

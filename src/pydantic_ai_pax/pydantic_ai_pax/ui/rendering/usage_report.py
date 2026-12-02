@@ -16,16 +16,10 @@ from rich.table import Table
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, RetryFeedbackPart, ToolReturnPart
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_pax.runtime.auxiliary_usage import (
-    UNKNOWN_MODEL,
-    AuxiliaryUsage,
-    has_recorded_usage,
-    merge_auxiliary_usage,
-    response_unpriced,
-)
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsage, response_unpriced
 from pydantic_ai_pax.ui.rendering import theme
 
-_UNKNOWN = UNKNOWN_MODEL
+_UNKNOWN_COST = 'unknown'
 
 
 @dataclass(kw_only=True)
@@ -41,19 +35,6 @@ class SessionUsage:
 def starts_turn(request: ModelRequest) -> bool:
     """Whether `request` starts a turn: it carries no tool return or retry."""
     return not any(isinstance(part, (ToolReturnPart, RetryFeedbackPart)) for part in request.parts)
-
-
-def _merge_auxiliary(auxiliary: Sequence[AuxiliaryUsage], unpriced: dict[str, None]) -> list[AuxiliaryUsage]:
-    merged: dict[str, AuxiliaryUsage] = {}
-    for entry in auxiliary:
-        if not has_recorded_usage(entry.usage):
-            continue
-        merged[entry.source] = merge_auxiliary_usage(
-            merged.get(entry.source), entry.source, entry.usage, entry.unpriced
-        )
-        for model_name in entry.unpriced:
-            unpriced.setdefault(model_name, None)
-    return list(merged.values())
 
 
 def session_usage(
@@ -79,7 +60,9 @@ def session_usage(
         for model_name in response_unpriced(message):
             unpriced.setdefault(model_name, None)
     turns = [turn for turn in turns if turn.requests]
-    auxiliary_list = _merge_auxiliary(auxiliary, unpriced)
+    auxiliary_list = list(auxiliary)
+    for entry in auxiliary_list:
+        unpriced.update(dict.fromkeys(entry.unpriced))
     total = RunUsage()
     for usage in (*turns, *(entry.usage for entry in auxiliary_list)):
         total.incr(usage)
@@ -98,7 +81,7 @@ def _requests(count: int) -> str:
 
 
 def _cost(cost: Decimal | None) -> str:
-    return _UNKNOWN if cost is None else format_cost(cost)
+    return _UNKNOWN_COST if cost is None else format_cost(cost)
 
 
 def cost_line(usage: SessionUsage) -> str:
