@@ -1,3 +1,11 @@
+"""The text tag scanner finds tags in streamed text however the stream is chunked.
+
+These are unit tests rather than recorded model requests: no public API reaches `TagSpec.named`, `'json'` bodies or
+`skip_code` yet, a cassette can't control how a stream is chunked, and the properties that the segments are the same
+for every chunking and that no text is lost need many synthetic inputs. The thinking tags the parts manager scans for
+are tested through it in `tests/test_parts_manager.py`.
+"""
+
 from __future__ import annotations as _annotations
 
 import random
@@ -296,14 +304,44 @@ def test_earlier_spec_that_may_still_match_wins_however_the_text_is_chunked():
     assert scan_chunks([longer, shorter], [md('~~~')])[0] == TagStart(shorter, md('~~~'))
 
 
-def test_delimiter_heavy_text_is_scanned_in_linear_time():
-    text = 'x' + '<' * 200_000 + '<think>a' + 'b' * 200_000
-    assert scan([THINK, NOTE], text) == [
-        Text('x' + '<' * 200_000),
-        TagStart(THINK, '<think>'),
-        TagBody(THINK, 'a' + 'b' * 200_000),
-        TagEnd(THINK, '', closed=False),
-    ]
+def test_delimiter_heavy_text_is_scanned_in_linear_time(monkeypatch: pytest.MonkeyPatch):
+    """However long a run of `<` is, each character is scanned, and each `<` matched against the opening tags, a
+    bounded number of times: held-back text isn't scanned again and again as the stream goes on.
+
+    The work is counted rather than timed, so the result is the same on any runner.
+    """
+    scanned = matched = 0
+    drain = TextTagScanner._drain  # pyright: ignore[reportPrivateUsage]
+    match_open = TextTagScanner._match_open  # pyright: ignore[reportPrivateUsage]
+
+    def counting_drain(self: TextTagScanner, *, final: bool) -> list[Segment]:
+        nonlocal scanned
+        scanned += len(self._buf)  # pyright: ignore[reportPrivateUsage]
+        return drain(self, final=final)
+
+    def counting_match_open(
+        self: TextTagScanner, buf: str, start: int, final: bool
+    ) -> tuple[TagSpec | None, int, bool]:
+        nonlocal matched
+        matched += 1
+        return match_open(self, buf, start, final)
+
+    monkeypatch.setattr(TextTagScanner, '_drain', counting_drain)
+    monkeypatch.setattr(TextTagScanner, '_match_open', counting_match_open)
+
+    for n in (1_000, 10_000, 100_000):
+        text = 'x' + '<' * n + '<think>a' + 'b' * n
+        chunks = [text[i : i + 10] for i in range(0, len(text), 10)]
+        assert scan_chunks([THINK, NOTE], chunks) == [
+            Text('x' + '<' * n),
+            TagStart(THINK, '<think>'),
+            TagBody(THINK, 'a' + 'b' * n),
+            TagEnd(THINK, '', closed=False),
+        ]
+        # A `<` that ends a chunk is held back in case it starts a tag, and scanned again with the next chunk.
+        assert scanned <= len(text) + len(chunks)
+        assert matched <= n + 1 + len(chunks)
+        scanned = matched = 0
 
 
 def test_literal_tag_longer_than_the_cap_still_matches():

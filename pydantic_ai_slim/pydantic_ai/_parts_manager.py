@@ -309,6 +309,14 @@ class ModelResponsePartsManager:
             state = self._embedded_thinking[vendor_part_id] = _EmbeddedThinkingState(
                 TextTagScanner([TagSpec.literal(*thinking_tags, start_only=True)])
             )
+        elif (
+            state.scanner.streaming_spec is None
+            and not state.scanner.holding
+            and self._existing_text_part(vendor_part_id) is None
+        ):
+            # This text starts a new part (say after a tool call), where the thinking tags are recognized again.
+            # Nothing is held back or open, so flushing only resets the scanner to the start of the text.
+            state.scanner.flush()
         state.provider_name = provider_name
         state.ignore_leading_whitespace = ignore_leading_whitespace
         state.id = id

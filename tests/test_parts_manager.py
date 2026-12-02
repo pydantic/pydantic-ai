@@ -726,6 +726,33 @@ def test_held_back_text_of_one_vendor_id_comes_before_the_text_of_another():
     assert manager.get_parts() == [TextPart('<thing'), TextPart('b')]
 
 
+@pytest.mark.parametrize('vendor_part_id', [None, 'content'])
+def test_thinking_tag_starts_a_text_part_that_follows_a_tool_call(vendor_part_id: str | None):
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(manager.handle_text_delta(vendor_part_id=vendor_part_id, content='Hello', thinking_tags=THINK_TAGS))
+    list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}'))
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=vendor_part_id, content='<think>reason</think>answer', thinking_tags=THINK_TAGS
+        )
+    )
+    list(manager.flush_text_tags())
+    if vendor_part_id is None:
+        # Without a vendor ID, text after another part starts a new text part, where thinking tags are recognized.
+        assert manager.get_parts() == [
+            TextPart('Hello'),
+            ToolCallPart('t', '{}', IsStr()),
+            ThinkingPart('reason'),
+            TextPart('answer'),
+        ]
+    else:
+        # With one, the text continues the vendor ID's text part, past its start.
+        assert manager.get_parts() == [
+            TextPart('Hello<think>reason</think>answer'),
+            ToolCallPart('t', '{}', IsStr()),
+        ]
+
+
 def test_text_delta_on_a_non_text_part_still_raises_with_thinking_tags():
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     list(manager.handle_thinking_delta(vendor_part_id='content', content='a'))
