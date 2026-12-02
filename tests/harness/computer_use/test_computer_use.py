@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import struct
 import threading
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
 
 import anyio
@@ -53,9 +53,8 @@ from pydantic_ai.computer_use import (
 from pydantic_ai.exceptions import SkipToolValidation
 from pydantic_ai.messages import BinaryImage
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool, ComputerTool
-from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import (
@@ -78,7 +77,15 @@ from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 
 from ...workspace_fakes import InMemoryProvider, ProviderBackend, WorkspaceCapability
-from .display_fakes import FAKE_DISPLAY_SIZE, FAKE_SCREENSHOT, DisplayOnlyBackend, ScreenBackend, ScreenProvider, png
+from .display_fakes import (
+    FAKE_DISPLAY_SIZE,
+    FAKE_SCREENSHOT,
+    DisplayOnlyBackend,
+    ScreenBackend,
+    ScreenProvider,
+    png,
+    scripted_computer_model as _scripted,
+)
 
 SCREENSHOT = BinaryImage(data=FAKE_SCREENSHOT, media_type='image/png')
 
@@ -102,28 +109,6 @@ def no_real_waits(monkeypatch: pytest.MonkeyPatch) -> None:
 def durability(request: pytest.FixtureRequest) -> list[AbstractCapability[object]]:
     """No durability, or one that runs each `computer` call as one durable step in this process."""
     return [RecordingDurability()] if request.param == 'durable' else []
-
-
-def _scripted(
-    *calls: list[dict[str, object]], profile: ModelProfile | None = None, tool: str = 'computer'
-) -> FunctionModel:
-    """A model that calls `computer` once per action list, then answers `done`."""
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        made = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
-        if made < len(calls):
-            return ModelResponse(parts=[ToolCallPart(tool, {'actions': calls[made]})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        (part,) = respond(messages, info).parts
-        if isinstance(part, ToolCallPart):
-            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-        else:
-            assert isinstance(part, TextPart)
-            yield part.content
-
-    return FunctionModel(respond, stream_function=stream, profile=profile)
 
 
 def _returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
