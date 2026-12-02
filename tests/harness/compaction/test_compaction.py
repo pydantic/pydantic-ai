@@ -1317,12 +1317,7 @@ class TestCompaction:
     async def test_summary_on_the_run_model_inherits_run_model_settings(
         self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings
     ):
-        """A data-handling setting like a storage opt-out reaches the summary request, not just the run's own.
-
-        `model_settings` overrides it. The summary agent has no function tools, so a `tool_choice` naming the
-        run's tools would fail its request; `FunctionModel` doesn't resolve `tool_choice`, so this pins the
-        settings the summary request gets.
-        """
+        """A data-handling setting like a storage opt-out reaches the summary request, not just the run's own."""
         model, observed_settings = _settings_recorder()
 
         def lookup() -> str:
@@ -1351,10 +1346,7 @@ class TestCompaction:
 
     @pytest.mark.parametrize('reroute', [False, True], ids=['settings-only', 'model-and-settings'])
     async def test_summary_follows_the_settings_a_capability_sets_on_the_request(self, reroute: bool):
-        """A capability ahead of compaction that changes the request's settings, with or without its model, changes the summary's.
-
-        The run's settings stay with the run's model, so a key in its headers never reaches the other model.
-        """
+        """A capability ahead of compaction that changes the request's settings changes the summary's too."""
         request_model, observed_settings = _settings_recorder()
         request_settings = ModelSettings(extra_body={'store': False})
 
