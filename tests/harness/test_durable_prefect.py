@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -49,9 +48,9 @@ continues the same run. Like the run's model requests, they're left out of what 
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_final_states() -> Iterator[None]:
-    set_state = AsyncTaskRunEngine[Any, Any].set_state
+    set_state = AsyncTaskRunEngine[..., object].set_state
 
-    async def recording(self: AsyncTaskRunEngine[Any, Any], state: State, force: bool = False) -> State:
+    async def recording(self: AsyncTaskRunEngine[..., object], state: State, force: bool = False) -> State:
         new = await set_state(self, state, force)
         if new.is_final() and self.task_run is not None and self.task_run.flow_run_id is not None:
             _FINAL_STATES.setdefault(self.task_run.flow_run_id, []).append((self.task.name, new))
@@ -116,7 +115,7 @@ class PrefectEngine:
         started = _Flow(asyncio.create_task(run_agent()))
         # The flow can end before its first attempt hands the run over, if it raises outside the agent run.
         await asyncio.wait({first, started.task}, return_when=asyncio.FIRST_COMPLETED)
-        if not first.done():
+        if not first.done():  # pragma: no cover - only a flow that fails outside the agent run gets here
             started.task.result()
             raise AssertionError('the flow ended before its first attempt finished the agent run')
         flow_run_id, output = first.result()

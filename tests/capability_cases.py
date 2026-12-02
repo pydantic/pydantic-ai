@@ -199,8 +199,7 @@ class DurableSteps:
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
     prefect: tuple[str, ...] = ()
     """Prefect task names, without the suffix that names a run of one: `Call Tool: <tool name>` for a function tool,
-    `<agent name>__capability__<id>__<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an
-    MCP server."""
+    `Capability: <id>.<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -208,6 +207,16 @@ class DurableSteps:
     requests: tuple[str, ...] = ()
     """The requests the calls make once each, as the built-in engines' suites count them in `REQUESTS`: a case's
     stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+
+    def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect']) -> tuple[str, ...]:
+        """The units the calls record under `engine`."""
+        match engine:
+            case 'dbos':
+                return self.dbos
+            case 'temporal':
+                return self.temporal
+            case 'prefect':
+                return self.prefect
 
 
 @dataclass(frozen=True)
