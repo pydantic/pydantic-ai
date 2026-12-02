@@ -2,7 +2,7 @@
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 
 from anyio import CancelScope
@@ -23,7 +23,7 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.permissions import floor_notice
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 
 @asynccontextmanager
@@ -39,6 +39,25 @@ def _report_pending(project: ProjectSettings) -> None:
         print(project.pending_notice, file=sys.stderr)
 
 
+def _resume_warning(notice: str) -> str | None:
+    """The notice line that carries a warning (an interrupted restore or an automatic fork), else `None`.
+
+    `--fork-session` appends the fork notice on its own line, so check each line.
+    Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
+    """
+    for line in notice.splitlines():
+        if line.endswith(('No tools were replayed.', 'may still change files.')):
+            return line
+    return None
+
+
+def _report_trust(store: SettingsStore, trust: WorkspaceTrust | None) -> None:
+    """Say on stderr what the folder's trust did; nobody is asked in a headless run, so an undecided folder stays untrusted."""
+    for notice in (undecided_notice(trust), floor_notice(store, trust)):
+        if notice is not None:
+            print(notice, file=sys.stderr)
+
+
 async def run_headless(
     *,
     text: str,
@@ -50,6 +69,7 @@ async def run_headless(
     agent: AbstractAgent[None, object] | None = None,
     session_id: str | None = None,
     fork_session: bool = False,
+    only_plugins: Collection[str] | None = None,
     output_format: OutputFormat = 'text',
     launch_plugins: Sequence[str] = (),
 ) -> int:
@@ -58,7 +78,9 @@ async def run_headless(
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
     A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
-    `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
+    `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
+    `resume` needs an ID.
+    Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
     `'json'` prints `{"output": ...}` for any output.
@@ -86,21 +108,20 @@ async def run_headless(
             project=project,
             headless=True,
             load_plugins=load_plugins,
+            only_plugins=only_plugins,
             launch_plugins=launch_plugins,
         )
-        # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
-        if (notice := undecided_notice(shell.session.trust)) is not None:
-            print(notice, file=sys.stderr)
-        if (notice := floor_notice(store, shell.session.trust)) is not None:
-            print(notice, file=sys.stderr)
+        _report_trust(store, shell.session.trust)
         async with agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
                     if resume is not None or session_id is not None:
-                        await shell.sessions.start(
+                        notice = await shell.sessions.start(
                             resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
                         )
+                        if warning := _resume_warning(notice):
+                            print(warning, file=sys.stderr)
                     await _load_plugins(shell.loader)
                     if resume is not None:
                         # Now that observability has subscribed, under the restored conversation.

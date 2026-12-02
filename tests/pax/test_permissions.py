@@ -46,6 +46,8 @@ from pydantic_ai_pax.runtime.permissions import (
     UNANSWERED,
     approval_handler,
     approval_question,
+    ask_call_approvals,
+    call_approval_question,
     decision,
     floor_notice,
     proposed_diff,
@@ -206,6 +208,16 @@ def test_approval_question_offers_the_three_choices() -> None:
     assert approval_question(request('write', 'a.py')).questions[0].question == 'Asks. Write a.py?'
     long = approval_question(request(subject='x' * 600)).questions[0].question
     assert len(long) == 500 and long.endswith('…')
+
+
+def test_call_approval_question_offers_approve_or_deny() -> None:
+    """A call `Permissions` does not hold has no subject to remember, so the question offers no session choice."""
+    question = call_approval_question(ToolCallPart('delete', {'path': 'a\tb.txt'}, tool_call_id='call1'))
+    [asked] = question.questions
+    assert (question.id, asked.header, asked.question) == ('call1', HEADER, 'Run delete({"path":"a\\tb.txt"})?')
+    assert [option.label for option in asked.options] == [APPROVE, DENY]
+    long = call_approval_question(ToolCallPart('delete', {'path': 'x' * 600})).questions[0].question
+    assert len(long) == 500 and long.endswith('…?')
 
 
 @pytest.mark.parametrize(
@@ -587,3 +599,22 @@ async def test_the_value_plugins_read_for_the_web_chip_is_the_effective_mode(
     shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted)
     assert shell.live_session.setting('run.permissions') == shown
     assert shell.live_session.setting('run.code_mode') is False
+
+
+async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> None:
+    """`web` asks about an agent's own approvals; a call `Permissions` holds stays with the `/permissions` handler."""
+    asked: list[str] = []
+
+    async def approve(call: ToolCallPart) -> PermissionDecision:
+        asked.append(call.tool_call_id)
+        return PermissionDecision(approved=call.tool_call_id == 'plain')
+
+    held = ToolCallPart('run_shell', {'command': 'rm a.txt'}, tool_call_id='held')
+    requests = DeferredToolRequests(
+        approvals=[held, ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain')],
+        metadata={'held': {'permissions': {'action': 'command', 'subject': 'rm a.txt', 'reason': 'It deletes.'}}},
+    )
+    results = await ask_call_approvals(requests, approve)
+    assert results is not None and asked == ['plain']
+    assert list(results.approvals) == ['plain']
+    assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None

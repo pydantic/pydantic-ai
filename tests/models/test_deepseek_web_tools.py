@@ -371,14 +371,21 @@ async def test_web_tool_usage_counts(request_capture: RequestCapture, allow_mode
 
 
 @pytest.mark.parametrize(
-    'provider_details',
-    [None, {'deepseek_web_tool': 'edited'}, {'deepseek_web_tool': {}}],
-    ids=['standard', 'invalid-metadata', 'missing-kind'],
+    ('provider_details', 'status'),
+    [
+        pytest.param(None, 'completed', id='standard'),
+        pytest.param({'deepseek_web_tool': 'edited'}, 'completed', id='invalid-metadata'),
+        pytest.param({'deepseek_web_tool': {}}, 'completed', id='missing-kind'),
+        pytest.param({'deepseek_web_tool': {'kind': 'search'}}, 'edited', id='invalid-status'),
+    ],
 )
 async def test_deepseek_replays_standard_search_history(
-    provider_details: dict[str, object] | None, request_capture: RequestCapture, allow_model_requests: None
+    provider_details: dict[str, object] | None,
+    status: str,
+    request_capture: RequestCapture,
+    allow_model_requests: None,
 ) -> None:
-    """A standard OpenAI `web_search_call` without `kind`, or one with edited metadata, isn't sent back as a DeepSeek item.
+    """A standard OpenAI `web_search_call` without `kind`, or one with edited data, isn't sent back as a DeepSeek item.
 
     The edits are made to history no recording holds, so a mock transport answers both requests.
     """
@@ -397,6 +404,8 @@ async def test_deepseek_replays_standard_search_history(
         (returned,) = [p for p in result.response.parts if isinstance(p, NativeToolReturnPart)]
         assert returned.tool_call_id == 'search_1'
         returned.provider_details = provider_details
+        assert is_str_dict(returned.content)
+        returned.content['status'] = status
         await agent.run('What did you find?', message_history=result.all_messages())
     assert request_capture.body('/responses', 1)['input'] == snapshot(
         [
