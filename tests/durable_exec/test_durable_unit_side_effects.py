@@ -788,6 +788,56 @@ async def test_args_validator_enqueue_and_emit_are_recorded_and_replayed():
     assert _event_shape(replay_events) == _event_shape(first_events)
 
 
+async def test_mcp_process_tool_call_enqueue_is_recorded_and_replayed():
+    """An `MCPToolset`'s `process_tool_call=` hook runs inside the MCP call's unit, whose result carries its message."""
+    pytest.importorskip('mcp')
+    pytest.importorskip('fastmcp.server')
+    from fastmcp import FastMCP
+
+    from pydantic_ai.mcp import CallToolFunc, MCPToolset
+
+    journal: dict[tuple[str, int], object] = {}
+    hook_runs: list[str] = []
+    server = FastMCP(name='in_process')
+
+    @server.tool()
+    def sync_files(count: int) -> str:
+        return f'synced {count}'
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='sync_files', json_args='{"count": 2}', tool_call_id='call-1')}
+            return
+        yield 'summarized'
+
+    async def process_tool_call(
+        ctx: RunContext[Any], call_tool: CallToolFunc, name: str, tool_args: dict[str, Any]
+    ) -> Any:
+        hook_runs.append(name)
+        ctx.enqueue('Sync finished. Summarize the diff for the user.')
+        return await call_tool(name, tool_args)
+
+    def build() -> Agent[None, str]:
+        return Agent(
+            FunctionModel(stream_function=stream_model),
+            name='mcp_hook',
+            deps_type=type(None),
+            toolsets=[MCPToolset(server, id='mcp', process_tool_call=process_tool_call)],
+            capabilities=[JournalDurability(journal)],
+        )
+
+    first_messages, _ = await _run(build())
+    replay_messages, _ = await _run(build())
+
+    # The hook ran once; the replay got its message from the recorded result.
+    assert hook_runs == ['sync_files']
+    assert _shape(first_messages)[2] == [
+        ('tool-return', 'synced 2'),
+        ('user-prompt', 'Sync finished. Summarize the diff for the user.'),
+    ]
+    assert _shape(replay_messages) == _shape(first_messages)
+
+
 class _SystemNote(AbstractCapability[Any]):
     """A durable model-request hook that enqueues a bare `SystemPromptPart`."""
 
