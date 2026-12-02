@@ -135,7 +135,7 @@ async def test_a_durable_context_that_does_not_carry_content_records_none(capfir
     await _durable_internal_run()
 
     spans = _spans(capfire)
-    assert spans
+    assert [span['name'] for span in spans if 'inner' in span['name']] == ['invoke_agent inner']
     assert 'inner prompt' not in str(spans)
 
 
@@ -144,7 +144,7 @@ async def test_a_durable_context_never_widens_a_worker_that_excludes_content(cap
     await _durable_internal_run(trace_include_content=True)
 
     spans = _spans(capfire)
-    assert spans
+    assert [span['name'] for span in spans if 'inner' in span['name']] == ['invoke_agent inner']
     assert 'inner prompt' not in str(spans)
 
 
@@ -153,7 +153,7 @@ async def test_a_durable_context_on_a_worker_with_plain_instrumentation(capfire:
     await _durable_internal_run(trace_include_content=False)
 
     spans = _spans(capfire)
-    assert spans
+    assert [span['name'] for span in spans if 'inner' in span['name']] == ['invoke_agent inner']
     assert 'inner prompt' not in str(spans)
 
 
