@@ -27,7 +27,6 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC
-from types import TracebackType
 from typing import Any, Literal
 
 import anyio
@@ -1866,7 +1865,7 @@ async def test_run_stream_events_external_cancel_caught_in_task():
     assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
 
 
-class _BlockingExitToolset(FunctionToolset[None]):
+class _BlockingExitToolset(FunctionToolset[Any]):
     def __init__(
         self,
         exit_started: asyncio.Event,
@@ -1878,12 +1877,7 @@ class _BlockingExitToolset(FunctionToolset[None]):
         self.release_exit = release_exit
         self.exit_finished = exit_finished
 
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> bool:
+    async def __aexit__(self, *args: Any) -> bool | None:
         self.exit_started.set()
         try:
             try:
