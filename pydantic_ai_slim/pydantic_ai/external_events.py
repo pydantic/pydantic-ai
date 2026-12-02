@@ -42,6 +42,7 @@ from pydantic import JsonValue
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
+from pydantic_ai.durable_exec._capability_operation import dispatches_as_durable_operation
 from pydantic_ai.durable_exec._operation_backend import durable_unit_scope, in_durable_unit
 from pydantic_ai.exceptions import UserError
 
@@ -102,6 +103,23 @@ class ExternalEventWaiter(ABC):
 
 
 _current_waiter: ContextVar[ExternalEventWaiter | None] = ContextVar('_current_external_event_waiter', default=None)
+
+
+@dataclass(frozen=True)
+class _OperationAsk:
+    """An `ask` that is a capability's durable operation, which a waiter can run as its own durable unit.
+
+    Called, it runs the operation inline inside the waiter's durable unit, as every `ask` is called. A
+    waiter whose units can't run the run's own objects, such as Temporal's, whose workflow sandbox holds
+    its own copy of the agent, calls `dispatch` from the run itself instead, outside any unit: the engine
+    runs the operation as the capability's own durable unit, on the worker's copy of the capability.
+    """
+
+    inline: Callable[[str], Awaitable[JsonValue]]
+    dispatch: Callable[[str], Awaitable[JsonValue]]
+
+    async def __call__(self, token: str) -> JsonValue:
+        return await self.inline(token)
 
 
 @contextmanager
@@ -259,7 +277,13 @@ async def wait_for_external_event(
             function runs in a worker thread, like a sync tool. An answer is converted to its JSON form,
             as it is on its way through a durable engine. In a durable run, an exception it raises fails
             the durable unit it runs in, which the engine retries according to its policy, so it must
-            return quickly and be safe to call again.
+            return quickly and be safe to call again. `ask` can also be a capability's
+            [`@durable_operation`][pydantic_ai.capabilities.durable_operation] method, bound to the capability,
+            with its leading arguments bound with `functools.partial`, as `HandleDeferredToolCalls` and
+            Pydantic AI Harness's `AskUser` pass it. On Temporal, the wait then runs it as that capability's
+            own durable operation, an activity that calls the method on the worker's copy of the capability
+            with the worker-side `RunContext`, like a tool; other engines call it inside the wait's durable
+            unit, as they call any `ask`. The capability needs an `id`.
         timeout: How long to wait before giving up, or `None` to wait without a limit (or, in a
             durable run, as long as the engine allows). In process, it also bounds `ask`: an async
             `ask` still running when it elapses is cancelled.
@@ -299,13 +323,22 @@ async def wait_for_external_event(
                 answer = await await_maybe(await run_in_executor(ask, token))
         return None if answer is None else _to_json(answer)
 
+    wait_ask: Callable[[str], Awaitable[JsonValue]] = ask_with_token
+    if dispatches_as_durable_operation(ask):
+
+        async def dispatch(token: str) -> JsonValue:
+            # Outside `durable_unit_scope`: the run's dispatcher sends the operation to its own durable unit.
+            answer = await await_maybe(ask(token))
+            return None if answer is None else _to_json(answer)
+
+        wait_ask = _OperationAsk(inline=ask_with_token, dispatch=dispatch)
     if durable_waiter is None:
-        return await waiter.wait(name, ask=ask_with_token, timeout=timeout)
+        return await waiter.wait(name, ask=wait_ask, timeout=timeout)
     from .in_flight import durable_wait_scope
 
     # A durable wait applies the `on_end` of the run's in-flight work: see `InFlightOnEnd`.
     async with durable_wait_scope():
-        return await waiter.wait(name, ask=ask_with_token, timeout=timeout)
+        return await waiter.wait(name, ask=wait_ask, timeout=timeout)
 
 
 def resolve_external_event(token: str, payload: object) -> None:

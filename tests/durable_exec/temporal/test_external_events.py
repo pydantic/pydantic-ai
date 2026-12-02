@@ -1,13 +1,14 @@
 """Waiting for a decision inside a Temporal workflow, with `HandleDeferredToolCalls`.
 
-The run calls the handler with a token that names the workflow, in a local activity whose result the history
-records. When the handler answers, the run continues. Otherwise the workflow waits until a test resolves the
+The run calls the handler with a token that names the workflow, in an activity whose result the history
+records: the capability's own activity when the handler has an `id`, and a local activity when it has none. When the handler answers, the run continues. Otherwise the workflow waits until a test resolves the
 token with `resolve_external_event` or `fail_external_event`, which signal the workflow, or the
 timeout elapses, which Temporal's time-skipping test server fast-forwards to.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -31,7 +32,8 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 try:
     from temporalio import workflow
     from temporalio.api.enums.v1 import EventType
-    from temporalio.client import Client, WorkflowHandle
+    from temporalio.api.history.v1 import MarkerRecordedEventAttributes
+    from temporalio.client import Client, WorkflowHandle, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.testing import WorkflowEnvironment
@@ -45,6 +47,9 @@ try:
         TemporalDurability,
         fail_external_event,
         resolve_external_event,
+    )
+    from pydantic_ai.durable_exec.temporal._external_events import (
+        _ASK_OPERATION_PATCH,  # pyright: ignore[reportPrivateUsage]
     )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -74,6 +79,9 @@ class Records:
     tokens: list[str] = field(default_factory=list[str])
     asked_about: list[list[str]] = field(default_factory=list[list[str]])
     deleted: list[str] = field(default_factory=list[str])
+    ran_on: list[object] = field(default_factory=list[object])
+    """The agent each handler call saw on its context, as the worker's copy of this module saw it."""
+    handler_calls: int = 0
     model_calls: int = 0
     log: list[str] = field(default_factory=list[str])
     """What the model and the run's in-flight work did, in order."""
@@ -99,6 +107,12 @@ async def _hand_on(ctx: RunContext[None], requests: DeferredToolRequests, token:
     records.tokens.append(token)
     records.asked_about.append([call.tool_call_id for call in requests.approvals])
     records.send_token.send_nowait(token)
+
+
+async def _hand_on_from_worker(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+    """Fails unless it is the worker's copy of this module that runs it, since only that copy has the test's records."""
+    _current().ran_on.append(ctx.agent)
+    await _hand_on(ctx, requests, token)
 
 
 def _delete(path: str) -> str:
@@ -267,6 +281,86 @@ class InFlightEndWorkflow:
         return (await _in_flight_end_agent.run(prompt)).output
 
 
+_worker_approvals_agent = Agent(
+    FunctionModel(_delete_then_report),
+    name='temporal_worker_approvals',
+    deps_type=type(None),
+    capabilities=[
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        HandleDeferredToolCalls[None](_hand_on_from_worker, id='approvals', timeout=timedelta(minutes=30)),
+    ],
+)
+_worker_approvals_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn
+class WorkerApprovalsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _worker_approvals_agent.run(prompt)).output
+
+
+def _counting_approve_all(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+    _current().handler_calls += 1
+    return _approve_all(ctx, requests, token)
+
+
+_operation_policy_agent = Agent(
+    FunctionModel(_delete_twice_then_report),
+    name='temporal_operation_policy',
+    deps_type=type(None),
+    capabilities=[
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        HandleDeferredToolCalls[None](_counting_approve_all, id='approvals', timeout=timedelta(minutes=5)),
+    ],
+)
+_operation_policy_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn
+class OperationPolicyWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _operation_policy_agent.run(prompt)).output
+
+
+# Two agents and workflows stand for one deployment before and after the handler got an `id`, so they share names.
+_legacy_agent = Agent(
+    FunctionModel(_delete_then_report),
+    name='temporal_in_flight',
+    deps_type=type(None),
+    capabilities=[
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        HandleDeferredToolCalls[None](_hand_on, timeout=timedelta(minutes=30)),
+    ],
+)
+_legacy_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+_upgraded_agent = Agent(
+    FunctionModel(_delete_then_report),
+    name='temporal_in_flight',
+    deps_type=type(None),
+    capabilities=[
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        HandleDeferredToolCalls[None](_hand_on, id='approvals', timeout=timedelta(minutes=30)),
+    ],
+)
+_upgraded_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn(name='InFlightApprovals')
+class LegacyInFlightWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _legacy_agent.run(prompt)).output
+
+
+@workflow.defn(name='InFlightApprovals')
+class UpgradedInFlightWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _upgraded_agent.run(prompt)).output
+
+
 @pytest.fixture(scope='module')
 async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_time_skipping(
@@ -289,6 +383,7 @@ def _worker(
     workflow_class: type,
     agent: Agent[None, str],
     runner: WorkflowRunner | None = None,
+    max_cached_workflows: int = 1000,
 ) -> Worker:
     return Worker(
         client,
@@ -296,6 +391,7 @@ def _worker(
         workflows=[workflow_class],
         plugins=[AgentPlugin(agent)],
         workflow_runner=runner or UnsandboxedWorkflowRunner(),
+        max_cached_workflows=max_cached_workflows,
     )
 
 
@@ -509,3 +605,131 @@ async def test_the_run_waits_to_end_for_drain_work_started_in_workflow_code(temp
 async def test_a_token_from_elsewhere_is_refused(temporal_env: WorkflowEnvironment) -> None:
     with pytest.raises(UserError, match='not handed out by a wait for an external event in a Temporal workflow'):
         await resolve_external_event(temporal_env.client, 'not-a-token', {'approvals': {}})
+
+
+def _marker_name(marker: MarkerRecordedEventAttributes) -> str:
+    """A marker's name, with the ID of a patch, or the activity type of a local activity."""
+    if marker.marker_name == 'core_patch':
+        return f'core_patch:{json.loads(marker.details["patch-data"].payloads[0].data)["id"]}'
+    if marker.marker_name == 'core_local_activity':
+        return f'core_local_activity:{json.loads(marker.details["data"].payloads[0].data)["activity_type"]}'
+    return marker.marker_name
+
+
+def _event_names(history: WorkflowHistory) -> tuple[list[str], list[str]]:
+    """The names of the markers, as `_marker_name` gives them, and of the activities scheduled in a history."""
+    markers = [_marker_name(event.marker_recorded_event_attributes) for event in history.events]
+    activities = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    return markers, activities
+
+
+async def test_ask_runs_on_the_workers_agent_not_the_sandboxes_copy(
+    temporal_env: WorkflowEnvironment, records: Records
+) -> None:
+    """With the default sandbox, which re-imports this module, only the worker's copy has the test's records."""
+    client = temporal_env.client
+    task_queue = f'worker-approvals-{uuid.uuid4()}'
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[WorkerApprovalsWorkflow],
+        plugins=[AgentPlugin(_worker_approvals_agent)],
+    ):
+        handle = await client.start_workflow(
+            WorkerApprovalsWorkflow.run,
+            args=['clean up'],
+            id=f'worker-approvals-{uuid.uuid4()}',
+            task_queue=task_queue,
+        )
+        token = await _until_asked(handle, records)
+        await resolve_external_event(client, token, DeferredToolResults(approvals={'call-1': ToolDenied('Not today.')}))
+        assert await handle.result() == 'denied: Not today.'
+
+    assert records.tokens == [token]
+    assert records.ran_on == [_worker_approvals_agent], "the handler ran on the worker's agent"
+    history = await handle.fetch_history()
+    markers, activities = _event_names(history)
+    assert 'agent__temporal_worker_approvals__capability__approvals__ask' in activities
+    assert f'core_patch:{_ASK_OPERATION_PATCH}' in markers
+    assert not [marker for marker in markers if marker.endswith('__external_event_ask')]
+    assert records.deleted == []
+
+    await Replayer(
+        workflows=[WorkerApprovalsWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert records.asked_about == [['call-1']], 'the replay does not ask again'
+
+
+async def test_an_in_flight_wait_recorded_in_the_local_activity_replays_there(
+    temporal_env: WorkflowEnvironment, records: Records
+) -> None:
+    """A workflow started before the handler had an `id` finishes on the local activity it recorded."""
+    client = temporal_env.client
+    task_queue = f'in-flight-{uuid.uuid4()}'
+    # Caching nothing keeps the workflow off this worker's sticky queue, so the next worker picks it up right away.
+    async with _worker(client, task_queue, LegacyInFlightWorkflow, _legacy_agent, max_cached_workflows=0):
+        handle = await client.start_workflow(
+            'InFlightApprovals',
+            args=['clean up'],
+            id=f'in-flight-{uuid.uuid4()}',
+            task_queue=task_queue,
+            result_type=str,
+        )
+        token = await _until_asked(handle, records)
+    await resolve_external_event(client, token, {'approvals': {'call-1': True}})
+    async with _worker(client, task_queue, UpgradedInFlightWorkflow, _upgraded_agent):
+        assert await handle.result() == 'success: deleted a.txt'
+
+    assert records.asked_about == [['call-1']], 'the upgraded worker does not ask again'
+    history = await handle.fetch_history()
+    markers, activities = _event_names(history)
+    assert 'core_local_activity:agent__temporal_in_flight__external_event_ask' in markers
+    assert f'core_patch:{_ASK_OPERATION_PATCH}' not in markers
+    assert 'agent__temporal_in_flight__capability__approvals__ask' not in activities
+
+    await Replayer(
+        workflows=[UpgradedInFlightWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert records.asked_about == [['call-1']]
+
+
+async def test_an_answer_from_the_operation_is_recorded_and_reused(
+    temporal_env: WorkflowEnvironment, records: Records
+) -> None:
+    client = temporal_env.client
+    task_queue = f'operation-policy-{uuid.uuid4()}'
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[OperationPolicyWorkflow],
+        plugins=[AgentPlugin(_operation_policy_agent)],
+    ):
+        handle = await client.start_workflow(
+            OperationPolicyWorkflow.run,
+            args=['clean up'],
+            id=f'operation-policy-{uuid.uuid4()}',
+            task_queue=task_queue,
+        )
+        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+
+    history = await handle.fetch_history()
+    markers, activities = _event_names(history)
+    assert activities.count('agent__temporal_operation_policy__capability__approvals__ask') == 2
+    assert not [marker for marker in markers if marker.endswith('__external_event_ask')]
+    assert not any(event.HasField('workflow_execution_signaled_event_attributes') for event in history.events)
+    assert records.handler_calls == 2
+
+    await Replayer(
+        workflows=[OperationPolicyWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert records.handler_calls == 2, 'the replay does not call the handler again'

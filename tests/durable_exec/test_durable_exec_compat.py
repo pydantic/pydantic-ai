@@ -301,6 +301,29 @@ TEMPORAL_CHILD_WORKFLOW_NAMES = {
     'agent__compat__toolset__functions__call_tool__child_workflow',
 }
 
+HATCHET_OPERATION_NAMES = {
+    'compat__model.request',
+    'compat__model.request.registered',
+    'compat__model.request_stream',
+    'compat__model.request_stream.registered',
+    'compat__model.cancel_suspended_response',
+    'compat__model.cancel_suspended_response.registered',
+    'compat__model.compact_messages',
+    'compat__model.compact_messages.registered',
+    'compat__model.count_tokens',
+    'compat__model.count_tokens.registered',
+    'compat__event_stream_handler',
+    'compat__function_toolset__functions.call_tool',
+    'compat__function_toolset__functions.validate_args',
+    'compat__mcp_server__mcp.get_tools',
+    'compat__mcp_server__mcp.get_instructions',
+    'compat__mcp_server__mcp.call_tool',
+    'compat__dynamic_toolset__dynamic.get_tools',
+    'compat__dynamic_toolset__dynamic.call_tool',
+    'compat__dynamic_toolset__dynamic.validate_args',
+    'compat__capability__compat.operation',
+}
+
 DBOS_OPERATION_NAMES = {
     'compat__model.request',
     'compat__model.request_stream',
@@ -538,6 +561,20 @@ def test_prefect_operation_name_assembly_completeness() -> None:
     assert assembled_names == PREFECT_OPERATION_NAMES
 
 
+def test_hatchet_task_name_matrix() -> None:
+    """Hatchet registers each operation as a task under this name, so a renamed task strands the runs in flight."""
+    pytest.importorskip('hatchet_sdk')
+    from pydantic_ai.durable_exec.hatchet._operation_backend import HatchetOperationNamer
+
+    namer = HatchetOperationNamer('compat')
+    names = {
+        namer.invocation_name(operation_id, label=_operation_label(operation_id)).operation_name
+        for operation_id in _operation_ids()
+    }
+    assert names == HATCHET_OPERATION_NAMES
+    assert {namer.operation_name(WORKSPACE_OPERATION_ID)} == JOURNAL_WORKSPACE_NAMES
+
+
 def test_dbos_operation_name_matrix_and_assembly_completeness() -> None:
     pytest.importorskip('dbos')
     from pydantic_ai.durable_exec._toolset import DurableDynamicToolset, DurableMCPToolset
@@ -685,6 +722,36 @@ def test_temporal_activity_name_matrix_and_assembly_completeness() -> None:
         for item in workspace_durability.temporal_activities
     }
     assert workspace_names - TEMPORAL_ACTIVITY_NAMES == TEMPORAL_WORKSPACE_NAMES
+
+
+def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -> None:
+    """A token handler with an `id` runs its wait's `ask` as the capability's `ask` operation, whose name is persisted."""
+    pytest.importorskip('temporalio')
+    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+
+    from pydantic_ai.capabilities import HandleDeferredToolCalls
+    from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+    def handler(ctx: RunContext[Any], requests: DeferredToolRequests, token: str) -> None: ...  # pragma: no cover
+
+    agent = Agent(
+        TestModel(),
+        name='compat',
+        capabilities=[HandleDeferredToolCalls(handler, id='approvals'), TemporalDurability()],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    names = {
+        ActivityDefinition.must_from_callable(item).name  # pyright: ignore[reportUnknownMemberType]
+        for item in durability.temporal_activities
+    }
+    assert 'agent__compat__capability__approvals__ask' in names
+    assert 'agent__compat__external_event_ask' in names
+
+    # Both names are persisted: the Temporal activity name above (`__ask`), and the step name the journal engines
+    # (DBOS, Absurd, pgtask, Prefect) record for the same operation (`.ask`).
+    operation_id = CapabilityOperationId('approvals', operation='ask')
+    assert JournalOperationNamer('compat').operation_name(operation_id) == 'compat__capability__approvals.ask'
 
 
 @pytest.mark.parametrize(
