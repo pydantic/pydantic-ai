@@ -74,6 +74,7 @@ def test_untested_cells_only_go_down() -> None:
             'pgtask': 45,
             'azure_durable_task': 45,
             'render': 45,
+            'hatchet': 45,
         }
     )
 

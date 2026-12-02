@@ -835,7 +835,10 @@ selects before any `for_run`."""
 PENDING_CALLS = 'pending: C0 backfill'
 """How an exemption from `declares_calls` starts when the case can have `calls`, but nobody has written them yet."""
 
-_ROUTE = f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+_ROUTE = (
+    "a route other tools' calls take, which `tests/harness/test_capability_routes.py` (C1) runs every case's calls "
+    'through'
+)
 
 DECLARES_CALLS = Contract(
     'declares_calls',
@@ -854,7 +857,10 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge', 'ToolSearch'), Exempt(_ROUTE)),
+        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge'), Exempt(_ROUTE)),
+        'ToolSearch': Exempt(
+            f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+        ),
         **dict.fromkeys(
             (
                 'AskUser',
@@ -879,7 +885,19 @@ vacuously. An exemption says why the tools can't run offline; one whose reason s
 case still to be backfilled, which `test_pending_calls_backfill` counts.
 """
 
-Engine = Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render']
+SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
+"""C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
+system message in the history, and every `ModelResponse` in the history is one the model returned.
+
+The first part is the check `Model.prepare_messages` runs on every request, which `tests/conftest.py` turns on; this
+contract runs each case's calls below `'operator'`, where there is lowered text for it to find. That check takes every
+system message in the history it's handed for the application's, so the second part catches one a capability writes
+into the history itself: the contract's agent has no system prompt, so the application wrote none.
+"""
+
+Engine = Literal[
+    'dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'
+]
 """A durable execution engine, core or Harness."""
 
 ENGINES: tuple[Engine, ...] = get_args(Engine)
@@ -893,6 +911,7 @@ ENGINE_CAPABILITIES: Mapping[Engine, str] = {
     'pgtask': 'PGTaskDurability',
     'azure_durable_task': 'AzureDurableTaskDurability',
     'render': 'RenderWorkflows',
+    'hatchet': 'HatchetDurability',
 }
 """The durability capability of each engine: every public `BaseDurabilityCapability` must be one of them."""
 
@@ -1025,6 +1044,7 @@ CONTRACTS = (
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
     DECLARES_CALLS,
+    SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
     DEFAULT_ID_MATCHES_COMBINE,

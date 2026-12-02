@@ -22,6 +22,7 @@ from urllib.parse import quote
 
 from douwebot_opencode_result import final_text, rejection_reason, unfenced
 from douwebot_opencode_run import (
+    AnswerInvalid,
     AnswerRejected,
     Attempt,
     check_symlinks,
@@ -43,6 +44,12 @@ _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
+# The correction turn's message. The rejection names only validation error types and a parse position, never answer
+# text.
+CORRECTION = (
+    '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
+    'Write no other text.'
+)
 
 
 class ModelResult(BaseModel):
@@ -64,6 +71,15 @@ class Usage:
     """The tokens by kind, as `step_tokens` names them."""
     stopped: bool = False
     seconds: int = 0
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.steps + other.steps,
+            self.tokens + other.tokens,
+            self.tokens_by_kind + other.tokens_by_kind,
+            self.stopped or other.stopped,
+            self.seconds + other.seconds,
+        )
 
 
 def strip_instructions(head: Path) -> None:
@@ -219,12 +235,16 @@ def check_result(
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
+        text: str | None = None
         try:
-            result = ModelResult.model_validate_json(unfenced(final_text(stream)))
+            text = final_text(stream)
+            result = ModelResult.model_validate_json(unfenced(text))
         except (ValueError, ValidationError) as error:
             if not at_step_budget:
+                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+                rejected = AnswerRejected if text is None else AnswerInvalid
                 # The error would repeat the answer, private report included, into the public job log.
-                raise AnswerRejected(f'The review answer was rejected: {rejection_reason(error)}') from None
+                raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
@@ -341,6 +361,18 @@ def main() -> None:
             ),
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
+            # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
+            correct=lambda command, opencode_env, log, served, rejection: (
+                served
+                + run_opencode(
+                    command,
+                    CORRECTION.format(rejection=rejection),
+                    cwd=workspace,
+                    env=opencode_env,
+                    log=log,
+                    seconds=deadline - time.monotonic(),
+                )
+            ),
         )
         values = {
             'pr_review_checks.steps': usage.steps,
