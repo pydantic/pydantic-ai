@@ -351,14 +351,14 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
 
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
         none_authority = self._effective_authority == 'none'
-        if none_authority and self.local is False:
-            raise UserError(
-                "MCP with 'none' authority can't use native MCP alone: the provider fetches the server's tool "
-                'definitions itself and gives them to the model, which this authority keeps the server out of. '
-                'Pass `local=` (or leave it unset beside a `url=`) so the tools are called through the bridge.'
-            )
         toolset = super().get_toolset()
         if toolset is None:
+            if none_authority:
+                raise UserError(
+                    "MCP with 'none' authority can't use native MCP alone: the provider fetches the server's tool "
+                    'definitions itself and gives them to the model, which this authority keeps the server out of. '
+                    'Pass `local=` (or `url=` with `local` left unset) so the tools are called through the bridge.'
+                )
             return None
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)

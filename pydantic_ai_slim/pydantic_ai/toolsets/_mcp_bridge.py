@@ -34,8 +34,8 @@ from ..exceptions import (
 )
 from ..messages import InstructionPart, ToolCallPart, ToolReturnPart
 from ..tool_manager import ToolManager
-from ..tools import ToolDefinition, ToolDenied
-from .abstract import ToolsetTool
+from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
+from .abstract import AbstractToolset, ToolsetTool
 from .prepared import PreparedToolset
 from .wrapper import WrapperToolset
 
@@ -98,17 +98,13 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         return bridge_tool_name(self.server)
 
     async def _server_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """The server's tools as a native call would find them: after the run's `prepare_tools` filters."""
-        toolset: Any = self.wrapped
+        """The server's tools as a native call would find them: owned by the bridge's capability, after `prepare_tools`."""
+        toolset: AbstractToolset[AgentDepsT] = _ServerTools(self.wrapped, owner=ctx._calling_capability_id())  # pyright: ignore[reportPrivateUsage]
         # Not yet set while the run's first step collects its tools, when only the bridge's presence is decided.
         root_capability = ctx.tool_manager.root_capability if ctx.tool_manager is not None else None
         if root_capability is not None:
-            toolset = PreparedToolset(self.wrapped, root_capability.prepare_tools)
-        tools = await toolset.get_tools(ctx)
-        # The capability offers no native MCP tool at `'none'`, so a local tool never steps aside for one.
-        return {
-            name: replace(tool, tool_def=replace(tool.tool_def, unless_native=None)) for name, tool in tools.items()
-        }
+            toolset = PreparedToolset(toolset, root_capability.prepare_tools)
+        return await toolset.get_tools(ctx)
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await self._server_tools(ctx)
@@ -120,6 +116,11 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
                 tool_def=replace(
                     _bridge_tool_def(self.tool_name, self.server),
                     sequential=any(t.tool_def.sequential for t in tools.values()),
+                    # Its arguments stream before the server's tool is known, so it's as hidden as the most hidden one.
+                    ui_visibility=max(
+                        (t.tool_def.ui_visibility for t in tools.values()),
+                        key=lambda visibility: _UI_VISIBILITY_RANK[visibility],
+                    ),
                 ),
                 # One server's tools share its retry budget.
                 max_retries=next(iter(tools.values())).max_retries,
@@ -206,7 +207,7 @@ def _reserve_inner_call(ctx: RunContext[Any]) -> int:
     """Check `tool_calls_limit` for the server call before it runs, and count it as pending; returns what to release.
 
     The server call and the bridge call each count once they succeed, as `run_code` and the calls its code makes do,
-    so the check is for both. Counting the pending call keeps bridge calls started together from all passing it.
+    so the check is for both. Counting both as pending keeps bridge calls started together from all passing it.
 
     Raises:
         UsageLimitExceeded: the server call and the bridge call would exceed `tool_calls_limit`.
@@ -216,8 +217,33 @@ def _reserve_inner_call(ctx: RunContext[Any]) -> int:
         return 0
     usage_limits.check_before_tool_call(replace(ctx.usage, tool_calls=ctx.usage.tool_calls + 2))
     # usage-attribution: a temporary pending-call reservation, released by the caller
-    ctx.usage.tool_calls += 1
-    return 1
+    ctx.usage.tool_calls += 2
+    return 2
+
+
+@dataclass
+class _ServerTools(WrapperToolset[AgentDepsT]):
+    """The server's tools, owned by the capability that owns the bridge, as they would be offered natively."""
+
+    owner: str | None
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        tools = await super().get_tools(ctx)
+        return {
+            name: replace(
+                tool,
+                tool_def=replace(
+                    tool.tool_def,
+                    capability_id=self.owner if tool.tool_def.capability_id is None else tool.tool_def.capability_id,
+                    # The capability offers no native MCP tool at `'none'`, so a local tool never steps aside for one.
+                    unless_native=None,
+                ),
+            )
+            for name, tool in tools.items()
+        }
+
+
+_UI_VISIBILITY_RANK: Final[dict[ToolUIVisibility | None, int]] = {None: 0, 'public': 1, 'redacted': 2, 'private': 3}
 
 
 def _catalog_entry(tool_def: ToolDefinition) -> dict[str, Any]:

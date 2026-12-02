@@ -29,7 +29,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
 from pydantic_ai.usage import UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -417,6 +417,37 @@ async def test_a_prepare_tools_filter_applies_to_the_servers_tools():
     assert all('"name": "add"' not in str(part) for part in statements(result.all_messages()))
 
 
+async def test_a_filter_keyed_on_the_owning_capability_applies_to_the_servers_tools():
+    """The server's tools carry the capability that owns the bridge, as they would natively."""
+
+    def hide_docs_add(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [tool_def for tool_def in tool_defs if (tool_def.capability_id, tool_def.name) != ('docs', 'add')]
+
+    observer = Observer()
+    agent, _ = bridged_run(PrepareTools(hide_docs_add), observer)
+    result = await agent.run('hi')
+
+    (bridge_return,) = tool_returns(result.all_messages())
+    assert bridge_return.outcome == 'retried'
+    assert 'add' not in [name for name, _ in observer.seen]
+
+
+@pytest.mark.parametrize('visibility', ['redacted', 'private'])
+async def test_the_bridge_is_as_hidden_from_a_ui_as_the_most_hidden_server_tool(visibility: ToolUIVisibility):
+    """Its arguments stream before the server's tool is known, so the bridge takes the most restrictive visibility."""
+
+    def hide_add_from_ui(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [
+            replace(tool_def, ui_visibility=visibility) if tool_def.name == 'add' else tool_def
+            for tool_def in tool_defs
+        ]
+
+    agent, received = bridged_run(PrepareTools(hide_add_from_ui))
+    await agent.run('hi')
+
+    assert [[tool.ui_visibility for tool in tools] for tools in received.tools] == [[visibility], [visibility]]
+
+
 async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools():
     """`tool_prefix` customizes the bridge's name and prefixes the server's tools as they'd be natively."""
     received = Received()
@@ -533,11 +564,17 @@ def test_a_server_with_no_authority_gets_no_native_mcp_tool():
     assert isinstance(lowered.get_toolset(), MCPBridgeToolset)
 
 
-def test_native_mcp_alone_cannot_be_lowered_to_no_authority():
-    """A pre-request guard: it raises before any request exists to record."""
-    capability = MCP('https://docs.example.com/mcp', native=True, local=False, id='docs').with_authority('none')
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(MCP('https://docs.example.com/mcp', native=True, local=False, id='docs'), id='local=False'),
+        pytest.param(MCP(native=MCPServerTool(id='docs', url='https://docs.example.com/mcp')), id='no-url-for-local'),
+    ],
+)
+def test_native_mcp_alone_cannot_be_lowered_to_no_authority(capability: MCP[None]):
+    """A pre-request guard: it raises before any request exists to record, rather than dropping the server."""
     with pytest.raises(UserError, match="can't use native MCP alone"):
-        capability.get_toolset()
+        capability.with_authority('none').get_toolset()
 
 
 def test_a_server_with_no_authority_needs_an_id_to_name_its_bridge():
@@ -669,3 +706,20 @@ async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
     agent, _ = bridged_run()
     result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
     assert result.usage.tool_calls == 2
+
+
+async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_their_server_calls_run():
+    """Each pending bridge call holds its own and its server call's place, so a limit of 3 admits one server call of two."""
+    observer = Observer()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:  # pragma: no cover -- the limit ends the run first.
+            return ModelResponse(parts=[TextPart('Done.')])
+        args = {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}
+        return ModelResponse(parts=[ToolCallPart('docs_call_tool', args, tool_call_id=f'call{i}') for i in range(2)])
+
+    capability = MCP(local=docs_server(), id='docs').with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability, observer])
+    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
+        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
+    assert [name for name, _ in observer.seen].count('add') == 1
