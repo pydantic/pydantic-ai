@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import httpx2
 from typing_extensions import TypeVar
 
+from pydantic_ai import _run_user
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import create_async_http_client
@@ -322,7 +323,8 @@ def _set_google_ws_gateway_auth(client: GoogleClient, api_key: str) -> None:
 class _GatewayRequestHook:
     """Request hook for the gateway provider.
 
-    It adds the `"traceparent"` and `"Authorization"` headers to requests sent to the Gateway's scheme, host
+    It adds the `"traceparent"` and `"Authorization"` headers, and the active run's `user_id` as
+    `"X-Pydantic-End-User-Id"`, to requests sent to the Gateway's scheme, host
     and port, and leaves other requests on a shared client unchanged. Implemented as a typed callable
     class (rather than a closure with a marker attribute) so that `_add_request_hook` can dedupe the
     gateway's own hook via `isinstance` on repeated calls with the same client.
@@ -349,6 +351,10 @@ class _GatewayRequestHook:
         headers: dict[str, Any] = {}
         inject(headers)
         request.headers.update(headers)
+
+        # Read per request, so a client shared across runs sends each run's own end user.
+        if (user_id := _run_user.resolve_user_id(None)) is not None:
+            request.headers['X-Pydantic-End-User-Id'] = user_id
 
         if 'Authorization' not in request.headers:
             request.headers['Authorization'] = f'Bearer {self._api_key}'

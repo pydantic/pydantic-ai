@@ -311,6 +311,8 @@ class Instrumentation(AbstractCapability[Any]):
             'logfire.msg': f'{agent_name} run',
         }
         span_attributes.update(root_conversation_attributes(ctx.conversation_id))
+        if ctx.user_id is not None:
+            span_attributes['user.id'] = ctx.user_id
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider

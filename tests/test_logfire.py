@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, Self
 
+import httpx2
 import pytest
 from dirty_equals import IsJson, IsList
 
@@ -6062,3 +6063,83 @@ def test_run_span_new_message_index(
     index = run_span.get('pydantic_ai.new_message_index')
     assert index == case.expected_index
     assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail
+
+
+def _user_ids_by_span(capfire: CaptureLogfire) -> list[tuple[str, str | None]]:
+    return sorted(
+        (str(span['attributes'].get('gen_ai.operation.name')), span['attributes'].get('user.id'))
+        for span in capfire.exporter.exported_spans_as_dict()
+    )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogfire, include_content: bool) -> None:
+    inner = Agent(
+        TestModel(),
+        name='inner',
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
+    )
+    outer = Agent(
+        TestModel(),
+        name='outer',
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
+    )
+
+    @outer.tool_plain
+    async def inherit() -> str:
+        return (await inner.run('hi')).output
+
+    @outer.tool_plain
+    async def override() -> str:
+        return (await inner.run('hi', user_id='inner-user')).output
+
+    await outer.run('go', user_id='outer-user')
+
+    # The outer run and the sub-agent that inherits its `user_id` share it; the one with its own keeps its own.
+    assert _user_ids_by_span(capfire) == snapshot(
+        [
+            ('chat', 'inner-user'),
+            ('chat', 'outer-user'),
+            ('chat', 'outer-user'),
+            ('chat', 'outer-user'),
+            ('execute_tool', 'outer-user'),
+            ('execute_tool', 'outer-user'),
+            ('invoke_agent', 'inner-user'),
+            ('invoke_agent', 'outer-user'),
+            ('invoke_agent', 'outer-user'),
+        ]
+    )
+
+
+async def test_no_user_id_leaves_no_user_id_attribute(capfire: CaptureLogfire) -> None:
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def tool() -> str:
+        return 'ok'
+
+    await agent.run('go')
+
+    assert {user_id for _, user_id in _user_ids_by_span(capfire)} == {None}
+
+
+async def test_gateway_requests_carry_the_runs_end_user() -> None:
+    from pydantic_ai import _run_user
+    from pydantic_ai.providers.gateway import gateway_provider
+
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gateway_provider(
+            'openai', http_client=http_client, api_key='gw-key', base_url='https://gateway.example.com/proxy'
+        )
+        await http_client.get('https://gateway.example.com/proxy/openai/models')
+        with _run_user.bind_user_id('user-1'):
+            await http_client.get('https://gateway.example.com/proxy/openai/models')
+            await http_client.get('https://other.example.com/')
+
+    assert [r.headers.get('X-Pydantic-End-User-Id') for r in requests] == [None, 'user-1', None]
