@@ -6,10 +6,9 @@ A2), core emits the events by construction and the same assertions hold.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -48,14 +47,14 @@ Event = CompactionStartEvent | CompactionEndEvent
 
 
 @dataclass
-class Recorder(AbstractCapability[Any]):
+class Recorder(AbstractCapability[None]):
     """Records the compaction events and cancels the first `cancel` start events."""
 
     cancel: int = 0
     events: list[Event] = field(default_factory=list[Event])
 
     @on_event(CompactionStartEvent, CompactionEndEvent)
-    async def record(self, ctx: RunContext[Any], event: Event) -> None:
+    async def record(self, ctx: RunContext[None], event: Event) -> None:
         self.events.append(event)
         if isinstance(event, CompactionStartEvent) and self.cancel:
             self.cancel -= 1
@@ -87,7 +86,7 @@ def history(count: int = 4) -> list[ModelMessage]:
     return messages
 
 
-def summarizing() -> SummarizingCompaction[Any]:
+def summarizing() -> SummarizingCompaction[None]:
     return SummarizingCompaction(
         model=FunctionModel(summarize, model_name='summarizer'),
         max_messages=3,
@@ -96,12 +95,12 @@ def summarizing() -> SummarizingCompaction[Any]:
     )
 
 
-def sliding() -> SlidingWindowCompaction[Any]:
+def sliding() -> SlidingWindowCompaction[None]:
     return SlidingWindowCompaction(max_messages=3, keep_messages=1, preserve_first_user_message=False)
 
 
-def agent(*capabilities: AbstractCapability[Any]) -> Agent[None, str]:
-    return Agent(main_model(), capabilities=list(capabilities))
+def agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    return Agent(main_model(), deps_type=type(None), capabilities=list(capabilities))
 
 
 def summaries(messages: list[ModelMessage]) -> list[str]:
@@ -165,11 +164,13 @@ async def test_a_prune_emits_a_start_event_and_no_end_event() -> None:
 
 
 @pytest.mark.parametrize('compaction', [sliding, summarizing], ids=['sliding_window', 'summarizing'])
-async def test_a_cancelled_start_skips_the_compaction(compaction: Any) -> None:
-    hooks = Hooks[Any]()
+async def test_a_cancelled_start_skips_the_compaction(
+    compaction: Callable[[], SlidingWindowCompaction[None] | SummarizingCompaction[None]],
+) -> None:
+    hooks = Hooks[None]()
 
     @hooks.on.event(CompactionStartEvent)
-    async def hold(ctx: RunContext[Any], event: CompactionStartEvent) -> None:
+    async def hold(ctx: RunContext[None], event: CompactionStartEvent) -> None:
         event.cancel('activity in progress')
 
     recorder = Recorder()
@@ -208,24 +209,27 @@ class Counted:
     fails: bool = False
     calls: list[str] = field(default_factory=list[str])
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[Any]) -> list[ModelMessage]:
+    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
         self.calls.append('compact')
         if self.fails:
             raise RuntimeError('unavailable')
         return messages
 
 
-def tiered(counted: Counted) -> TieredCompaction[Any]:
+def tiered(counted: Counted) -> TieredCompaction[None]:
     return TieredCompaction(tiers=[counted, summarizing()], target_tokens=1)
 
 
-def fallback(counted: Counted) -> FallbackCompaction[Any]:
+def fallback(counted: Counted) -> FallbackCompaction[None]:
     counted.fails = True
     return FallbackCompaction([counted, summarizing()], fallback_on=(RuntimeError,), max_tokens=1)
 
 
+Composite = TieredCompaction[None] | FallbackCompaction[None]
+
+
 @pytest.mark.parametrize(('composite', 'handler'), [(tiered, 'tiered'), (fallback, 'fallback')])
-async def test_a_composite_emits_one_pair(composite: Any, handler: str) -> None:
+async def test_a_composite_emits_one_pair(composite: Callable[[Counted], Composite], handler: str) -> None:
     recorder = Recorder()
     counted = Counted()
     await agent(composite(counted), recorder).run('next', message_history=history())
@@ -237,7 +241,7 @@ async def test_a_composite_emits_one_pair(composite: Any, handler: str) -> None:
 
 
 @pytest.mark.parametrize('composite', [tiered, fallback], ids=['tiered', 'fallback'])
-async def test_cancelling_a_composite_skips_every_tier(composite: Any) -> None:
+async def test_cancelling_a_composite_skips_every_tier(composite: Callable[[Counted], Composite]) -> None:
     recorder = Recorder(cancel=1)
     counted = Counted()
     result = await agent(composite(counted), recorder).run('next', message_history=history())
@@ -277,6 +281,7 @@ async def test_a_cancelled_compaction_request_does_not_count_against_max_per_run
     strategy = Counted()
     built = Agent(
         requesting('c1', 'c2'),
+        deps_type=type(None),
         capabilities=[CompactOnRequest(strategy, max_per_run=1), recorder],
     )
 
@@ -324,7 +329,9 @@ def returns(messages: list[ModelMessage]) -> list[str]:
     ],
     ids=['clear_tool_results', 'deduplicate_file_reads'],
 )
-async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(prune: Any) -> None:
+async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
+    prune: Callable[[], ClearToolResults[None] | DeduplicateFileReads[None]],
+) -> None:
     recorder = Recorder(cancel=1)
     with traced() as spans:
         first = await agent(prune(), recorder).run('next', message_history=tool_history())
