@@ -340,6 +340,14 @@ When a newer build exists, the status row shows `update <version or commit>: /up
 Pax checks once at startup and again when you change the channel, and only for
 `uv tool` installs. Offline, it shows nothing.
 
+Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
+environment still installed as `pydantic-clai2`, the status row shows
+`move to pax: /update` even when nothing is newer: `/update` installs `pydantic-ai-pax`
+as its own `uv tool`, at the running version if that is the latest, and restarts as
+`pax` with the same conversation. Your settings and sessions carry over. The old tool and
+its `clai2` command stay until you remove them: once no session uses `clai2`, run
+`uv tool uninstall pydantic-clai2`.
+
 `/update` opens the **About Pax** menu: the running version, a line saying whether
 it is the latest on the channel or which newer one is out, and the `updates.channel` row.
 Opening it checks too, even from a source checkout, and waits up to a second for the
