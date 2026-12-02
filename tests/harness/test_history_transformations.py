@@ -558,6 +558,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._move_request_scoped_prompts_to_tail',
             'pydantic_ai.models._wrap_non_leading_system_prompts',
             'pydantic_ai.models._replies_noted_later',
+            'pydantic_ai.models._replies_since_request',
             'pydantic_ai.models._tool_returns_as_json_strings',
             'pydantic_ai.models._replace_unsupported_tool_return_files',
             'pydantic_ai.models._project_instruction_state',

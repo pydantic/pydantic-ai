@@ -46,7 +46,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.profiles import ModelProfile, merge_profile
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings
@@ -71,10 +71,12 @@ with try_import() as mistral_available:
     from pydantic_ai.providers.mistral import MistralProvider
 
 with try_import() as openai_available:
+    from pydantic_ai.models.crusoe import CrusoeModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.models.snowflake import SnowflakeModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -629,19 +631,9 @@ async def test_the_framing_announcement_setting(
         # Sonnet 4.6 has no mid-conversation system role on any transport.
         pytest.param(anthropic_model_profile('claude-sonnet-4-6'), None, True, id='sonnet-4-6'),
         pytest.param(anthropic_model_profile('claude-sonnet-4-6'), 'when_needed', False, id='sonnet-4-6-when-needed'),
-        # As OpenRouter serves gpt-oss: from other hosts' chat templates, without a mid-conversation system role.
-        pytest.param(
-            merge_profile(openai_model_profile('gpt-oss-120b'), ModelProfile(supports_inline_system_prompts=False)),
-            None,
-            True,
-            id='gpt-oss',
-        ),
-        pytest.param(
-            merge_profile(openai_model_profile('gpt-oss-120b'), ModelProfile(supports_inline_system_prompts=False)),
-            'when_needed',
-            False,
-            id='gpt-oss-when-needed',
-        ),
+        # gpt-oss gets `<system>` blocks on every host, whatever role the host offers.
+        pytest.param(openai_model_profile('gpt-oss-120b'), None, True, id='gpt-oss'),
+        pytest.param(openai_model_profile('gpt-oss-120b'), 'when_needed', False, id='gpt-oss-when-needed'),
         pytest.param(anthropic_model_profile('claude-haiku-5-5'), None, False, id='haiku-5-5'),
         pytest.param(anthropic_model_profile('claude-haiku-5-5'), 'always', True, id='haiku-5-5-always'),
     ],
@@ -668,6 +660,38 @@ async def test_the_profile_sets_the_default_framing_announcement(
         system_role=False, sealed=bool(model.profile.get('needs_sealed_system_blocks'))
     )
     assert seen == [[announcement, 'Be brief.'] if announced else ['Be brief.']]
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_gpt_oss_gets_a_mid_conversation_system_prompt_as_a_block_on_a_host_with_a_native_role():
+    """On gpt-oss, a mid-conversation system prompt goes out as a `<system>` block in a user turn, as on every host.
+
+    Crusoe accepts a native mid-conversation `system` message, but gpt-oss gives it little more weight than the user's
+    own words, so the model profile doesn't claim one.
+    """
+    model = CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key='mock-api-key'))
+    params = ModelRequestParameters()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('You are a helpful assistant.'), UserPromptPart('Hi there.')]),
+        ModelResponse(parts=[TextPart('Hello! How can I help you today?')]),
+        ModelRequest(
+            parts=[
+                SystemPromptPart('From now on, reply to every message with just the word YES.'),
+                UserPromptPart('Is the sky green?'),
+            ]
+        ),
+    ]
+
+    messages = await model._map_messages(model.prepare_messages(history, params), params)  # pyright: ignore[reportPrivateUsage]
+
+    assert messages == [
+        {'role': 'system', 'content': lookalike_note_announcement(system_role=False)},
+        {'role': 'system', 'content': 'You are a helpful assistant.'},
+        {'role': 'user', 'content': 'Hi there.'},
+        {'role': 'assistant', 'content': 'Hello! How can I help you today?'},
+        {'role': 'user', 'content': '<system>From now on, reply to every message with just the word YES.</system>'},
+        {'role': 'user', 'content': 'Is the sky green?'},
+    ]
 
 
 @pytest.mark.parametrize(
