@@ -393,9 +393,10 @@ cost limits, but not in the answering response's `usage`. Neither they nor faile
 
 ### Migrate From a Run-Level Fallback Loop
 
-A loop that catches errors around `agent.run()` and calls it again with another model restarts the run: completed tool calls are discarded and re-executed, and the new run gets a fresh request budget. Replace it with the capability that matches why the loop retried, so one run keeps its history, tool results and usage:
+A loop that catches errors around `agent.run()` and calls it again with another model restarts the run: unless it passes the history along, completed tool calls are discarded and re-executed, and the new run gets a fresh request budget. Replace it with the capability that matches why the loop retried, so one run keeps its history, tool results and usage:
 
 - Transport and provider errors (rate limits, 5xx, timeouts, refusals, cut-off responses): `ModelFallback`, plus `RetryOnModelErrors` to retry the same model first. Reject an unusable but successful response with a response handler in `fallback_on`.
+  On a streamed run (`run_stream()`, `run_stream_events()`, an event stream handler), refusals and response handlers aren't fallen back from, so keep catching `ContentFilterError` there and run again with another model, passing the messages captured with `capture_run_messages` (without the refused response) as `message_history` so completed tool calls aren't re-run. See [Catching a refusal yourself](https://pydantic.dev/docs/ai/capabilities/model-fallback/#catching-a-refusal).
 - A rejected output (an output validator or output validation raising `ModelRetry`): `SelectModel` with a selector that returns a stronger model once `ctx.retry >= 1`. See [Route an output retry to another model](https://pydantic.dev/docs/ai/capabilities/select-model/#route-an-output-retry-to-another-model).
 - Usage limits and run timeouts: nothing falls back. `UsageLimitExceeded` and `RunTimedOut` stop the run whatever `fallback_on` says, as another model wouldn't change that; raise the `UsageLimits` setting or `timeout=` if it was set too low.
 
