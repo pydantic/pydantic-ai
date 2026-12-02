@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import functools
 import inspect
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncGenerator,
@@ -18,7 +19,7 @@ from concurrent.futures import Executor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from types import FrameType, TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Self, TypeAlias, overload
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream
@@ -159,6 +160,9 @@ class CompactionOptions(TypedDict, total=False):
 
 _RunStreamEventsRunner: TypeAlias = Callable[[EventStreamHandler[Any]], Awaitable[AgentRunResult[OutputDataT]]]
 """Starts the background agent run with the internal event-forwarding handler and returns its result."""
+
+_infer_name_lock: Final = threading.Lock()
+"""Makes `AbstractAgent._infer_name`'s check and set of the agent name atomic across threads."""
 
 
 class AgentRunEvents(
@@ -2311,23 +2315,25 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
-        # Another thread's run can name the agent between the caller's `name` check and here.
-        if self.name is not None:
-            return
         if function_frame is None or not (parent_frame := self._entry_point_caller(function_frame)):
             # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
             # returns `None` only when no Python frame outside the agent called the entry point.
             return  # pragma: no cover
-        for name, item in parent_frame.f_locals.items():
-            if item is self:
-                self.name = name
+        with _infer_name_lock:
+            # Another thread's run can name the agent between the caller's `name` check and here. Checking and
+            # setting the name under one lock keeps the name inferred first.
+            if self.name is not None:
                 return
-        if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
-            # if we couldn't find the agent in locals and globals are a different dict, try globals
-            for name, item in parent_frame.f_globals.items():
+            for name, item in parent_frame.f_locals.items():
                 if item is self:
                     self.name = name
                     return
+            if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+                # if we couldn't find the agent in locals and globals are a different dict, try globals
+                for name, item in parent_frame.f_globals.items():
+                    if item is self:
+                        self.name = name
+                        return
 
     def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
         """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.

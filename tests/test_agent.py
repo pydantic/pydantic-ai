@@ -3,12 +3,13 @@ import inspect
 import json
 import re
 import sys
+import threading
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
@@ -6971,6 +6972,46 @@ def test_infer_name_keeps_name_already_set():
 
     entry_point()
     assert my_agent.name == 'fig_tree'
+
+
+def test_infer_name_keeps_first_name_of_racing_threads(monkeypatch: pytest.MonkeyPatch):
+    """When two threads run an unnamed agent for the first time, the name the first one infers sticks.
+
+    Thread A's run passes the entry point's `name` check, then waits while thread B's run infers the name
+    `b_agent`, then infers its own name `a_agent`. Not a public-API test: the race needs B to name the agent
+    while A's `_infer_name` reads its caller's frame, and no public hook runs there.
+    """
+    shared = Agent('test')
+    a_checked = threading.Event()
+    b_named = threading.Event()
+    entry_point_caller = AbstractAgent._entry_point_caller  # pyright: ignore[reportPrivateUsage]
+
+    def gated_entry_point_caller(self: AbstractAgent[object, str], function_frame: FrameType) -> FrameType | None:
+        if threading.current_thread().name == 'A':
+            a_checked.set()
+            b_named.wait(READINESS_WAIT_TIMEOUT)
+        return entry_point_caller(self, function_frame)
+
+    monkeypatch.setattr(AbstractAgent, '_entry_point_caller', gated_entry_point_caller)
+
+    def run_a() -> None:
+        a_agent = shared
+        a_agent.run_sync('Hello')
+
+    def run_b() -> None:
+        a_checked.wait(READINESS_WAIT_TIMEOUT)
+        b_agent = shared
+        try:
+            b_agent.run_sync('Hello')
+        finally:
+            b_named.set()
+
+    threads = [threading.Thread(target=run_a, name='A'), threading.Thread(target=run_b, name='B')]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(READINESS_WAIT_TIMEOUT)
+    assert shared.name == 'b_agent'
 
 
 async def test_agent_name_changes():
