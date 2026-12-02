@@ -304,6 +304,8 @@ def _nested_limits(ctx: RunContext[Any]) -> UsageLimits:
     # gracefully with a partial report instead of aborting the outer run.
     return UsageLimits(
         request_limit=None,
+        cost_limit=limits.cost_limit,
+        per_request_input_tokens_limit=limits.per_request_input_tokens_limit,
         input_tokens_limit=limits.input_tokens_limit,
         output_tokens_limit=limits.output_tokens_limit,
         total_tokens_limit=limits.total_tokens_limit,
@@ -737,7 +739,7 @@ class PageDriver:
 
         sig = _action_signature(action)
         fp = _page_fingerprint(snap)
-        if sig == repeat_state[0] and fp == repeat_state[1]:
+        if not isinstance(action, _ScrollAction) and sig == repeat_state[0] and fp == repeat_state[1]:
             count = int(repeat_state[2] or 0) + 1
             repeat_state[2] = count
             if count >= REPEAT_LIMIT:

@@ -33,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -189,13 +189,17 @@ async def connect_or_launch_chrome(
         profile_path = Path(user_data_dir).expanduser()
         ws_url = await _try_existing_devtools_url(profile_path)
         if ws_url is not None:
+            stack = AsyncExitStack()
+            attached_client: CDPClient | None = None
             try:
-                async with _attach_existing(ws_url) as client:
-                    yield client, True
-                    return
+                attached_client = await stack.enter_async_context(_attach_existing(ws_url))
             except (OSError, *CLOSED_ERRORS):
+                await stack.aclose()
                 # Stale DevToolsActivePort from a dead Chrome; fall through to a fresh launch.
-                pass
+            if attached_client is not None:
+                async with stack:
+                    yield attached_client, True
+                return
     async with launch_chrome(
         extra_args=extra_args,
         headless=headless,

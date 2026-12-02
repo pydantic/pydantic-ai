@@ -246,6 +246,44 @@
     const listed = []
     const away = new Map()
     let omitted = 0
+    const populateState = (el, kind, label, element) => {
+      for (const state of ['checked', 'selected', 'expanded', 'value', 'options', 'editable', 'secret', 'digest', 'called', 'placeholder']) {
+        delete element[state]
+      }
+      for (const state of ['checked', 'selected', 'expanded']) {
+        const stated = el.getAttribute('aria-' + state)
+        if (stated !== null) element[state] = stated
+      }
+      if (['checkbox', 'radio'].includes(el.type)) element.checked = String(el.checked)
+      if (el.tagName === 'SELECT') {
+        element.value = tidy([...el.selectedOptions].map((o) => o.label).join(', '))
+        element.options = [...el.options]
+          .filter((o) => !o.selected && !o.disabled)
+          .slice(0, MAX_OPTIONS)
+          .map((o) => ({ value: o.value, label: tidy(o.label) }))
+      } else {
+        const readOnly = el.readOnly || el.getAttribute('aria-readonly') === 'true'
+        const takesText =
+          ['textbox', 'searchbox', 'spinbutton'].includes(kind) ||
+          (kind === 'combobox' && ['INPUT', 'TEXTAREA'].includes(el.tagName))
+        if (takesText) {
+          element.editable = !readOnly
+          const held = 'value' in el ? String(el.value) : el.innerText
+          // a password's value stays in the page; only its `digest` goes back
+          element.value = el.type === 'password' ? (held ? '(filled, hidden)' : '') : tidy(held, 200)
+          if (el.type === 'password') {
+            element.secret = true
+            if (held) element.digest = digest(held)
+          }
+          // The field's id or name (`destinationInput`) tells apart fields with the same label, or with a label that
+          // is only their current value.
+          const called = tidy(el.id || el.getAttribute('name') || '', 40)
+          if (called) element.called = called
+          const placeholder = tidy(el.getAttribute('placeholder') || '', 60)
+          if (placeholder && placeholder !== label) element.placeholder = placeholder
+        }
+      }
+    }
     for (const e of controls()) {
       const kind = role(e) || 'clickable'
       if (e.type === 'hidden' || e.type === 'file') continue
@@ -269,6 +307,7 @@
           twin.e = e
           twin.element.id = identity(e)
           twin.element.role = kind
+          populateState(e, kind, label, twin.element)
         }
         continue
       }
@@ -286,39 +325,7 @@
       else if (x < 0 || x >= innerWidth) element.offscreen = 'to the side'
       away.set(element, Math.max(0, y - innerHeight, -y) + (x < 0 || x >= innerWidth ? innerWidth : 0))
       listed.push({ e, label, element })
-      for (const state of ['checked', 'selected', 'expanded']) {
-        const stated = e.getAttribute('aria-' + state)
-        if (stated !== null) element[state] = stated
-      }
-      if (['checkbox', 'radio'].includes(e.type)) element.checked = String(e.checked)
-      if (e.tagName === 'SELECT') {
-        element.value = tidy([...e.selectedOptions].map((o) => o.label).join(', '))
-        element.options = [...e.options]
-          .filter((o) => !o.selected && !o.disabled)
-          .slice(0, MAX_OPTIONS)
-          .map((o) => ({ value: o.value, label: tidy(o.label) }))
-      } else {
-        const readOnly = e.readOnly || e.getAttribute('aria-readonly') === 'true'
-        const takesText =
-          ['textbox', 'searchbox', 'spinbutton'].includes(kind) ||
-          (kind === 'combobox' && ['INPUT', 'TEXTAREA'].includes(e.tagName))
-        if (takesText) {
-          element.editable = !readOnly
-          const held = 'value' in e ? String(e.value) : e.innerText
-          // a password's value stays in the page; only its `digest` goes back
-          element.value = e.type === 'password' ? (held ? '(filled, hidden)' : '') : tidy(held, 200)
-          if (e.type === 'password') {
-            element.secret = true
-            if (held) element.digest = digest(held)
-          }
-          // The field's id or name (`destinationInput`) tells apart fields with the same label, or with a label that
-          // is only their current value.
-          const called = tidy(e.id || e.getAttribute('name') || '', 40)
-          if (called) element.called = called
-          const placeholder = tidy(e.getAttribute('placeholder') || '', 60)
-          if (placeholder && placeholder !== label) element.placeholder = placeholder
-        }
-      }
+      populateState(e, kind, label, element)
       elements.push(element)
     }
     // controls sharing a label get a `near` from `context`
@@ -338,15 +345,18 @@
     let length = 0
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
     const range = document.createRange()
-    for (let node = walker.nextNode(); node && length < MAX_TEXT; node = walker.nextNode()) {
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const text = node.textContent.trim()
       const parent = node.parentElement
       if (!text || !parent || parent.closest('script, style, noscript, template') || !visible(parent)) continue
       range.selectNodeContents(node)
       const rect = range.getBoundingClientRect()
       if (rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight) {
-        ;(parent.closest(DIALOG) ? inDialog : elsewhere).push(text)
-        length += text.length + 1
+        if (parent.closest(DIALOG)) inDialog.push(text)
+        else if (length < MAX_TEXT) {
+          elsewhere.push(text)
+          length += text.length + 1
+        }
       }
     }
     if (elements.length > MAX_ELEMENTS) {
