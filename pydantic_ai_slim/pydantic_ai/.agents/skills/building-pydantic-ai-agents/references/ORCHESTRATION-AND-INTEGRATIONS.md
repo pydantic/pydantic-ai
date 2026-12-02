@@ -24,7 +24,7 @@ Delegating tools and output functions must be `async def` and use `await delegat
 
 Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
 application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
-`ctx.prompt` (the parent run's user prompt), labelled as the user's, rather than relying on the parent's paraphrase.
+`ctx.prompt` (the parent run's user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`; pass parts through as a list with your label as a text part), labelled as the user's, rather than relying on the parent's paraphrase.
 Word the parent's guidance as coming from the parent ("The parent agent asks you to research ..."), and keep it, like
 any other run-time text, out of the delegate's `instructions=` and system prompt, which are the application's voice: a
 delegate that treats whatever the parent model wrote as the application's rules also inherits anything the parent was
