@@ -632,11 +632,10 @@ print(agent.run_sync('Set up storage').output)
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
   and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
-  a local activity whose result the history records, the workflow waits on a condition, and the token is
+  the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
-  `AskUserRequestedEvent` isn't emitted there; import the agent's module under
-  `workflow.unsafe.imports_passed_through()`, or the answerer is the sandbox's copy); on DBOS/Prefect the engine refuses it with `UserError`
+  `AskUserRequestedEvent` isn't emitted there); on DBOS/Prefect the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the
@@ -1161,6 +1160,7 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 - With tool output, it sets `tool_choice=ToolOrOutput(function_tools=[])`, which sends only the output
   tools, so a structured result can still be given; otherwise `tool_choice='none'` (text, native and
   prompted output answer in text). Anthropic caches messages per `tool_choice`.
+- Two on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win; one passed to a run replaces the agent's. Pass a distinct `id` to keep them apart.
 - List it after capabilities that spend from the run's usage before a request, so it sees what they spent.
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.

@@ -23,11 +23,14 @@ from pydantic_ai._utils import disable_threads
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import Instrumentation
-from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.retry_on_model_errors import RetryOnModelErrors
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models._request_timeout import RequestDeadline
+from pydantic_ai.models._streamed_before_failing import mark_streamed_before_failing, streamed_before_failing
 from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
@@ -52,15 +55,20 @@ __all__ = [
 ]
 
 
-def agent_instrumentation_settings(agent: AbstractAgent[Any, Any]) -> InstrumentationSettings | None:
+def agent_instrumentation_settings(
+    agent: AbstractAgent[Any, Any], *, model_instrumentation: InstrumentationSettings | None = None
+) -> InstrumentationSettings | None:
     """The instrumentation the agent's runs resolve, for a durable unit that has the agent but not the run.
 
-    An `Instrumentation` capability on the agent wins, as it does in the run, over `Agent.instrument_all()` and
-    `agent.instrument`. What a single run adds, such as an `Instrumentation` passed to `run()`, isn't visible here.
+    In the run's order: an `Instrumentation` capability on the agent wins, then `model_instrumentation` (those of the
+    `InstrumentedModel` the unit runs, when it knows it), then `Agent.instrument_all()` and `agent.instrument`.
+    What a single run adds, such as an `Instrumentation` passed to `run()`, isn't visible here.
     """
     explicit = [leaf for leaf in leaf_capabilities(agent.root_capability) if isinstance(leaf, Instrumentation)]
     if explicit:
         return explicit[-1].settings
+    if model_instrumentation is not None:
+        return model_instrumentation
     return agent._resolve_instrumentation_settings() if isinstance(agent, Agent) else None  # pyright: ignore[reportPrivateUsage]
 
 
@@ -132,26 +140,6 @@ class CountTokensResult:
     usage: RequestUsage | None = None
     framework_metadata: dict[str, Any] = field(default_factory=dict[str, Any])
     error: tuple[Literal['NotImplementedError', 'UserError'], str] | None = None
-
-
-_STREAMED_BEFORE_FAILING = '_pydantic_ai_streamed_before_failing'
-
-
-def mark_streamed_before_failing(error: BaseException, response: ModelResponse) -> None:
-    """Mark `error` as having ended a model stream in a durable unit after it produced output, with that output.
-
-    The unit consumes the stream, delivering its events to any in-boundary event handler, before the run sees any
-    of it. A failure partway through therefore reaches the run before the stream it opened, where it would read as
-    a failure to open one: something to retry or fall back from, with no response to count the usage of. The mark
-    lets the run treat it as the failure of a stream that had started, as it does outside durable execution.
-    """
-    setattr(error, _STREAMED_BEFORE_FAILING, response)
-
-
-def streamed_before_failing(error: BaseException) -> ModelResponse | None:
-    """What a durable unit's model stream produced before `error` ended it, if `mark_streamed_before_failing` marked it."""
-    response = getattr(error, _STREAMED_BEFORE_FAILING, None)
-    return response if isinstance(response, ModelResponse) else None
 
 
 def _completed_stream(
@@ -350,3 +338,21 @@ async def consume_event_stream(
 
     async for _ in events:
         pass
+
+
+def has_retry_on_model_errors(capability: AbstractCapability[Any]) -> bool:
+    """Whether the agent's capabilities include `RetryOnModelErrors`, including one a wrapper capability wraps.
+
+    `apply` doesn't visit what a wrapper wraps, like the capability a `DynamicCapability` returned for the run, whose
+    hooks still run, so wrappers are unwrapped here.
+    """
+    found = False
+
+    def visit(cap: AbstractCapability[Any]) -> None:
+        nonlocal found
+        if isinstance(cap, WrapperCapability):
+            found = found or has_retry_on_model_errors(cap.wrapped)
+        found = found or isinstance(cap, RetryOnModelErrors)
+
+    capability.apply(visit)
+    return found

@@ -164,21 +164,24 @@ remove it. Changes apply from your next prompt, with no restart.
 
 These are on from the start:
 
-- `coder`: the file and shell tools, delegating tasks to sub-agents, and Agent Skills.
-  Configure a delegate model menu to select a model per call. Separately enable a read-only `Review`
+- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
+  a configured delegate model menu), and Agent Skills. Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
 - `refinement`: `/refine`, which has the model review and revise its last answer
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
+- `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
 - `notifications`: a desktop notification when a turn finishes
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `github`, `linear`, `notion`, `slack`,
-`google_workspace`, and `logfire_mcp`.
+`google_workspace`, and `logfire_mcp`. `pax --minimal` starts with only `coder`,
+`ask_user`, and `persistence`, for one launch. At startup, Pax names each plugin it
+doesn't ship and the tools it adds.
 
 To install a plugin, clone it from Git, name a plugin or a harness capability by its import
 path, or drop a file in `~/.config/pydantic-ai-pax/plugins/`:
@@ -212,9 +215,10 @@ with its exit code and line count, such as `⎿ exit 0 · 23 lines`, in red when
 command fails. A failed or refused call of any tool gets a red row with the reason.
 The rest of the shell output stays out of the way: press <kbd>Ctrl</kbd>+<kbd>O</kbd> to
 show it under the row, or `/set display.tool_output true` to always print a preview; the
-model always gets the full output. To list fewer lines, `/set display.tool_calls grouped`
-counts calls in a row instead, such as `● shell 4, grep 2`. That style prints no result
-rows.
+model always gets the full output. Consecutive file reads, searches, and listings share one
+line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
+call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
+instead, such as `● shell 4, grep 2`. That style prints no result rows.
 
 ### Questions from the model
 
@@ -389,8 +393,9 @@ A second account of the same provider is a profile, written `PROVIDER@PROFILE`:
 /model openai-codex@*:gpt-6-astra   # every signed-in Codex account, in /accounts order
 ```
 
-When a provider has more than one account, a model runs on the first one and moves to
-the next when it hits a rate or usage limit.
+A plain `PROVIDER:MODEL` runs on the provider's default account. With `PROVIDER@*:MODEL`,
+or `/set accounts.pool true`, a model runs on the first account and moves to the next when it
+hits a rate or usage limit.
 
 ### Fallback chains
 
@@ -437,12 +442,13 @@ opens live, even while others run: each works in its own folder, with its own qu
 prompts and running turn, and a dot shows which ones are running or waiting for you.
 Esc stops only the session you are looking at. A session left idle for an hour
 closes; it stays saved, so click it to pick it up again. See
-[Several sessions in the web UI](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#several-sessions-in-the-web-ui).
+[Several sessions in the web UI](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#several-sessions-in-the-web-ui-alpha).
 
 ## Pax in your own code
 
-- `pax -p "Explain this repository"` runs one prompt and prints only the answer.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent.
+- `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
+  [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
@@ -571,8 +577,8 @@ There are two channels. Pick one with `/set updates.channel`:
 
 `/update now` works when Pax was installed with `uv tool install`. On Windows, Pax closes
 first and installs in a new PowerShell window; start `pax` again when it is done.
-`/update now` reinstalls `pydantic-ai-pax` without extras or `--with` packages, so add those
-again afterwards. See
+`/update now` reinstalls `pydantic-ai-pax` with the extras you installed it with, but without
+`--with` packages, so add those again afterwards. See
 [Updating](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#updating)
 in the reference for the details.
 

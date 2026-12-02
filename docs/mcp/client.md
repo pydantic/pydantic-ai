@@ -789,6 +789,8 @@ agent.set_mcp_sampling_model()
 
 `MCPToolset` doesn't accept `sampling_model=` or `elicitation_handler=` together with a client you built, so set the sampling model with `set_mcp_sampling_model()` as above, and pass an elicitation handler to the `Client` itself.
 
+A sampling request sent in the middle of a tool call runs in the agent run that called the tool, so the sampling model sees that run's context. A [stdio connection that stays alive between runs](#stdio) is the exception when code outside any run sends it requests, or when more than one caller does at once: stdio doesn't say which request a sampling request belongs to, so it runs in the run that opened the connection, or outside any run if the connection was opened outside one. `MCPToolset` warns the first time requests from more than one caller overlap. To avoid this, give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over Streamable HTTP.
+
 ## Elicitation
 
 In MCP, [elicitation](https://modelcontextprotocol.io/docs/concepts/elicitation) allows a server to request [structured input](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation#supported-schema-types) from the client for missing or additional context during a session.

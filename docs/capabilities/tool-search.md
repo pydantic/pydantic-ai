@@ -35,6 +35,6 @@ def search(ctx: RunContext, queries: Sequence[str], tools: Sequence[ToolDefiniti
 agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(strategy=search)])
 ```
 
-When the local `search_tools` function tool is used, its retry budget follows the agent's tool budget — so `Agent(retries={'tools': N})` gives the model `N` attempts to correct a malformed `queries` argument, on the same [precedence ladder](../tools-advanced.md#which-retry-limit-wins) as any other tool. A search that finds no matches returns normally and never spends a retry.
+When the local `search_tools` function tool is used, its retry budget follows the agent's tool budget — so `Agent(retries={'tools': N})` gives the model `N` attempts to correct a malformed `queries` argument. A search that finds no matches returns normally and never spends a retry.
 
 See [Tool Search](../tools-advanced.md#tool-search) for when to reach for it, the full strategy table, and provider support details.
