@@ -17,14 +17,10 @@ import sys
 from functools import cache
 from pathlib import Path
 
-import pytest
-
 from pydantic_ai.messages import CAPABILITY_PART_TYPES, CapabilityPart
 
-from ..capability_cases import CORE_CAPABILITY_PACKAGES, import_package_modules
-
-_PACKAGES = (*CORE_CAPABILITY_PACKAGES, 'pydantic_ai_harness')
-"""Every package that can declare a capability part kind; walking them imports, and so registers, each kind."""
+# Walking the packages imports many modules, which would cost against the collection budget if done at import time (see
+# `tests/AGENTS.md`, "Test cost"), so everything below walks inside the tests, and `capability_cases` is imported there.
 
 _OPTIONAL_PACKAGES = ('pydantic_ai_pax', 'pydantic_clai2')
 """Packages that also declare kinds, installed next to the harness or not."""
@@ -50,11 +46,15 @@ _UNSCOPED: dict[str, str] = {
 
 @cache
 def _registered_kinds() -> dict[str, type[CapabilityPart]]:
-    for _ in import_package_modules(_PACKAGES, optional=_OPTIONAL_PACKAGES):
+    from ..capability_cases import CORE_CAPABILITY_PACKAGES, import_package_modules
+
+    # Every package that can declare a capability part kind; walking them imports, and so registers, each kind.
+    packages = (*CORE_CAPABILITY_PACKAGES, 'pydantic_ai_harness')
+    for _ in import_package_modules(packages, optional=_OPTIONAL_PACKAGES):
         pass
     # The registry is process-global: test modules collected earlier register kinds of their own, so only the walked
     # packages' kinds count, whatever ran first.
-    roots = {package_name.split('.')[0] for package_name in (*_PACKAGES, *_OPTIONAL_PACKAGES)}
+    roots = {package_name.split('.')[0] for package_name in (*packages, *_OPTIONAL_PACKAGES)}
     return {kind: cls for kind, cls in sorted(CAPABILITY_PART_TYPES.items()) if cls.__module__.split('.')[0] in roots}
 
 
@@ -103,18 +103,24 @@ def test_every_kind_is_registered() -> None:
     assert {'system_reminders.generated_reminder', 'trajectory_judge.feedback'} <= _registered_kinds().keys()
 
 
-@pytest.mark.parametrize(('where', 'text'), [pytest.param(*case, id=case[0]) for case in _data_notes()])
-def test_advisory_notes_are_scoped_to_the_users_task(where: str, text: str) -> None:
+def test_advisory_notes_are_scoped_to_the_users_task() -> None:
     """A kind's note that tells the model to follow its content also limits that content to the user's task."""
-    assert not _FOLLOWS.search(text) or _SCOPED.search(text), f'{where}: {text}'
+    unscoped = [
+        f'{where}: {text}' for where, text in _data_notes() if _FOLLOWS.search(text) and not _SCOPED.search(text)
+    ]
+    assert not unscoped, (
+        "Notes that tell the model to follow content without scoping it to the user's task:\n" + '\n'.join(unscoped)
+    )
 
 
-@pytest.mark.parametrize(
-    ('where', 'text'), [pytest.param(*case, id=case[0]) for case in _module_texts() if case[0] not in _UNSCOPED]
-)
-def test_advisory_instructions_are_scoped_to_the_users_task(where: str, text: str) -> None:
+def test_advisory_instructions_are_scoped_to_the_users_task() -> None:
     """Any other text next to a kind that tells the model to follow content also limits it to the user's task."""
-    assert _SCOPED.search(text), f'{where}: {text}'
+    unscoped = [
+        f'{where}: {text}' for where, text in _module_texts() if where not in _UNSCOPED and not _SCOPED.search(text)
+    ]
+    assert not unscoped, (
+        "Texts that tell the model to follow content without scoping it to the user's task:\n" + '\n'.join(unscoped)
+    )
 
 
 def test_unscoped_texts_still_exist() -> None:
