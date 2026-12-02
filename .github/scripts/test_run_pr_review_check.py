@@ -39,7 +39,7 @@ from douwebot_opencode_run import (
     Provider,
     run_with_fallback,
 )
-from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
+from pr_review_checks import CHECKS, GENERAL, ChangedFile, ReviewCheck, changed_files, select
 from run_pr_review_check import (
     Usage,
     build_prompt,
@@ -332,8 +332,12 @@ def test_time_budget_stops_the_review(tmp_path: Path, expire_budget: list[float]
     with (tmp_path / 'out').open('w') as log:
         usage = run_opencode(['sh', '-c', 'sleep 30'], '', cwd=tmp_path, env={}, log=log, seconds=300)
     assert (usage.stopped, expire_budget) == (True, [5 * 60])
-    result, _ = check_result(CHECK, ['a.py'], tmp_path / 'out', usage, changed=CHANGED)
-    assert (result.outcome, result.coverage) == ('INCOMPLETE', 'Review stopped at its time budget of 5 minutes.')
+    result, _, reason = check_result(CHECK, ['a.py'], tmp_path / 'out', usage, changed=CHANGED)
+    assert (result.outcome, result.coverage, reason) == (
+        'INCOMPLETE',
+        'Review stopped at its time budget of 5 minutes.',
+        'time_budget',
+    )
 
 
 def _fake_opencode(
@@ -873,13 +877,14 @@ def _in_session(session: str, text: str, tokens: int) -> list[str]:
 def _correcting_go(tmp_path: Path, first: list[str], corrected: list[str], status: int = 0) -> str:
     """A Go script that serves `first`, then `corrected` and exits with `status` when continued in its session.
 
-    It records the step budget of each run's config, and the message that continued the session.
+    It records the step budget of each run's config, each config, and the message that continued the session.
     """
     printed = ' '.join(shlex.quote(line) for line in first)
     fixed = ' '.join(shlex.quote(line) for line in corrected)
     config = '"$XDG_CONFIG_HOME/opencode/opencode.json"'
     return (
         f'grep -o \'"steps": [0-9]*\' {config} >> {shlex.quote(str(tmp_path / "budgets"))}; '
+        f'{{ cat {config}; echo; }} >> {shlex.quote(str(tmp_path / "configs"))}; '
         f'case " $* " in *" --session ses_review "*) cat > {shlex.quote(str(tmp_path / "correction"))}; '
         f'printf "%s\\n" {fixed}; exit {status} ;; *) printf "%s\\n" {printed} ;; esac'
     )
@@ -1065,6 +1070,179 @@ def test_last_links_invalid_answer_fails_the_review_without_a_correction_turn(
     ]
 
 
+@pytest.fixture
+def at_step_budget(monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Stage `main` as `exported` does, for `CHECK`'s step budget of 3 and a diff that adds line 3 of `a.py`."""
+    monkeypatch.setattr(run_pr_review_check, 'check_named', _returning(CHECK))
+    change = ChangedFile('a.py', 'a.py', (), frozenset({('RIGHT', 3)}))
+    monkeypatch.setattr(run_pr_review_check, 'changed_files', _returning([change]))
+    return exported
+
+
+# A run that reaches `CHECK`'s step budget: two tool steps, then the summary OpenCode 2.2.5 asks for on the last step.
+CAPPED = [_step(10), _step(10), *_in_session('ses_review', 'Still reading.', 7)]
+
+
+def test_answer_at_the_step_budget_gets_one_turn_without_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    at_step_budget: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An answer that fails the schema at the step budget continues its session once, without tools.
+
+    The turn sends the correction a schema failure gets, and its answer serves the review. The review stays
+    `INCOMPLETE` and keeps the answer's findings, so a blocking one still fails the status.
+    """
+    go = _correcting_go(tmp_path, CAPPED, _in_session('ses_review', _result('a.py'), 5))
+    launches = _fake_opencode(tmp_path, monkeypatch, go, 'exit 1')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model] * 2
+    assert (tmp_path / 'correction').read_text() == run_pr_review_check.CORRECTION.format(rejection=INVALID)
+    # OpenCode 2.2.5 adds its summary request only on the step that reaches `steps`, and offers no denied tool.
+    _, turn = [json.loads(line) for line in (tmp_path / 'configs').read_text().splitlines()]
+    deny = [{'action': '*', 'resource': '*', 'effect': 'deny'}]
+    assert (turn['permissions'], turn['agents']['reviewer']) == (
+        deny,
+        {'mode': 'primary', 'permissions': deny, 'steps': 2},
+    )
+    assert [policy for policy in turn['policies'] if policy['action'] == 'tool.use'] == [
+        {'action': 'tool.use', 'resource': '*', 'effect': 'deny'}
+    ]
+    assert (
+        f'{INVALID}, from {OPENCODE_GO.model} at its step budget of 3; '
+        'continuing its session once without tools for the answer.'
+    ) in capsys.readouterr().out.splitlines()
+    *runs, span = at_step_budget
+    assert _span_attributes(span) == {
+        **REVIEW_ATTRIBUTES,
+        'pr_review_checks.outcome': 'INCOMPLETE',
+        'pr_review_checks.incomplete_reason': 'step_budget',
+        'pr_review_checks.findings': '1',
+        'pr_review_checks.dropped_findings': '0',
+        'pr_review_checks.steps': '4',
+        'pr_review_checks.tokens': '54',
+        'pr_review_checks.input_tokens': '32',
+        'pr_review_checks.output_tokens': '2',
+        'pr_review_checks.cache_read_tokens': '20',
+        'pr_review_checks.provider': 'opencode-go',
+        'pr_review_checks.model': OPENCODE_GO.model,
+        'pr_review_checks.plan': 'OpenCode Go',
+        'pr_review_checks.attempts': '1',
+    }
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, {'step_budget_turn': True}, steps=4, tokens=54)]
+    assert runs[0].get('status') is None
+    result = json.loads((tmp_path / 'runner-temp' / 'pr-review-checks-result' / 'general.json').read_text())
+    assert (result['outcome'], [finding['path'] for finding in result['findings']], result['coverage']) == (
+        'INCOMPLETE',
+        ['a.py'],
+        'Review reached its step budget of 3. Reviewed a.py.',
+    )
+
+
+def test_last_links_answer_at_the_step_budget_gets_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at_step_budget: list[dict[str, object]]
+) -> None:
+    """The last link's answer at the step budget gets the turn too, though no correction turn checks it."""
+    zai = _correcting_go(tmp_path, CAPPED, _in_session('ses_review', _result('a.py'), 5))
+    launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', zai)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model, ZAI.model]
+    *runs, span = at_step_budget
+    attributes = _span_attributes(span)
+    assert [attributes[f'pr_review_checks.{key}'] for key in ('outcome', 'incomplete_reason', 'findings', 'model')] == [
+        'INCOMPLETE',
+        'step_budget',
+        '1',
+        ZAI.model,
+    ]
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
+        _run(ZAI, 2, {'step_budget_turn': True}, steps=4, tokens=54),
+    ]
+
+
+def test_failed_turn_at_the_step_budget_keeps_the_review_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    at_step_budget: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A turn whose process fails leaves the review as its step budget did, and the next link never reviews it.
+
+    A transport failure would restart a review from Go's run; from the turn it does not. The run's span names it.
+    """
+    failed = _provider_error('provider.transport')
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    launches = _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, CAPPED, [failed], status=1), answer)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model] * 2
+    assert 'restarting' not in capsys.readouterr().out
+    *runs, span = at_step_budget
+    attributes = _span_attributes(span)
+    assert [attributes[f'pr_review_checks.{key}'] for key in ('outcome', 'incomplete_reason', 'findings')] == [
+        'INCOMPLETE',
+        'step_budget_invalid_answer',
+        '0',
+    ]
+    failure = {'step_budget_turn': True, 'error_type': 'provider.transport', 'error_status': '200', 'step_finish': True}
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, failure, steps=3, tokens=49)]
+    assert runs[0].get('status') is None
+
+
+@pytest.mark.parametrize(
+    ('first', 'answered', 'reason', 'turn'),
+    [
+        pytest.param(
+            [_step(10), _step(10), *_in_session('ses_review', _result('a.py'), 7)],
+            [],
+            'step_budget',
+            None,
+            id='valid-answer-at-the-step-budget',
+        ),
+        pytest.param(
+            CAPPED,
+            _in_session('ses_review', '{"outcome": "COMPLETE"}', 5),
+            'step_budget_invalid_answer',
+            True,
+            id='invalid-answer-after-the-turn',
+        ),
+        pytest.param(
+            _in_session('ses_review', _result('a.py', outcome='INCOMPLETE'), 7), [], 'model', None, id='model'
+        ),
+    ],
+)
+def test_review_span_names_why_the_review_is_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    at_step_budget: list[dict[str, object]],
+    first: list[str],
+    answered: list[str],
+    reason: str,
+    turn: bool | None,
+) -> None:
+    """The review span names why the review is `INCOMPLETE`, and a model's `COMPLETE` at the step budget is not a pass.
+
+    Only an answer that fails the schema at the step budget takes the turn. The time budget's reason is checked in
+    `test_review_stopped_at_its_time_budget_is_not_restarted`.
+    """
+    launches = _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, first, answered), 'exit 1')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert len(launches.read_text().splitlines()) == (2 if turn else 1)
+    *runs, span = at_step_budget
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.incomplete_reason']) == (
+        'INCOMPLETE',
+        reason,
+    )
+    [run] = _runs_of(span, runs)
+    assert run.get('opencode_fallback.step_budget_turn') is turn
+
+
 def test_review_stopped_at_its_time_budget_is_not_restarted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]], expire_budget: list[float]
 ) -> None:
@@ -1073,7 +1251,12 @@ def test_review_stopped_at_its_time_budget_is_not_restarted(
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
     *runs, span = exported
-    assert (len(runs), _span_attributes(span)['pr_review_checks.outcome']) == (1, 'INCOMPLETE')
+    attributes = _span_attributes(span)
+    assert (len(runs), attributes['pr_review_checks.outcome'], attributes['pr_review_checks.incomplete_reason']) == (
+        1,
+        'INCOMPLETE',
+        'time_budget',
+    )
 
 
 @pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM], ids=['sigint', 'sigterm'])
@@ -1220,24 +1403,43 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
 
 def test_complete_review_keeps_the_models_outcome(tmp_path: Path) -> None:
     """A review that finished under its step budget reports what the model found."""
-    result, private_report = check_result(
+    result, private_report, reason = check_result(
         CHECK, ['a.py'], _stream(tmp_path, _result('a.py')), Usage(steps=2), changed=CHANGED
     )
-    assert (result.outcome, [f.path for f in result.findings], private_report) == ('COMPLETE', ['a.py'], '')
+    assert (result.outcome, [f.path for f in result.findings], private_report, reason) == (
+        'COMPLETE',
+        ['a.py'],
+        '',
+        None,
+    )
+
+
+def test_incomplete_answer_under_the_budget_is_the_models_own(tmp_path: Path) -> None:
+    """A model that says it could not finish under its budget ends the review `INCOMPLETE` for its own reason."""
+    stream = _stream(tmp_path, _result('a.py', outcome='INCOMPLETE'))
+    result, _, reason = check_result(CHECK, ['a.py'], stream, Usage(steps=2), changed=CHANGED)
+    assert (result.outcome, [f.path for f in result.findings], reason) == ('INCOMPLETE', ['a.py'], 'model')
 
 
 def test_review_at_its_step_budget_is_incomplete(tmp_path: Path) -> None:
-    """OpenCode withdraws the tools at the step budget, so the review cannot claim it finished."""
-    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, _result('a.py')), Usage(steps=3), changed=CHANGED)
-    assert result.outcome == 'INCOMPLETE'
+    """OpenCode withdraws the tools at the step budget, so the review cannot claim it finished.
+
+    Its findings still reach the publisher, where a blocking one fails the status as the incomplete review does.
+    """
+    result, _, reason = check_result(
+        CHECK, ['a.py'], _stream(tmp_path, _result('a.py')), Usage(steps=3), changed=CHANGED
+    )
+    assert (result.outcome, reason) == ('INCOMPLETE', 'step_budget')
     assert [finding.path for finding in result.findings] == ['a.py']
     assert result.coverage.startswith('Review reached its step budget of 3.')
 
 
 def test_unparseable_answer_at_the_step_budget_is_incomplete(tmp_path: Path) -> None:
     """A model cut off by its budget gets an incomplete review, not a crashed job."""
-    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, 'Still reading.'), Usage(steps=3), changed=CHANGED)
-    assert (result.outcome, result.findings) == ('INCOMPLETE', [])
+    result, _, reason = check_result(
+        CHECK, ['a.py'], _stream(tmp_path, 'Still reading.'), Usage(steps=3), changed=CHANGED
+    )
+    assert (result.outcome, result.findings, reason) == ('INCOMPLETE', [], 'step_budget_invalid_answer')
 
 
 @pytest.mark.parametrize(
@@ -1314,7 +1516,7 @@ def test_rejected_answer_under_the_budget_fails_with_its_reason(
 )
 def test_accepted_answer_completes_the_review(tmp_path: Path, text: str) -> None:
     """An answer that ends with the JSON object, bare or in a Markdown code fence, completes the review after any prose."""
-    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, text), Usage(steps=2), changed=CHANGED)
+    result, _, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, text), Usage(steps=2), changed=CHANGED)
     assert (result.outcome, [finding.path for finding in result.findings]) == ('COMPLETE', ['a.py'])
 
 
@@ -1324,7 +1526,7 @@ def test_code_fence_inside_a_json_string_stays_in_the_answer(tmp_path: Path, fen
     coverage = 'Reviewed a.py.\n```json\n{}\n```'
     answer = json.dumps({'outcome': 'COMPLETE', 'findings': [], 'coverage': coverage, 'private_report': ''}, indent=2)
     text = f'```json\n{answer}\n```' if fenced else answer
-    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, text), Usage(steps=2), changed=CHANGED)
+    result, _, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, text), Usage(steps=2), changed=CHANGED)
     assert (result.outcome, result.coverage) == ('COMPLETE', coverage)
 
 
@@ -1373,7 +1575,7 @@ def test_private_report_never_reaches_the_publishable_result(tmp_path: Path) -> 
     """Artifacts on this repository are public, so a pre-existing vulnerability goes only to the runner."""
     answer = json.loads(_result())
     answer['private_report'] = 'pre-existing issue'
-    result, private_report = check_result(
+    result, private_report, _ = check_result(
         CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
     )
     assert private_report == 'pre-existing issue'
@@ -1388,7 +1590,7 @@ def test_misplaced_finding_never_reaches_the_result(tmp_path: Path, severity: st
     answer['findings'][1] |= {'path': path, 'line': line, 'severity': severity, 'body': 'pre-existing issue'}
     # Another check's file changed too, so only the check's own file list can keep its finding out.
     changed = {**CHANGED, 'elsewhere.py': frozenset({('RIGHT', 3)})}
-    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=changed)
+    result, _, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=changed)
     assert ([(f.line, f.severity) for f in result.findings], result.dropped) == ([(3, 'high')], {severity: 1})
     assert 'pre-existing issue' not in result.model_dump_json()
 

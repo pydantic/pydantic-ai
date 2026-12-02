@@ -193,6 +193,8 @@ class Attempt:
     """Whether the caller's `validate` rejected the answer the run served."""
     correction_turn: bool = False
     """Whether the run continued its session once to correct an answer that failed the caller's schema."""
+    step_budget_turn: bool = False
+    """Whether the run reached its step budget and continued its session once without tools for its answer."""
 
 
 def step_tokens(line: str) -> Counter[str] | None:
@@ -295,13 +297,15 @@ def check_symlinks(root: Path, *, skip_pr_head: bool = False) -> None:
                 raise ValueError(f'Symlink loops through an ancestor: {path.relative_to(root)}')
 
 
-def read_only_config(*, agent: str, provider: Provider, steps: int | None = None) -> dict[str, object]:
-    """Allow only the read, grep and glob tools, and only `provider`."""
+def read_only_config(
+    *, agent: str, provider: Provider, steps: int | None = None, tools: tuple[str, ...] = ('read', 'grep', 'glob')
+) -> dict[str, object]:
+    """Allow only `tools`, by default the read, grep and glob tools, and only `provider`."""
     # The wildcard deny covers external_directory for direct outside reads. OpenCode checks paths
     # lexically, so callers run check_symlinks to reject links that could escape `cwd`.
     permissions: list[dict[str, str]] = [
         {'action': '*', 'resource': '*', 'effect': 'deny'},
-        *({'action': action, 'resource': '*', 'effect': 'allow'} for action in ('read', 'grep', 'glob')),
+        *({'action': action, 'resource': '*', 'effect': 'allow'} for action in tools),
     ]
     policies: list[dict[str, str]] = [
         {'action': 'provider.use', 'resource': '*', 'effect': 'deny'},
@@ -309,7 +313,7 @@ def read_only_config(*, agent: str, provider: Provider, steps: int | None = None
         {'action': 'plugin.use', 'resource': '*', 'effect': 'deny'},
         {'action': 'mcp.use', 'resource': '*', 'effect': 'deny'},
         {'action': 'tool.use', 'resource': '*', 'effect': 'deny'},
-        *({'action': 'tool.use', 'resource': f'{action}:*', 'effect': 'allow'} for action in ('read', 'grep', 'glob')),
+        *({'action': 'tool.use', 'resource': f'{action}:*', 'effect': 'allow'} for action in tools),
     ]
     agent_config: dict[str, object] = {'mode': 'primary', 'permissions': permissions}
     if steps is not None:
@@ -365,6 +369,7 @@ def _export_run(
         'step_finish': attempt.finished,
         'rejected': attempt.rejected or None,
         'correction_turn': attempt.correction_turn or None,
+        'step_budget_turn': attempt.step_budget_turn or None,
     }
     values = {
         **resource,
@@ -451,6 +456,58 @@ def _has_key(provider: Provider) -> bool:
     return provider.secret_variable is None or bool(os.environ.get(provider.secret_variable))
 
 
+def _answer_at_step_budget(
+    attempt: Attempt,
+    result: T,
+    *,
+    steps: int | None,
+    agent: str,
+    config: Path,
+    command: list[str],
+    env: dict[str, str],
+    stream: TextIO,
+    output: Path,
+    validate: Callable[[T], object],
+    correct: Callable[[list[str], dict[str, str], TextIO, T, AnswerInvalid], T] | None,
+) -> T:
+    """Continue a run that reached `steps` once without tools when `validate` finds its answer fails the schema.
+
+    Returns the turn's result, or `result` when the run takes no turn or the turn's process fails.
+    """
+    if steps is None or attempt.steps is None or attempt.steps < steps or correct is None:
+        return result
+    try:
+        validate(result)
+        return result
+    except AnswerInvalid as invalid:
+        rejection = invalid
+    except AnswerRejected:
+        # A stream that is not well formed gets no turn; the caller decides what it means.
+        return result
+    if (session := _session_id(output)) is None:
+        return result
+    provider = attempt.provider
+    print(
+        f'{rejection}, from {provider.model} at its step budget of {steps}; '
+        'continuing its session once without tools for the answer.'
+    )
+    attempt.step_budget_turn = True
+    # OpenCode 2.2.5 replaces the caller's output rule with a summary request on the step that reaches `steps`, and
+    # offers no tool that a `*` deny covers. With two steps and no tools, the turn's only step answers before that
+    # limit.
+    config.write_text(json.dumps(read_only_config(agent=agent, provider=provider, steps=2, tools=())), encoding='utf-8')
+    try:
+        return correct([*command, '--session', session], env, stream, result, rejection)
+    except subprocess.CalledProcessError:
+        # The run's own answer stands, so a failed turn ends the run as its step budget left it.
+        stream.flush()
+        _report_failure(attempt, output)
+        return result
+    finally:
+        stream.flush()
+        attempt.steps, attempt.tokens = _stream_usage(output)
+
+
 def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
     """Why the chain hands a run whose process failed to the next link, or `None` when the failure ends the chain."""
     provider = attempt.provider
@@ -505,6 +562,7 @@ def run_with_fallback(
     restart_errors: frozenset[str] = frozenset(),
     validate: Callable[[T], object] = lambda result: None,
     correct: Callable[[list[str], dict[str, str], TextIO, T, AnswerInvalid], T] | None = None,
+    validate_at_step_budget: Callable[[T], object] = lambda result: None,
 ) -> tuple[T, Provider]:
     """Launch OpenCode on Go, then on the Z.AI Coding Plan, while Go refuses the run.
 
@@ -518,10 +576,13 @@ def run_with_fallback(
     the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
     the run's session once: `correct` runs the command it is given, which adds `--session`, in the same environment and
     stream, sends its own message, and returns the served result with its own added. That turn runs with what is left of
-    `steps`, and `validate` checks its result. The next link runs the run from scratch, and each link runs it at most
-    once. The workflow's run number plus `matrix_index`, the run's place in its job matrix, rotates each run of
-    consecutive links on one model, so such links take turns being tried first. `launch` runs the command in the
-    environment it is given and writes the event stream to the stream it is given, which `output` holds after each run.
+    `steps`, and `validate` checks its result. Every link, the last included, passes the result of a run that reached
+    `steps` to `validate_at_step_budget` first. When it raises `AnswerInvalid` and `correct` is set, the link continues
+    the session once the same way, with no tools, before `validate` checks the result. A turn whose process fails keeps
+    the run's own result. The next link runs the run from scratch, and each link runs it at most once. The workflow's
+    run number plus `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one
+    model, so such links take turns being tried first. `launch` runs the command in the environment it is given and
+    writes the event stream to the stream it is given, which `output` holds after each run.
     Each run gets a config that allows only its provider, and an environment whose only provider key is that account's.
     A run whose process fails prints its model, OpenCode error type, status and provider code, and for a
     `provider.go-limit` the Go usage window and its retry-after. Each run appends an `Attempt` to `attempts`, so a
@@ -604,6 +665,19 @@ def run_with_fallback(
                     # The next run overwrites the stream, and a failed run's usage is recorded nowhere else.
                     stream.flush()
                     attempt.steps, attempt.tokens = _stream_usage(output)
+                result = _answer_at_step_budget(
+                    attempt,
+                    result,
+                    steps=steps,
+                    agent=agent,
+                    config=config,
+                    command=command,
+                    env=env,
+                    stream=stream,
+                    output=output,
+                    validate=validate_at_step_budget,
+                    correct=correct,
+                )
                 try:
                     check(result)
                 except AnswerInvalid as rejection:
