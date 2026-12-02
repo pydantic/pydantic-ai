@@ -4080,9 +4080,10 @@ resolves without installing it. It does so only when nothing installed has the
 module's top-level name. A module there whose top-level name is also installed
 resolves against the installed package instead, so it usually fails with "module
 not found". `ATTR` must
-name an instance, not a class; the agent runs with `deps=None`, so if its
-`deps_type` needs deps, Pax refuses it at launch, before any model request, and
-names the type.
+name an instance, not a class; the agent runs with `deps=None`. An agent whose
+`deps_type` is `None`, `object`, `Any`, or a union that includes `None` (such as
+`Deps | None`) runs as is; any other `deps_type` is refused at launch, before any
+model request, naming the type.
 
 A path ending in `.yaml`, `.yml`, or `.json` is an
 [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
