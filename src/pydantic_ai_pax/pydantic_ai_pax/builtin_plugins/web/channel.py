@@ -311,18 +311,20 @@ class SessionChannel:
     def send_agent_message(self, text: str, *, source: str) -> None:
         """Enter a message another agent wrote as a prompt, which the session's model reads as that agent's.
 
-        Blank text is refused, and a `/command` or `!` line is not one here: it is the agent's text.
+        Blank text is refused, and a `/command` or `!` line is not one here: it is the agent's text. A session that
+        can't take an agent's message is refused too: `send_input` would give the model the text as the user's.
         """
         if not (text := text.strip()):
             raise ValueError('Type a prompt.')
         if isinstance(self.session, AgentMessageSession):
             self.session.send_agent_message(text, source=source)
             return
-        # A `LiveSession` written before `send_agent_message` gets the text as typed input, as it did before; its
-        # prompt would run a `/command`, `clear` or `!` line, so an agent's such line is refused instead.
-        if is_command_input(expand_bare_command(text)) or text.startswith('!'):
-            raise ValueError("This session can't take a command line from another agent.")
-        self.session.send_input(text)
+        # An agent's text never gains the user's authority, which `send_input` would give it, and its prompt would
+        # run a `/command`, `clear` or `!` line: a `LiveSession` without `send_agent_message` takes none of it.
+        raise ValueError(
+            "This session's plugin predates agent messages and can't take one from another agent: "
+            'its `LiveSession` must implement `send_agent_message`.'
+        )
 
     def _menu(self, text: str) -> str | None:
         """The command whose menu bare `text` opens in the page, if it is one."""

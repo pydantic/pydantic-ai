@@ -445,7 +445,8 @@ class LiveSession(Protocol):
 class AgentMessageSession(Protocol):
     """A `LiveSession` that can take a message another agent wrote, so its model reads it as that agent's.
 
-    Optional, so a `LiveSession` written before it keeps working: one without it gets the text as `send_input`.
+    Optional, but a `LiveSession` without it can't be driven by another agent's messages: the web UI's orchestrator
+    refuses them, as `send_input` would give the text the user's authority.
     """
 
     def send_agent_message(self, text: str, /, *, source: str) -> None:

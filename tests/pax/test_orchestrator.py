@@ -1290,17 +1290,12 @@ async def test_the_older_session_answers_everything_but_input_as_the_host_sessio
     assert await older.complete('/') == await plain.complete('/')
 
 
-def test_a_live_session_without_agent_messages_gets_the_text_as_input() -> None:
-    """A `LiveSession` written before `send_agent_message` existed keeps working: the text arrives as `send_input`."""
+@pytest.mark.parametrize('text', ['say hi', '/clear', 'clear', '!rm -rf build'])
+def test_a_live_session_without_agent_messages_refuses_an_agents_text(text: str) -> None:
+    """Entered with `send_input`, an agent's text would be the user's own words, so the session refuses all of it."""
     channel, session = older_channel()
-    channel.send_agent_message('  say hi  ', source='orchestrating agent')
-    assert session.entered == ['say hi']
-
-
-@pytest.mark.parametrize('line', ['/clear', 'clear', '!rm -rf build'])
-def test_a_live_session_without_agent_messages_refuses_an_agents_command_line(line: str) -> None:
-    """Typed into an older session's prompt, an agent's command or shell line would run, so it's refused."""
-    channel, session = older_channel()
-    with pytest.raises(ValueError, match='command line'):
-        channel.send_agent_message(line, source='orchestrating agent')
+    with pytest.raises(ValueError, match='must implement `send_agent_message`'):
+        channel.send_agent_message(text, source='orchestrating agent')
     assert session.entered == []
+    channel.send('say hi')
+    assert session.entered == ['say hi']

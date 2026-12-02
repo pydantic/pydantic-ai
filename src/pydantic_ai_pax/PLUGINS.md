@@ -4304,7 +4304,7 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `send_agent_message(text, source=NAME)` | enter `text`, which the agent `NAME` wrote, at its prompt, as its `host.send_agent_message` does. Optional: a `LiveSession` you implement yourself may leave it out (`AgentMessageSession` checks for it), and then gets the text as `send_input` |
+| `send_agent_message(text, source=NAME)` | enter `text`, which the agent `NAME` wrote, at its prompt, as its `host.send_agent_message` does. Optional: a `LiveSession` you implement yourself that leaves it out (`AgentMessageSession` checks for it) can't be driven by the web UI's orchestrator, which refuses an agent's message rather than enter it with `send_input` as the user's words: implement it to take them |
 | `interrupt()` | cancel its running turn or command; `False` when nothing was running |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 
