@@ -447,6 +447,55 @@ async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
     assert finalized_in == [asyncio.current_task()]
 
 
+@pytest.mark.parametrize(
+    ('callback_name', 'returns_generator', 'with_store'),
+    [
+        pytest.param('on_complete', False, False, id='on_complete'),
+        pytest.param('on_cancel', False, False, id='on_cancel'),
+        pytest.param('on_cancel', True, False, id='on_cancel-def-returning-generator'),
+        pytest.param('on_complete', False, True, id='on_complete-conversation_store'),
+    ],
+)
+async def test_run_stream_close_finalizes_callback_in_the_closing_task(
+    callback_name: Literal['on_complete', 'on_cancel'], returns_generator: bool, with_store: bool
+):
+    """Closing the stream while it's suspended in an `on_complete` or `on_cancel` generator finalizes it before `aclose()` returns. See #15807."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            finalized_in.append(asyncio.current_task())
+
+    def returning_events(arg: Any) -> AsyncIterator[str]:
+        return events(arg)
+
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        if callback_name == 'on_cancel':
+            ctx.cancel()
+        return 'done'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request, conversation_store=InMemoryConversationStore() if with_store else None)
+    callback = returning_events if returns_generator else events
+    stream = (
+        adapter.run_stream(conversation_id='chat', on_complete=callback)
+        if callback_name == 'on_complete'
+        else adapter.run_stream(on_cancel=callback)
+    )
+    async for event in stream:  # pragma: no branch
+        if event == '<callback>':
+            break
+    await _utils.aclose_if_supported(stream)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
 async def test_event_stream_error_closes_open_text():
     """A mid-stream error while a text part is open emits `text-end` before the error.
 

@@ -115,12 +115,17 @@ OnCancelFunc: TypeAlias = _CallbackFunc[RunCancelled, EventT]
 
 async def dispatch_callback(
     callback: _CallbackFunc[_CallbackArgT, EventT], arg: _CallbackArgT
-) -> AsyncIterator[EventT]:
-    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces."""
+) -> AsyncGenerator[EventT, None]:
+    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces.
+
+    The async iterator the callback returns is closed here, so a consumer that closes this generator finalizes the
+    callback's own generator too, rather than leaving it to the event loop's async generator finalizer.
+    """
     if inspect.isasyncgenfunction(callback):
         # Fast path for the common `async def ... yield` form.
-        async for event in callback(arg):
-            yield event
+        async with aclosing(callback(arg)) as events:
+            async for event in events:
+                yield event
     elif _utils.is_async_callable(callback):
         # `async def ... return None`, or a callable object with a coroutine `__call__`.
         await callback(arg)
@@ -132,8 +137,11 @@ async def dispatch_callback(
         # `Callable[..., AsyncIterator]` / `Callable[..., Awaitable]` forms aren't silently dropped.
         result = await _utils.run_in_executor(callback, arg)
         if isinstance(result, AsyncIterator):
-            async for event in result:
-                yield event
+            try:
+                async for event in result:
+                    yield event
+            finally:
+                await _utils.aclose_if_supported(result)
         elif inspect.isawaitable(result):
             await result
 
@@ -418,8 +426,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 async for e in self._turn_to(None):
                     yield e
 
-                async for e in self._dispatch_on_complete(on_complete, result):
-                    yield e
+                async with aclosing(self._dispatch_on_complete(on_complete, result)) as complete_events:
+                    async for e in complete_events:
+                        yield e
             case FinalResultEvent():
                 self._final_result_event = event
             case ToolResultEvent():
@@ -560,8 +569,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             callback_error: Exception | None = None
             if on_cancel is not None:
                 try:
-                    async for e in dispatch_callback(on_cancel, cancelled):
-                        yield e
+                    async with aclosing(dispatch_callback(on_cancel, cancelled)) as cancel_events:
+                        async for e in cancel_events:
+                            yield e
                 except Exception as error:
                     self._record_callback_error(error)
                     self._on_cancel_failed = True
@@ -577,12 +587,13 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     async def _dispatch_on_complete(
         self, on_complete: OnCompleteFunc[EventT] | None, result: AgentRunResult[Any]
-    ) -> AsyncIterator[EventT]:
+    ) -> AsyncGenerator[EventT, None]:
         if on_complete is None:
             return
         try:
-            async for event in dispatch_callback(on_complete, result):
-                yield event
+            async with aclosing(dispatch_callback(on_complete, result)) as events:
+                async for event in events:
+                    yield event
         except Exception as complete_error:
             self._record_callback_error(complete_error)
             raise
