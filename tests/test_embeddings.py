@@ -1238,8 +1238,9 @@ class TestBedrock:
     ):
         """Bedrock rejects a Cohere request with more than 96 texts, so a longer input goes out as requests of 96 texts.
 
-        The client is stubbed: no recording can hold a request above the limit that succeeds, and the claim is about
-        how the input is split across requests.
+        The client is stubbed because the claim is which texts each request carries: a cassette replays by method and
+        URL, so it can't show how the input was split. Each slice is an ordinary Cohere request, the kind
+        `test_cohere_v4_batch_documents` records.
         """
         model = BedrockEmbeddingModel('cohere.embed-english-v3', provider=bedrock_provider)
         texts = [f'text {i}' for i in range(count)]
