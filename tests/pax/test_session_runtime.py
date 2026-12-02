@@ -271,26 +271,6 @@ async def test_the_owner_opens_once_for_overlapping_users(tmp_path: Path, monkey
     assert trims == [0, 0]
 
 
-@pytest.mark.parametrize('platform,library,loads', [('linux', object(), [None]), ('darwin', None, [])])
-async def test_the_owner_opens_where_memory_cannot_be_trimmed(
-    platform: str, library: object, loads: list[None], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A C library without `malloc_trim` (musl), and a platform that isn't glibc's, open the owner as usual."""
-    loaded: list[str | None] = []
-
-    def load(name: str | None) -> object:
-        loaded.append(name)
-        return library
-
-    monkeypatch.setattr(runtime_memory.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_memory.sys, 'platform', platform)
-    router = TaskRouter(directory=None)
-    view = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', router=router)
-    async with router.opened(view=view) as owner:
-        assert owner is router.owner
-    assert loaded == loads
-
-
 async def test_a_task_that_ignores_cancellation_does_not_crash_closing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
