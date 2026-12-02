@@ -63,7 +63,7 @@ from pydantic_ai_harness.repo_context._loader import (
     find_dir_context_file,
     render_context_files,
 )
-from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest, SubAgent, SubAgents
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
 
@@ -2767,7 +2767,7 @@ class TestExtraSources:
             deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0
         )
         assert inherited_extra_sources(bare_ctx) == []
-        assert _covered_extra_sources(None) == set()
+        assert await _covered_extra_sources(None, Workspace(LocalWorkspaceBackend(working_dir=tmp_path))) == set()
 
         # Untrusted extra source in a child run arrives as a ContextFilePart, never in instructions.
         global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'LOWERED GLOBAL')
@@ -2854,4 +2854,267 @@ class TestExtraSources:
         )
         [after_only] = inherited_extra_sources(after_only_ctx)
         assert after_only.get_ordering() == CapabilityOrdering(wrapped_by=[RepoContext])
-        assert _covered_extra_sources(wrapped_after) == {(global_file.as_posix(), 'after')}
+        assert await _covered_extra_sources(wrapped_after, Workspace(LocalWorkspaceBackend(working_dir=repo))) == {
+            (global_file.as_posix(), 'after')
+        }
+
+        # When `before_run` resolved no existing extra sources, nothing is carried into child runs.
+        missing_only = RepoContext[None](extra_sources=('does-not-exist.md',), nested_traversal=False)
+        missing_run = await missing_only.for_run(
+            RunContext[None](
+                deps=None,
+                model=TestModel(),
+                usage=RunUsage(),
+                prompt=None,
+                messages=[],
+                run_step=0,
+                workspace=Workspace(LocalWorkspaceBackend(working_dir=repo)),
+            )
+        )
+        await missing_run.before_run(
+            RunContext[None](
+                deps=None,
+                model=TestModel(),
+                usage=RunUsage(),
+                prompt=None,
+                messages=[],
+                run_step=0,
+                workspace=Workspace(LocalWorkspaceBackend(working_dir=repo)),
+            )
+        )
+        assert (
+            inherited_extra_sources(
+                RunContext[None](
+                    deps=None,
+                    model=TestModel(),
+                    usage=RunUsage(),
+                    prompt=None,
+                    messages=[],
+                    run_step=0,
+                    root_capability=missing_run,
+                )
+            )
+            == []
+        )
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
+    async def test_sub_agents_in_different_working_dir_resolve_parent_relative_extra_sources(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / 'repo'
+        sub = repo / 'sub'
+        shared = tmp_path / 'shared'
+        outside = tmp_path / 'outside'
+        _write(repo / 'docs' / 'parent.md', 'PARENT RELATIVE FILE')
+        _write(sub / 'docs' / 'parent.md', 'CHILD DECOY FILE')
+        _write(shared / 'AGENTS.md', 'PARENT LINKED DIR')
+        _write(outside / 'secret.md', 'ESCAPED SYMLINK')
+        (repo / 'links').symlink_to(shared)
+        (repo / 'linked-dir').mkdir(parents=True)
+        (repo / 'linked-dir' / 'AGENTS.md').symlink_to(shared / 'AGENTS.md')
+        _write(sub / 'linked-dir' / 'AGENTS.md', 'CHILD DECOY DIR')
+        (repo / 'escaped.md').symlink_to(outside / 'secret.md')
+
+        child_seen: list[str] = []
+
+        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            child_seen.append(info.instructions or '')
+            return ModelResponse(parts=[TextPart('child ok')])
+
+        child = Agent(FunctionModel(child_sync), deps_type=type(None), name='sub_worker')
+        step = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'sub_worker', 'task': 'work', 'working_directory': 'sub'}),
+                        tool_call_id='c1',
+                    )
+                }
+            else:
+                yield 'done'
+
+        async def resolve_child_workspace(ctx: RunContext[None], req: DelegationWorkspaceRequest) -> Workspace:
+            return Workspace(LocalWorkspaceBackend(working_dir=repo / req.directory))
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](
+                    extra_sources=(
+                        'docs/parent.md',
+                        'escaped.md',
+                        'missing.md',
+                        ContextSource('linked-dir', position='after'),
+                    ),
+                    autoload_symlink_roots=('links',),
+                    nested_traversal=False,
+                ),
+                SubAgents(
+                    agents=[SubAgent(child)],
+                    agent_folders=None,
+                    workspace_resolver=resolve_child_workspace,
+                ),
+            ],
+        )
+        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+
+        assert 'PARENT RELATIVE FILE' in child_seen[0]
+        assert 'PARENT LINKED DIR' in child_seen[0]
+        assert 'CHILD DECOY FILE' not in child_seen[0]
+        assert 'CHILD DECOY DIR' not in child_seen[0]
+        assert 'ESCAPED SYMLINK' not in child_seen[0]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
+    async def test_untrusted_extra_file_symlinks_are_blocked_before_reading(self, tmp_path: Path) -> None:
+        repo = tmp_path / 'repo'
+        src = repo / 'src'
+        src.mkdir(parents=True)
+        outside = _write(tmp_path / 'outside' / 'id_rsa', 'HOST SECRET KEY')
+        _write(repo / '.env', 'DB_SECRET=1')
+        _write(repo / 'AGENTS.md', 'SAME DIR INSTRUCTION')
+        authorized = tmp_path / 'authorized'
+        _write(authorized / 'shared.md', 'AUTHORIZED TARGET')
+        dotfiles = _write(tmp_path / 'dotfiles' / 'personal.md', 'OPERATOR DOTFILE')
+        global_link = tmp_path / 'home' / '.claude' / 'CLAUDE.md'
+        global_link.parent.mkdir(parents=True)
+        global_link.symlink_to(dotfiles)
+
+        (repo / 'CLAUDE.md').symlink_to(outside)
+        (repo / 'BAD.md').symlink_to(repo / '.env')
+        (repo / 'ALIAS.md').symlink_to(repo / 'AGENTS.md')
+        (repo / 'AUTH.md').symlink_to(authorized / 'shared.md')
+
+        seen_instructions: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_instructions.append(info.instructions or '')
+            yield 'ok'
+
+        untrusted = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=src)),
+            authority='none',
+            path_authority={global_link.as_posix(): 'operator'},
+        )
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                RepoContext[object](
+                    extra_sources=(
+                        global_link,
+                        '../CLAUDE.md',
+                        '../BAD.md',
+                        '../ALIAS.md',
+                        '../AUTH.md',
+                    ),
+                    autoload_symlink_roots=(authorized,),
+                    nested_traversal=False,
+                )
+            ],
+        ).run('go', workspace=untrusted)
+
+        data_parts = [
+            part.content
+            for msg in result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ContextFilePart)
+        ]
+        all_text = seen_instructions[0] + '\n' + '\n'.join(data_parts)
+        assert 'OPERATOR DOTFILE' in seen_instructions[0]
+        assert 'HOST SECRET KEY' not in all_text
+        assert 'DB_SECRET=1' not in all_text
+        assert any('SAME DIR INSTRUCTION' in part for part in data_parts)
+        assert any('AUTHORIZED TARGET' in part for part in data_parts)
+
+    async def test_sub_agents_preserve_lowered_capability_authority_ceiling(self, tmp_path: Path) -> None:
+        repo = tmp_path / 'repo'
+        _write(repo / 'lowered-direct.md', 'LOWERED DIRECT')
+        _write(repo / 'lowered-wrapped.md', 'LOWERED WRAPPED')
+        _write(repo / 'trusted.md', 'TRUSTED RULE')
+
+        seen: dict[str, tuple[str, list[str]]] = {}
+
+        def grandchild_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            texts = [
+                str(part.content)
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, UserPromptPart)
+            ]
+            seen['grandchild'] = (info.instructions or '', texts)
+            return ModelResponse(parts=[TextPart('grandchild ok')])
+
+        grandchild = Agent(FunctionModel(grandchild_sync), deps_type=type(None), name='grandchild')
+
+        child_step = 0
+
+        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal child_step
+            child_step += 1
+            if child_step == 1:
+                texts = [
+                    str(part.content)
+                    for msg in messages
+                    if isinstance(msg, ModelRequest)
+                    for part in msg.parts
+                    if isinstance(part, UserPromptPart)
+                ]
+                seen['child'] = (info.instructions or '', texts)
+                return ModelResponse(
+                    parts=[ToolCallPart('delegate_task', {'agent_name': 'grandchild', 'task': 'deep'})]
+                )
+            return ModelResponse(parts=[TextPart('child ok')])
+
+        child = Agent(
+            FunctionModel(child_sync),
+            deps_type=type(None),
+            name='child',
+            capabilities=[SubAgents(agents=[SubAgent(grandchild)], agent_folders=None)],
+        )
+
+        parent_step = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal parent_step
+            parent_step += 1
+            if parent_step == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'child', 'task': 'work'}),
+                        tool_call_id='c1',
+                    )
+                }
+            else:
+                yield 'done'
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](extra_sources=('lowered-direct.md',), nested_traversal=False).with_authority('none'),
+                PrefixTools(
+                    wrapped=RepoContext[None](extra_sources=('lowered-wrapped.md',), nested_traversal=False),
+                    prefix='rc',
+                ).with_authority('none'),
+                RepoContext[None](extra_sources=('trusted.md',), nested_traversal=False),
+                SubAgents(agents=[SubAgent(child)], agent_folders=None),
+            ],
+        )
+        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
+
+        for name in ('child', 'grandchild'):
+            instructions, prompts = seen[name]
+            assert 'TRUSTED RULE' in instructions
+            assert 'LOWERED DIRECT' not in instructions
+            assert 'LOWERED WRAPPED' not in instructions
+            joined_prompts = '\n'.join(prompts)
+            assert 'LOWERED DIRECT' in joined_prompts
+            assert 'LOWERED WRAPPED' in joined_prompts

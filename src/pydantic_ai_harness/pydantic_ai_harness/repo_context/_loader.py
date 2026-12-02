@@ -164,6 +164,20 @@ class ResolvedExtraSource:
     source_path: Path
     position: Literal['before', 'after']
     is_dir_source: bool
+    requires_operator_authority: bool = False
+
+
+def _is_authorized_extra_file_target(
+    resolved: Path,
+    target: Path,
+    real_parent: Path,
+    filenames: Sequence[str],
+    autoload_symlink_roots: Sequence[Path],
+) -> bool:
+    """Whether a file extra source is safe to read even below `'operator'` authority."""
+    if target.parent == real_parent:
+        return target.name == resolved.name or target.name in filenames or target.name in _INSTRUCTION_NAMES
+    return any(target.is_relative_to(root) for root in autoload_symlink_roots)
 
 
 async def resolve_extra_sources(
@@ -209,6 +223,9 @@ async def resolve_extra_sources(
             and not any(target.is_relative_to(root) for root in autoload_symlink_roots)
         ):
             continue
+        requires_operator_authority = not _is_authorized_extra_file_target(
+            resolved, target, real_parent, filenames, autoload_symlink_roots
+        )
         resolved_sources.append(
             ResolvedExtraSource(
                 target=target,
@@ -217,6 +234,7 @@ async def resolve_extra_sources(
                 source_path=resolved,
                 position=source.position,
                 is_dir_source=False,
+                requires_operator_authority=requires_operator_authority,
             )
         )
     return resolved_sources
@@ -229,12 +247,11 @@ async def _record_candidate(
     directory: Path,
     *,
     from_walk_up: bool,
-    authority_of: Callable[[Path], Awaitable[Authority]] | None,
+    level: Authority,
     seen_paths: set[tuple[Authority, Path]],
     seen_hashes: set[tuple[Authority, str]],
     found: list[LoadedContextFile],
 ) -> None:
-    level: Authority = 'operator' if authority_of is None else await authority_of(label)
     if (level, target) in seen_paths:
         return
     content = (await workspace.read_bytes(str(target))).decode('utf-8', errors='replace')
@@ -262,10 +279,15 @@ async def _collect_resolved_extras(
     seen_hashes: set[tuple[Authority, str]],
     found: list[LoadedContextFile],
     loaded_extra_dirs: set[str],
+    accepted_sources: list[ContextSource],
 ) -> None:
     for extra in resolved_extras:
         if extra.position != position:
             continue
+        level: Authority = 'operator' if authority_of is None else await authority_of(extra.label)
+        if extra.requires_operator_authority and level != 'operator':
+            continue
+        accepted_sources.append(ContextSource(extra.source_path.as_posix(), position=extra.position))
         if extra.is_dir_source:
             loaded_extra_dirs.add(str(extra.directory))
         await _record_candidate(
@@ -274,7 +296,7 @@ async def _collect_resolved_extras(
             extra.label,
             extra.directory,
             from_walk_up=False,
-            authority_of=authority_of,
+            level=level,
             seen_paths=seen_paths,
             seen_hashes=seen_hashes,
             found=found,
@@ -291,16 +313,17 @@ async def discover_autoload_files(
     include_walk_up: bool = True,
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
-) -> tuple[list[LoadedContextFile], set[str]]:
+) -> tuple[list[LoadedContextFile], set[str], list[ContextSource]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
-    Returns the deduped files with their resolved authorities, and the stringified directories of directory extra
-    sources that contributed a file (so Strategy 3 does not repeat them).
+    Returns the deduped files with their resolved authorities, the stringified directories of directory extra
+    sources that contributed a file (so Strategy 3 does not repeat them), and the accepted resolved extra sources.
     """
     seen_paths: set[tuple[Authority, Path]] = set()
     seen_hashes: set[tuple[Authority, str]] = set()
     found: list[LoadedContextFile] = []
     loaded_extra_dirs: set[str] = set()
+    accepted_sources: list[ContextSource] = []
     await _collect_resolved_extras(
         workspace,
         resolved_extras,
@@ -310,6 +333,7 @@ async def discover_autoload_files(
         seen_hashes=seen_hashes,
         found=found,
         loaded_extra_dirs=loaded_extra_dirs,
+        accepted_sources=accepted_sources,
     )
     if include_walk_up:
         for directory in directories_up_to(working_dir, home_dir):
@@ -317,13 +341,14 @@ async def discover_autoload_files(
             if candidate is None:
                 continue
             target, label = candidate
+            level: Authority = 'operator' if authority_of is None else await authority_of(label)
             await _record_candidate(
                 workspace,
                 target,
                 label,
                 directory,
                 from_walk_up=True,
-                authority_of=authority_of,
+                level=level,
                 seen_paths=seen_paths,
                 seen_hashes=seen_hashes,
                 found=found,
@@ -337,8 +362,9 @@ async def discover_autoload_files(
         seen_hashes=seen_hashes,
         found=found,
         loaded_extra_dirs=loaded_extra_dirs,
+        accepted_sources=accepted_sources,
     )
-    return found, loaded_extra_dirs
+    return found, loaded_extra_dirs, accepted_sources
 
 
 async def discover_instruction_files(
@@ -363,7 +389,7 @@ async def discover_instruction_files(
     With `authority_of`, files are only deduped against files at the same level, so a copy at a lower
     [authority][pydantic_ai.workspaces.Workspace.authority_of] can't drop a higher one from the result.
     """
-    loaded, _ = await discover_autoload_files(
+    loaded, _, _ = await discover_autoload_files(
         workspace,
         workspace_dir,
         home_dir,

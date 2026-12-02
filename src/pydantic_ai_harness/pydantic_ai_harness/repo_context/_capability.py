@@ -328,6 +328,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _toolset: RepoContextToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one inventory toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
+    _resolved_extra_sources: tuple[ContextSource, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """Parent-resolved `extra_sources` accepted during `before_run`, carried into child runs unchanged by cwd."""
+
+    _resolved_symlink_roots: tuple[Path, ...] | None = field(default=None, init=False, repr=False, compare=False)
+    """Parent-resolved `autoload_symlink_roots` from `before_run`, carried into child runs unchanged by cwd."""
+
     _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -377,6 +385,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._window_chars = 0
         run._latest_compaction = None
         run._cached_working_dir = None
+        run._resolved_extra_sources = None
+        run._resolved_symlink_roots = None
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
         # workspace. `before_run` also looks for a `path_authority` entry lowering files where nested traversal reads.
         run._lowered = ctx.workspace.authority != 'operator'
@@ -394,7 +404,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if not self.autoload_instructions:
             return
         working_dir = await self._working_dir(workspace)
-        discovered, loaded_extra_dirs, autoload_view = await self._discover_autoload(workspace, working_dir)
+        discovered, loaded_extra_dirs, autoload_view, accepted_extras, symlink_roots = await self._discover_autoload(
+            workspace, working_dir
+        )
+        self._resolved_extra_sources = tuple(accepted_extras)
+        self._resolved_symlink_roots = tuple(symlink_roots)
         self._context_files = []
         for item in discovered:
             context_file = item.file
@@ -422,7 +436,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def _discover_autoload(
         self, workspace: Workspace, working_dir: Path
-    ) -> tuple[list[LoadedContextFile], set[str], Workspace]:
+    ) -> tuple[list[LoadedContextFile], set[str], Workspace, list[ContextSource], list[Path]]:
         top: Path | None = None
         if self.home_dir is not None:
             # The working directory has its symlinks resolved, so `home_dir` needs them resolved too to contain it.
@@ -444,7 +458,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         async def authority_of(path: Path) -> Authority:
             return await autoload_view.authority_of(path.as_posix())
 
-        discovered, loaded_extra_dirs = await discover_autoload_files(
+        discovered, loaded_extra_dirs, accepted_sources = await discover_autoload_files(
             workspace,
             working_dir,
             top,
@@ -453,13 +467,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
         )
-        return discovered, loaded_extra_dirs, autoload_view
+        return discovered, loaded_extra_dirs, autoload_view, accepted_sources, symlink_roots
 
     async def _inventory_loaded_files(self, ctx: RunContext[AgentDepsT]) -> list[str]:
         if not self.autoload_instructions:
             return []
         working_dir = Path(await ctx.workspace.working_dir())
-        discovered, _, _ = await self._discover_autoload(ctx.workspace, working_dir)
+        discovered, _, _, _, _ = await self._discover_autoload(ctx.workspace, working_dir)
         return [
             context_file_label(item.file.path, working_dir)
             for item in discovered
@@ -822,13 +836,15 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         if not ctx.workspace.attached:
             return
-        covered = _covered_extra_sources(ctx.root_capability)
+        workspace = ctx.workspace
+        covered = await _covered_extra_sources(ctx.root_capability, workspace)
         remaining = [
-            source for source in self.sources if (workspace_path(Path(source.path)), source.position) not in covered
+            source
+            for source in self.sources
+            if (await workspace.resolve(workspace_path(Path(source.path))), source.position) not in covered
         ]
         if not remaining:
             return
-        workspace = ctx.workspace
         working_dir = Path(await workspace.working_dir())
         self._cached_working_dir = working_dir
         symlink_roots = await _resolve_symlink_roots(workspace, self.autoload_symlink_roots)
@@ -843,7 +859,7 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
         async def authority_of(path: Path) -> Authority:
             return await autoload_view.authority_of(path.as_posix())
 
-        discovered, _ = await discover_autoload_files(
+        discovered, _, _ = await discover_autoload_files(
             workspace,
             working_dir,
             None,
@@ -897,16 +913,34 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
         return None
 
 
-def _unwrapped_capabilities(root: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
+def _unwrapped_capabilities(root: AbstractCapability[Any]) -> list[tuple[AbstractCapability[Any], Authority]]:
     raw: list[AbstractCapability[Any]] = []
     root.apply(raw.append)
-    unwrapped: list[AbstractCapability[Any]] = []
+    unwrapped: list[tuple[AbstractCapability[Any], Authority]] = []
     for capability in raw:
+        # `WrapperCapability._effective_authority` already lowers across the whole wrapper chain.
+        authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         # `WrapperCapability.apply` stands in for a single wrapped leaf (including `ResolvedDynamicCapability`).
         while isinstance(capability, WrapperCapability):
             capability = capability.wrapped
-        unwrapped.append(capability)
+        unwrapped.append((capability, authority))
     return unwrapped
+
+
+def _repo_context_inheritance(
+    capability: RepoContext[Any],
+) -> tuple[tuple[ContextSource, ...], tuple[str | Path, ...]]:
+    resolved_sources = capability._resolved_extra_sources  # pyright: ignore[reportPrivateUsage]
+    resolved_roots = capability._resolved_symlink_roots  # pyright: ignore[reportPrivateUsage]
+    sources = (
+        resolved_sources
+        if resolved_sources is not None
+        else tuple(coerce_context_source(raw) for raw in capability.extra_sources)
+    )
+    roots: tuple[str | Path, ...] = (
+        resolved_roots if resolved_roots is not None else tuple(capability.autoload_symlink_roots)
+    )
+    return sources, roots
 
 
 def inherited_extra_sources(ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
@@ -917,44 +951,48 @@ def inherited_extra_sources(ctx: RunContext[AgentDepsT]) -> list[AbstractCapabil
     root = ctx.root_capability
     if root is None:
         return []
-    by_position: dict[Literal['before', 'after'], list[ContextSource]] = {'before': [], 'after': []}
+    by_bucket: dict[tuple[Literal['before', 'after'], Authority], list[ContextSource]] = {}
     filenames: list[str] = []
     symlink_roots: list[str | Path] = []
-    for capability in _unwrapped_capabilities(root):
+    for capability, authority in _unwrapped_capabilities(root):
         if isinstance(capability, RepoContext) and capability.autoload_instructions and capability.extra_sources:
-            for raw_source in capability.extra_sources:
-                source = coerce_context_source(raw_source)
-                by_position[source.position].append(source)
-            filenames.extend(capability.filenames)
-            symlink_roots.extend(capability.autoload_symlink_roots)
+            sources, roots = _repo_context_inheritance(capability)
+            for source in sources:
+                by_bucket.setdefault((source.position, authority), []).append(source)
+            if sources:
+                filenames.extend(capability.filenames)
+                symlink_roots.extend(roots)
         elif isinstance(capability, _InheritedExtraSources):
-            by_position[capability.position].extend(capability.sources)
+            by_bucket.setdefault((capability.position, authority), []).extend(capability.sources)
             filenames.extend(capability.filenames)
             symlink_roots.extend(capability.autoload_symlink_roots)
     unique_filenames = tuple(dict.fromkeys(filenames))
     unique_symlink_roots = tuple(dict.fromkeys(symlink_roots))
-    return [
-        _InheritedExtraSources[AgentDepsT](
+    inherited: list[AbstractCapability[AgentDepsT]] = []
+    for (position, authority), sources in by_bucket.items():
+        carrier = _InheritedExtraSources[AgentDepsT](
             sources=tuple(dict.fromkeys(sources)),
             position=position,
             filenames=unique_filenames,
             autoload_symlink_roots=unique_symlink_roots,
         )
-        for position, sources in by_position.items()
-        if sources
-    ]
+        inherited.append(carrier if authority == 'operator' else carrier.with_authority(authority))
+    return inherited
 
 
-def _covered_extra_sources(root: AbstractCapability[Any] | None) -> set[tuple[str, Literal['before', 'after']]]:
+async def _covered_extra_sources(
+    root: AbstractCapability[Any] | None, workspace: Workspace
+) -> set[tuple[str, Literal['before', 'after']]]:
     if root is None:
         return set()
-    return {
-        (workspace_path(Path(source.path)), source.position)
-        for capability in _unwrapped_capabilities(root)
-        if isinstance(capability, RepoContext) and capability.autoload_instructions
-        for raw_source in capability.extra_sources
-        for source in (coerce_context_source(raw_source),)
-    }
+    covered: set[tuple[str, Literal['before', 'after']]] = set()
+    for capability, _ in _unwrapped_capabilities(root):
+        if isinstance(capability, RepoContext) and capability.autoload_instructions:
+            for raw_source in capability.extra_sources:
+                source = coerce_context_source(raw_source)
+                resolved = await workspace.resolve(workspace_path(Path(source.path)))
+                covered.add((resolved, source.position))
+    return covered
 
 
 async def _resolve_symlink_roots(workspace: Workspace, roots: Sequence[str | Path]) -> list[Path]:
