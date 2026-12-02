@@ -5466,6 +5466,8 @@ def test_tools_not_long_running_are_declared_as_before(model_name: str, async_to
         (None, frozenset({'search_flights'})),
         ({'async_tool_calls': True}, frozenset[str]()),
         ({'async_tool_calls': False}, frozenset[str]()),
+        # A `long_running` tool the tool choice doesn't advertise was never declared `NON_BLOCKING`.
+        ({'tool_choice': ToolOrOutput(function_tools=['get_time'])}, frozenset[str]()),
     ],
 )
 async def test_long_running_tools_reach_the_connection(

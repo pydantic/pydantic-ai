@@ -1614,7 +1614,8 @@ class GoogleRealtimeModel(RealtimeModel):
                 input_transcription_enabled=self._input_transcription(settings),
                 async_tool_calls=self._async_tool_calls(settings),
                 non_blocking_tools=self._long_running_non_blocking_tools(
-                    settings, model_request_parameters.function_tools
+                    settings,
+                    resolve_advertised_tools(model_request_parameters.function_tools, settings.get('tool_choice'))[0],
                 ),
                 text_output=settings.get('output_modality', 'audio') == 'text',
                 vertexai=client.vertexai,

@@ -397,6 +397,7 @@ class _AgentToolConfig(BaseModel):
     parameters: dict[str, Any] | None = None
     expects_response: bool | None = None
     response_timeout_secs: int | None = None
+    pre_tool_speech: str | None = None
 
 
 class _AgentPromptConfig(BaseModel):
@@ -959,8 +960,7 @@ def _forces_pre_tool_speech(tool: ToolDefinition, remote: _AgentToolConfig | Non
     """
     if tool.annotations is None or not tool.annotations.long_running:
         return False
-    remote_setting = None if remote is None else (remote.model_extra or {}).get('pre_tool_speech')
-    return remote_setting in (None, 'auto')
+    return remote is None or remote.pre_tool_speech in (None, 'auto')
 
 
 def _client_tool_configs(
