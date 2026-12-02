@@ -18,6 +18,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
+    PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
     PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=False),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
@@ -41,12 +42,14 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
     PluginSettings(id='sandbox', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
 )
-"""Built-in declarations, each integrated with the shell. `remove` restores their defaults.
+"""Built-in declarations. `remove` restores their defaults.
 
-Other harness capabilities are not listed here: a user adds one on purpose with `/plugins add` or a plugin module.
+Most are integrated with the shell; other harness capabilities are added on purpose with `/plugins add` or a plugin
+module unless Pax ships them as curated built-ins.
 
 `coder` leaves out its own `RepoContext` because `repo_context` binds one, so instruction files load once.
 `compaction` runs alongside `coder`, whose `ClearToolResults` only empties old tool results; see `plugins.compatibility`.
+`detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
 
 STOCK_PLUGINS: tuple[PluginSettings, ...] = tuple(

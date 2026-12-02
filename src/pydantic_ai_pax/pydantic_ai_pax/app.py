@@ -1,6 +1,5 @@
 """The terminal app: `chat`, its stock agent, and `open_stock_agent` for runs from code."""
 
-import os
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
@@ -9,7 +8,7 @@ from pathlib import Path
 from threading import Thread
 from typing import TypeVar
 
-from anyio import CancelScope, create_task_group, to_thread
+from anyio import create_task_group, to_thread
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -17,38 +16,23 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
-from pydantic_ai_pax.commands import (
-    Commands,
-)
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
-from pydantic_ai_pax.plugins import (
-    SessionEndReason,
-    SessionStart,
-)
+from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
-from pydantic_ai_pax.runtime.session import (
-    ModelDefaults,
-    SessionModels,
-    StockAgent,
-    local_workspace,
-    resolve_model_name,
-)
+from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
-from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import describe
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
@@ -57,7 +41,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
-from pydantic_ai_pax.ui.terminal_background import terminal_background
+from pydantic_ai_pax.ui.terminal_background import TerminalBackground, terminal_background
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -104,77 +88,23 @@ async def open_stock_agent(
     each run must pass one.
 
     `plugin_settings` maps a built-in's id to settings merged over its stock ones, such as
-    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` is off: pass
-    `{'coder': {'task_control': True}}` to give the model the task tools and background delegation.
-    Nothing saved for the `pax` CLI applies: no saved or drop-in
+    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` and `repo_context`'s
+    `global_files` are off: pass `{'coder': {'task_control': True}}` to give the model the task tools and
+    background delegation, or `{'repo_context': {'global_files': True}}` to also load user-global
+    instruction files. Nothing saved for the `pax` CLI applies: no saved or drop-in
     plugins, no project `.clai/settings.json`, no saved model settings or `chain:` fallback chains.
     Raises `UserError` when `plugin_settings` names another plugin, and `PluginSettingsError` when a
     built-in rejects its merged settings.
 
     The agent and its plugins close when the context exits.
     """
-    from pydantic_ai_pax.models.model_settings import default_model_settings
-
-    stock = {plugin.id: plugin for plugin in STOCK_PLUGINS if plugin.id in ('coder', 'repo_context', 'compaction')}
-    # Task control is opt-in for an application's agent, unlike in the CLI.
-    defaults: Mapping[str, Mapping[str, JsonValue]] = {'coder': {'task_control': False}}
-    overrides = plugin_settings or {}
-    if unknown := sorted(overrides.keys() - stock.keys()):
-        raise UserError(
-            f'`plugin_settings` configures only {", ".join(map(repr, stock))}, not {", ".join(map(repr, unknown))}.'
-        )
-    declarations = [
-        plugin.model_copy(
-            update={'settings': {**plugin.settings, **defaults.get(plugin.id, {}), **overrides.get(plugin.id, {})}}
-        )
-        for plugin in stock.values()
-    ]
-    # Unlike `create_stock_agent`, no guide to customizing the terminal app, whose plugins never load here.
-    template = StockAgent(
-        model if isinstance(model, Model) else None, deps_type=type(None), output_type=str, capabilities=[]
-    )
-    reason: SessionEndReason = 'error'
-    # A private settings store keeps the user's saved and drop-in plugins out; plugin output goes nowhere.
-    root = Path(workspace).resolve()
-    async with temporary_directory(prefix='pax-') as config:
-        with open(os.devnull, 'w', encoding='utf-8') as sink:
-            console = Console(file=sink, force_terminal=False)
-            store = SettingsStore(config / 'config.db')
-            models = ModelResolver(console=console, store=store)
-            model_defaults = ModelDefaults[None](lambda name: default_model_settings(model=name, saved={}))
-            loader = SessionPlugins[None](
-                store=store,
-                console=console,
-                commands=Commands(workspace=lambda: root),
-                session_start=lambda: SessionStart(
-                    agent=template, settings=Settings(model=model if isinstance(model, str) else None)
-                ),
-                builtin=declarations,
-                workspace=lambda: root,
-                resolve_model=models.resolve,
-                model_settings=model_defaults.defaults,
-            )
-            models.plugins = loader.model_providers
-            try:
-                for declaration in declarations:
-                    await loader.load(declaration.id)
-                bound: list[AgentCapability[None]] = [*loader.run_capabilities(), *capabilities, NON_STRICT_SCHEMAS]
-                if (local := local_workspace(bound, root)) is not None:
-                    bound.append(local)
-                agent = template.with_plugins(
-                    [
-                        *bound,
-                        SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
-                        model_defaults,
-                    ],
-                    model=model if isinstance(model, str) else None,
-                )
-                async with agent:
-                    yield agent
-                reason = 'exit'
-            finally:
-                with CancelScope(shield=True):
-                    await loader.close(reason)
+    async with open_configured_stock_agent(
+        workspace=workspace,
+        model=model,
+        capabilities=capabilities,
+        plugin_settings=plugin_settings,
+    ) as agent:
+        yield agent
 
 
 async def chat(
@@ -245,7 +175,10 @@ async def chat(
         background=background,
         launch_plugins=launch_plugins,
     )
-    with theme.use(lambda: shell.context.settings.theme, background=background), transcript.capture(console):
+    with (
+        theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
+        transcript.capture(console),
+    ):
         await _decide_trust(shell, console=console)
     fresh = False
     warming: Thread | None = None
@@ -282,7 +215,8 @@ async def chat(
                 with theme.use(
                     lambda terminal=terminal: (terminal.shown or shell).context.settings.theme,
                     output=console.file if console.is_terminal else None,
-                    background=background,
+                    background=background.colour,
+                    reported=background.reported,
                 ):
                     try:
                         # Sessions the web UI opens run beside this one, from the start: plugins may open some.
@@ -348,9 +282,9 @@ async def chat(
                 raise relaunch
 
 
-def _terminal_background(console: Console) -> str | None:
+def _terminal_background(console: Console) -> TerminalBackground:
     """The terminal's background, asked only when `console` is that terminal, as `theme.use(output=...)` is gated."""
-    return terminal_background() if console.is_terminal else None
+    return terminal_background() if console.is_terminal else TerminalBackground(colour=None, reported=False)
 
 
 def _create_home_shell(
@@ -368,12 +302,16 @@ def _create_home_shell(
     load_plugins: bool,
     settings_for: Callable[[ProjectSettings], Settings] | None,
     worktree: Worktree | None,
-    background: str | None,
+    background: TerminalBackground,
     launch_plugins: Sequence[str],
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
     with (
-        theme.use(lambda: settings.theme if settings is not None else 'default', background=background),
+        theme.use(
+            lambda: settings.theme if settings is not None else 'default',
+            background=background.colour,
+            reported=background.reported,
+        ),
         transcript.capture(console),
     ):
         project = project or ProjectSettings()

@@ -198,7 +198,7 @@ class SidePanel:
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
 """Where a plugin's declaration came from, as `/plugins` labels it."""
 PluginStatus = Literal['on', 'off', 'idle', 'failed', 'included']
-"""Loaded; turned off; on but not loaded; on but failed to load; kept off because another loaded plugin includes it."""
+"""Loaded; turned off; on but not loaded; on, or named by `pax -x` for this launch, but failed to load; kept off because another loaded plugin includes it."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -720,7 +720,8 @@ class InstallProgress:
 
     `installing` comes first, then `output` for each line uv prints, then one of `failed` when uv fails,
     `installed` when Pax must be started again by hand, or `restarting` when Pax is about to exit and
-    start the new build in its place.
+    start the new build in its place. A `clai2` moving to a `pax` another session already installed
+    skips straight to `installed` or `restarting`.
     """
 
     stage: UpdateStage

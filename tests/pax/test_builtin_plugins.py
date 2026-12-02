@@ -29,6 +29,7 @@ CURATED = {
     'compaction',
     'refinement',
     'system_one',
+    'detect_loops',
     'planning',
     'persistence',
     'observability',
