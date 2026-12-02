@@ -13,7 +13,7 @@ from typing import Any, get_args
 import pytest
 import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
-from douwebot_opencode_run import OPENCODE_GO, ZAI, ZAI_BACKUP
+from douwebot_opencode_run import OPENCODE_GO, ZAI
 from publish_douwebot_review import (
     EARLIER_REVIEW_ATTRIBUTIONS,
     REVIEW_ENGINES,
@@ -24,6 +24,7 @@ from publish_douwebot_review import (
 )
 
 WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'bots.yml'
+SETUP_TOOLS = Path(__file__).parent.parent / 'actions' / 'setup-douwebot-tools'
 APPROVAL_LABEL = 'douwebot:review-agent-config'
 REPOSITORY = 'pydantic/pydantic-ai'
 PR_NUMBER = '1234'
@@ -162,6 +163,69 @@ def test_ordinary_douwebot_keeps_config_denial_and_author_exemption(tmp_path: Pa
     assert 'skipping agent-config guard' in exempt.stdout
 
 
+def _at_claude_fork_guard() -> dict[str, Any]:
+    workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
+    steps = workflow['jobs']['at-claude-fork']['steps']
+    return next(step for step in steps if step.get('name') == 'Check for modified config files')
+
+
+def _path_matcher(step: dict[str, Any]) -> str:
+    match = re.search(r"grep -qiE '([^']+)'", step['run'])
+    assert match is not None
+    return match.group(1)
+
+
+def test_fork_at_claude_guard_matches_douwebot_guard():
+    """The `@claude` fork job and douwebot guard the same agent config paths."""
+    assert _path_matcher(_at_claude_fork_guard()) == _path_matcher(_step('Check for modified config files'))
+
+
+@pytest.mark.parametrize(
+    ('path', 'denied'),
+    [
+        ('pydantic_ai_slim/pydantic_ai/AGENTS.md', True),
+        ('CLAUDE.md', True),
+        ('CLAUDE.local.md', True),
+        ('.mcp.json', True),
+        ('.claude/settings.json', True),
+        ('.agents/skills/review/SKILL.md', True),
+        ('agent_docs/index.md', True),
+        ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', False),
+    ],
+)
+def test_fork_at_claude_guard_denies_agent_config(tmp_path: Path, path: str, denied: bool):
+    """A fork author without write access cannot hand `@claude` a change to agent config."""
+    result, _ = _run_step(
+        _at_claude_fork_guard(),
+        tmp_path,
+        {'AUTHOR_PERMISSION': 'read', 'FAKE_DIFF': f'diff --git a/{path} b/{path}\n'},
+    )
+    assert result.returncode == (1 if denied else 0), f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
+
+
+@pytest.mark.skipif(shutil.which('jq') is None, reason='the gh stub filters payloads with jq')
+@pytest.mark.parametrize(
+    ('overrides', 'allowed'),
+    [
+        ({'FAKE_PERMISSION': 'write'}, True),
+        ({'FAKE_PERMISSION': 'admin'}, True),
+        ({'FAKE_PERMISSION': 'read'}, False),
+        ({'FAKE_PERMISSION': 'write', 'SENDER_TYPE': 'Bot'}, False),
+        ({'FAKE_PERMISSION_ERROR': '1'}, False),
+    ],
+    ids=['write', 'admin', 'triage-or-read', 'app', 'api-error'],
+)
+def test_only_a_write_user_can_request_an_ordinary_review(
+    tmp_path: Path, overrides: dict[str, str], allowed: bool
+) -> None:
+    """Triage can add labels too, so the `douwebot` label counts only from a write user."""
+    guard = _step('Verify a maintainer requested the review')
+    assert guard['if'] == "github.event.label.name == 'douwebot'"
+    assert _workflow()['jobs']['douwebot-opencode']['steps'][0] == guard
+    result, _ = _run_step(guard, tmp_path, {'SENDER': 'maintainer', 'SENDER_TYPE': 'User', **overrides})
+    assert (result.returncode == 0) is allowed
+
+
 @pytest.mark.skipif(shutil.which('jq') is None, reason='the gh stub filters payloads with jq')
 @pytest.mark.parametrize('permission', ['write', 'admin'])
 def test_first_attempt_user_with_permission_can_review_current_labeled_head(tmp_path: Path, permission: str):
@@ -214,8 +278,9 @@ def test_invalid_approval_events_fail_closed(tmp_path: Path, overrides: dict[str
 def test_workflow_routes_events_and_cancellation_without_relying_on_label_presence():
     """Review, cancellation, cleanup, and label jobs follow their intended events."""
     workflow = _workflow()
-    trigger = workflow[True]['pull_request_target']
+    trigger = workflow[True]['pull_request']
     assert trigger['types'] == ['opened', 'synchronize', 'edited', 'labeled', 'unlabeled']
+    assert 'pull_request_target' not in workflow[True]
 
     jobs = workflow['jobs']
     review = jobs['review']
@@ -223,13 +288,23 @@ def test_workflow_routes_events_and_cancellation_without_relying_on_label_presen
         "github.event.action == 'labeled' && (github.event.label.name == 'douwebot' "
         "|| github.event.label.name == 'douwebot:review-agent-config')"
     )
-    assert jobs['prior-findings']['if'] == review_requested
+    same_repository = 'github.event.pull_request.head.repo.full_name == github.repository'
+    assert jobs['prior-findings']['if'] == f'{same_repository} && {review_requested}'
     assert review['needs'] == 'prior-findings'
-    assert review['if'] == f"!cancelled() && needs.prior-findings.outputs.review_url == '' && {review_requested}"
-    assert jobs['size-label']['if'] == (
-        "github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'edited'"
+    assert review['if'] == (
+        f"!cancelled() && needs.prior-findings.outputs.review_url == '' && {same_repository} && {review_requested}"
     )
-    assert jobs['category-classify']['if'] == "github.event.action == 'opened' || github.event.action == 'synchronize'"
+    assert jobs['trust']['if'] == (
+        f"{same_repository} && github.actor != 'dependabot[bot]' "
+        "&& (github.event.action == 'opened' || github.event.action == 'synchronize' "
+        "|| github.event.action == 'edited' "
+        "|| (github.event.action == 'labeled' && github.event.label.name == 'trusted:ci-run'))"
+    )
+    assert jobs['size-label']['needs'] == 'trust'
+    assert jobs['size-label']['if'] == "needs.trust.outputs.trusted == 'true'"
+    for name in ('category-classify', 'durable-exec-label'):
+        assert jobs[name]['needs'] == 'trust'
+        assert jobs[name]['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
     assert workflow['concurrency']['group'] == (
         "pr-bots-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && '-size' "
         "|| ((github.event.action == 'labeled' "
@@ -291,7 +366,7 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert 'contents/.github/scripts/douwebot_usage_limit.py?ref=${TRUSTED_REF}' in detector['run']
     assert 'pip install' not in detector['run']
     assert 'python3 -I "$RUNNER_TEMP/douwebot_usage_limit.py"' in detector['run']
-    assert detector['env']['TRUSTED_REF'] == '${{ github.sha }}'
+    assert detector['env']['TRUSTED_REF'] == '${{ github.event.repository.default_branch }}'
     assert fallback['needs'] == 'review'
     assert fallback['if'] == "needs.review.result == 'success' && needs.review.outputs.fallback == 'true'"
     assert 'douwebot-opencode' in publish['needs']
@@ -309,7 +384,7 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert '--model claude-opus-5-5[1m]' in claude['with']['claude_args']
     assert 'claude-opus-5-5' in REVIEW_ENGINES['claude']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP):
+    for provider in (OPENCODE_GO, ZAI):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
         assert REVIEW_ENGINES[provider.review_engine] == f'Reviewer: OpenCode ({provider.model})'
 
@@ -343,7 +418,7 @@ def test_category_classify_falls_back_to_opencode_only_on_a_usage_limit() -> Non
     assert opencode['env']['CLASSIFY_PROMPT'] == steps['classify']['with']['prompt']
     assert 'GH_TOKEN' not in opencode['env']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP):
+    for provider in (OPENCODE_GO, ZAI):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
 
     assert apply['needs'] == ['category-classify', 'category-classify-opencode']
@@ -629,3 +704,24 @@ def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
 
     assert result.returncode == 0, result.stderr
     assert output.read_text(encoding='utf-8') == f'review_url={expected}\n'
+
+
+def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
+    """Every install gets the OpenCode build that `package-lock.json` pins, and a lockfile change misses the cache."""
+    steps = {step['name']: step for step in yaml.safe_load((SETUP_TOOLS / 'action.yml').read_text())['runs']['steps']}
+    install = steps['Install fallback tools on cache miss']['run']
+    assert not any(line.lstrip().startswith('npm install') for line in install.splitlines())
+    assert 'cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"' in install
+    assert 'npm ci --prefix "$tools/opencode" --ignore-scripts' in install
+    assert 'ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"' in install
+    assert "'.github/actions/setup-douwebot-tools/package-lock.json'" in steps['Restore fallback tools']['with']['key']
+
+    manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
+    lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())
+    assert lock['packages']['']['dependencies'] == manifest['dependencies']
+    locked = {path: entry for path, entry in lock['packages'].items() if path}
+    for path, entry in locked.items():
+        assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
+        assert entry['integrity'].startswith('sha512-'), path
+    version = manifest['dependencies']['@opencode/cli']
+    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version

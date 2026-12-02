@@ -12,10 +12,12 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
-from pydantic_ai_harness.repo_context import RepoContext
-from pydantic_ai_pax.plugins import DepsT, Plugin
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability, supports_local_workspace
+from pydantic_ai_harness.repo_context import ContextFilePart, RepoContext
+from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
+from pydantic_ai_pax.runtime.session import supports_local_workspace
+from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 _PATHS = TypeAdapter(list[str])
 
@@ -50,10 +52,54 @@ class RepoContextSettings(BaseModel):
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     """`RepoContext`, anchored at the run workspace's working directory like the `coder` plugin."""
 
+    def __init__(self, host: PluginHost[DepsT], settings: RepoContextSettings) -> None:
+        super().__init__(host, settings)
+        self._reloaded_in: str | None = None
+        """The conversation whose latest turn sent a changed instruction file, which the status row says."""
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if not supports_local_workspace():
             return ()
-        return (WorkspacelessCapability(self._for_run),)
+        return (self._for_run,)
+
+    def get_status_segments(self) -> Sequence[StatusSegment]:
+        return (lambda: 'AGENTS.md updated' if self._reloaded_in is not None else '',)
+
+    async def on_turn_start(self, event: TurnStart) -> None:
+        self._reloaded_in = None
+
+    async def on_turn_end(self, event: TurnEnd) -> None:
+        """Note whether the turn sent the model an instruction file whose text differs from what it had sent.
+
+        A walk-up change is appended to the `RepoContext` block. A file sent as a `ContextFilePart`, as an ancestor's
+        below `'operator'` authority is, counts when its text differs from the directory's earlier one; a
+        directory's first file, and one sent again unchanged, as after a compaction, change nothing.
+        """
+        if event.result is None:
+            return
+        messages = event.result.all_messages()
+        new = event.result.new_messages()
+        block = InstructionId(CapabilityInstructionSource('repo_context'))
+        sent = {
+            part.directory: part.content
+            for message in messages[: len(messages) - len(new)]
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        }
+        for part in (part for message in new for part in message.parts):
+            if isinstance(part, InstructionDeltaPart) and part.id == block and part.authority == 'operator':
+                self._reloaded_in = self.host.conversation.conversation_id
+                return
+            if isinstance(part, ContextFilePart):
+                if sent.get(part.directory, part.content) != part.content:
+                    self._reloaded_in = self.host.conversation.conversation_id
+                    return
+                sent[part.directory] = part.content
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        # A retitle keeps the conversation, and its notice with it.
+        if event.conversation_id != self._reloaded_in:
+            self._reloaded_in = None
 
     async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
         # Read once per run: settings edits apply to the next run, not its cached instructions.

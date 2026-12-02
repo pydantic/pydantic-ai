@@ -43,7 +43,6 @@ from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SessionModels,
     StockAgent,
-    WorkspacelessCapability,
     local_workspace,
     resolve_model_name,
 )
@@ -57,7 +56,7 @@ from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
-from pydantic_ai_pax.ui.telemetry_log import telemetry_log
+from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
 from pydantic_ai_pax.ui.terminal_background import terminal_background
 
 DepsT = TypeVar('DepsT')
@@ -70,7 +69,7 @@ def _resumed_docs(ctx: RunContext[None]) -> ClaiDocs | None:
 
 def create_agent(model: str | None = None) -> Agent[None, str]:
     """Build the base Pax agent. The coding tools come from the built-in `coder` plugin, not from here."""
-    return Agent(model, deps_type=type(None), capabilities=[PaxDocs(), WorkspacelessCapability(_resumed_docs)])
+    return Agent(model, deps_type=type(None), capabilities=[PaxDocs(), _resumed_docs])
 
 
 def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str]:
@@ -82,7 +81,7 @@ def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str
         model,
         deps_type=type(None),
         output_type=str,
-        capabilities=[PaxDocs(), WorkspacelessCapability(_resumed_docs)],
+        capabilities=[PaxDocs(), _resumed_docs],
         name='clai2',
     )
 
@@ -197,6 +196,7 @@ async def chat(
     worktree: Worktree | None = None,
     web: WebHandoff | None = None,
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
+    launch_plugins: Sequence[str] = (),
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
@@ -206,6 +206,9 @@ async def chat(
     `project` is the parsed `.clai/settings.json`; layer its overrides into `settings` yourself.
     `load_plugins=False` loads no built-in, project, saved, or drop-in plugin and turns `/plugins` off for this
     session only; saved plugin preferences are untouched.
+    `launch_plugins` names plugins to load for this launch even when disabled, as `pax -x NAME` does; nothing
+    saved changes, and `/reload` keeps them. A name no plugin has, one only the project declares, or any with
+    `load_plugins=False` raises `ValueError` before the session starts.
     `resume` restores a saved conversation (`''` opens the browser); `fork_session` then continues in a copy.
     `session_id` names the new conversation, or the copy. These follow the CLI's rules: a bad combination,
     or a `session_id` that is not a UUID, raises `ValueError` before anything is drawn.
@@ -240,6 +243,7 @@ async def chat(
         settings_for=settings_for,
         worktree=worktree,
         background=background,
+        launch_plugins=launch_plugins,
     )
     with theme.use(lambda: shell.context.settings.theme, background=background), transcript.capture(console):
         await _decide_trust(shell, console=console)
@@ -248,6 +252,12 @@ async def chat(
     served: WebHandoff | None = None
     with (
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
+        unhandled_log(
+            shell.context.store.path.with_name('asyncio.log'),
+            ('asyncio',),
+            notice='The event loop reported problems, such as connections reset while closing',
+            console=console,
+        ),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
         async with agent:
@@ -359,6 +369,7 @@ def _create_home_shell(
     settings_for: Callable[[ProjectSettings], Settings] | None,
     worktree: Worktree | None,
     background: str | None,
+    launch_plugins: Sequence[str],
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
     with (
@@ -380,6 +391,7 @@ def _create_home_shell(
             transcript=transcript,
             load_plugins=load_plugins,
             settings_for=settings_for,
+            launch_plugins=launch_plugins,
         )
 
 
@@ -407,18 +419,14 @@ async def _decide_trust(
     trusted = await ask(await to_thread.run_sync(describe, trust, Path(shell.session.workspace)))
     if trusted is None:
         console.print(
-            "Untrusted for this session: capabilities that check workspace authority treat this folder's files "
-            "as the repository's. /trust changes it.",
+            "Untrusted for this session: instruction files and skills reach the model as the repository's. "
+            '/trust changes it.',
             style=theme.color(theme.INFO),
             markup=False,
         )
         return
     await shell.process.decide_trust(trust, trusted=trusted)
-    level = (
-        'Trusted'
-        if trusted
-        else "Untrusted: capabilities that check workspace authority treat this folder's files as the repository's"
-    )
+    level = 'Trusted' if trusted else "Untrusted: instruction files and skills reach the model as the repository's"
     held = '' if trust.scope.remembered else ' for this session'
     console.print(f'{level}{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
 
@@ -509,6 +517,7 @@ def _reload_shell(
             load_plugins=load_plugins,
             workspace=Path(shell.session.workspace),
             settings_for=shell.context.settings_for,
+            launch_plugins=tuple(shell.process.plugins.launch),
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
         )

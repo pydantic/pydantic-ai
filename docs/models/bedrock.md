@@ -149,6 +149,10 @@ For Claude, Bedrock compiles strict schemas with Anthropic's
 structured `output_type` whose schema is over them keeps tool output, and explicitly strict schemas over them raise a
 [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before the request is sent.
 
+[Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html)
+supports [`NativeOutput`][pydantic_ai.output.NativeOutput] on Converse. The global and US cross-region inference
+profiles are `bedrock:global.amazon.ergo-1.0` and `bedrock:us.amazon.ergo-1.0`.
+
 Native Output is sent as Converse's `outputConfig`, which a `botocore` released before Bedrock added it rejects before
 sending. That can happen on AWS Lambda, where the runtime's bundled `botocore` can shadow a newer one. With such a
 `botocore`, Pydantic AI treats Native Output as unsupported: a bare structured `output_type` uses the output mode it

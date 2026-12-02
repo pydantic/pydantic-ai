@@ -11,10 +11,10 @@ repository's main checkout, so its worktrees and subdirectories share it, while 
 submodule, a clone) gets its own. Outside a repository it is kept for the folder and covers its subfolders. In your
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
-TODO(#11837, #11838, #11839): harness `RepoContext`'s walk-up files, the `Skills` catalog and disk sub-agents don't
-read `Workspace.authority` yet, so they load as before in an untrusted folder; once they do, an untrusted folder's
-instruction files, skills and agents stop reaching system voice with no change here. TODO: a `/sandbox`
-conversation's workspace comes from the sandbox plugin, which doesn't take this decision yet.
+Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
+reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
+untrusted folder's agents still load as before. TODO: a `/sandbox` conversation's workspace comes from the sandbox
+plugin, which doesn't take this decision yet.
 """
 
 import os
@@ -218,6 +218,8 @@ class RepositoryFiles:
     """Instruction files, skill folders and agent folders: what reaches the model as yours once trusted."""
     approved_separately: tuple[tuple[str, str], ...] = ()
     """Each file that waits for its own approval, trusted or not, with the command that approves it."""
+    agent_folders: bool = False
+    """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
 
 
 def repository_files(directory: Path) -> RepositoryFiles:
@@ -228,17 +230,22 @@ def repository_files(directory: Path) -> RepositoryFiles:
     start = directory.resolve()
     trusted: list[str] = []
     approved: list[tuple[str, str]] = []
+    agents: list[str] = []
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
         name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
         trusted += [] if name is None else [_label(folder / name, start)]
-        trusted += [
-            _label(folder / sub, start) for sub in (*_SKILL_FOLDERS, *_AGENT_FOLDERS) if os.path.isdir(folder / sub)
-        ]
+        found = _folders(folder, _AGENT_FOLDERS, start)
+        trusted += [*_folders(folder, _SKILL_FOLDERS, start), *found]
+        agents += found
         approved += [
             (_label(folder / sub, start), how) for sub, how in _APPROVED_SEPARATELY if os.path.isfile(folder / sub)
         ]
-    return RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved))
+    return RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents))
+
+
+def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
+    return [_label(folder / name, start) for name in names if os.path.isdir(folder / name)]
 
 
 def _label(path: Path, start: Path) -> str:
@@ -254,13 +261,11 @@ def describe(trust: WorkspaceTrust, directory: Path) -> str:
         lines.append('This is your home folder or the filesystem root, so the answer holds for this session only.')
     files = repository_files(directory)
     if files.trusted:
-        lines.append(
-            f'Found here: {_names(files.trusted)} '
-            '(walk-up instruction files, skills and agent folders still load as before until they check workspace authority).'
-        )
+        note = ' (agent folders still reach the model as yours either way, for now)' if files.agent_folders else ''
+        lines.append(f'Found here: {_names(files.trusted)}{note}.')
     lines.append(
-        'Untrusted, the agent can still read, edit and run code here; '
-        "capabilities that check workspace authority treat the folder's files as the repository's, not yours."
+        'Untrusted, the agent can still read, edit and run code here, '
+        "and instruction files and skills reach the model as the repository's, not yours."
     )
     if files.approved_separately:
         waiting = ', '.join(f'{_names((name,))} ({how})' for name, how in files.approved_separately)

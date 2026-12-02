@@ -55,10 +55,12 @@ import anyio
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
+    INTERRUPTED_TOOL_RETURN_CONTENT,
+    AgentStreamEvent,
     BinaryContent,
     BinaryImage,
     CompactionPart,
@@ -71,6 +73,9 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     ModelSettingsDeltaPart,
     OperatorSource,
+    OutputToolResultEvent,
+    PartEndEvent,
+    PartStartEvent,
     StructuredContent,
     SystemPromptPart,
     TextPart,
@@ -103,9 +108,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import snapshot
-from ..conftest import try_import
+from ..conftest import IsDatetime, sse_data, try_import
 from .conftest import HERE, JSDriver
 
 with try_import() as imports_successful:
@@ -119,7 +125,7 @@ with try_import() as imports_successful:
     from pydantic_ai.ui import UIAdapter
     from pydantic_ai.ui._utils import INTERNAL_METADATA_KEY
     from pydantic_ai.ui.ag_ui import AGUIAdapter
-    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
 
     from ..models.mock_openai import (
         MockOpenAI,
@@ -390,6 +396,8 @@ class Scenario:
     prompts: tuple[str, ...] = ('Question 1', 'Question 2')
     canonical_system: str | None = None
     """The `canonical_system` the script's streamed responses carry, as a provider model's do."""
+    server_held_warnings: tuple[str, ...] = ()
+    """`filterwarnings` specs for warnings a server-held run of the scenario emits, each with its reason beside it."""
     gaps: dict[GapKey, str] = field(default_factory=dict[GapKey, str])
     """Known round-trip losses, as `(property, path, protocol)` -> a reason naming the issue or PR.
 
@@ -642,6 +650,17 @@ def _retry_tools(agent: Agent[None, str]) -> None:
         return 'ok'
 
 
+def _skipped_calls_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """An output tool call, then a function tool call and a second output tool call the run skips."""
+    return ModelResponse(
+        parts=[
+            ToolCallPart('final_result', {'response': 'Done.'}, tool_call_id=f'output-{len(messages)}'),
+            ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id=f'skipped-{len(messages)}'),
+            ToolCallPart('final_result', {'response': 'Again.'}, tool_call_id=f'second-output-{len(messages)}'),
+        ]
+    )
+
+
 def _responses_since_question(messages: list[ModelMessage]) -> int:
     """How many answers the model has given since the user last asked a question."""
     count = 0
@@ -733,10 +752,9 @@ _AGUI_ACTIVITY = (
     "With `framing_announcement='when_needed'`, a dropped mid-conversation system prompt also takes the framing "
     "announcement out of the standing prompt on the next turn; accepted, and documented: UI apps set `'always'`"
 )
-_AGUI_FILE_IDENTIFIER = "`AGUIAdapter.dump_messages` doesn't carry a user file's custom `identifier`; #14284"
 _RETRY = (
-    "the AI SDK stream has no carrier for a tool's outcome, so a streamed retry reloads as "
-    '`outcome="failed"` instead of `"retried"`; #8185'
+    'the AI SDK stream carries no outcome claim for a streamed retry (a `tool-input-error` closeout could, through '
+    '`resultProviderMetadata`), so it reloads as `outcome="failed"` instead of `"retried"`; #8185'
 )
 _APPEND_INSTRUCTIONS = (
     'append-mode instruction records (`InstructionBaselinePart`, `InstructionDeltaPart`) are system voice, '
@@ -754,13 +772,9 @@ _NO_OUTPUT_DEMOTED = (
     'user-voice feedback and renders differently; no issue yet'
 )
 _SERVER_SYSTEM_PROMPT = (
-    'a system prompt enqueued in an earlier run is stripped from client history with the rest in '
-    "`manage_system_prompt='server'`, and nothing restores it; #10389 kept only the ones of the current run"
-)
-_REINJECTED_SYSTEM_PROMPT = (
-    "in `manage_system_prompt='server'` the adapter reinjects the agent's system prompt with "
-    '`ReinjectSystemPrompt(replace_existing=True)`, which also replaces one enqueued in an earlier run of the '
-    'stored history; #10389 kept only the ones of the current run; tracked on #11184'
+    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back with "
+    'client-held history: the stream never sends it to the client, and a dumped copy is stripped with the '
+    "client's other system prompts; server-held history keeps it"
 )
 
 
@@ -776,9 +790,6 @@ _UNANSWERED_STORED_TAIL = (
     "from the client, which merges it with its new message into one request carrying only the new message's UI "
     "id, so `manage_message_history='server'` can't tell it was resubmitted; tracked on #11031"
 )
-_PREFIX_MOVING_GAPS = frozenset({_REINJECTED_SYSTEM_PROMPT})
-"""Gaps that rewrite history the model already saw, rather than only adding to it."""
-
 _ALL_SERVER_WIRE: tuple[tuple[Property, Path, Protocol], ...] = tuple(
     ('server_wire', path, protocol) for path in PATHS for protocol in PROTOCOLS
 )
@@ -809,7 +820,6 @@ SCENARIOS = [
         setup=_enqueue_system_prompt,
         gaps={
             **_gaps(_SERVER_SYSTEM_PROMPT, *_ALL_WIRE),
-            **_gaps(_REINJECTED_SYSTEM_PROMPT, *_ALL_SERVER_WIRE),
         },
     ),
     Scenario(id='tool_call', script=_tool_call_script, setup=_get_weather),
@@ -886,6 +896,15 @@ SCENARIOS = [
         script=_retry_script,
         setup=_retry_tools,
         gaps=_gaps(_RETRY, ('load', 'stream', 'vercel')),
+    ),
+    Scenario(
+        id='skipped_tool_calls',
+        script=_skipped_calls_script,
+        setup=_get_weather,
+        agent_kwargs={'output_type': ToolOutput(str), 'end_strategy': 'early'},
+        # The stored history ends with the output tool's returns, which the client sends back too, and the
+        # server-held turn warns that it dropped them, though the provider requests match: #14738.
+        server_held_warnings=('ignore:3 client-submitted tool result:UserWarning',),
     ),
     Scenario(
         id='output_validation_feedback',
@@ -995,7 +1014,6 @@ SCENARIOS = [
     Scenario(
         id='custom_file_identifiers',
         script=_text_script,
-        gaps=_gaps(_AGUI_FILE_IDENTIFIER, ('load', 'dump', 'agui'), ('load', 'stream', 'agui')),
         seed=[
             ModelRequest(
                 parts=[
@@ -1075,15 +1093,6 @@ SCENARIOS = [
 
 
 # --- Clients ------------------------------------------------------------------------------------------------------
-
-
-def _sse_data(encoded: Sequence[str]) -> list[dict[str, Any]]:
-    """The JSON payloads of a server-sent event stream."""
-    return [
-        json.loads(line.removeprefix('data: '))
-        for line in ''.join(encoded).splitlines()
-        if line.startswith('data: ') and line != 'data: [DONE]'
-    ]
 
 
 @dataclass
@@ -1199,7 +1208,7 @@ class VercelClient(Client):
         return VercelAIAdapter(agent, VercelAIAdapter.build_run_input(body), sdk_version=6, **self.adapter_kwargs)
 
     def stream(self, encoded: list[str]) -> dict[str, Any]:
-        return {'chunks': _sse_data(encoded)}
+        return {'chunks': sse_data(encoded)}
 
 
 class AGUIClient(Client):
@@ -1221,7 +1230,7 @@ class AGUIClient(Client):
         return AGUIAdapter(agent, AGUIAdapter.build_run_input(body), **self.adapter_kwargs)
 
     def stream(self, encoded: list[str]) -> dict[str, Any]:
-        return {'events': _sse_data(encoded)}
+        return {'events': sse_data(encoded)}
 
 
 CLIENTS: dict[Protocol, type[Client]] = {'vercel': VercelClient, 'agui': AGUIClient}
@@ -1292,8 +1301,11 @@ def _params(prop: Property) -> list[Any]:
                         gap = scenario.gaps.get((prop, path, protocol, provider), gap)
                     key = '-'.join([scenario.id, path, protocol, *([provider] if provider else [])])
                     values = (scenario, path, protocol) if provider is None else (scenario, path, protocol, provider)
-                    # A gap that rewrites the stored history moves the prompt-cache prefix the autouse check guards.
-                    marks = [pytest.mark.moves_cache_prefix(reason=gap)] if gap in _PREFIX_MOVING_GAPS else []
+                    marks = (
+                        [pytest.mark.filterwarnings(spec) for spec in scenario.server_held_warnings]
+                        if prop == 'server_wire'
+                        else []
+                    )
                     params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key, marks=marks))
     return params
 
@@ -1563,15 +1575,59 @@ async def test_conversation_store_regenerate_after_reload(protocol: Protocol, js
     assert [len(messages) for messages in seen] == [1, 1]
 
 
+REDACTED_CLIENT_TOOL_RESULTS: dict[Protocol, dict[str, str]] = {
+    'vercel': {'state': 'output-available', 'output': '[REDACTED]'},
+    'agui': {'role': 'tool', 'content': '[REDACTED]'},
+}
+"""What a client holds for a `'redacted'` tool's result: the AI SDK's tool part, or AG-UI's tool message."""
+
+
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_redacted_tool_result_completes_the_client_tool_call(protocol: Protocol, js_driver: JSDriver) -> None:
+    """A `'redacted'` tool's placeholder result completes the call in the real client, streamed and after a reload.
+
+    A frontend renders a tool call as running until the client holds its result, so the placeholder has to land
+    where a result would. The history is held on the server, so the model still gets the real result.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return _tool_call_script(messages, info)
+
+    agent, _ = Scenario(id='redacted_tool', script=script, setup=_get_weather).agent()
+    session = f'redacted-tool-{protocol}'
+    client = CLIENTS[protocol](
+        js_driver, session, {'manage_message_history': 'server', 'default_ui_visibility': 'redacted'}
+    )
+
+    adapter = client.adapter(agent, client.submit('Question 1', None))
+    results: list[AgentRunResult[Any]] = []
+    encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream(on_complete=results.append))]
+    [result] = results
+    streamed = client.receive(encoded)['messages']
+    # The page reloads: the app hydrates the client from the server's history.
+    reloaded = json.loads(client.submit('Question 2', result.all_messages()))['messages']
+
+    expected = REDACTED_CLIENT_TOOL_RESULTS[protocol]
+    for messages in (streamed, reloaded):
+        entries = [part for message in messages for part in message['parts']] if protocol == 'vercel' else messages
+        tool_result = next(entry for entry in entries if entry.get('toolCallId') == 'call-1')
+        assert {key: tool_result[key] for key in expected} == expected
+        assert 'Sunny in Paris' not in json.dumps(messages)
+
+    # The model got the real result.
+    assert any('Sunny in Paris' in str(part) for message in seen[-1] for part in message.parts)
+
+
 def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
     """Keeping the history on the server leaves out every loss a client round trip has, but one.
 
     The records a client can't be trusted to send back (#11184) never leave the server in that mode: append-mode
-    instruction records, `no_output` feedback in the system voice, and activity records `@ag-ui/client` drops. So
-    no scenario records a `server_wire` gap except two that the stored history itself causes: the earlier-run
-    enqueued system prompt, which the adapter's own `ReinjectSystemPrompt(replace_existing=True)` replaces even in
-    the stored history (tracked on #11184), and an unanswered request the stored history ends with, which the client
-    sends again (tracked on #11031).
+    instruction records, `no_output` feedback in the system voice, an earlier run's enqueued system prompt, and
+    activity records `@ag-ui/client` drops. So no scenario records a `server_wire` gap except one that the stored
+    history itself causes: an unanswered request the stored history ends with, which the client sends again
+    (tracked on #11031).
     `test_server_held_history_wire_request` holds every other scenario to the server-only requests.
     """
     client_wire_gaps = {scenario.id for scenario in SCENARIOS for key in scenario.gaps if key[0] == 'wire'}
@@ -1581,10 +1637,7 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
         for key, reason in scenario.gaps.items()
         if key[0] == 'server_wire'
     }
-    assert server_wire_gaps == {
-        'enqueued_system_prompt': _REINJECTED_SYSTEM_PROMPT,
-        'withdrawn_settings_change': _UNANSWERED_STORED_TAIL,
-    }
+    assert server_wire_gaps == {'withdrawn_settings_change': _UNANSWERED_STORED_TAIL}
     assert sorted(client_wire_gaps - server_wire_gaps.keys()) == snapshot(
         [
             'appended_instructions',
@@ -1595,6 +1648,7 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
             'compaction_boundary',
             'compaction_boundary_appended_instructions',
             'enqueued_messages',
+            'enqueued_system_prompt',
             'forged_framework_voice',
             'mid_run_tool_addition',
             'no_output_feedback',
@@ -1602,4 +1656,145 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
             'structured_content',
             'tool_availability_delta',
         ]
+    )
+
+
+async def test_vercel_discarded_tool_call_never_reaches_on_tool_call(js_driver: JSDriver) -> None:
+    """A tool call that a run error discarded doesn't reach the AI SDK client's `onToolCall`, so a frontend never runs it.
+
+    The run errors while the call is still streaming its args. `tool-input-available` would have the client run the
+    call through `onToolCall`, so the adapter closes it with `tool-input-error`, which leaves it in `output-error`.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='frontend_tool', json_args='{"query": "hi"}', tool_call_id='call_1')}
+        # A second call trips the usage limit mid-stream, so the run errors before `call_1` is dispatched.
+        while True:  # unbounded loop so the aborted stream leaves no uncovered exit branch
+            yield {1: DeltaToolCall(name='frontend_tool', json_args=' '.join(f'word{i}' for i in range(40)))}
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    client = VercelClient(js_driver, 'discarded-tool-call', {})
+    adapter = client.adapter(agent, client.submit('Hello', None))
+    encoded = [
+        chunk
+        async for chunk in adapter.encode_stream(adapter.run_stream(usage_limits=UsageLimits(output_tokens_limit=10)))
+    ]
+    # Straight to the driver: `Client.receive` asserts the client finished without an error.
+    result = js_driver.request('vercel.receive', session=client.session, **client.stream(encoded))
+
+    assert result['error'] == snapshot(
+        'Error: Exceeded the output_tokens_limit of 10 (output_tokens=44). Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
+    )
+    assert result['toolCalls'] == []
+    [tool_part] = [part for part in result['messages'][-1]['parts'] if part['type'] == 'tool-frontend_tool']
+    assert tool_part == snapshot(
+        {
+            'type': 'tool-frontend_tool',
+            'toolCallId': 'call_1',
+            'state': 'output-error',
+            'rawInput': {'query': 'hi'},
+            'errorText': 'Tool execution was interrupted by an error.',
+        }
+    )
+
+    # Sent back, the call keeps its arguments, which the AI SDK holds as `rawInput` only.
+    sent = client.received(client.adapter(agent, client.submit('Hello again', None)), []).sent
+    assert [part for message in sent for part in message.parts if part.part_kind in ('tool-call', 'tool-return')] == (
+        snapshot(
+            [
+                ToolCallPart(tool_name='frontend_tool', args={'query': 'hi'}, tool_call_id='call_1'),
+                ToolReturnPart(
+                    tool_name='frontend_tool',
+                    content='Tool execution was interrupted by an error.',
+                    tool_call_id='call_1',
+                    timestamp=IsDatetime(),
+                    outcome='failed',
+                ),
+            ]
+        )
+    )
+
+
+async def test_vercel_skipped_tool_call_never_reaches_on_tool_call(js_driver: JSDriver) -> None:
+    """A function tool call skipped because the output tool already ended the run doesn't reach `onToolCall`.
+
+    With `end_strategy='early'`, the run records a "Tool not executed" stub for the call. `tool-input-available` would
+    have the client run it through `onToolCall`, so the adapter closes it with `tool-input-error` instead.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='final_result', json_args='{"response": "done"}', tool_call_id='output_call')}
+        yield {1: DeltaToolCall(name='frontend_tool', json_args='{"query": "hi"}', tool_call_id='skipped_call')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=ToolOutput(str), end_strategy='early')
+
+    @agent.tool_plain
+    def frontend_tool(query: str) -> str:
+        raise NotImplementedError  # never called: the run skips it
+
+    client = VercelClient(js_driver, 'skipped-tool-call', {})
+    adapter = client.adapter(agent, client.submit('Hello', None))
+    result = client.receive([chunk async for chunk in adapter.encode_stream(adapter.run_stream())])
+
+    # The output tool call reaches `onToolCall` like any other output tool call; the skipped call must not.
+    assert result['toolCalls'] == ['output_call']
+    [tool_part] = [part for part in result['messages'][-1]['parts'] if part['type'] == 'tool-frontend_tool']
+    assert tool_part == snapshot(
+        {
+            'type': 'tool-frontend_tool',
+            'toolCallId': 'skipped_call',
+            'state': 'output-error',
+            'rawInput': {'query': 'hi'},
+            'errorText': 'Tool not executed - a final result was already processed.',
+            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'success'}},
+        }
+    )
+
+
+async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_driver: JSDriver) -> None:
+    """An output tool call a cancelled run cut off reloads with its arguments, provider metadata and `'interrupted'` outcome.
+
+    The AI SDK keeps the `providerMetadata` of the `tool-input-error` chunk that closes the call as the part's
+    `resultProviderMetadata`, so the request has to accept it and loading has to read the outcome claim from it. A
+    unit test of the stream: no model in the test suite streams a tool call with an `id`, so the events are built by
+    hand, as the base class sends them for an output tool call the cancellation cut off before its call event.
+    """
+    call = ToolCallPart('final_result', {'response': 'done'}, tool_call_id='out_1', id='fc_1', provider_name='openai')
+
+    async def events() -> AsyncIterator[AgentStreamEvent]:
+        yield PartStartEvent(index=0, part=call)
+        yield PartEndEvent(index=0, part=call)
+        yield OutputToolResultEvent(
+            ToolReturnPart('final_result', INTERRUPTED_TOOL_RETURN_CONTENT, tool_call_id='out_1', outcome='interrupted')
+        )
+
+    client = VercelClient(js_driver, 'interrupted-output-call', {})
+    client.submit('Hello', None)
+    event_stream = VercelAIEventStream[None, Any](sdk_version=6)
+    result = client.receive(
+        [chunk async for chunk in event_stream.encode_stream(event_stream.transform_stream(events()))]
+    )
+    assert result['toolCalls'] == []
+
+    agent = Agent(FunctionModel(_text_script))
+    sent = client.received(client.adapter(agent, client.submit('Hello again', None)), []).sent
+    assert [part for message in sent for part in message.parts if part.part_kind in ('tool-call', 'tool-return')] == (
+        snapshot(
+            [
+                ToolCallPart(
+                    tool_name='final_result',
+                    args={'response': 'done'},
+                    tool_call_id='out_1',
+                    id='fc_1',
+                    provider_name='openai',
+                ),
+                ToolReturnPart(
+                    tool_name='final_result',
+                    content='The tool call was interrupted before a result was produced.',
+                    tool_call_id='out_1',
+                    timestamp=IsDatetime(),
+                    outcome='interrupted',
+                ),
+            ]
+        )
     )
