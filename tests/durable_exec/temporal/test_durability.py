@@ -2439,7 +2439,9 @@ async def test_durability_request_timeout_cancels_the_model_activity(client: Cli
 
     # The deadline replays from history, so a replayed run raises at the same point.
     await Replayer(
-        workflows=[RequestTimeoutWorkflow], workflow_runner=UnsandboxedWorkflowRunner(), plugins=[AgentPlugin(agent)]
+        workflows=[RequestTimeoutWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
     ).replay_workflow(history)
 
 
