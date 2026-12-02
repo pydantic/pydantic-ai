@@ -70,6 +70,7 @@ If douwebot already reviewed the head, triage its findings in step 4; otherwise 
 A maintainer can pass a head despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
 The label passes only the `PR Review Checks` status: each finding still needs its reply for `Gate: review findings dispositioned`.
 Never apply `pr-review-checks:accepted` yourself.
+Never approve a pull request that changes a compliance-locked file, even when you post as a maintainer, and never change a [compliance-locked](../../../.github/workflows/AGENTS.md#pr-metadata-gates-enforce-the-merge-bar) file to make a test pass: hand the failure to a maintainer.
 `PR Review Checks` posts as `github-actions[bot]` with its own `<!-- pr-review-checks run=… head=… -->` receipt. Its comments are not douwebot comments.
 
 ### Who merges

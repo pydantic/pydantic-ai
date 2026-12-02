@@ -317,6 +317,17 @@ A clean OpenCode fallback approval satisfies the same gate as a Claude approval.
 An `engine=opencode-zai` review from before the Coding Plan moved to `glm-5.4` names `glm-5.3-flash` in its attribution.
 The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_ATTRIBUTIONS` in `publish_douwebot_review.py` lists the earlier ones.
 
+`Gate: compliance lock` fails a PR that adds, changes, deletes or renames a file in `LOCKED_PATHS` of
+`.github/scripts/compliance_lock.py`, which lists the module itself, until a maintainer other than its author approves
+its head in a review. The approval counts when GitHub records it on the current head, from a `User` with write access,
+and after GitHub last received that head: after the PR's newest `ci.yml` run on that head and after any force push.
+GitHub records the commit a review approved, so deleting workflow runs can't make an approval of another commit count.
+The time check stays because GitHub can move an earlier review's `commit_id` to the head on a later push. It's the
+newest run, since a branch can leave a commit and later return to it by a fast-forward, which records no force push.
+Both are GitHub's own times; commit dates aren't read. A push after the approval needs a new approval. A fork PR's
+runs aren't linked to it, so the gate fails closed there. The gate runs default-branch code like the others, so a PR
+can't loosen it for itself.
+
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.
 The reply's first line that starts with one of these forms answers the finding:
@@ -717,13 +728,15 @@ scheduled run reads the new value without a pull request.
 
 # Code owners review dependency, CI config and durable runtime changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns four scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the durable runtime owners see every ownership change.
+  rest of the directory. `CODEOWNERS` itself is an exception: `@DouweM` and `@adtyavrdhn` own it
+  too, so the durable runtime owners see every ownership change. `scripts/compliance_lock.py` is the other.
+- **The compliance-locked files** that `.github/scripts/compliance_lock.py` lists, owned by all four maintainers;
+  `Gate: compliance lock` gates them.
 - **The durable runtime and its deep harness integrations**, owned by `@DouweM` and `@adtyavrdhn`
   only: the runtime under `pydantic_ai_slim/pydantic_ai/durable_exec/`, every harness durable
   engine (a `BaseDurabilityCapability` subclass), the harness's shared durable helper, and the
