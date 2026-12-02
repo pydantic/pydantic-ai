@@ -29,7 +29,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import load_project_dotenv, untrusted_notice
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables, untrusted_notice
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import (
@@ -417,7 +417,10 @@ async def _decide_trust(
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
         ask = partial(ask_trust, console=console)
-    trusted = await ask(await to_thread.run_sync(describe, trust, Path(shell.session.workspace)))
+    details = await to_thread.run_sync(describe, trust, Path(shell.session.workspace))
+    if (dotenv := await to_thread.run_sync(pending_variables)) is not None:
+        details = f'{details}\n{dotenv}'
+    trusted = await ask(details)
     if trusted is None:
         console.print(
             "Untrusted for this session: instruction files and skills reach the model as the repository's. "

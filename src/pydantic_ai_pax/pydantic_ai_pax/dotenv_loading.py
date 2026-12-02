@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
 PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
 """What `paths.py` reads, directly or through `Path.home()`, to locate Pax's config and state folders."""
@@ -47,6 +47,35 @@ def _nearest_dotenv_in_scope() -> str:
         )
         return ''
     return path
+
+
+def _disabled() -> bool:
+    """Whether `PYTHON_DOTENV_DISABLED` turns `.env` loading off, as `load_dotenv` reads it."""
+    return os.getenv('PYTHON_DOTENV_DISABLED', '').casefold() in {'1', 'true', 't', 'yes', 'y'}
+
+
+def pending_variables(*, limit: int = 8) -> str | None:
+    """Say which variables a Yes at the trust prompt would apply from the `.env`, by name and never by value.
+
+    `None` when there is no `.env` that `load_project_dotenv` would load, or nothing in it that it applies.
+    """
+    from pydantic_ai_pax.runtime.workspace_trust import trust_scope
+    from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+    try:
+        path = find_dotenv(usecwd=True)
+        if _disabled() or not path or not Path(path).is_file():
+            return None
+        if trust_scope(Path(path).parent).key != trust_scope(Path.cwd()).key:
+            return None
+        names = [name for name in dotenv_values(path) if name not in PATH_VARIABLES]
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not names:
+        return None
+    shown = ', '.join(terminal_text(name, keep='') for name in names[:limit])
+    more = f' and {len(names) - limit} more' if len(names) > limit else ''
+    return f'`.env` sets {shown}{more}. Answering Yes applies {"it" if len(names) == 1 else "them"} to this session.'
 
 
 def load_project_dotenv() -> None:

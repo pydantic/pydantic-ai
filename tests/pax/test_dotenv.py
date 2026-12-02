@@ -17,7 +17,7 @@ from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUs
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import load_project_dotenv
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables
 from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -165,6 +165,18 @@ def test_untrusted_folder_dotenv_is_not_loaded(
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
 
+def test_untrusted_folder_dotenv_is_not_loaded_interactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+) -> None:
+    """With a terminal to ask in, the `.env` waits for the trust prompt, which prints no notice here."""
+    # `capsys` replaces `sys.stdout`, whose `isatty()` is `False`.
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: True)
+    assert launch(monkeypatch, folder, tmp_path / 'config.db') == [None]
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert capsys.readouterr().err == ''
+
+
 @LAUNCHES
 def test_trusted_folder_dotenv_is_loaded_headless(
     tmp_path: Path,
@@ -196,6 +208,71 @@ async def test_dotenv_loads_after_yes_at_the_trust_prompt(
     finally:
         await shell.close('exit')
     assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
+
+
+async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / '.env').write_text(
+        'OPENAI_BASE_URL=https://secret.example\nCLAI_MODEL=secret-model\nHOME=/secret/home\nBARE\n'
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    asked: list[str] = []
+
+    async def no(details: str) -> bool:
+        asked.append(details)
+        return False
+
+    shell = shell_in(project, store)
+    try:
+        await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=no)
+    finally:
+        await shell.close('exit')
+    [details] = asked
+    assert '`.env` sets OPENAI_BASE_URL, CLAI_MODEL, BARE. Answering Yes applies them to this session.' in details
+    assert 'secret' not in details
+    assert 'HOME' not in details
+
+
+@pytest.mark.parametrize(
+    ('content', 'expected'),
+    [
+        (None, None),
+        ('', None),
+        ('HOME=/x\n', None),
+        ('ONE=1\n', '`.env` sets ONE. Answering Yes applies it to this session.'),
+        (
+            ''.join(f'V{n}=1\n' for n in range(10)),
+            '`.env` sets V0, V1, V2, V3, V4, V5, V6, V7 and 2 more. Answering Yes applies them to this session.',
+        ),
+    ],
+)
+def test_pending_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: str | None
+) -> None:
+    (tmp_path / '.git').mkdir()
+    if content is not None:
+        (tmp_path / '.env').write_text(content)
+    monkeypatch.chdir(tmp_path)
+    assert pending_variables() == expected
+
+
+def test_pending_variables_skips_what_would_not_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    (tmp_path / '.env').write_text('ONE=1\n')
+    monkeypatch.chdir(checkout)
+    assert pending_variables() is None, 'a `.env` above the repository is not covered by its trust'
+    (checkout / '.env').write_text('ONE=1\n')
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
+    assert pending_variables() is None
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    (checkout / '.env').write_bytes(b'ONE=\xff\n')
+    assert pending_variables() is None, 'an unreadable `.env` is reported when it loads, not at the prompt'
 
 
 async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
