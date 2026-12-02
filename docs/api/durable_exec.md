@@ -6,6 +6,8 @@
 
 ::: pydantic_ai.durable_exec.prefect
 
+::: pydantic_ai.durable_exec.hatchet
+
 # `pydantic_ai.durable_exec.conformance`
 
 ::: pydantic_ai.durable_exec.conformance

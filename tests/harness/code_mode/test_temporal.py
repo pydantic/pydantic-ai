@@ -32,7 +32,7 @@ import re
 import subprocess
 import sys
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -157,9 +157,13 @@ async def client(temporal_env: WorkflowEnvironment) -> Client:
 
 
 @pytest.fixture
-async def temporal_monty_relay() -> AsyncIterator[None]:  # pragma: lax no cover -- only the skipped test uses it
-    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with."""
-    async with serve_monty_relay(MONTY_RELAY_PORT):
+def temporal_monty_relay() -> Iterator[None]:
+    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with.
+
+    The relay runs on its own event loop: CI sets `TEMPORAL_DEBUG`, which runs workflows on the test loop,
+    and a workflow blocks on the portal while it waits for the relay, so a relay on the test loop never answers.
+    """
+    with start_blocking_portal() as portal, portal.wrap_async_context_manager(serve_monty_relay(MONTY_RELAY_PORT)):
         yield
 
 
@@ -247,10 +251,7 @@ code_mode_agent = Agent(
 _request_id: contextvars.ContextVar[str] = contextvars.ContextVar('request_id', default='unset')
 
 
-# Only the skipped relay test calls this `os_access` (#14674).
-def _workflow_os(
-    *, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object
-) -> object:  # pragma: lax no cover
+def _workflow_os(*, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object) -> object:
     if name == 'datetime.now':
         # Raises "Not in workflow event loop" anywhere but the workflow's own thread.
         return workflow.now()
@@ -784,9 +785,9 @@ class RemoteCodeModeWorkflow:
 
     @workflow.run
     async def run(self, prompt: str) -> str:
-        _request_id.set('req-42')  # pragma: no cover
-        result = await remote_code_mode_agent.run(prompt)  # pragma: no cover
-        return str(result.output)  # pragma: no cover
+        _request_id.set('req-42')
+        result = await remote_code_mode_agent.run(prompt)
+        return str(result.output)
 
 
 class Total(BaseModel):
@@ -1060,7 +1061,6 @@ async def test_remote_checkout_backoff_replays_without_workflow_timer(client: Cl
     assert not any(event.HasField('timer_started_event_attributes') for event in history.events)
 
 
-@pytest.mark.skip(reason='Hangs in CI under xdist: https://github.com/pydantic/pydantic-ai/issues/14674')
 @pytest.mark.usefixtures('temporal_monty_relay')
 async def test_code_mode_runs_remotely_in_temporal_workflow(client: Client) -> None:
     """Remote workers run and replay in a workflow like local ones do.
