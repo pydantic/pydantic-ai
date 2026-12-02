@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "pax 0.x, not a break: `MCPPlugin.__init__` now passes `notify=` when it builds `MCPServers`, so a server whose requested authority is capped is announced in the console. The attribute is still the plugin's `MCPServers`, with the same type and behavior for callers.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14977"
+}
