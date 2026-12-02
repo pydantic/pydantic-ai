@@ -5528,7 +5528,7 @@ async def test_cloudflare_url_reference():
             provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
         )
         with patch(
-            'pydantic_ai.images.cloudflare.download_item',
+            'pydantic_ai.images.cloudflare._download_item',
             AsyncMock(return_value={'data': CLOUDFLARE_PNG, 'data_type': 'image/png'}),
         ):
             await model.generate('A landscape', images=[ImageUrl('https://example.com/image.png')])
