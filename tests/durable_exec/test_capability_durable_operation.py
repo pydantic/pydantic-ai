@@ -58,6 +58,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import (
@@ -1994,21 +1995,45 @@ class DurableProcessHistory(AbstractCapability[Any]):
 
     @durable_operation('process_history')
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        return messages[-1:]
+        return [
+            message
+            for message in messages
+            if not (
+                isinstance(message, ModelRequest)
+                and any(isinstance(part, UserPromptPart) and part.content == 'earlier' for part in message.parts)
+            )
+        ]
 
 
 async def test_decorated_process_history_runs_as_one_durable_operation_per_step() -> None:
     """The `process_history` hook itself can be a durable operation; its result is sent and replaces the history."""
+
+    def call_noop_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+            return ModelResponse(parts=[TextPart('answered')])
+        return ModelResponse(parts=[ToolCallPart('noop')])
+
     agent = Agent(
-        TestModel(call_tools=[]), name='trimmed', capabilities=[DurableProcessHistory(), RecordingDurability()]
+        FunctionModel(call_noop_then_answer),
+        name='trimmed',
+        capabilities=[DurableProcessHistory(), RecordingDurability()],
     )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'done'
 
     result = await agent.run('latest', message_history=[ModelRequest(parts=[UserPromptPart('earlier')])])
 
     durability = RecordingDurability.from_agent(agent)
     assert durability is not None
-    assert [name for name, _ in durability.calls if '__capability__' in name] == [
-        'trimmed__capability__trim.process_history'
+    # Two request steps (the tool call, then the answer), each with one durable `process_history` unit.
+    assert [name for name, _ in durability.calls if '__capability__' in name or name == 'trimmed__model.request'] == [
+        'trimmed__capability__trim.process_history',
+        'trimmed__model.request',
+        'trimmed__capability__trim.process_history',
+        'trimmed__model.request',
     ]
     model_call = next(cache_key for name, cache_key in durability.calls if name == 'trimmed__model.request')
     sent = cast(list[ModelMessage], model_call[1])

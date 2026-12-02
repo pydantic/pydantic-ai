@@ -6,6 +6,7 @@ provider sees anything a recording would pin.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -149,7 +150,9 @@ def _both_wrapped(a: AbstractCapability[Any], b: AbstractCapability[Any]) -> lis
 
 
 @pytest.mark.parametrize('arrange', [_plain, _each_wrapped, _both_wrapped])
-async def test_each_capability_processes_history_right_before_its_before_model_request(arrange: Any):
+async def test_each_capability_processes_history_right_before_its_before_model_request(
+    arrange: Callable[[AbstractCapability[Any], AbstractCapability[Any]], list[AbstractCapability[Any]]],
+):
     """At each capability's position: its `process_history`, then its `before_model_request`, through wrappers too.
 
     A processor gets what the hooks ahead of it left, including a later capability's request-only note, and its
