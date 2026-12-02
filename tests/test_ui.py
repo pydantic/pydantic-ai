@@ -1565,18 +1565,29 @@ def test_sanitize_messages_drops_files_api_urls_by_default():
     ],
 )
 def test_sanitize_messages_files_api_url_forms(url: str, kept: bool):
+    """Each URL form is dropped or kept alike in user content and nested in a tool return."""
     item = DocumentUrl(url=url, media_type='application/pdf')
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=['look', item])])]
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=['look', item])]),
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='fetch', tool_call_id='call-1', content=['see file', {'file': item}])]
+        ),
+    ]
 
     adapter = _make_dummy_adapter(messages)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         sanitized = adapter.sanitize_messages(adapter.messages)
 
-    assert isinstance(sanitized[0], ModelRequest)
-    user_part = sanitized[0].parts[0]
+    user_request, tool_request = sanitized
+    assert isinstance(user_request, ModelRequest)
+    user_part = user_request.parts[0]
     assert isinstance(user_part, UserPromptPart)
     assert user_part.content == (['look', item] if kept else ['look'])
+    assert isinstance(tool_request, ModelRequest)
+    tool_return = tool_request.parts[0]
+    assert isinstance(tool_return, ToolReturnPart)
+    assert tool_return.content == (['see file', {'file': item}] if kept else ['see file', {}])
     assert any("provider(s) ['google']" in str(warning.message) for warning in caught) is not kept
 
 
