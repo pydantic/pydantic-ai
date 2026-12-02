@@ -109,23 +109,13 @@ _RUN_FOLDER: ContextVar[Workspace | None] = ContextVar('pax_run_folder', default
 """The session's folder as its `LocalWorkspace` gives it its files, whatever workspace the run itself works in."""
 
 
-async def authority_of(path: str | Path) -> Authority:
-    """The `authority` the running session gives the file at `path`: that of its `LocalWorkspace`'s `authority_of`.
-
-    The session's folder, which folder trust sets, and its files; a path outside it is `'none'`, as for any
-    `Workspace`. `'operator'` outside a session's run. It reads the folder's workspace even when a `/sandbox`
-    conversation's run works in the sandbox's own.
-    """
-    if (folder := _RUN_FOLDER.get()) is None:
-        return 'operator'
-    return await folder.authority_of(str(path))
-
-
 async def authority_of_ancestor_file(path: Path) -> Authority:
-    """`authority_of` for a file that may sit in a folder above the session's, up to the repository root.
+    """The `authority` the running session gives the file at `path`, in its folder or one above it up to the repo root.
 
-    Such a file has the level the session gives its own folder, as for the instruction files `RepoContext` walks up to,
-    unless the folder's `path_authority` names it.
+    The session folder's `LocalWorkspace` gives its files the level folder trust sets. A file in a folder above it has
+    that same level, as for the instruction files `RepoContext` walks up to, unless the folder's `path_authority`
+    names it. `'operator'` outside a session's run. It reads the folder's workspace even when a `/sandbox`
+    conversation's run works in the sandbox's own.
     """
     if (folder := _RUN_FOLDER.get()) is None:
         return 'operator'
@@ -1209,7 +1199,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def _run_folder(self) -> Generator[None]:
-        """Keep the folder workspace that `_add_local_workspace` sets for `authority_of` to one run."""
+        """Keep the folder workspace that `_add_local_workspace` sets for `authority_of_ancestor_file` to one run."""
         token = _RUN_FOLDER.set(_RUN_FOLDER.get())
         try:
             yield
@@ -1219,7 +1209,7 @@ class Session(Generic[DepsT, OutputT]):
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        It reads `trust` once, for that workspace and for the run's `authority_of`, inside `_run_folder`.
+        It reads `trust` once, for that workspace and for the run's `authority_of_ancestor_file`, inside `_run_folder`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
