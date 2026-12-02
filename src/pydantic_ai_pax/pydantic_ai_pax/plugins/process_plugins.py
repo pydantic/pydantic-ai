@@ -15,6 +15,7 @@ import os
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
@@ -113,6 +114,30 @@ def same_plugin(declaration: PluginSettings, shipped: PluginSettings | None) -> 
     if shipped is None:
         return False
     return declaration.model_copy(update={'enabled': True}) == shipped.model_copy(update={'enabled': True})
+
+
+@dataclass(kw_only=True)
+class DeclaredPlugin:
+    """One declared plugin with its path and origin, without loading it."""
+
+    declaration: PluginSettings
+    path: Path | None
+    builtin: bool = False
+    project: bool = False
+
+    @property
+    def name(self) -> str:
+        """The plugin id used by `/plugins` commands."""
+        return self.declaration.id
+
+    @property
+    def source(self) -> str:
+        """The file path for drop-in plugins, otherwise the import string."""
+        if self.path is not None:
+            return str(self.path)
+        if self.project:
+            return f'{self.declaration.factory} (project)'
+        return f'{self.declaration.factory} (built-in)' if self.builtin else self.declaration.factory
 
 
 class PromptInputs(Protocol):
@@ -456,6 +481,19 @@ class ProcessPlugins(Generic[DepsT]):
         """Take `name` out of a launch limited to `only`, once `/plugins remove` removes it for good."""
         if self.only is not None:
             self.only.discard(name)
+
+    def declared_entries(self, project: Mapping[str, PluginSettings], *, console: Console) -> list[DeclaredPlugin]:
+        """Every declaration a session with `project` sees, sorted by name, with its path and origin."""
+        declared = self.declared(project, console=console)
+        return [
+            DeclaredPlugin(
+                declaration=declaration,
+                path=Path(declaration.path) if declaration.path is not None else None,
+                builtin=same_plugin(declaration, self.builtin.get(name)),
+                project=same_plugin(declaration, project.get(name)),
+            )
+            for name, declaration in sorted(declared.items())
+        ]
 
     def check_launch(self, project: Mapping[str, PluginSettings], *, console: Console) -> None:
         """Fail on a `launch` or `only` name that no declaration a session with `project` sees has, listing them.

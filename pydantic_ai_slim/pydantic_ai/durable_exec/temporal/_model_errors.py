@@ -25,6 +25,7 @@ from temporalio import activity
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
+from ..._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from ..._unsupported_settings import raised_for_fallback
 from ...exceptions import (
     ModelAPIError,
@@ -52,6 +53,11 @@ _STREAMED_KEY = 'pydantic_ai_streamed_before_failing'
 """The detail that holds what a streamed request produced before the error ended it; see `mark_streamed_before_failing`."""
 
 _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
+
+_ATTEMPT_TIMING_KEY = 'pydantic_ai_attempt_timing'
+"""The detail that holds when the activity's model request started and how long it ran; see `mark_attempt_timing`."""
+
+_attempt_timing_adapter: TypeAdapter[AttemptTiming] = TypeAdapter(AttemptTiming)
 
 _RETRY_MODEL_REQUEST_KEY = 'pydantic_ai_retry_model_request'
 """Marks the `ApplicationError` detail that holds a `RetryModelRequest`'s model name."""
@@ -99,7 +105,7 @@ def model_errors_as_application_errors(
         # at the same model would raise it again.
         raise ApplicationError(
             str(warning),
-            {_UNSUPPORTED_SETTING_KEY: str(warning)},
+            {_UNSUPPORTED_SETTING_KEY: str(warning), **_timing_detail(warning)},
             type=UnsupportedSettingWarning.__name__,
             non_retryable=True,
         ) from warning
@@ -121,7 +127,20 @@ def _crossing_details(error: ModelAPIError) -> tuple[dict[str, Any], ...]:
     detail: dict[str, Any] = {_DETAILS_KEY: encoded}
     if (streamed := streamed_before_failing(error)) is not None:
         detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
-    return (detail,)
+    return ({**detail, **_timing_detail(error)},)
+
+
+def _timing_detail(error: BaseException) -> dict[str, Any]:
+    """The detail that carries the timing `mark_attempt_timing` put on `error`, if any."""
+    if (timing := attempt_timing(error)) is None:
+        return {}
+    return {_ATTEMPT_TIMING_KEY: _attempt_timing_adapter.dump_python(timing, mode='json')}
+
+
+def _restore_timing(error: BaseException, detail: dict[str, Any]) -> None:
+    """Mark `error` with the timing the activity measured, if `detail` carries it."""
+    if (timing := detail.get(_ATTEMPT_TIMING_KEY)) is not None:
+        mark_attempt_timing(error, _attempt_timing_adapter.validate_python(timing))
 
 
 def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
@@ -217,13 +236,18 @@ def _rebuild(application_error: ApplicationError) -> ModelAPIError | Unsupported
         return None
     detail = cast(dict[str, Any], details[0])
     if isinstance(message := detail.get(_UNSUPPORTED_SETTING_KEY), str):
-        return UnsupportedSettingWarning(message)
+        warning = UnsupportedSettingWarning(message)
+        _restore_timing(warning, detail)
+        return warning
     encoded = detail.get(_DETAILS_KEY)
     if not isinstance(encoded, dict):
         return None
     error = _decode(cast(dict[str, Any], encoded))
-    if error is not None and (streamed := detail.get(_STREAMED_KEY)) is not None:
+    if error is None:
+        return None
+    if (streamed := detail.get(_STREAMED_KEY)) is not None:
         mark_streamed_before_failing(error, _response_adapter.validate_python(streamed))
+    _restore_timing(error, detail)
     return error
 
 
