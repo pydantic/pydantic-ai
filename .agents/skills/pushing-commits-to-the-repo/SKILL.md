@@ -98,6 +98,7 @@ For a removed PR, comment that it is ready to re-enqueue once its current head m
 
 A merge-queue removal posts no comment and leaves the PR open. Detect it as a new `removed_from_merge_queue` event in `gh api --paginate repos/pydantic/pydantic-ai/issues/<number>/timeline` while the PR is still open; a merge logs the same event.
 Diagnose the failed jobs of the PR's newest `merge_group` run (`head_branch` `gh-readonly-queue/main/pr-<number>-<sha>`) as step 2 of "After you push — the loop" requires.
+A merge group cancels its run once a job fails or times out, so most of its cancelled jobs neither passed nor failed. The `cancel-after-<job>` job that ran names the cause; a timed-out job also ends `cancelled`, and its log says it exceeded the maximum execution time.
 After diagnosing, post a PR comment that names each failed job and its cause, with evidence: your fix commit, a known flake, or a failure already on `main`.
 [Who merges](#who-merges) says whether you re-enqueue it.
 
@@ -152,6 +153,13 @@ Follow the title and template rules in the root `AGENTS.md`.
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+
+A delta that states or implies a security rule gets a human's eye before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
+non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
+that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
+every PR, the prose-only documentation path included, which is where such sentences are usually
+written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
