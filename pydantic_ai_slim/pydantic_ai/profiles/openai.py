@@ -352,7 +352,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     """Whether a streamed Chat Completions response must include a non-null `finish_reason`. Default: `False`.
 
     When enabled, reaching clean EOF before any chunk supplies a `finish_reason` raises
-    [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], instead of treating the response as a `'stop'`.
+    [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] with `phase='read'`, as a stream that was
+    cut off, instead of treating the response as a `'stop'`.
     This defaults to `False` because OpenAI-compatible APIs do not consistently guarantee the field."""
 
     openai_chat_streaming_repeats_usage_totals: bool
@@ -364,7 +365,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] enables it for `gemini*` model names, including
     through a custom `base_url`. A server that serves these names and reports per-chunk deltas instead would have its
-    usage under-reported, so turn this off in the model's profile."""
+    usage under-reported, so turn this off in the model's profile.
+
+    [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] enables it because Workers AI ends a
+    stream with the totals of the per-chunk counts before them. A stream that stops early reports only its last count."""
 
     openai_chat_completion_tokens_omit_reasoning: bool
     """Whether Chat Completions `usage` leaves reasoning tokens out of `completion_tokens` and counts them only in `total_tokens`. Default: `False`.
@@ -378,6 +382,13 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     openai_chat_supports_web_search: bool
     """Whether the model supports web search in Chat Completions API. Default: `False`."""
+
+    openai_chat_url_citation_content_offsets: bool
+    """Whether a Chat Completions `url_citation` annotation's offsets span the cited text. Default: `False`.
+
+    The Chat Completions counterpart of
+    [`openai_responses_url_citation_content_offsets`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_url_citation_content_offsets].
+    """
 
     openai_chat_audio_input_encoding: Literal['base64', 'uri']
     """The encoding to use for audio input in Chat Completions requests. Default: `'base64'`.
