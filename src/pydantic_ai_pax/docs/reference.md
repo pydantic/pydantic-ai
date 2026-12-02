@@ -2667,9 +2667,9 @@ activity, and failures each have their own role colour.
 #### Delegate models and review directory
 
 With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
-and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-4-5`,
-`chain:cheap`), for a sub-agent. Ask for it in your prompt: "use `openai:gpt-5.6` for the review". There is no setting
-for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
+and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
+`chain:cheap`), for a sub-agent. Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no
+setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
 do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.

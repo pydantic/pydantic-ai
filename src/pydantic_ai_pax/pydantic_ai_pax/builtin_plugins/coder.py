@@ -113,6 +113,10 @@ def _expand_home(value: str, *, home: Path) -> str:
     return (home / value[2:]).as_posix() if value.startswith('~/') else value
 
 
+def _is_clean_name(value: str) -> bool:
+    return bool(value) and value == value.strip() and value.isprintable()
+
+
 class CoderSettings(BaseModel):
     """Validated coding preferences, including explicitly selected agent folders."""
 
@@ -133,7 +137,10 @@ class CoderSettings(BaseModel):
     )
     delegate_models: dict[str, DelegateModel] = Field(
         default_factory=dict,
-        description='With Sub-agents enabled, offer named models or saved chains to delegate_task.',
+        description=(
+            'With Sub-agents enabled, offer named models or saved chains to delegate_task, '
+            'in place of the saved /model list.'
+        ),
     )
     review_agent: bool = Field(
         default=False,
@@ -174,7 +181,7 @@ class CoderSettings(BaseModel):
     @classmethod
     def valid_skill_names(cls, values: list[str]) -> list[str]:
         for value in values:
-            if not value or value != value.strip() or not value.isprintable():
+            if not _is_clean_name(value):
                 raise ValueError('Skill names must be nonempty, without surrounding whitespace or control characters.')
         # Harness compares skill names after NFKC normalization, so a name typed another way still matches.
         return [unicodedata.normalize('NFKC', value) for value in values]
@@ -183,7 +190,7 @@ class CoderSettings(BaseModel):
     @classmethod
     def valid_delegate_keys(cls, values: dict[str, DelegateModel]) -> dict[str, DelegateModel]:
         for key in values:
-            if not key or key != key.strip() or not key.isprintable():
+            if not _is_clean_name(key):
                 raise ValueError('Delegate model keys must be nonempty, without surrounding whitespace or controls.')
         return values
 
@@ -456,8 +463,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if self.settings.delegate_models or not self.settings.sub_agents or database is None:
             return ()
         names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        # Same key rule as `delegate_models`: skip empty, padded, or control-character rows so loading `coder` cannot fail.
-        names = [name for name in names if name and name == name.strip() and name.isprintable()]
+        names = [name for name in names if _is_clean_name(name)]
         try:
             configured = self.host.setting('model')
         except KeyError:
