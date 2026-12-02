@@ -205,7 +205,7 @@ Treat storage backends and durable execution infrastructure according to the dep
 
 Loading history must not change what a part grants. A value stored as tool output or other plain data must load as plain data, not as a `FileUrl`, an `UploadedFile` or another type that makes the server or a provider fetch with its own access. A third party that controls a tool result can otherwise plant a file reference that a later run resolves.
 
-Canonical guidance: [message history](docs/message-history.md), [persistence](docs/persistence.md), [durable execution](docs/durable_execution/overview.md), [Render Workflows](docs/harness/render-workflows.md#execution-limits), [Hatchet](docs/durable_execution/hatchet.md#task-access-and-retention), [harness memory](docs/harness/memory.md), [conversation search scope](docs/harness/conversation-search.md#scope), [work log](docs/harness/work-log.md#one-log-per-conversation), [Code Mode REPL state](docs/harness/code-mode.md#keep-the-repl-across-runs), and [step persistence](docs/harness/step-persistence.md).
+Canonical guidance: [message history](docs/message-history.md), [persistence](docs/persistence.md), [durable execution](docs/durable_execution/overview.md), [Render Workflows](docs/harness/render-workflows.md#execution-limits), [Hatchet](docs/durable_execution/hatchet.md#task-access-and-retention), [harness memory](docs/harness/memory.md), [conversation search scope](docs/harness/conversation-search.md#scope), [work log](docs/harness/work-log.md#one-log-per-conversation), [Code Mode REPL state](docs/harness/code-mode.md#keep-the-repl-across-runs), [step persistence](docs/harness/step-persistence.md), and [run user ID](docs/agent.md#run-user-id).
 
 ### Telemetry and secrets
 
