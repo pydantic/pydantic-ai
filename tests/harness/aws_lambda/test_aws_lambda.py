@@ -99,9 +99,14 @@ def build_agent(tool: Any, *, output_type: Any = None, **kwargs: Any) -> Agent[A
     return agent
 
 
-def user_prompts(messages: list[ModelMessage]) -> list[Any]:
-    """The content of every user prompt in `messages`, in order."""
-    return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+def user_prompts(messages: list[ModelMessage]) -> list[str]:
+    """The text of every user prompt in `messages`, in order."""
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
 
 class TestDurableRun:
