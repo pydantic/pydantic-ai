@@ -989,11 +989,12 @@ def _build_strict_deps(hatchet: Hatchet, name: str, *, deps_type_on_capability: 
         return ctx.deps.day.isoformat()
 
     if deps_type_on_capability:
-        durability = HatchetDurability[StrictDeps](hatchet, deps_type=StrictDeps)
+        # Without its own `deps_type`, the agent's deps are typed `object`, so only the capability's names `StrictDeps`.
+        durability = HatchetDurability[Any](hatchet, deps_type=StrictDeps)
         agent = Agent(
             _call_then_answer({'which_day': {}}),
             name=name,
-            toolsets=[FunctionToolset([which_day], id='tools')],
+            toolsets=[FunctionToolset[Any]([which_day], id='tools')],
             capabilities=[durability],
         )
     else:
