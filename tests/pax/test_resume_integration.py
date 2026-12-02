@@ -18,10 +18,10 @@ from rich.console import Console
 from termflow.tui.keys import Key
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, StepEvent, ToolEffectRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
@@ -96,6 +96,29 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
     assert (await service.usage(console=Console(file=StringIO()))).startswith('Retained history cost ')
     assert (await service.cost()).startswith('Retained history cost ')
 
+    # A saved conversation named by an earlier Pax version (naming_tokens > 0, no auxiliary_usage row)
+    # still notes its naming tokens in `/usage`; an unsaved session returns no legacy note.
+    unsaved_session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
+    unsaved_service = Sessions(session=unsaved_session, store=store, context=context)
+    assert await unsaved_service.usage(console=Console(file=StringIO())) == 'No usage yet.'
+    unsaved_service.close()
+
+    legacy = await store.save(
+        summary=ConversationSummary(workspace=str(tmp_path), naming_tokens=95),
+        messages=[
+            ModelRequest(parts=[UserPromptPart('legacy prompt')]),
+            ModelResponse(
+                parts=[TextPart('ok')],
+                model_name='gpt-4o',
+                usage=RequestUsage(input_tokens=10, output_tokens=5, cost=Decimal('0.0010')),
+            ),
+        ],
+    )
+    await session.resume(legacy.id)
+    legacy_usage = await service.usage(console=Console(file=StringIO(), width=120))
+    assert 'Background naming: 95 tokens (from an earlier Pax version; cost not recorded).' in legacy_usage
+    await session.resume(saved_id)
+
     # Background naming usage is included in `/usage`, `/cost`, and refreshed for the held session only.
     other = await store.save(
         summary=ConversationSummary(workspace=str(tmp_path)),
@@ -106,7 +129,13 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
         return NamingResult(
             name=SessionName(title='Other named'),
             tokens=60,
-            usage=RunUsage(requests=1, input_tokens=50, output_tokens=10, cost=Decimal('0.0005')),
+            responses=(
+                ModelResponse(
+                    parts=[TextPart('Other named')],
+                    model_name='gpt-4o-mini',
+                    usage=RequestUsage(input_tokens=50, output_tokens=10, cost=Decimal('0.0005')),
+                ),
+            ),
         )
 
     assert await service.namer.name(conversation_id=other.id, client=NamingClient(generate=generate_priced))

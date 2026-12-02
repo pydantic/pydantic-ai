@@ -210,6 +210,17 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
     return '\n'.join(lines)
 
 
+def ensure_private_file(path: Path) -> None:
+    """Create `path` and its parent directories with owner-only `0o600` permissions when it does not yet exist."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(descriptor)
+
+
 class SqliteSessionStore:
     """Local conversation heads with atomic compare-and-swap writes.
 
@@ -225,13 +236,7 @@ class SqliteSessionStore:
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(descriptor)
+        ensure_private_file(self.database)
         conn = sqlite3.connect(self.database, timeout=10)
         try:
             conn.create_function('casefold', 1, str.casefold, deterministic=True)

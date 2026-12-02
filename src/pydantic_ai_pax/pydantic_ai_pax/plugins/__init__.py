@@ -25,7 +25,7 @@ from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
@@ -36,10 +36,10 @@ from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_re
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime.auxiliary_usage import (
-    AuxiliaryUsage,
+    AuxiliaryUsage as AuxiliaryUsage,
     has_recorded_usage,
     merge_auxiliary_usage,
-    normalize_usage,
+    usage_from_messages,
 )
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
@@ -85,12 +85,11 @@ class Conversation(Protocol):
     async def record_usage(
         self,
         source: str,
-        usage: RunUsage | RequestUsage,
+        messages: Sequence[ModelMessage],
         *,
-        unpriced: Sequence[str] = (),
         conversation_id: str | None = None,
     ) -> None:
-        """Record auxiliary model usage under `source` beside the saved history without altering messages."""
+        """Record usage from the `ModelResponse`s in `messages` under `source` without altering retained history."""
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -620,19 +619,18 @@ class Transcript:
     async def record_usage(
         self,
         source: str,
-        usage: RunUsage | RequestUsage,
+        messages: Sequence[ModelMessage],
         *,
-        unpriced: Sequence[str] = (),
         conversation_id: str | None = None,
     ) -> None:
-        """Record auxiliary usage in memory for this transcript."""
+        """Record auxiliary usage from `messages` in memory for this transcript."""
         if conversation_id is not None and conversation_id != self.conversation_id:
             return
-        normalized = normalize_usage(usage)
-        if not has_recorded_usage(normalized):
+        usage, unpriced = usage_from_messages(messages)
+        if not has_recorded_usage(usage):
             return
         self._auxiliary_usage[source] = merge_auxiliary_usage(
-            self._auxiliary_usage.get(source), source, normalized, unpriced
+            self._auxiliary_usage.get(source), source, usage, unpriced
         )
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:

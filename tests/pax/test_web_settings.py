@@ -12,6 +12,7 @@ from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -310,7 +311,14 @@ def test_usage_and_cost_notices_carry_the_figures_they_report(make_web: MakeWeb)
         # Recorded auxiliary usage appears in both `/usage` and `/cost` web cards and totals.
         web_.portal.call(
             lambda: web_.shell.session.record_usage(
-                'compaction', RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0020'))
+                'compaction',
+                (
+                    ModelResponse(
+                        parts=[TextPart('summary')],
+                        model_name='gpt-4o-mini',
+                        usage=RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0020')),
+                    ),
+                ),
             )
         )
         web_.post('/api/input', {'text': '/cost'})

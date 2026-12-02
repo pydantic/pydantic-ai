@@ -52,7 +52,6 @@ from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
-from pydantic_ai_pax.runtime.auxiliary_usage import response_unpriced
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
@@ -318,6 +317,7 @@ def build_chain(
     judge: Model | None = None,
     explicit: bool = False,
     summarization_capabilities: Sequence[AbstractCapability[None]] = (),
+    judge_capabilities: Sequence[AbstractCapability[None]] = (),
 ) -> FallbackCompaction[None]:
     """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
 
@@ -353,6 +353,7 @@ def build_chain(
             max_fraction=max_fraction,
             context_window=config.context_window,
             keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+            judge_capabilities=judge_capabilities,
         )
         chain = [relevance, *chain]
     return FallbackCompaction(
@@ -389,20 +390,15 @@ class _ContextGauge(AbstractCapability[None]):
 
 
 @dataclass
-class _RecordSummaryUsage(AbstractCapability[None]):
-    """Record each compaction summary response as auxiliary usage on its conversation."""
+class _RecordCompactionUsage(AbstractCapability[None]):
+    """Record each compaction model response (summary or relevance judgement) as auxiliary usage."""
 
     conversation: Conversation
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        await self.conversation.record_usage(
-            'compaction',
-            response.usage,
-            unpriced=response_unpriced(response),
-            conversation_id=ctx.conversation_id,
-        )
+        await self.conversation.record_usage('compaction', (response,), conversation_id=ctx.conversation_id)
         return response
 
 
@@ -422,8 +418,14 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
-        self._recorder: tuple[AbstractCapability[None], ...] = (_RecordSummaryUsage(host.conversation),)
-        self.chain = build_chain(settings, summarization_capabilities=self._recorder)
+        self.chain = build_chain(settings)
+        self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
+        self._attach_recorder(self.chain)
+
+    def _attach_recorder(self, chain: FallbackCompaction[None]) -> None:
+        for strategy in chain.fallback_chain:
+            if isinstance(strategy, SummarizingCompaction):
+                strategy.summarization_capabilities = (*strategy.summarization_capabilities, *self._recorder)
 
     async def prepare(self) -> None:
         try:
@@ -434,7 +436,12 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             )
             return
         if judge is not None:
-            self.chain = build_chain(self.settings, judge=judge, summarization_capabilities=self._recorder)
+            self.chain = build_chain(
+                self.settings,
+                judge=judge,
+                summarization_capabilities=self._recorder,
+                judge_capabilities=self._recorder,
+            )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (

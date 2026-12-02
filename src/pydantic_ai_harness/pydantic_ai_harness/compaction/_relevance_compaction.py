@@ -257,6 +257,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     tokenizer: Callable[[str], int] | None = None
     """Optional token counter; defaults to the built-in text estimate."""
 
+    judge_capabilities: Sequence[AbstractCapability[None]] = ()
+    """Capabilities passed to the internal judge agent that scores each step."""
+
     id: str | None = 'relevance_compaction'
     """Stable identity for durable operations; two on one agent merge into one."""
 
@@ -297,6 +300,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_JUDGE_INSTRUCTIONS,
             output_type=_StepRelevance,
+            capabilities=list(self.judge_capabilities),
         )
         # The judge's prompt carries the conversation, so it must not inherit global instrumentation that
         # could ignore the host agent's content settings.

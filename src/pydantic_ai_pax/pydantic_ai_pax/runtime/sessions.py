@@ -231,7 +231,17 @@ class Sessions(Generic[DepsT, OutputT]):
     async def usage(self, *, console: Console) -> str:
         """Report retained-history and auxiliary tokens and cost for the current conversation."""
         auxiliary = await self.session.refresh_auxiliary_usage()
-        return usage_command(self.session.messages, auxiliary=auxiliary, console=console)
+        report = usage_command(self.session.messages, auxiliary=auxiliary, console=console)
+        if not any(entry.source == 'naming' for entry in auxiliary) and (tokens := await self._legacy_naming_tokens()):
+            return f'{report}\nBackground naming: {tokens:,} tokens (from an earlier Pax version; cost not recorded).'
+        return report
+
+    async def _legacy_naming_tokens(self) -> int:
+        try:
+            saved = await self.store.get(conversation_id=self.session.conversation_id)
+        except LookupError:
+            return 0
+        return saved.summary.naming_tokens
 
     async def start(
         self,

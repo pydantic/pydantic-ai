@@ -1486,3 +1486,50 @@ async def test_automatic_and_background_compaction_record_usage_once(tmp_path: P
         assert bg_shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
     finally:
         await bg_shell.loader.close('exit')
+
+
+async def test_relevance_compaction_records_judge_and_summary_usage() -> None:
+    """With `run.decision_model` set, `CompactionPlugin` records both judge and summary requests under `compaction`."""
+    judge_calls = 0
+
+    def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal judge_calls
+        judge_calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})],
+            model_name='judge-model',
+            usage=RequestUsage(input_tokens=80, output_tokens=10, cost=Decimal('0.0010')),
+        )
+
+    def summarize_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('reduced summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=30, cost=Decimal('0.0050')),
+        )
+
+    transcript = Transcript()
+    plugin_host = decision_host(
+        'compaction',
+        decision_model=NAME,
+        judge=FunctionModel(judge_respond),
+        conversation=transcript,
+        threshold=0.5,
+        protected_tokens=1,
+        context_window=1000,
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    await compact_now(
+        compaction.chain,
+        tool_rounds(4, 400),
+        model=FunctionModel(summarize_respond),
+        conversation_id=transcript.conversation_id,
+    )
+    assert judge_calls >= 1
+    assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+    recorded = transcript.auxiliary_usage[0].usage
+    assert recorded.requests == judge_calls + 1
+    assert recorded.input_tokens == judge_calls * 80 + 200
+    assert recorded.output_tokens == judge_calls * 10 + 30
+    assert recorded.cost == Decimal('0.0010') * judge_calls + Decimal('0.0050')

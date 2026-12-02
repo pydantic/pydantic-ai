@@ -11,14 +11,15 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
     SqliteSessionStore,
     conversation_text,
 )
-from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, has_recorded_usage, unpriced_models
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, has_recorded_usage, usage_from_messages
 from pydantic_ai_pax.runtime.imported_sessions import with_source_tags
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
@@ -56,12 +57,11 @@ A model that does not reason stops after a few dozen tokens, so this bounds only
 
 @dataclass(frozen=True, kw_only=True)
 class NamingResult:
-    """Generated metadata and auxiliary usage, never foreground message history."""
+    """Generated metadata and model responses for auxiliary usage, never foreground message history."""
 
     name: SessionName
     tokens: int = 0
-    usage: RunUsage | None = None
-    unpriced: tuple[str, ...] = ()
+    responses: tuple[ModelResponse, ...] = ()
 
 
 async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
@@ -87,8 +87,7 @@ async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
     return NamingResult(
         name=result.output,
         tokens=result.usage.total_tokens,
-        usage=result.usage,
-        unpriced=unpriced_models(result.all_messages()),
+        responses=tuple(message for message in result.all_messages() if isinstance(message, ModelResponse)),
     )
 
 
@@ -254,11 +253,11 @@ class SessionNamer:
             tags=with_source_tags(saved.summary, result.name.tags),
             tokens=result.tokens,
         )
+        usage, unpriced = usage_from_messages(result.responses)
         recorded = (
-            result.usage is not None
-            and has_recorded_usage(result.usage)
+            has_recorded_usage(usage)
             and await self.auxiliary_usage.record(
-                conversation_id, 'naming', result.usage, unpriced=result.unpriced, only_if_saved=True
+                conversation_id, 'naming', usage, unpriced=unpriced, only_if_saved=True
             )
             is not None
         )

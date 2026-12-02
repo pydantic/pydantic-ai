@@ -3701,9 +3701,12 @@ again. Services with Dynamic Client Registration need none of this: add them as
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
-`auxiliary_usage` holds auxiliary model usage recorded per source beside the history,
-`await record_usage(source, usage, ...)` records a helper request (such as compaction
-summaries or advisor consultations) into `/cost`, `/usage`, and the footer cost without
+`auxiliary_usage` returns a tuple of `AuxiliaryUsage` entries (exported from
+`pydantic_ai_pax.plugins`, with `source: str`, `usage: RunUsage`, and
+`unpriced: tuple[str, ...]` naming models whose responses had no price data),
+`await record_usage(source, messages, *, conversation_id=None)` aggregates usage and
+unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
+`result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
 modifying `messages`, `await commit_messages(...)` persists and swaps history between turns, and `resolved_model()` is the
 model Pax or the user selected for the next prompt. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the

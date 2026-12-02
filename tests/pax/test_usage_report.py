@@ -28,8 +28,8 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Transcript
-from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsage, AuxiliaryUsageStore, unpriced_models
+from pydantic_ai_pax.plugins import AuxiliaryUsage, Transcript
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, usage_from_messages
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import cost_line, format_cost, session_usage, usage_command
 
@@ -388,7 +388,7 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`Transcript` and `Session` record, merge, persist, clear, fork, and restore auxiliary usage cleanly."""
-    assert unpriced_models(
+    derived_usage, derived_unpriced = usage_from_messages(
         [
             ModelRequest.user_text_prompt('hi'),
             ModelResponse(parts=[TextPart('a')], model_name='m1', usage=RequestUsage(input_tokens=5)),
@@ -398,21 +398,33 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
             ),
             ModelResponse(parts=[TextPart('d')], model_name=None, usage=RequestUsage(input_tokens=5)),
         ]
-    ) == ('m1', 'unknown')
+    )
+    assert derived_usage.requests == 4 and derived_usage.input_tokens == 20 and derived_usage.cost == Decimal('0.01')
+    assert derived_unpriced == ('m1', 'unknown')
+
+    def response(
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost: Decimal | None = None,
+        model_name: str | None = 'gpt-4o-mini',
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('ok')],
+            model_name=model_name,
+            usage=RequestUsage(input_tokens=input_tokens, output_tokens=output_tokens, cost=cost),
+        )
 
     transcript = Transcript(conversation_id='t1')
-    await transcript.record_usage('compaction', RunUsage())
-    await transcript.record_usage('compaction', RequestUsage(input_tokens=10), conversation_id='other')
+    await transcript.record_usage('compaction', ())
+    await transcript.record_usage('compaction', (response(input_tokens=10),), conversation_id='other')
     assert transcript.auxiliary_usage == ()
-    await transcript.record_usage(
-        'compaction', RequestUsage(input_tokens=10, output_tokens=2, cost=Decimal('0.001')), unpriced=('u',)
-    )
-    await transcript.record_usage(
-        'compaction', RunUsage(requests=1, input_tokens=20, output_tokens=3, cost=Decimal('0.002'))
-    )
+    await transcript.record_usage('compaction', (response(input_tokens=10, output_tokens=2, model_name='u'),))
+    await transcript.record_usage('compaction', (response(input_tokens=20, output_tokens=3, cost=Decimal('0.002')),))
     assert len(transcript.auxiliary_usage) == 1
     assert transcript.auxiliary_usage[0].usage.requests == 2
-    assert transcript.auxiliary_usage[0].usage.cost == Decimal('0.003')
+    assert transcript.auxiliary_usage[0].usage.cost == Decimal('0.002')
+    assert transcript.auxiliary_usage[0].unpriced == ('u',)
 
     # In-memory Session without persistence.
     memory = Session(Agent(TestModel()), deps=None)
@@ -423,10 +435,10 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
         updates += 1
 
     memory.on_usage_changed = on_change
-    await memory.record_usage('compaction', RunUsage())
-    await memory.record_usage('compaction', RequestUsage(input_tokens=5), conversation_id='elsewhere')
+    await memory.record_usage('compaction', ())
+    await memory.record_usage('compaction', (response(input_tokens=5),), conversation_id='elsewhere')
     assert memory.auxiliary_usage == () and updates == 0
-    await memory.record_usage('compaction', RequestUsage(input_tokens=15, cost=Decimal('0.001')))
+    await memory.record_usage('compaction', (response(input_tokens=15, cost=Decimal('0.001')),))
     assert await memory.refresh_auxiliary_usage() == memory.auxiliary_usage
     assert len(memory.auxiliary_usage) == 1 and updates == 1
     await memory.clear('mem-next')
@@ -439,15 +451,17 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
     saved_id = session.conversation_id
     other = await conv_store.save(summary=ConversationSummary(workspace=str(tmp_path)), messages=[])
     await session.record_usage(
-        'compaction', RequestUsage(input_tokens=100, output_tokens=10, cost=Decimal('0.005')), conversation_id=other.id
+        'compaction',
+        (response(input_tokens=100, output_tokens=10, cost=Decimal('0.005')),),
+        conversation_id=other.id,
     )
-    await session.record_usage('compaction', RequestUsage(input_tokens=100), conversation_id='unsaved-task-id')
+    await session.record_usage('compaction', (response(input_tokens=100),), conversation_id='unsaved-task-id')
     assert session.auxiliary_usage == ()
     assert session.auxiliary_store is not None
     assert len(await session.auxiliary_store.get(other.id)) == 1
     assert await session.auxiliary_store.get('unsaved-task-id') == ()
 
-    await session.record_usage('compaction', RequestUsage(input_tokens=50, output_tokens=5, cost=Decimal('0.002')))
+    await session.record_usage('compaction', (response(input_tokens=50, output_tokens=5, cost=Decimal('0.002')),))
     assert len(session.auxiliary_usage) == 1 and session.auxiliary_usage[0].usage.cost == Decimal('0.002')
 
     # Fork starts with empty auxiliary usage while the original keeps its persisted rows.
@@ -475,7 +489,7 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
 
     monkeypatch.setattr(session.auxiliary_store, 'record', slow_record)
     async with anyio.create_task_group() as group:
-        group.start_soon(session.record_usage, 'compaction', RequestUsage(input_tokens=10, cost=Decimal('0.001')))
+        group.start_soon(session.record_usage, 'compaction', (response(input_tokens=10, cost=Decimal('0.001')),))
         await entered_record.wait()
         await session.clear()
         release_record.set()

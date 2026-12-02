@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
@@ -21,14 +20,21 @@ from anyio.to_thread import run_sync
 from pydantic import TypeAdapter
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.step_persistence.conversations import ensure_private_file
 
 UNKNOWN_MODEL = 'unknown'
 """Fallback label for a response with no `model_name` and no price data."""
 
 _RUN_USAGE = TypeAdapter(RunUsage)
 _UNPRICED = TypeAdapter(list[str])
-_LOCK_ERRORS = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    """Whether `exc` is SQLite reporting lock contention (`SQLITE_BUSY` or `SQLITE_LOCKED`)."""
+    # One raised by hand rather than by SQLite carries no code; it is no lock either.
+    code = getattr(exc, 'sqlite_errorcode', None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 @dataclass(kw_only=True)
@@ -47,23 +53,17 @@ def response_unpriced(response: ModelResponse) -> tuple[str, ...]:
     return ()
 
 
-def unpriced_models(messages: Sequence[ModelMessage]) -> tuple[str, ...]:
-    """Distinct model names without price data across the responses in `messages`, in first-seen order."""
-    models: dict[str, None] = {}
+def usage_from_messages(messages: Sequence[ModelMessage]) -> tuple[RunUsage, tuple[str, ...]]:
+    """Aggregate `RunUsage` and distinct unpriced model names across the `ModelResponse`s in `messages`."""
+    usage = RunUsage()
+    unpriced: dict[str, None] = {}
     for message in messages:
         if isinstance(message, ModelResponse):
+            usage.incr(message.usage)
+            usage.requests += 1
             for name in response_unpriced(message):
-                models.setdefault(name, None)
-    return tuple(models)
-
-
-def normalize_usage(usage: RunUsage | RequestUsage) -> RunUsage:
-    """Copy `usage` as a `RunUsage`; a single `RequestUsage` counts as one request."""
-    if isinstance(usage, RequestUsage):
-        run_usage = RunUsage(requests=1)
-        run_usage.incr(usage)
-        return run_usage
-    return copy(usage)
+                unpriced.setdefault(name, None)
+    return usage, tuple(unpriced)
 
 
 def has_recorded_usage(usage: RunUsage) -> bool:
@@ -103,13 +103,7 @@ class AuxiliaryUsageStore:
             yield None
             return
         if create:
-            self.database.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                descriptor = os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                os.close(descriptor)
+            ensure_private_file(self.database)
         conn = sqlite3.connect(self.database, timeout=10)
         try:
             if create:
@@ -222,8 +216,7 @@ class AuxiliaryUsageStore:
                 )
                 return merged
         except sqlite3.OperationalError as exc:
-            code = getattr(exc, 'sqlite_errorcode', None)
-            if code is None or code & 0xFF not in _LOCK_ERRORS:
+            if not is_lock_error(exc):
                 raise
             logging.getLogger(__name__).info('Skipped saving auxiliary usage for %s: %s', source, exc)
             return None

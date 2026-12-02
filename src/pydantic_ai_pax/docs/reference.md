@@ -1287,13 +1287,15 @@ alter an already running request or revoke credentials at the provider.
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
 output tokens, and cost, followed by rows for recorded auxiliary sources (such as
-`compaction` summaries and background `naming`) and a totals row. `/cost` prints
+`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
 the combined total on one line, naming each auxiliary source with its request
 count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays
 unchanged). `/new` resets them, and a cancelled turn's partial responses are
 counted. Compaction drops older foreground responses from retained history while
-recording its own summary requests as auxiliary usage. These are not lifetime
+recording its own summary and relevance-judgement requests as auxiliary usage.
+Conversations named by an earlier Pax version have no `naming` cost breakdown;
+`/usage` still notes their recorded naming tokens. These are not lifetime
 spending totals or a billing ledger.
 
 Prices come from core's genai-prices data for the response's model and provider.

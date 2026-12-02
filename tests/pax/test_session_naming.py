@@ -16,9 +16,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ThinkingLevel
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
-from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, usage_from_messages
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionName, SessionNamer, generate_name
 
@@ -518,11 +518,11 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
         )
 
     result = await generate_name(model=FunctionModel(priced_namer), prompt='user: fix renderer')
-    assert result.usage is not None and result.usage.requests == 1 and result.usage.cost == Decimal('0.0004')
-    assert result.unpriced == ()
+    usage, unpriced = usage_from_messages(result.responses)
+    assert usage.requests == 1 and usage.cost == Decimal('0.0004') and unpriced == ()
 
     unpriced_result = await generate_name(model=TestModel(model_name='no-price-namer'), prompt='user: fix renderer')
-    assert unpriced_result.unpriced == ('no-price-namer',)
+    assert usage_from_messages(unpriced_result.responses)[1] == ('no-price-namer',)
 
     notified: list[str] = []
     done = anyio.Event()
@@ -568,7 +568,13 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
         return NamingResult(
             name=SessionName(title='Late title'),
             tokens=50,
-            usage=RunUsage(requests=1, input_tokens=40, output_tokens=10, cost=Decimal('0.0003')),
+            responses=(
+                ModelResponse(
+                    parts=[ToolCallPart('final_result', {'title': 'Late title'})],
+                    model_name='gpt-4o-mini',
+                    usage=RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0003')),
+                ),
+            ),
         )
 
     notified.clear()

@@ -46,7 +46,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
@@ -70,8 +70,9 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage,
     AuxiliaryUsageStore,
     has_recorded_usage,
+    is_lock_error,
     merge_auxiliary_usage,
-    normalize_usage,
+    usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
@@ -149,9 +150,7 @@ async def _unless_locked(
     try:
         await write
     except sqlite3.OperationalError as exc:
-        # One raised by hand rather than by SQLite carries no code; it is no lock either.
-        code = getattr(exc, 'sqlite_errorcode', None)
-        if code is None or code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if not is_lock_error(exc):
             raise
         # Below `WARNING`, so mid-turn `logging` does not fall back to printing it over the live display.
         logging.getLogger(__name__).info('Skipped saving a %s: %s', kind, exc)
@@ -793,27 +792,26 @@ class Session(Generic[DepsT, OutputT]):
     async def record_usage(
         self,
         source: str,
-        usage: RunUsage | RequestUsage,
+        messages: Sequence[ModelMessage],
         *,
-        unpriced: Sequence[str] = (),
         conversation_id: str | None = None,
     ) -> None:
-        """Record auxiliary model usage under `source` beside the saved history.
+        """Record usage from the `ModelResponse`s in `messages` under `source` beside the saved history.
 
         Usage for another conversation ID (such as a background `/fork` sharing this plugin) is
         persisted only when that conversation exists in the store, leaving delegated task IDs out.
         """
-        normalized = normalize_usage(usage)
-        if not has_recorded_usage(normalized):
+        usage, unpriced = usage_from_messages(messages)
+        if not has_recorded_usage(usage):
             return
         target_id = conversation_id or self.summary.id
         if target_id != self.summary.id:
             if self.auxiliary_store is not None:
-                await self.auxiliary_store.record(target_id, source, normalized, unpriced=unpriced, only_if_saved=True)
+                await self.auxiliary_store.record(target_id, source, usage, unpriced=unpriced, only_if_saved=True)
             return
         async with self._auxiliary_lock:
             saved = (
-                await self.auxiliary_store.record(target_id, source, normalized, unpriced=unpriced)
+                await self.auxiliary_store.record(target_id, source, usage, unpriced=unpriced)
                 if self.auxiliary_store is not None
                 else None
             )
@@ -822,7 +820,7 @@ class Session(Generic[DepsT, OutputT]):
             self._auxiliary_usage[source] = (
                 saved
                 if saved is not None
-                else merge_auxiliary_usage(self._auxiliary_usage.get(source), source, normalized, unpriced)
+                else merge_auxiliary_usage(self._auxiliary_usage.get(source), source, usage, unpriced)
             )
             if self.on_usage_changed is not None:
                 self.on_usage_changed()

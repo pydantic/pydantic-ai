@@ -17,6 +17,7 @@ from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
@@ -169,7 +170,10 @@ async def test_session_titles_metadata(recorded: RecordingClient, tmp_path: Path
         'tokens': f'{session.summary.total_tokens:,}',
         'context': None,
     }
-    await session.record_usage('compaction', RequestUsage(input_tokens=100, output_tokens=20))
+    await session.record_usage(
+        'compaction',
+        (ModelResponse(parts=[TextPart('summary')], usage=RequestUsage(input_tokens=100, output_tokens=20)),),
+    )
     await loaded.dispatch(TurnEnd(text='hello', outcome='completed'))
     updated = [params for method, params in recorded.reports if method == 'pane.report_metadata'][-1]
     assert updated['tokens'] == {
