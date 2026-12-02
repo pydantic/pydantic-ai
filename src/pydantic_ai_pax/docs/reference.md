@@ -1126,8 +1126,8 @@ Logins you already had show up on their own.
 - **r** gives an account a name to show, such as your email.
 - **d** signs out, after asking. For a plugin's account, it only leaves the list;
   the plugin keeps its own sign-in.
-- **[** and **]** reorder accounts. The order is the order `@*`, and a model
-  without an account, try them in.
+- **[** and **]** reorder accounts. The order is the order `@*` tries them in,
+  and a model without an account when `accounts.pool` is on.
 
 Each account shows its current usage as it loads, without holding up the menu:
 `5h 92% · 7d 43%` on the row, and a bar with the reset time for each limit on the
