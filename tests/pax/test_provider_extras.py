@@ -91,6 +91,17 @@ def test_all_installs_every_extra_but_local() -> None:
     ], "Pax's `all` extra in src/pydantic_ai_pax/pyproject.toml must list every other extra but `local`."
 
 
+def test_pax_versions_and_pins_the_harness_like_the_harness_versions_itself() -> None:
+    """Pax 1.N.P pins Harness 1.N.P, so both apply the same minor offset to the Pydantic AI tag."""
+    harness_format = tomllib.loads((ROOT / 'src' / 'pydantic_ai_harness' / 'pyproject.toml').read_text())['tool'][
+        'uv-dynamic-versioning'
+    ]['format-jinja']
+    assert PAX_PROJECT['tool']['uv-dynamic-versioning']['format-jinja'] == harness_format
+    requirements = [*PAX_HOOK['dependencies'], *(dep for deps in PAX.values() for dep in deps)]
+    pins = {_pin([dep], 'pydantic-ai-harness') for dep in requirements if dep.startswith('pydantic-ai-harness[')}
+    assert pins == {f'=={harness_format}'}
+
+
 def test_every_pax_extra_is_a_provider_a_sandbox_or_all() -> None:
     """So the two tests above see every extra: a new kind of extra needs a decision about `all`."""
     kinds = {name: deps[0].partition('[')[0] for name, deps in PAX.items() if name != 'all' and len(deps) == 1}

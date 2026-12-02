@@ -606,6 +606,15 @@ def test_version_policy_matches_across_surfaces() -> None:
     assert '### Stability within 1.x' in docs
 
 
+def test_version_policy_names_the_minor_offset_the_versions_use() -> None:
+    """The Pydantic AI minor the policy says Harness 1.0.0 shipped with is the offset `format-jinja` subtracts."""
+    pyproject = (_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+    [offset] = re.findall(r'format-jinja = "1\.\{\{ minor - (\d+) \}\}', pyproject)
+    policy = _section('../../docs/harness/index.md', _VERSION_POLICY_HEADING)
+    assert f'Harness 1.0.0 shipped with Pydantic AI 2.{offset}.0.' in policy
+    assert f'Harness 1.N ships with Pydantic AI 2.({offset}+N)' in policy
+
+
 def test_packaged_skill_routes_problem_index_needs() -> None:
     """Each curated problem in the docs index is routed by the packaged skill's Task Routing Table."""
     skill = (_PACKAGE / '.agents' / 'skills' / 'pydantic-ai-harness' / 'SKILL.md').read_text(encoding='utf-8')

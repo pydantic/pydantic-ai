@@ -488,7 +488,7 @@ make testcov   # pytest with 100% branch coverage
 
 ## Version policy
 
-Each Harness 1.N release ships alongside Pydantic AI 2.N, with the same minor and patch number (Harness 1.80.0 ships with Pydantic AI 2.80.0), and pins that exact `pydantic-ai-slim` version, so upgrading the Harness upgrades Pydantic AI with it and every installable pair has been tested together. The pin is listed in the package metadata on PyPI, and the release notes name the Pydantic AI release each Harness release ships with.
+Harness 1.0.0 shipped with Pydantic AI 2.77.0. From then on, Harness 1.N ships with Pydantic AI 2.(77+N), with the same patch number, and pins that exact `pydantic-ai-slim` version, so upgrading the Harness upgrades Pydantic AI with it and every installable pair has been tested together. The pin is listed in the package metadata on PyPI, and the release notes name the Pydantic AI release each Harness release ships with.
 
 ### Stability within 1.x
 
@@ -500,7 +500,7 @@ A capability's behavior includes what it sends to the model, so stability covers
 - **Stored history**: tool names, argument schemas, and the other records a capability writes into message history and reads back on later runs, such as metadata keys and framing tags, persist in histories that you may store and resume. A minor release can add optional tool arguments but does not rename or remove a tool, an argument, or a record a capability relies on.
 - **Prompt text**: the wording of instructions, tool descriptions, and other text a capability sends to the model can change in a minor release, since improving how models use a capability is part of maintaining it. Release notes list these changes. Where a capability accepts its own instructions or descriptions as parameters, passing them keeps your wording fixed.
 
-A Harness major release does not require a Pydantic AI major release: the Harness major version moves on its own, while its minor keeps matching the Pydantic AI release it ships with. Moving the pin to a new Pydantic AI major version is itself a Harness major release, so upgrading the Harness within a major version does not cross a Pydantic AI major.
+A Harness major release does not require a Pydantic AI major release: the Harness major version moves on its own, while within a major its minor keeps moving with Pydantic AI's. Moving the pin to a new Pydantic AI major version is itself a Harness major release, so upgrading the Harness within a major version does not cross a Pydantic AI major.
 
 ## Part of the Pydantic Stack
 
