@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from genai_prices.types import PriceCalculation
 
+    from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai.capabilities.abstract import AbstractCapability
     from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ModelResponse, MultiModalContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
@@ -435,22 +436,30 @@ def _replace_binary_content(
                 'kind': value.kind,
             }
         if isinstance(value, DeferredToolRequests):
-            # Carries the metadata a deferring tool attached, so the run's own output has to drop
-            # the same binary the tool's span already did.
-            return {
-                'calls': walk(value.calls),
-                'approvals': walk(value.approvals),
-                'metadata': walk(value.metadata),
-                # `validated_args` is left out: it's already dumped to JSON, where a validation hook's
-                # `BinaryContent` or `bytes` is base64 text that can't be told apart from other text.
-                # Kind names, so never binary; serialized only when there are questions, as the type does.
-                **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
-            }
+            return _deferred_requests_record(value, walk)
         if isinstance(value, Mapping):
             return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
         return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
     finally:
         active.discard(identity)
+
+
+def _deferred_requests_record(value: DeferredToolRequests, walk: Callable[[Any], object]) -> dict[str, object]:
+    """Record `DeferredToolRequests` with each field walked like the rest of a redacted value."""
+    # Carries the metadata a deferring tool attached, so the run's own output has to drop
+    # the same binary the tool's span already did.
+    redacted: dict[str, object] = {
+        'calls': walk(value.calls),
+        'approvals': walk(value.approvals),
+        'metadata': walk(value.metadata),
+        # `validated_args` is left out: it's already dumped to JSON, where a validation hook's
+        # `BinaryContent` or `bytes` is base64 text that can't be told apart from other text.
+        # Kind names, so never binary; serialized only when there are questions, as the type does.
+        **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
+    }
+    if value.native_approvals:
+        redacted['native_approvals'] = walk(value.native_approvals)
+    return redacted
 
 
 def serialize_any(value: Any) -> str:
