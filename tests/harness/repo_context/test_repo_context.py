@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
@@ -1492,9 +1493,110 @@ class TestNestedTraversal:
         assert len(_repo_notes(first.all_messages())) == 1
         assert _repo_notes(second.new_messages()) == []
 
-    async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path) -> None:
-        """A history saved before nested notes were capability parts holds them as user text marked by metadata."""
-        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
+    async def test_a_later_run_resurfaces_a_nested_file_edited_since_its_note(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        _write(tmp_path / 'sub' / 'two.py', 'two')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        nested.write_text('NESTED RULE TWO', encoding='utf-8')
+        second = await self._read_files(tmp_path, ['sub/one.py', 'sub/two.py'], message_history=first.all_messages())
+        # The note in history holds the old text, so the run's first read in `sub/` sends the new text, and only once.
+        assert _repo_notes(second.new_messages()) == snapshot(
+            ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
+        )
+
+    async def test_an_edit_after_the_runs_check_waits_for_the_next_run(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        _write(tmp_path / 'sub' / 'two.py', 'two')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        history = first.all_messages()
+        reads = ['sub/one.py', 'sub/two.py']
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            done = _tool_returns(messages) - _tool_returns(history)
+            if done == 1:
+                # The run's read of `sub/one.py` already compared `sub/` with its note.
+                await anyio.Path(nested).write_text('NESTED RULE TWO', encoding='utf-8')
+            if done < len(reads):
+                args = json.dumps({'path': reads[done]})
+                yield {0: DeltaToolCall(name='read_file', json_args=args, tool_call_id=f'read{done}')}
+            else:
+                yield 'done'
+
+        second = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(root_dir=tmp_path), RepoContext(autoload_instructions=False)],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path), message_history=history)
+        third = await self._read_files(tmp_path, ['sub/two.py'], message_history=second.all_messages())
+        assert _repo_notes(second.new_messages()) == []
+        assert _repo_notes(third.new_messages()) == snapshot(
+            ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
+        )
+
+    async def test_a_pointer_is_not_resent_when_its_file_changes(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'], nested_inject='pointer')
+        nested.write_text('NESTED RULE TWO', encoding='utf-8')
+        second = await self._read_files(
+            tmp_path, ['sub/one.py'], nested_inject='pointer', message_history=first.all_messages()
+        )
+        assert _repo_notes(first.all_messages()) == snapshot(['<context_file_path>sub/AGENTS.md</context_file_path>'])
+        # A pointer holds no contents to go stale: following it reads the file as it is now.
+        assert _repo_notes(second.new_messages()) == []
+
+    async def test_a_deleted_nested_file_sends_nothing(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        nested.unlink()
+        second = await self._read_files(tmp_path, ['sub/one.py'], message_history=first.all_messages())
+        # Its note stays in history until a compaction summarizes it away.
+        assert _repo_notes(second.new_messages()) == []
+
+    async def test_a_resent_note_counts_against_the_budget_until_it_reaches_history(self, tmp_path: Path) -> None:
+        one = _write(tmp_path / 'one' / 'AGENTS.md', 'O' * 10)
+        _write(tmp_path / 'two' / 'AGENTS.md', 'T' * 10)
+        _write(tmp_path / 'one' / 'x.py', 'x')
+        _write(tmp_path / 'two' / 'x.py', 'x')
+        first = await self._read_files(tmp_path, ['one/x.py'], nested_max_chars=25)
+        one.write_text('P' * 10, encoding='utf-8')
+        history = first.all_messages()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == _tool_returns(history):
+                yield {
+                    0: DeltaToolCall(name='read_file', json_args='{"path":"one/x.py"}', tool_call_id='one'),
+                    1: DeltaToolCall(name='read_file', json_args='{"path":"two/x.py"}', tool_call_id='two'),
+                }
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(root_dir=tmp_path), RepoContext(autoload_instructions=False, nested_max_chars=25)],
+        )
+        # One call at a time, so `two/` is weighed while `one/`'s new note is enqueued behind its stale one.
+        with Agent.parallel_tool_call_execution_mode('sequential'):
+            second = await agent.run(
+                'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path), message_history=history
+            )
+        # The stale note's 10 characters and the pending note's 10 leave no room for 10 more under 25.
+        assert _repo_notes(second.new_messages()) == snapshot(
+            [
+                '<context_file path="one/AGENTS.md">PPPPPPPPPP</context_file>',
+                '<context_file_path>two/AGENTS.md</context_file_path>',
+            ]
+        )
+
+    @pytest.mark.parametrize('body', ['NESTED BODY', 'EDITED BODY'])
+    async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path, body: str) -> None:
+        """A history saved before nested notes were capability parts holds them as user text marked by metadata.
+
+        Such a note isn't compared with the file, so an edit since it was saved isn't sent either.
+        """
+        _write(tmp_path / 'sub' / 'AGENTS.md', body)
         _write(tmp_path / 'sub' / 'one.py', 'one')
         legacy = {'origin': 'pydantic-ai-harness.repo_context.nested_note.v1', 'directory': str(tmp_path / 'sub')}
         history: list[ModelMessage] = [

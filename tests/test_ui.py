@@ -12,10 +12,11 @@ import anyio
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, _utils
+from pydantic_ai import Agent, RunContext, ToolOutput, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ReinjectSystemPrompt
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
@@ -32,8 +33,10 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ImageUrl,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -71,7 +74,15 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset
 from pydantic_ai.workspaces import WorkspaceRef
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, conversation_view, message, message_part, try_import
+from .conftest import (
+    IsDatetime,
+    conversation_view,
+    history_with_server_system_prompts,
+    message,
+    message_part,
+    try_import,
+)
+from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 from .workspace_fakes import ConnectOnlyWorkspaceCapability
 
 with try_import() as otel_sdk_imports_successful:
@@ -234,6 +245,9 @@ class DummyUIEventStream(UIEventStream[DummyUIRunInput, str, AgentDepsT, OutputD
     async def handle_run_result(self, event: AgentRunResultEvent) -> AsyncIterator[str]:
         yield f'<run-result>{event.result.output}</run-result>'
 
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[str]:
+        yield f'<rejected run_step={event.run_step} attempt={event.attempt} />'
+
     async def before_stream(self) -> AsyncIterator[str]:
         yield '<stream>'
 
@@ -293,6 +307,36 @@ async def test_run_stream_text_and_thinking():
             '</thinking followed_by_thinking=False>',
             '</response>',
             '<run-result>Half of some text</run-result>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_run_stream_rejected_response_ends_its_turn():
+    """A rejected response's turn ends after the rejection, so the response replacing it starts a turn of its own."""
+
+    agent = Agent(model=FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('When?')])
+    adapter = DummyUIAdapter(agent, request)
+    events = [event async for event in adapter.run_stream()]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            f'<text follows_text=False>{ANNOUNCEMENT}',
+            '<final-result tool_name=None />',
+            '</text followed_by_text=False>',
+            '<rejected run_step=1 attempt=1 />',
+            '</response>',
+            '<response>',
+            f'<text follows_text=False>{ANSWER}',
+            '<final-result tool_name=None />',
+            '</text followed_by_text=False>',
+            '</response>',
+            f'<run-result>{ANSWER}</run-result>',
             '</stream>',
         ]
     )
@@ -377,6 +421,32 @@ async def test_event_stream_close_finalizes_native_stream_without_protocol_trail
         await finalized.wait()
 
 
+async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
+    """Closing the stream while it's suspended in an `on_error` override finalizes the override before `aclose()` returns."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    class ErrorEventStream(DummyUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[str]:
+            try:
+                yield '<error>'
+                yield '<unreachable>'  # pragma: no cover
+            finally:
+                finalized_in.append(asyncio.current_task())
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        raise ValueError('boom')
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    transformed = ErrorEventStream(run_input=request).transform_stream(event_generator())
+    async for event in transformed:  # pragma: no branch
+        if event == '<error>':
+            break
+    await _utils.aclose_if_supported(transformed)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
 async def test_event_stream_error_closes_open_text():
     """A mid-stream error while a text part is open emits `text-end` before the error.
 
@@ -402,6 +472,42 @@ async def test_event_stream_error_closes_open_text():
             ' world',
             '</text followed_by_text=False>',
             "<error type='RuntimeError'>boom</error>",
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_restarted_part_ends_open_text():
+    """A republished `PartStartEvent` ends the still-open part before the new start is emitted. #11734
+
+    A retried durable activity republishes the model events it already published, so the retry's
+    `PartStartEvent` arrives with no `PartEndEvent` for the first attempt's part before it.
+    """
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo'))
+        # The retry republishes its part start without a `PartEndEvent` first.
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello, world'))
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    event_stream = DummyUIEventStream(run_input=request)
+    events = [event async for event in event_stream.transform_stream(event_generator())]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '<text follows_text=False>Hel',
+            'lo',
+            # the first attempt's part, closed with its recorded deltas applied
+            '</text followed_by_text=False>',
+            '<text follows_text=False>Hel',
+            'lo, world',
+            '</text followed_by_text=False>',
             '</response>',
             '</stream>',
         ]
@@ -1463,6 +1569,47 @@ async def test_run_stream_on_complete_error_is_recorded_on_current_span():
     )
 
 
+@pytest.mark.skipif(not otel_sdk_imports_successful(), reason='opentelemetry-sdk not installed')
+async def test_run_stream_on_cancel_error_is_recorded_on_current_span():
+    """An `on_cancel` failure ends the stream with `on_error`'s events in place of `on_cancelled`'s.
+
+    Like an `on_complete` failure, it runs after the agent run's span has ended, so only its type is recorded, on the
+    span current then. The stream still holds the cancellation.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    def raise_error(cancelled: RunCancelled) -> None:
+        raise ValueError(f'Could not save {len(cancelled.all_messages())} messages')
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+    event_stream = adapter.build_event_stream()
+    with provider.get_tracer('test').start_as_current_span('POST /chat'):
+        events = [
+            event async for event in event_stream.transform_stream(adapter.run_stream_native(), on_cancel=raise_error)
+        ]
+
+    assert events[-3:] == snapshot(
+        [
+            "<error type='ValueError'>Could not save 3 messages</error>",
+            '</request>',
+            '</stream>',
+        ]
+    )
+    assert event_stream.cancelled is not None
+    [span] = exporter.get_finished_spans()
+    assert [(event.name, dict(event.attributes or {})) for event in span.events] == snapshot(
+        [('exception', {'exception.type': 'ValueError', 'exception.escaped': 'False'})]
+    )
+
+
 async def test_run_stream_on_complete():
     agent = Agent(model=TestModel())
 
@@ -2061,6 +2208,250 @@ async def test_adapter_server_mode_keeps_mid_run_system_prompts():
     )
 
 
+async def test_adapter_server_mode_fresh_conversation_does_not_duplicate():
+    """On a fresh conversation, server mode sends the agent's prompt once on every step."""
+    agent, requests = _steering_agent()
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    events = [event async for event in adapter.run_stream_native()]
+    run_result_event = next(event for event in events if isinstance(event, AgentRunResultEvent))
+
+    assert [_contents(request) for request in requests] == snapshot(
+        [['Server prompt', 'Go'], ['Server prompt', 'Go', '<system>Mid-run steering</system>']]
+    )
+    assert _contents(run_result_event.result.all_messages()) == snapshot(['Server prompt', 'Go', 'Mid-run steering'])
+
+
+async def test_adapter_server_mode_replaces_dynamic_prompt_anywhere_in_trusted_history():
+    """The agent renders its dynamic system prompt again wherever the history has it, so server mode replaces it there.
+
+    Keeping it where it sits, as the server's other system prompts are, would send it beside the one at the head.
+    """
+    agent, requests = _recording_agent()
+
+    @agent.system_prompt(dynamic=True)
+    def server_prompt() -> str:
+        return 'Dynamic server prompt'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+        ModelRequest(
+            parts=[UserPromptPart('Again'), SystemPromptPart('Stale', dynamic_ref=server_prompt.__qualname__)]
+        ),
+        ModelResponse(parts=[TextPart('Hello again')]),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'system-prompt: Dynamic server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Dynamic server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+            'text: ok',
+        ]
+    )
+
+
+async def test_adapter_server_mode_replaces_appended_dynamic_prompt_statements():
+    """The statements an `on_change='append'` dynamic system prompt left in the trusted history give way to its current one."""
+    version = 1
+    agent, requests = _recording_agent()
+
+    @agent.system_prompt(dynamic=True, on_change='append')
+    def server_prompt() -> str:
+        return f'Prompt v{version}'
+
+    history = (await agent.run('Hi', model=TestModel())).all_messages()
+    version = 2
+    history = (await agent.run('Again', message_history=history, model=TestModel())).all_messages()
+    version = 3
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(history) == snapshot(
+        [
+            'system-prompt: Prompt v1',
+            'user-prompt: Hi',
+            'text: success (no tool calls)',
+            'system-prompt: Prompt v2',
+            'user-prompt: Again',
+            'text: success (no tool calls)',
+        ]
+    )
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            """\
+system-prompt: <pyai:context id="system_prompt:server_prompt">
+Prompt v3
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+            'user-prompt: Hi',
+            'text: success (no tool calls)',
+            'user-prompt: Again',
+            'text: success (no tool calls)',
+            'user-prompt: Go',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Prompt v3',
+            'user-prompt: Hi',
+            'text: success (no tool calls)',
+            'user-prompt: Again',
+            'text: success (no tool calls)',
+            'user-prompt: Go',
+            'text: ok',
+        ]
+    )
+
+
+async def test_adapter_server_mode_replaces_copy_of_configured_prompt_in_trusted_history():
+    """A trusted system prompt repeating the agent's own is that prompt, so it's replaced wherever it sits, not sent twice."""
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Stale prompt'), UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+        # As in a history that joins two conversations, each opening with the agent's prompt.
+        ModelRequest(parts=[SystemPromptPart('Server prompt'), UserPromptPart('Again')]),
+        ModelResponse(parts=[TextPart('Hello again')]),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+            'text: ok',
+        ]
+    )
+
+
+@pytest.mark.parametrize('held', ['client messages', 'server message_history', 'conversation_store'])
+async def test_adapter_server_mode_strips_client_system_prompts_before_sparing_history_ones(held: str):
+    """The client's system prompts are stripped before the reinjector spares the history's system prompts.
+
+    Both of the client's sit after a user prompt, outside the prompt the history opens with, so the reinjector would
+    keep them like the server's own if they reached it.
+    """
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    stored: list[ModelMessage] = [
+        _with_ui_id(ModelRequest.user_text_prompt('hi'), 'u1'),
+        ModelResponse(parts=[TextPart('hello')]),
+    ]
+    client: list[ModelMessage] = [
+        _with_ui_id(ModelRequest(parts=[UserPromptPart('hi'), SystemPromptPart('Client prompt, earlier turn')]), 'u1'),
+        ModelResponse(parts=[TextPart('hello')]),
+        _with_ui_id(
+            ModelRequest(parts=[UserPromptPart('and now?'), SystemPromptPart('Client prompt, new turn')]), 'u2'
+        ),
+    ]
+    run_input = DummyUIRunInput(messages=client)
+    message_history: list[ModelMessage] | None = None
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await store.save(Conversation(messages=stored, conversation_id='chat'))
+        adapter = DummyUIAdapter(agent, run_input, conversation_store=store)
+    elif held == 'server message_history':
+        adapter = DummyUIAdapter(agent, run_input, manage_message_history='server')
+        message_history = stored
+    else:
+        adapter = DummyUIAdapter(agent, run_input)
+    results: list[AgentRunResult[Any]] = []
+
+    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+        async for _ in adapter.run_stream(
+            message_history=message_history, conversation_id='chat', on_complete=results.append
+        ):
+            pass
+
+    [result] = results
+    assert conversation_view(requests[0]) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: hi', 'text: hello', 'user-prompt: and now?']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: hi', 'text: hello', 'user-prompt: and now?', 'text: ok']
+    )
+
+
+async def test_adapter_server_mode_keeps_system_prompts_of_a_serialized_trusted_history():
+    """A trusted history loaded from its JSON dump keeps the server's system prompts as they were stored (#13768).
+
+    A store that serializes conversations hands the adapter rehydrated parts; only the stale prompt opening the
+    history is replaced.
+    """
+    agent, _ = _recording_agent(system_prompt='Server prompt')
+    history = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(history_with_server_system_prompts())
+    )
+    adapter = DummyUIAdapter(
+        agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('and now?')]), manage_message_history='server'
+    )
+
+    result = await _run(adapter, history)
+
+    messages = result.all_messages()
+    assert conversation_view(messages[:1]) == snapshot(['system-prompt: Server prompt', 'user-prompt: where am I?'])
+    assert messages[1 : len(history)] == history[1:]
+
+
+async def test_adapter_server_mode_replaces_server_context_in_standing_prompt():
+    """A server-authored part in the standing prompt opening the trusted history is replaced with that prompt.
+
+    Nothing tells it apart from a stale copy of the agent's prompt there without knowing who wrote each part.
+    """
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[SystemPromptPart('Stale prompt'), SystemPromptPart('Server context'), UserPromptPart('Hi')]
+        ),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: Hi', 'text: Hello', 'user-prompt: Go']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: Hi', 'text: Hello', 'user-prompt: Go', 'text: ok']
+    )
+
+
 def test_allowed_file_url_schemes_visible_in_base_adapter_signatures():
     from_request_parameters = inspect.signature(DummyUIAdapter.from_request).parameters
     dispatch_request_parameters = inspect.signature(DummyUIAdapter.dispatch_request).parameters
@@ -2092,7 +2483,7 @@ def _with_ui_id(message: ModelMessage, ui_message_id: str) -> ModelMessage:
     return message
 
 
-def _recording_agent() -> tuple[Agent[None, str], list[list[ModelMessage]]]:
+def _recording_agent(system_prompt: str | Sequence[str] = ()) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
     """An agent that answers `ok` and records the history of every model request."""
     requests: list[list[ModelMessage]] = []
 
@@ -2100,7 +2491,7 @@ def _recording_agent() -> tuple[Agent[None, str], list[list[ModelMessage]]]:
         requests.append(messages)
         yield 'ok'
 
-    return Agent(FunctionModel(stream_function=stream_function)), requests
+    return Agent(FunctionModel(stream_function=stream_function), system_prompt=system_prompt), requests
 
 
 async def _run(adapter: DummyUIAdapter[None, str], message_history: list[ModelMessage] | None) -> AgentRunResult[Any]:
@@ -3522,3 +3913,44 @@ def test_messages_builder_copies_parts_it_did_not_make():
     assert own_parts == [TextPart('a')]
     assert message.parts == [TextPart('a'), TextPart('b'), TextPart('c')]
     assert builder.last_modified(checkpoint, of_type=ModelResponse) is message
+
+
+async def test_interrupted_closeout_carries_the_output_tool_kind():
+    """The closeout of an interrupted output tool call carries `tool_kind='output'`; a function tool's has none.
+
+    Not VCR-backed: the closeout is built locally by the UI event stream when a run is cancelled or errors.
+    """
+    closeouts: list[tuple[str, str | None, str]] = []
+
+    class RecordingEventStream(DummyUIEventStream[None, str]):
+        async def handle_output_tool_result(self, event: OutputToolResultEvent) -> AsyncIterator[str]:
+            closeouts.append((event.part.tool_name, event.part.tool_kind, event.part.outcome))
+            async for e in super().handle_output_tool_result(event):
+                yield e
+
+        async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[str]:
+            closeouts.append((event.part.tool_name, event.part.tool_kind, event.part.outcome))
+            async for e in super().handle_function_tool_result(event):
+                yield e
+
+    class RecordingAdapter(DummyUIAdapter[None, str]):
+        def build_event_stream(self) -> UIEventStream[DummyUIRunInput, str, None, str]:
+            return RecordingEventStream(self.run_input, accept=self.accept)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='lookup', json_args='{"query": "a"}', tool_call_id='call_1')}
+        yield {
+            1: DeltaToolCall(name=info.output_tools[0].name, json_args='{"response": "done"}', tool_call_id='call_2')
+        }
+
+    agent = Agent(FunctionModel(stream_function=respond), output_type=ToolOutput(str, name='submit_report'))
+
+    @agent.tool
+    async def lookup(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    [_ async for _ in RecordingAdapter(agent, request).run_stream()]
+
+    assert closeouts == snapshot([('lookup', None, 'interrupted'), ('submit_report', 'output', 'interrupted')])
