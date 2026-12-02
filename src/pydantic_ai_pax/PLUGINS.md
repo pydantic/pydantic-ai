@@ -1361,8 +1361,8 @@ folders row's **Change…** button asks the folder list, its edits, and the
 directory browser as dialogs in the page.
 
 `skill_folders` is a JSON list of [Agent Skills](docs/reference.md#agent-skills) folders,
-in precedence order. It defaults to `[".agents/skills", ".claude/skills",
-"~/.agents/skills", "~/.claude/skills"]`, including for saved `coder`
+in precedence order. It defaults to `["~/.agents/skills", "~/.claude/skills",
+".agents/skills", ".claude/skills"]`, including for saved `coder`
 declarations that omit it; `~/` means your home directory, a relative path is in
 the project, and `[]` turns skills off. Relative folders are searched in the
 launch directory and then in each directory above it, up to the git root,

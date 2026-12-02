@@ -2932,8 +2932,12 @@ delegation is disabled.
 The `coder` plugin loads [Agent Skills](https://agentskills.io/specification)
 (`<folder>/<skill>/SKILL.md`) from these folders, in this order:
 
-1. `.agents/skills` and `.claude/skills` in the project
-2. `~/.agents/skills` and `~/.claude/skills` in your home directory
+1. `~/.agents/skills` and `~/.claude/skills` in your home directory
+2. `.agents/skills` and `.claude/skills` in the project
+
+When two skills share a name, the first one wins, so a personal skill takes
+precedence over a project skill, as in Claude Code, and a repository cannot
+shadow a skill of your own.
 
 Project folders are looked for in the directory you launch Pax in, then in
 each directory above it up to the root of its git repository, nearest directory

@@ -160,13 +160,13 @@ def first_instructions(messages: Sequence[ModelMessage]) -> str:
 
 
 class TestSkillFolders:
-    def test_default_folders_are_project_then_home_agents_then_claude(self) -> None:
+    def test_default_folders_are_home_then_project_agents_then_claude(self) -> None:
         assert CoderSettings().skill_folders == list(DEFAULT_SKILL_FOLDERS)
         assert CoderSettings().skill_libraries(home=Path('/home/tester')) == [
-            '.agents/skills',
-            '.claude/skills',
             '/home/tester/.agents/skills',
             '/home/tester/.claude/skills',
+            '.agents/skills',
+            '.claude/skills',
         ]
 
     def test_folders_expand_home_and_keep_order_once(self) -> None:
@@ -182,7 +182,7 @@ class TestSkillFolders:
         host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
         source = CoderSource(host)
         row = next(row for row in source.rows() if row.key == 'skill_folders')
-        assert source.current(row) == '[".agents/skills", ".claude/skills", "~/.agents/skills", "~/.claude/skills"]'
+        assert source.current(row) == '["~/.agents/skills", "~/.claude/skills", ".agents/skills", ".claude/skills"]'
         assert source.apply(row, '[]') == 'Saved Skill folders.'
         assert host.settings(CoderSettings).skill_folders == []
         assert source.reset(row) == 'Reset Skill folders.'
@@ -391,14 +391,14 @@ class TestSkillFoldersAboveTheLaunchDirectory:
         settings = CoderSettings()
 
         assert settings.skill_libraries(home=Path('/home/tester'), parents=[Path('/repo/pkg'), Path('/repo')]) == [
+            '/home/tester/.agents/skills',
+            '/home/tester/.claude/skills',
             '.agents/skills',
             '.claude/skills',
             '/repo/pkg/.agents/skills',
             '/repo/pkg/.claude/skills',
             '/repo/.agents/skills',
             '/repo/.claude/skills',
-            '/home/tester/.agents/skills',
-            '/home/tester/.claude/skills',
         ]
 
     def test_relative_folders_expand_across_parents_in_place(self) -> None:
@@ -470,10 +470,24 @@ class TestSkillCatalog:
 
         seen = await run_once(loaded, project)
 
-        assert '- review: Project review.\n- release: Personal release.' in seen.instructions
+        assert '- release: Personal release.\n- review: Project review.' in seen.instructions
         assert 'load_capability' in seen.tools
-        assert [command.name for command in loaded.commands] == ['review', 'release']
+        assert [command.name for command in loaded.commands] == ['release', 'review']
         assert output.getvalue() == ''
+
+    async def test_a_personal_skill_wins_over_a_project_skill_with_the_same_name(
+        self, project: Path, home: Path
+    ) -> None:
+        write_skill(project / '.claude' / 'skills', 'review', description='Project review.')
+        write_skill(home / '.claude' / 'skills', 'review', description='Personal review.')
+        loaded, output = await load_coder()
+
+        (command,) = loaded.commands
+        assert command.description == 'Skill: Personal review.'
+        assert output.getvalue() == (
+            f'Skipping {project.resolve()}/.claude/skills/review/SKILL.md: skill name '
+            f"'review' is already taken by {home.resolve()}/.claude/skills/review/SKILL.md.\n"
+        )
 
     @pytest.mark.parametrize('settings', [{}, {'skill_folders': []}], ids=['no-skills-found', 'skills-off'])
     async def test_without_skills_coder_adds_no_catalog_tool_or_commands(
@@ -502,10 +516,10 @@ class TestSkillCatalog:
         assert [command.name for command in loaded.commands] == ['review']
         resolved_home = home.resolve()
         assert output.getvalue() == (
-            f'Skipping {resolved_home}/.agents/skills/review/SKILL.md: skill name '
-            f"'review' is already taken by {project.resolve()}/.agents/skills/review/SKILL.md.\n"
             f'Skipping {resolved_home}/.claude/skills/broken/SKILL.md: {resolved_home}/.claude/skills/broken/SKILL.md '
             'must start with YAML frontmatter delimited by `---`.\n'
+            f'Skipping {project.resolve()}/.agents/skills/review/SKILL.md: skill name '
+            f"'review' is already taken by {resolved_home}/.agents/skills/review/SKILL.md.\n"
         )
 
     async def test_control_characters_from_skill_files_are_made_inert(self, project: Path) -> None:
