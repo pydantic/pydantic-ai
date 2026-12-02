@@ -2162,8 +2162,11 @@ Under a bundled palette, your prompts sit on a grey background: the palette's
 background moved a little towards its text colour, lighter on a dark palette and
 darker on a light one. This needs a terminal that advertises 24-bit colour
 (`COLORTERM=truecolor`), since the nearest of 256 colours is often not grey; without
-it, prompts keep the bold text alone. Under `default` they keep the bold text alone
-too, on a light terminal background as on a dark one.
+it, prompts keep the bold text alone. Under `default` they get the same tint from
+the background the terminal itself reported (OSC 11): that colour moved towards white on a dark
+terminal and a little towards black on a light one, again with `COLORTERM=truecolor`. A background
+guessed from `COLORFGBG` only says light or dark, so it does not tint, and a terminal that does not
+answer keeps the bold text alone. A palette you choose with `/theme` keeps its own tint.
 
 All other choices come from Termflow's bundled registry, including
 `catppuccin_mocha`, `catppuccin_latte`, `tokyo_night`, and `github_light`. Pax adds
