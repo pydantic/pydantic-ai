@@ -724,6 +724,36 @@ def test_temporal_activity_name_matrix_and_assembly_completeness() -> None:
     assert workspace_names - TEMPORAL_ACTIVITY_NAMES == TEMPORAL_WORKSPACE_NAMES
 
 
+def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -> None:
+    """A token handler with an `id` runs its wait's `ask` as the capability's `ask` operation, whose name is persisted."""
+    pytest.importorskip('temporalio')
+    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+
+    from pydantic_ai.capabilities import HandleDeferredToolCalls
+    from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+    def handler(ctx: RunContext[Any], requests: DeferredToolRequests, token: str) -> None: ...  # pragma: no cover
+
+    agent = Agent(
+        TestModel(),
+        name='compat',
+        capabilities=[HandleDeferredToolCalls(handler, id='approvals'), TemporalDurability()],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    names = {
+        ActivityDefinition.must_from_callable(item).name  # pyright: ignore[reportUnknownMemberType]
+        for item in durability.temporal_activities
+    }
+    assert 'agent__compat__capability__approvals__ask' in names
+    assert 'agent__compat__external_event_ask' in names
+
+    # Both names are persisted: the Temporal activity name above (`__ask`), and the step name the journal engines
+    # (DBOS, Absurd, pgtask, Prefect) record for the same operation (`.ask`).
+    operation_id = CapabilityOperationId('approvals', operation='ask')
+    assert JournalOperationNamer('compat').operation_name(operation_id) == 'compat__capability__approvals.ask'
+
+
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
