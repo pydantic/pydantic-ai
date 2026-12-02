@@ -28,7 +28,9 @@ try:
         ClientError,
         ConnectionError as BotocoreConnectionError,
         ConnectTimeoutError,
+        CredentialRetrievalError,
         HTTPClientError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from botocore.model import StructureShape
@@ -230,6 +232,9 @@ def _map_api_errors(
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+    except (CredentialRetrievalError, MetadataRetrievalError) as e:
+        # `TokenRetrievalError` stays raw: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.
@@ -2995,10 +3000,9 @@ def _thinking_rejects_tool_forcing(
     """Whether this request's thinking rejects the forced tool choice Tool Output relies on.
 
     Extended thinking and thinking on the non-Anthropic variants do, except two. xAI Grok always reasons, and Converse
-    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6 and
-    GPT-6 accept output tools while they think, offered without a forced `toolChoice` as their profile doesn't enable
-    forcing. Z.AI GLM is not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in
-    text instead.
+    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6, GPT-6
+    and GPT-6.1 accept output tools while they think, forced where their profile enables forcing. Z.AI GLM is not
+    exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in text instead.
     """
     return thinking_type == 'enabled' and profile.get('bedrock_thinking_variant') not in ('xai', 'openai_responses')
 
