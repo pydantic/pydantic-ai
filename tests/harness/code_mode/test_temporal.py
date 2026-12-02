@@ -40,8 +40,10 @@ from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypeGuard
 from uuid import uuid4
 
+import anyio
 import pytest
 from anyio.from_thread import start_blocking_portal
+from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
 from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
 
@@ -64,13 +66,14 @@ try:
         PydanticAIPlugin,
         TemporalAgent,  # pyright: ignore[reportDeprecated]
         TemporalDurability,
+        resolve_external_event,
     )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, Tool, ToolDefinition
-from pydantic_ai.capabilities import DynamicCapability
+from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
+from pydantic_ai.capabilities import DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelRequest,
@@ -81,10 +84,12 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness._monty_turns import from_wire, to_wire
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
 from tests.harness.code_mode.stored_sessions import SERVER, stored_session_pool
@@ -730,6 +735,31 @@ def _module_agent(name: str, monty_sandbox: Callable[[], AsyncMontyRemote] | Non
 
 module_agents = {'local': _module_agent('local', None), 'turns': _module_agent('turns', stored_session_pool)}
 
+
+def remove_file(path: str) -> str:
+    """Remove the file at `path`, once approved."""
+    return f'removed {path}'
+
+
+_approval_requests: list[MemoryObjectSendStream[tuple[str, list[str]]]] = []
+"""Where `_hand_approval_on` sends each token and the calls it asks about, for the test to answer as the approver."""
+
+
+async def _hand_approval_on(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+    _approval_requests[-1].send_nowait((token, [call.tool_call_id for call in requests.approvals]))
+
+
+approval_code_mode_agent = Agent(
+    FunctionModel(_snippet_model),
+    name='code_mode_temporal_approval_agent',
+    toolsets=[FunctionToolset(tools=[Tool(remove_file, requires_approval=True)], id='files')],
+    capabilities=[
+        CodeMode(tools=['remove_file']),
+        HandleDeferredToolCalls[None](_hand_approval_on, timeout=timedelta(minutes=5)),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
 AGENTS = {
     agent.name: agent
     for agent in [
@@ -741,6 +771,7 @@ AGENTS = {
         session_loss_code_mode_agent,
         *snippet_agents.values(),
         *module_agents.values(),
+        approval_code_mode_agent,
     ]
 }
 """The agents `AgentWorkflow` runs, by name. Built at import, so the workflow sandbox's own import of this module
@@ -1157,6 +1188,40 @@ async def _history(client: Client, workflow_id: str) -> WorkflowHistory:
     ).replay_workflow(history)
     assert replay_result.replay_failure is None
     return history
+
+
+async def test_nested_approval_waits_for_the_decision_and_the_snippet_gets_the_result(
+    client: Client, workflow_id: str
+) -> None:
+    """A sandboxed call that needs approval waits, recorded in the workflow, until the approver resolves the token."""
+    send, receive = anyio.create_memory_object_stream[tuple[str, list[str]]](1)
+    async with (
+        send,
+        receive,
+        Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[AgentWorkflow],
+            plugins=[AgentPlugin(approval_code_mode_agent)],
+            workflow_runner=_workflow_runner(),
+        ),
+    ):
+        _approval_requests.append(send)
+        handle = await client.start_workflow(
+            AgentWorkflow.run,
+            args=[approval_code_mode_agent.name, "await remove_file(path='a.txt')"],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            token, call_ids = await receive.receive()
+        await resolve_external_event(client, token, DeferredToolResults(approvals=dict.fromkeys(call_ids, True)))
+        assert await handle.result() == 'removed a.txt'
+
+    assert call_ids == ['snippet__1']
+    # The stream is closed now, so a replay that asked again would fail.
+    await _history(client, workflow_id)
 
 
 def _activity_types(history: WorkflowHistory) -> list[str]:
