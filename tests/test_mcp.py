@@ -22,6 +22,7 @@ import sys
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -3691,7 +3692,9 @@ class TestMCPToolsetKeptTools:
         opened: list[RunContext[object] | None] = []
         original = MCPToolset._enter_client  # pyright: ignore[reportPrivateUsage]
 
-        async def counting(self: MCPToolset[Any], exit_stack: Any) -> RunContext[object] | None:
+        async def counting(
+            self: MCPToolset[object], exit_stack: AsyncExitStack
+        ) -> tuple[bool, RunContext[object] | None]:
             opened.append(None)
             return await original(self, exit_stack)
 
@@ -3703,7 +3706,7 @@ class TestMCPToolsetKeptTools:
         return Agent(TestModel(call_tools=[tool]), toolsets=[toolset])
 
     async def test_get_tools_does_not_connect_and_matches_a_live_listing(
-        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[Any]
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
     ):
         live = MCPToolset(fastmcp_server)
         kept_tools = await live.list_tools()
@@ -3724,7 +3727,7 @@ class TestMCPToolsetKeptTools:
         assert set(kept) >= {'echo', 'add'}
 
     async def test_session_opens_at_the_first_call_and_is_reused(
-        self, fastmcp_server: FastMCP[None], connections: list[Any]
+        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3745,7 +3748,9 @@ class TestMCPToolsetKeptTools:
         assert result.output == 'done'
         assert toolset.is_running is False
 
-    async def test_a_run_connects_once_for_several_calls(self, fastmcp_server: FastMCP[None], connections: list[Any]):
+    async def test_a_run_connects_once_for_several_calls(
+        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
+    ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
 
@@ -3754,7 +3759,9 @@ class TestMCPToolsetKeptTools:
         assert result.output == 'done'
         assert len(connections) == 1
 
-    async def test_a_run_that_calls_no_tool_never_connects(self, fastmcp_server: FastMCP[None], connections: list[Any]):
+    async def test_a_run_that_calls_no_tool_never_connects(
+        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
+    ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
 
@@ -3767,7 +3774,7 @@ class TestMCPToolsetKeptTools:
         assert connections == []
 
     async def test_deferred_tools_that_are_never_loaded_do_not_connect(
-        self, fastmcp_server: FastMCP[None], connections: list[Any]
+        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3781,7 +3788,7 @@ class TestMCPToolsetKeptTools:
         assert connections == []
 
     async def test_default_connects_when_entered_and_lists_the_server(
-        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[Any]
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
     ):
         toolset = MCPToolset(fastmcp_server)
         async with toolset:
@@ -3790,7 +3797,9 @@ class TestMCPToolsetKeptTools:
             assert 'echo' in await toolset.get_tools(run_context)
         assert len(connections) == 1
 
-    async def test_list_tools_still_lists_the_server_live(self, fastmcp_server: FastMCP[None], connections: list[Any]):
+    async def test_list_tools_still_lists_the_server_live(
+        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
+    ):
         kept_tools = [tool for tool in await MCPToolset(fastmcp_server).list_tools() if tool.name == 'echo']
         connections.clear()
 
@@ -3800,7 +3809,7 @@ class TestMCPToolsetKeptTools:
         assert toolset.is_running is False
 
     async def test_tool_filtering_and_prefixing_wrap_the_kept_list(
-        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[Any]
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3828,7 +3837,9 @@ class TestMCPToolsetKeptTools:
         kept_tools.clear()
         assert set(await toolset.get_tools(run_context)) == {'echo'}
 
-    async def test_per_run_auth_connects_the_runs_own_session_at_the_first_call(self, connections: list[Any]):
+    async def test_per_run_auth_connects_the_runs_own_session_at_the_first_call(
+        self, connections: list[RunContext[object] | None]
+    ):
         server: FastMCP[None] = FastMCP('auth_echo')
 
         @server.tool
@@ -3868,7 +3879,7 @@ class TestMCPToolsetKeptTools:
         original = MCPToolset._enter_client  # pyright: ignore[reportPrivateUsage]
         attempts = 0
 
-        async def flaky(self: MCPToolset[Any], exit_stack: Any) -> RunContext[object] | None:
+        async def flaky(self: MCPToolset[object], exit_stack: AsyncExitStack) -> tuple[bool, RunContext[object] | None]:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
