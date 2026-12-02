@@ -118,9 +118,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
                     sequential=any(t.tool_def.sequential for t in tools.values()),
                     # Its arguments stream before the server's tool is known, so it's as hidden as the most hidden one.
                     ui_visibility=max(
-                        (t.tool_def.ui_visibility for t in tools.values()),
-                        key=lambda visibility: _UI_VISIBILITY_RANK[visibility],
-                    ),
+                        tools.values(), key=lambda tool: _UI_VISIBILITY_RANK[tool.tool_def.ui_visibility]
+                    ).tool_def.ui_visibility,
                 ),
                 # One server's tools share its retry budget.
                 max_retries=next(iter(tools.values())).max_retries,
