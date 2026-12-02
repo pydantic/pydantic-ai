@@ -79,6 +79,7 @@ def request_text(messages: Sequence[ModelMessage]) -> str:
     text = ModelMessagesTypeAdapter.dump_json(list(messages), indent=2).decode()
     text = re.sub(r'\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b', '<id>', text)
     text = re.sub(r'\b[0-9a-f]{32}\b', '<id>', text)
+    text = re.sub(r'"duration": "PT[^"]*"', '"duration": "<duration>"', text)
     return re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})', '<datetime>', text)
 
 
@@ -380,6 +381,8 @@ class TestPeers:
     "model_name": "function:respond:stream",
     "model_id": "function:function:respond:stream",
     "timestamp": "<datetime>",
+    "request_timestamp": "<datetime>",
+    "duration": "<duration>",
     "kind": "response",
     "provider_name": null,
     "provider_url": null,
