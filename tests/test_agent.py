@@ -6333,12 +6333,11 @@ def test_output_retries_exceeded(output_type: Any, part: ModelResponsePart, tool
         return ModelResponse(parts=[part])
 
     agent = Agent(FunctionModel(respond), output_type=output_type)
+    if output_type is str:
 
-    @agent.output_validator
-    def reject_text(value: Any) -> Any:
-        if output_type is str:
+        @agent.output_validator
+        def reject_text(value: Any) -> Any:
             raise ModelRetry('try again')
-        return value
 
     with pytest.raises(OutputRetriesExceeded) as exc_info:
         agent.run_sync('Hello')
