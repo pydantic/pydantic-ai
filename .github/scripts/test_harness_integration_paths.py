@@ -29,10 +29,14 @@ CHANGES_JOB = 'harness-integration-changes'
 MAKE_TARGET = re.compile(r'make (integration-[\w-]+)')
 DETECT_OUTPUT = re.compile(rf'needs\.{CHANGES_JOB}\.outputs\.(\w+)')
 
-# Imported by most suites, and a change to them changes nothing a live service sees.
+# Harness plumbing and shared test infrastructure: a change to them changes nothing a live service sees, so no
+# `detect` line lists them, and this test reads no further than them.
 EXEMPT = {
+    'src/pydantic_ai_harness/pydantic_ai_harness/_typeguards.py',
+    'src/pydantic_ai_harness/pydantic_ai_harness/_version.py',
     'src/pydantic_ai_harness/pydantic_ai_harness/_warn.py',
     'tests/_timeouts.py',
+    'tests/conftest.py',
 }
 
 # pytest options whose value follows as its own word in a `make integration-*` recipe.
@@ -195,7 +199,11 @@ def _suite_requirements(paths: list[Path]) -> dict[str, Path]:
             if name.startswith('tests.') or name == 'tests':
                 # Importing a `tests` module also runs the `__init__.py` of each package above it: read them all.
                 parts = name.split('.')
-                files.extend(found for i in range(1, len(parts) + 1) if (found := _module_file('.'.join(parts[:i]))))
+                files.extend(
+                    found
+                    for i in range(1, len(parts) + 1)
+                    if (found := _module_file('.'.join(parts[:i]))) and str(found.relative_to(ROOT)) not in EXEMPT
+                )
             path = _required_path(name)
             if path is not None and path not in EXEMPT:
                 required.setdefault(path, file)
@@ -213,3 +221,8 @@ def test_detect_line_covers_what_the_suite_imports(job: str, output: str, target
         if not any(path == entry or path.startswith(f'{entry.rstrip("/")}/') for entry in lines[output])
     }
     assert not missing, f'add these paths to `detect {output}` in `ci.yml`, path: importer: {missing}'
+
+
+def test_exempt_paths_exist() -> None:
+    """Every `EXEMPT` path still exists, so a renamed module does not leave a stale entry behind."""
+    assert not [path for path in EXEMPT if not (ROOT / path).exists()]
