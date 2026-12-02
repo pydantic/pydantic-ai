@@ -1134,6 +1134,8 @@ usage (tokens, requests, tool calls, and cost) on model runs.
 
 You can apply these settings by passing the `usage_limits` argument to the `run{_sync,_stream}` functions.
 
+The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage the run carries in. A run given [`conversation=`](message-history.md#carrying-a-conversation-whole) or `usage=` counts on from that usage, so its limits cover the earlier runs as well as this one. A run given only `message_history=` starts from zero. To limit what each turn of a conversation adds, see [Limiting each turn of a conversation](#limiting-each-turn-of-a-conversation).
+
 A run that hits a limit raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] instead of returning a result. To keep the work it did before that and continue from it, see [Recovering a failed run's messages](#recovering-a-failed-run). To have the model produce its output before the request limit is reached, see [Wrapping up before the request limit](#wrapping-up-before-the-request-limit).
 
 Consider the following example, where we limit the number of output tokens:
@@ -1212,6 +1214,36 @@ except UsageLimitExceeded as e:
 2. This run will error after 3 requests, preventing the infinite tool calling.
 
 When a run resumes a turn the provider paused, from a message history ending in the `'suspended'` response an earlier run left behind (for example by breaking out of [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream]), its usage covers only the requests it makes itself: the earlier run already counted what the suspended response was billed. The response that completes the turn still reports the whole turn's usage in the message history. Adding up the runs' usage gives what the provider billed for the conversation; to have [`UsageLimits`][pydantic_ai.usage.UsageLimits] cap that total rather than the resuming run alone, carry the earlier usage in with `usage=` or [`conversation=`](message-history.md#carrying-a-conversation-whole).
+
+##### Limiting each turn of a conversation {#limiting-each-turn-of-a-conversation}
+
+A run given `conversation=` checks its limits against the whole conversation's usage. A fixed limit meant for one turn, such as a `request_limit` that stops a runaway tool loop, is eventually reached by a long conversation, and every later turn then fails. That includes the default `request_limit` of 50, which a run gets when it's given no `usage_limits`. To cap what each turn adds instead, set each limit to what the conversation has used so far plus the turn's allowance:
+
+```py
+from pydantic_ai import Agent, Conversation, UsageLimits
+
+agent = Agent('{{ anthropic:medium }}')
+
+
+def run_turn(prompt: str, conversation: Conversation | None) -> Conversation:
+    carried = conversation.usage.requests if conversation else 0
+    result = agent.run_sync(
+        prompt,
+        conversation=conversation,
+        usage_limits=UsageLimits(request_limit=carried + 3),  # (1)!
+    )
+    return result.conversation
+
+
+conversation = run_turn('Tell me a joke.', None)
+conversation = run_turn('Explain?', conversation)
+print(conversation.usage.requests)
+#> 2
+```
+
+1. Each turn may make up to 3 requests, however many the conversation made before it.
+
+Each cumulative limit you set needs its matching [`RunUsage`][pydantic_ai.usage.RunUsage] counter added the same way, such as `tool_calls` for `tool_calls_limit`. [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost] is `None` when no cost could be determined, so treat it as zero when adding it to a `cost_limit`. `per_request_input_tokens_limit` is checked against each request on its own and needs no adjustment.
 
 ##### Capping tool calls
 
