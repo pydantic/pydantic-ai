@@ -142,7 +142,9 @@ async def _poll(flow_run_id: UUID, event_key: str, deadline: datetime | None) ->
         stored = await afilter_flow_run_input(key_prefix=key, limit=1, flow_run_id=flow_run_id)
         # An input created after the deadline came too late, even when this poll only starts after it, as it does
         # in a flow retried after its process died mid-wait.
-        if stored and deadline is not None and stored[0].created is not None and stored[0].created > deadline:
+        # Prefect types `created` with its own datetime alias, which the type checker can't resolve.
+        created: datetime | None = getattr(stored[0], 'created', None) if stored else None
+        if created is not None and deadline is not None and created > deadline:
             return None
         if stored:
             try:
