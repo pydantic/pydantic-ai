@@ -17,7 +17,7 @@ import functools
 import warnings
 from collections.abc import Callable
 from copy import copy
-from typing import Any, Literal, TypeVar
+from typing import Literal, TypeVar
 
 from typing_extensions import TypedDict
 
@@ -212,7 +212,7 @@ def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
             raise TypeError(f'`{cls.__name__}` takes {kept} positionally, which `old_order` must start with.')
 
         @functools.wraps(init)
-        def __init__(self: object, *args: Any, **kwargs: Any) -> None:
+        def __init__(self: object, *args: object, **kwargs: object) -> None:
             if len(kept) < len(args) <= len(old_order):
                 names = old_order[len(kept) : len(args)]
                 _check_moved_arguments(cls.__name__, names, kept, accepted, kwargs)
@@ -228,11 +228,12 @@ def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
 
 
 def _check_moved_arguments(
-    owner: str, names: tuple[str, ...], kept: tuple[str, ...], accepted: frozenset[str], kwargs: dict[str, Any]
+    owner: str, names: tuple[str, ...], kept: tuple[str, ...], accepted: frozenset[str], kwargs: dict[str, object]
 ) -> None:
     """Raise the `TypeError` a call would get if the positional arguments for `names` were passed by keyword."""
     for name in names:
-        if name not in accepted:  # pragma: no cover -- reached once #12997 removes a field from a positional slot
+        # Reached once #12997 removes a field from a positional slot.
+        if name not in accepted:  # pragma: no cover
             other_than = f' other than {", ".join(f"`{p}`" for p in kept)}' if kept else ''
             raise TypeError(
                 f'{owner}() got a positional argument for `{name}`, which it no longer takes. '

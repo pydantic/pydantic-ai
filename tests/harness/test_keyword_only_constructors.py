@@ -12,7 +12,6 @@ import inspect
 import pickle
 import warnings
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 
@@ -58,180 +57,187 @@ _TIERS = [SlidingWindowCompaction(max_tokens=1)]
 
 
 def _file_key(call: ToolCallPart) -> str | None:
-    return call.tool_name
+    raise NotImplementedError
 
 
 def _allow_call(call: ToolCallInfo) -> bool:
-    return True
+    raise NotImplementedError
 
 
 def _allow_prompt(prompt: str) -> bool:
-    return True
+    raise NotImplementedError
 
 
 def _usage(usage: object) -> None:
-    pass
+    raise NotImplementedError
+
+
+@dataclasses.dataclass(frozen=True)
+class _Case:
+    name: str
+    positional: Callable[[], object]
+    keyword: Callable[[], object]
+    names: tuple[str, ...]
 
 
 # Each case: the old positional call, the same call by keyword (with only the subject positional), and the
 # arguments the old call passes positionally that are now keyword-only.
-CASES = [
-    pytest.param(
+CASES: tuple[_Case, ...] = (
+    _Case(
+        'FileSystem',
         lambda: FileSystem('.', None, ['*.py']),  # pyright: ignore[reportCallIssue]
         lambda: FileSystem('.', cwd=None, allowed_patterns=['*.py']),
         ('cwd', 'allowed_patterns'),
-        id='FileSystem',
     ),
-    pytest.param(
+    _Case(
+        'Shell',
         lambda: Shell(None, ['ls']),  # pyright: ignore[reportCallIssue]
         lambda: Shell(cwd=None, allowed_commands=['ls']),
         ('cwd', 'allowed_commands'),
-        id='Shell',
     ),
-    pytest.param(
+    _Case(
+        'RepoContext',
         lambda: RepoContext(None, None, ['AGENTS.md']),  # pyright: ignore[reportCallIssue]
         lambda: RepoContext(workspace_dir=None, home_dir=None, filenames=['AGENTS.md']),
         ('workspace_dir', 'home_dir', 'filenames'),
-        id='RepoContext',
     ),
-    pytest.param(
+    _Case(
+        'SubAgents',
         lambda: SubAgents((), {}, ()),  # pyright: ignore[reportCallIssue]
-        lambda: SubAgents((), models={}, agent_folders=()),
+        lambda: SubAgents[None]((), models={}, agent_folders=()),
         ('models', 'agent_folders'),
-        id='SubAgents',
     ),
-    pytest.param(
+    _Case(
+        'SubAgent',
         lambda: SubAgent(_AGENT, 'helper', 'Helps.'),  # pyright: ignore[reportCallIssue]
         lambda: SubAgent(_AGENT, name='helper', description='Helps.'),
         ('name', 'description'),
-        id='SubAgent',
     ),
-    pytest.param(
+    _Case(
+        'Memory',
         lambda: Memory(_MEMORY_STORE, None, 'main', 'tenant'),  # pyright: ignore[reportCallIssue]
         lambda: Memory(_MEMORY_STORE, store_resolver=None, agent_name='main', namespace='tenant'),
         ('store_resolver', 'agent_name', 'namespace'),
-        id='Memory',
     ),
-    pytest.param(
+    _Case(
+        'ToolOutputLimits',
         lambda: ToolOutputLimits((), {}, 'all'),  # pyright: ignore[reportCallIssue]
         lambda: ToolOutputLimits(bands=(), per_tool={}, tool_filter='all'),
         ('bands', 'per_tool', 'tool_filter'),
-        id='ToolOutputLimits',
     ),
-    pytest.param(
+    _Case(
+        'ClearToolResults',
         lambda: ClearToolResults(None, 1_000, 5),  # pyright: ignore[reportCallIssue]
         lambda: ClearToolResults(max_messages=None, max_tokens=1_000, keep_pairs=5),
         ('max_messages', 'max_tokens', 'keep_pairs'),
-        id='ClearToolResults',
     ),
-    pytest.param(
+    _Case(
+        'WarnNearLimits',
         lambda: WarnNearLimits(10, 1_000, 2_000),  # pyright: ignore[reportCallIssue]
         lambda: WarnNearLimits(max_iterations=10, max_context_tokens=1_000, max_total_tokens=2_000),
         ('max_iterations', 'max_context_tokens', 'max_total_tokens'),
-        id='WarnNearLimits',
     ),
-    pytest.param(
+    _Case(
+        'DeduplicateFileReads',
         lambda: DeduplicateFileReads(_file_key, '[superseded]', None, 1_000),  # pyright: ignore[reportCallIssue]
         lambda: DeduplicateFileReads(
             file_key=_file_key, placeholder='[superseded]', max_messages=None, max_tokens=1_000
         ),
         ('file_key', 'placeholder', 'max_messages', 'max_tokens'),
-        id='DeduplicateFileReads',
     ),
-    pytest.param(
+    _Case(
+        'ClampOversizedMessages',
         lambda: ClampOversizedMessages(1_000, None),  # pyright: ignore[reportCallIssue]
         lambda: ClampOversizedMessages(max_part_tokens=1_000, max_part_chars=None),
         ('max_part_tokens', 'max_part_chars'),
-        id='ClampOversizedMessages',
     ),
-    pytest.param(
+    _Case(
+        'SummarizingCompaction',
         lambda: SummarizingCompaction('test', None, 1_000, 15),  # pyright: ignore[reportCallIssue]
         lambda: SummarizingCompaction('test', max_messages=None, max_tokens=1_000, keep_messages=15),
         ('max_messages', 'max_tokens', 'keep_messages'),
-        id='SummarizingCompaction',
     ),
-    pytest.param(
+    _Case(
+        'SlidingWindowCompaction',
         lambda: SlidingWindowCompaction(None, 1_000, 40),  # pyright: ignore[reportCallIssue]
         lambda: SlidingWindowCompaction(max_messages=None, max_tokens=1_000, keep_messages=40),
         ('max_messages', 'max_tokens', 'keep_messages'),
-        id='SlidingWindowCompaction',
     ),
-    pytest.param(
+    _Case(
+        'TieredCompaction',
         lambda: TieredCompaction(_TIERS, 100, len),  # pyright: ignore[reportCallIssue]
         lambda: TieredCompaction(_TIERS, target_tokens=100, tokenizer=len),
         ('target_tokens', 'tokenizer'),
-        id='TieredCompaction',
     ),
-    pytest.param(
+    _Case(
+        'ReportContextUsage',
         lambda: ReportContextUsage(None, 100_000),  # pyright: ignore[reportCallIssue]
         lambda: ReportContextUsage(on_usage=None, context_window=100_000),
         ('on_usage', 'context_window'),
-        id='ReportContextUsage',
     ),
-    pytest.param(
+    _Case(
+        'Planning',
         lambda: Planning('Plan first.', None),  # pyright: ignore[reportCallIssue]
         lambda: Planning(guidance='Plan first.', cache_ttl=None),
         ('guidance', 'cache_ttl'),
-        id='Planning',
     ),
-    pytest.param(
+    _Case(
+        'StepPersistence',
         lambda: StepPersistence(_STEP_STORE, 'researcher'),  # pyright: ignore[reportCallIssue]
         lambda: StepPersistence(_STEP_STORE, agent_name='researcher'),
         ('agent_name',),
-        id='StepPersistence',
     ),
-    pytest.param(
+    _Case(
+        'ExaSearch',
         lambda: ExaSearch(3, 1_000),  # pyright: ignore[reportCallIssue]
         lambda: ExaSearch(max_results=3, max_text_chars=1_000),
         ('max_results', 'max_text_chars'),
-        id='ExaSearch',
     ),
-    pytest.param(
+    _Case(
+        'SpendLimits',
         lambda: SpendLimits((), _SPEND_STORE),  # pyright: ignore[reportCallIssue]
-        lambda: SpendLimits((), store=_SPEND_STORE),
+        lambda: SpendLimits[None]((), store=_SPEND_STORE),
         ('store',),
-        id='SpendLimits',
     ),
-    pytest.param(
+    _Case(
+        'CodeMode',
         lambda: CodeMode('all', 5),  # pyright: ignore[reportCallIssue]
         lambda: CodeMode('all', max_retries=5),
         ('max_retries',),
-        id='CodeMode',
     ),
-    pytest.param(
+    _Case(
+        'ToolGuardrail',
         lambda: ToolGuardrail(_allow_call, None, ['search']),  # pyright: ignore[reportCallIssue]
         lambda: ToolGuardrail(_allow_call, result_guard=None, tools=['search']),
         ('result_guard', 'tools'),
-        id='ToolGuardrail',
     ),
-    pytest.param(
+    _Case(
+        'InputGuardrail',
         lambda: InputGuardrail(_allow_prompt, True),  # pyright: ignore[reportCallIssue]
         lambda: InputGuardrail(_allow_prompt, parallel=True),
         ('parallel',),
-        id='InputGuardrail',
     ),
-    pytest.param(
+    _Case(
+        'Macroscope',
         lambda: Macroscope('main', 'macroscope'),  # pyright: ignore[reportCallIssue]
         lambda: Macroscope(base='main', command='macroscope'),
         ('base', 'command'),
-        id='Macroscope',
     ),
-]
+)
 
 
-def _init_values(instance: Any) -> dict[str, object]:
+def _init_values(instance: object) -> dict[str, object]:
+    assert dataclasses.is_dataclass(instance) and not isinstance(instance, type)
     return {f.name: getattr(instance, f.name) for f in dataclasses.fields(instance) if f.init}
 
 
-@pytest.mark.parametrize(('positional', 'keyword', 'names'), CASES)
-def test_a_positional_call_warns_and_builds_the_keyword_call(
-    positional: Callable[[], object], keyword: Callable[[], object], names: tuple[str, ...]
-) -> None:
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.name) for case in CASES])
+def test_a_positional_call_warns_and_builds_the_keyword_call(case: _Case) -> None:
     with pytest.warns(HarnessDeprecationWarning) as caught:
-        built = positional()
-    listed = ', '.join(f'`{name}`' for name in names)
+        built = case.positional()
+    listed = ', '.join(f'`{name}`' for name in case.names)
     owner = type(built).__name__
-    pronoun = 'it' if len(names) == 1 else 'them'
+    pronoun = 'it' if len(case.names) == 1 else 'them'
     assert [(str(w.message), w.filename) for w in caught] == [
         (
             f'Passing {listed} positionally to `{owner}` is deprecated; pass {pronoun} by keyword. '
@@ -239,13 +245,11 @@ def test_a_positional_call_warns_and_builds_the_keyword_call(
             __file__,
         )
     ]
-    assert _init_values(built) == _init_values(keyword())
+    assert _init_values(built) == _init_values(case.keyword())
 
 
-@pytest.mark.parametrize(('positional', 'keyword', 'names'), CASES)
-def test_a_keyword_call_does_not_warn(
-    positional: Callable[[], object], keyword: Callable[[], object], names: tuple[str, ...]
-) -> None:
+@pytest.mark.parametrize('keyword', [pytest.param(case.keyword, id=case.name) for case in CASES])
+def test_a_keyword_call_does_not_warn(keyword: Callable[[], object]) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         keyword()

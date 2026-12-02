@@ -2779,7 +2779,8 @@ class TestConfigurationAndSpecs:
             match='Passing `store_resolver`, `agent_name`, `namespace` positionally to `Memory` is deprecated',
         ):
             capability = Memory[None](store, None, 'main', 'tenant')  # pyright: ignore[reportCallIssue]
-        assert (capability.agent_name, capability.namespace) == ('main', 'tenant')
+        assert capability.store is store
+        assert (capability.store_resolver, capability.agent_name, capability.namespace) == (None, 'main', 'tenant')
 
     async def test_spec_schema_and_custom_capability_loading(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([Memory])

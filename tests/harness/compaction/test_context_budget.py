@@ -1512,10 +1512,13 @@ class TestPositionalCompatibility:
         assert strategy == ClearToolResults(max_tokens=1_000, keep_pairs=5)
 
     def test_deduplicate_file_reads(self):
+        def file_key(call: ToolCallPart) -> str | None:
+            raise NotImplementedError
+
         with pytest.warns(
             pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `DeduplicateFileReads`'
         ):
-            strategy = DeduplicateFileReads(lambda call: None, '[superseded]', None, 1_000)  # pyright: ignore[reportCallIssue]
+            strategy = DeduplicateFileReads(file_key, '[superseded]', None, 1_000)  # pyright: ignore[reportCallIssue]
         assert strategy.max_tokens == 1_000
 
     def test_tiered_compaction(self):
