@@ -49,12 +49,13 @@ from pydantic_ai_pax.runtime.imported_history import (
     number,
     obj,
     objects,
+    plain_identifier,
     records,
     text,
     timestamp,
     title_text,
 )
-from pydantic_ai_pax.runtime.imported_parts import codex_part
+from pydantic_ai_pax.runtime.imported_parts import CODEX, CodexContextPart, codex_part
 
 PROVIDER = 'openai-codex'
 """Codex's model provider, signed in with a ChatGPT subscription, which can read what Codex's models encrypted."""
@@ -99,7 +100,7 @@ _RETAINED_CONTEXT = 'compaction_retained:context'
 """The kind of the context compaction kept on the user's channel, which starts no turn."""
 
 _OPENING = (
-    '{subject} was imported from Codex session {session_id}. Up to the note at its end, it ran in '
+    '{subject} was imported from {source}. Up to the note at its end, it ran in '
     "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
     'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
     "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
@@ -194,12 +195,15 @@ def messages(path: Path) -> list[ModelMessage]:
     lines = [f'- Codex sub-agent {agent.name} is task {agent.task.id}' for agent in agents.values()]
     closing = _CLOSING + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        'before it answered:\n' + '\n'.join(lines)
+        'before it answered; the list follows.'
         if lines
         else ''
     )
-    opening = _OPENING.format(subject='This conversation', session_id=session_id)
-    return framed(_history(list(records(path)), agents), scope=session_id, opening=opening, closing=closing)
+    listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
+    opening = _OPENING.format(subject='This conversation', source=_source(session_id))
+    return framed(
+        _history(list(records(path)), agents), scope=session_id, opening=opening, closing=closing, listing=listing
+    )
 
 
 def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
@@ -211,7 +215,9 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     found: list[DelegationTask] = []
     for agent in agents.values():
         entries = list(records(agent.path))
-        opening = _OPENING.format(subject=f'This sub-agent conversation ({agent.name})', session_id=session_id)
+        name = plain_identifier(agent.name)
+        subject = f'This sub-agent conversation ({name})' if name else 'This Codex sub-agent conversation'
+        opening = _OPENING.format(subject=subject, source=_source(session_id))
         history = _history(entries, agents)
         task = agent.task
         output = final_answer(history)
@@ -230,6 +236,12 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
             )
         )
     return found
+
+
+def _source(session_id: str) -> str:
+    """The session as an opening note names it, or generically when its ID is not a plain identifier."""
+    safe_id = plain_identifier(session_id)
+    return f'Codex session {safe_id}' if safe_id else 'a Codex session'
 
 
 def _parent(meta: JsonObject) -> str:

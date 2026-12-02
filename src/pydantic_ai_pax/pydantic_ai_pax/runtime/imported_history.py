@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -173,9 +174,30 @@ def imported_summary(content: str, *, source: str, at: datetime) -> CompactionPa
     return CompactionPart(content, metadata=metadata)
 
 
-def framed(history: Sequence[ModelMessage], *, scope: str, opening: str, closing: str) -> list[ModelMessage]:
+_IDENTIFIER = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+"""The characters of a plain identifier, as core's capability part notes allow."""
+
+
+def plain_identifier(value: str) -> str | None:
+    """`value` if it is a plain identifier, else `None`.
+
+    Pax's notes speak in the application's voice, so a value read from a session file, which anyone may have
+    written, goes into one only as an identifier, never as text.
+    """
+    return value if _IDENTIFIER.fullmatch(value) else None
+
+
+def framed(
+    history: Sequence[ModelMessage],
+    *,
+    scope: str,
+    opening: str,
+    closing: str,
+    listing: ImportedPart | None = None,
+) -> list[ModelMessage]:
     """`history` between Pax's notes on the change of harness, or nothing when there is no history.
 
+    `listing` is data from the session that goes right after the closing note, which may not carry it.
     Its capability parts get record IDs derived from `scope`, the session they are from and their position, so
     importing a session again gives the same history, which Pax compares to tell whether it changed.
     """
@@ -189,10 +211,15 @@ def framed(history: Sequence[ModelMessage], *, scope: str, opening: str, closing
         built[0] = replace(first, parts=[start, *first.parts])
     else:
         built.insert(0, ModelRequest(parts=[start], timestamp=start.timestamp))
+    ending: list[ModelRequestPart] = [end] if listing is None else [end, replace(listing, timestamp=end.timestamp)]
     if isinstance(last := built[-1], ModelRequest):
-        built[-1] = replace(last, parts=[*last.parts, end])
+        built[-1] = replace(last, parts=[*last.parts, *ending])
     else:
-        built.append(ModelRequest(parts=[end], timestamp=end.timestamp))
+        built.append(ModelRequest(parts=ending, timestamp=end.timestamp))
+    return _with_record_ids(built, scope)
+
+
+def _with_record_ids(built: list[ModelMessage], scope: str) -> list[ModelMessage]:
     for index, message in enumerate(built):
         if isinstance(message, ModelRequest):
             message.parts = [
