@@ -19,7 +19,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models import infer_model
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
@@ -237,6 +237,17 @@ async def test_unlisted_model_rejects_tool_output(
 
     with pytest.raises(ModelFeatureUnsupportedError, match='Tool output is not supported by this model'):
         await agent.run('Production is down; all API calls return 503.')
+    assert request_capture.paths == []
+
+
+async def test_document_input_rejected(cloudflare_provider: CloudflareProvider, request_capture: RequestCapture):
+    """A PDF prompt raises before anything is sent, as the profile says documents are unsupported."""
+    model = CloudflareChatModel('@cf/meta/llama-4-scout-17b-16e-instruct', provider=cloudflare_provider)
+    agent = Agent(model)
+    pdf = BinaryContent(data=b'%PDF-1.4 test', media_type='application/pdf')
+
+    with pytest.raises(UserError, match="'cloudflare' provider does not support document input"):
+        await agent.run(['Summarize this document.', pdf])
     assert request_capture.paths == []
 
 
