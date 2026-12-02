@@ -917,7 +917,7 @@ def _expire_aws_credentials(env: TestEnv, mocker: MockerFixture, error: Exceptio
 async def test_bedrock_credential_refresh_error_falls_back(
     allow_model_requests: None, env: TestEnv, mocker: MockerFixture, make_model: Callable[[], Model], stream: bool
 ):
-    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the API call.
+    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the call.
 
     The Anthropic SDK's Bedrock clients raise botocore's error as it is, and the OpenAI SDK's Bedrock client raises an
     `OpenAIError` from it. botocore's message, which can hold a credential command's stderr, stays out of the failed
@@ -967,7 +967,9 @@ async def test_bedrock_credential_refresh_error_on_count_tokens(
 async def test_bedrock_sso_token_refresh_error_not_wrapped(
     allow_model_requests: None, env: TestEnv, mocker: MockerFixture, make_model: Callable[[], Model]
 ):
-    """An expired SSO login surfaces as the SDK raises it, as on Converse: botocore does not tell it from a transient failure.
+    """An expired SSO login surfaces as the SDK raises it, as on Converse.
+
+    botocore does not tell an expired SSO login from a transient failure.
 
     Not a VCR test: the refresh fails before a request is sent.
     """
