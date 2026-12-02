@@ -37,4 +37,8 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(strategy=search
 
 When the local `search_tools` function tool is used, its retry budget follows the agent's tool budget — so `Agent(retries={'tools': N})` gives the model `N` attempts to correct a malformed `queries` argument. A search that finds no matches returns normally and never spends a retry.
 
+!!! note
+
+    Keyword matching is Unicode-aware: queries and tool names/descriptions are split into whole words and compared case-insensitively, so a search in the same language as the tool's description finds it. Matching stays word-bounded — no substring matches. Unsegmented CJK text is treated as one long word per run between spaces or punctuation, so it may not match a description that phrases it differently; use a custom `strategy` for such corpora.
+
 See [Tool Search](../tools-advanced.md#tool-search) for when to reach for it, the full strategy table, and provider support details.

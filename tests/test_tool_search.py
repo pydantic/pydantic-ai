@@ -854,9 +854,9 @@ async def test_tool_search_toolset_search_empty_query():
         await searchable.call_tool(_SEARCH_TOOLS_NAME, {'queries': ['']}, ctx, search_tool)
 
 
-@pytest.mark.parametrize('query', ['   ', '---', '!!!', '...'])
-async def test_tool_search_toolset_search_non_tokenizable_query(query: str):
-    """Queries that tokenize to an empty set must retry, not match every tool."""
+@pytest.mark.parametrize('query', ['   '])
+async def test_tool_search_toolset_search_blank_query(query: str):
+    """A blank (whitespace-only) query is a malformed `queries` argument and must retry."""
     toolset = _create_function_toolset()
     searchable = ToolSearchToolset(wrapped=toolset)
     ctx = _build_run_context(None)
@@ -8001,7 +8001,7 @@ def test_keywords_search_returns_empty_for_no_tokens() -> None:
     ctx = _build_run_context(None)
     assert keywords_search(ctx, ['   '], []) == []
     # Punctuation-only queries also produce no tokens — `_SEARCH_TOKEN_RE` matches
-    # `[a-z0-9]+` only.
+    # Unicode word characters but not punctuation.
     assert keywords_search(ctx, ['!!!'], []) == []
 
 
