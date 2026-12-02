@@ -8581,7 +8581,9 @@ class ModelResponseEndEvent:
     """How the response ended.
 
     - `'complete'`: the model stream finished. The agent can still reject the response afterwards, for
-      example when a hook raises [`ModelRetry`][pydantic_ai.exceptions.ModelRetry].
+      example when a hook raises [`ModelRetry`][pydantic_ai.exceptions.ModelRetry]. A stream that ended before the
+      provider's terminal event leaves the response's [`state`][pydantic_ai.messages.ModelResponse.state]
+      `'incomplete'`.
     - `'failed'`: an [`error`][pydantic_ai.messages.ModelResponseEndEvent.error] cut the stream short, like the
       model's stream failing or an exceeded usage limit. This is best effort: a process that crashes or times out
       can't send it.
