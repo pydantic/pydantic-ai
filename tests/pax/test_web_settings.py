@@ -4,6 +4,7 @@ import io
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -12,14 +13,17 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    AuxiliaryUsageEntry,
     DialogOpened,
     Notice,
     SettingsChanged,
     StatusChanged,
     ThemeChanged,
     TurnEnded,
+    TurnUsage,
 )
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.self_update import Installed, Updates
@@ -303,6 +307,30 @@ def test_usage_and_cost_notices_carry_the_figures_they_report(make_web: MakeWeb)
         web_.post('/api/input', {'text': '/cost'})
         cost = receive_until(socket, Notice)[1]
         assert cost.usage == usage.usage
+        # Recorded auxiliary usage appears in both `/usage` and `/cost` web cards and totals.
+        web_.portal.call(
+            lambda: web_.shell.session.record_usage(
+                'compaction', RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0020'))
+            )
+        )
+        web_.post('/api/input', {'text': '/cost'})
+        with_aux = receive_until(socket, Notice)[1]
+        assert with_aux.usage is not None
+        assert with_aux.usage.auxiliary == [
+            AuxiliaryUsageEntry(
+                source='compaction',
+                usage=TurnUsage(
+                    requests=1,
+                    input_tokens=40,
+                    output_tokens=10,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                    cost='$0.0020',
+                ),
+            )
+        ]
+        assert with_aux.usage.total.requests == turn.requests + 1
+        assert with_aux.usage.total.cost == '$0.0020'
         web_.post('/api/input', {'text': '/help'})
         assert receive_until(socket, Notice)[1].usage is None, 'other commands carry none'
         web_.post('/api/input', {'text': '/exit'})

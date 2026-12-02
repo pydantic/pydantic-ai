@@ -25,7 +25,7 @@ from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
@@ -35,6 +35,12 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
 from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.runtime.auxiliary_usage import (
+    AuxiliaryUsage,
+    has_recorded_usage,
+    merge_auxiliary_usage,
+    normalize_usage,
+)
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
 
@@ -69,6 +75,22 @@ class Conversation(Protocol):
     @property
     def messages(self) -> list[ModelMessage]:
         """A snapshot of the retained messages."""
+        ...
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Auxiliary model usage (such as compaction summaries or naming) recorded for this conversation."""
+        ...
+
+    async def record_usage(
+        self,
+        source: str,
+        usage: RunUsage | RequestUsage,
+        *,
+        unpriced: Sequence[str] = (),
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record auxiliary model usage under `source` beside the saved history without altering messages."""
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -579,6 +601,7 @@ class Transcript:
         Without a `conversation_id`, a new random one identifies the transcript.
         """
         self._messages = list(messages)
+        self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self.step_store: StepStore | None = None
         self.model = model
         self.conversation_id = conversation_id or str(uuid4())
@@ -588,6 +611,29 @@ class Transcript:
     def messages(self) -> list[ModelMessage]:
         """A snapshot of the retained messages, like `Session.messages`; edit through `replace_messages`."""
         return list(self._messages)
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Auxiliary model usage recorded for this transcript."""
+        return tuple(self._auxiliary_usage.values())
+
+    async def record_usage(
+        self,
+        source: str,
+        usage: RunUsage | RequestUsage,
+        *,
+        unpriced: Sequence[str] = (),
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record auxiliary usage in memory for this transcript."""
+        if conversation_id is not None and conversation_id != self.conversation_id:
+            return
+        normalized = normalize_usage(usage)
+        if not has_recorded_usage(normalized):
+            return
+        self._auxiliary_usage[source] = merge_auxiliary_usage(
+            self._auxiliary_usage.get(source), source, normalized, unpriced
+        )
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Swap the retained history."""

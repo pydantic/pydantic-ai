@@ -12,12 +12,13 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
     SqliteSessionStore,
     conversation_text,
 )
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, has_recorded_usage, unpriced_models
 from pydantic_ai_pax.runtime.imported_sessions import with_source_tags
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
@@ -59,6 +60,8 @@ class NamingResult:
 
     name: SessionName
     tokens: int = 0
+    usage: RunUsage | None = None
+    unpriced: tuple[str, ...] = ()
 
 
 async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
@@ -81,7 +84,12 @@ async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
         usage_limits=UsageLimits(request_limit=2),
         model_settings={'max_tokens': _MAX_TOKENS, 'thinking': False},
     )
-    return NamingResult(name=result.output, tokens=result.usage.total_tokens)
+    return NamingResult(
+        name=result.output,
+        tokens=result.usage.total_tokens,
+        usage=result.usage,
+        unpriced=unpriced_models(result.all_messages()),
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,6 +112,15 @@ async def _announce(listener: Callable[[str, str], Awaitable[None]], conversatio
         logging.getLogger(__name__).debug('Telling a session the title of %s failed', conversation_id, exc_info=True)
 
 
+async def _announce_usage(listener: Callable[[str], Awaitable[None]], conversation_id: str) -> None:
+    try:
+        await listener(conversation_id)
+    except Exception:
+        logging.getLogger(__name__).debug(
+            'Telling a session the naming usage of %s failed', conversation_id, exc_info=True
+        )
+
+
 class SessionNamer:
     """A single worker owned by an application's task group, shared by every live session of the process.
 
@@ -112,12 +129,21 @@ class SessionNamer:
     Revision/version checks reject late results after content or manual edits.
     """
 
-    def __init__(self, *, store: SqliteSessionStore, timeout: float = 60) -> None:
+    def __init__(
+        self,
+        *,
+        store: SqliteSessionStore,
+        timeout: float = 60,
+        auxiliary_usage: AuxiliaryUsageStore | None = None,
+    ) -> None:
         """Bind dependencies without spawning a task."""
         self.store = store
         self.timeout = timeout
+        self.auxiliary_usage = auxiliary_usage or AuxiliaryUsageStore(database=store.database)
         self.listeners: list[Callable[[str, str], Awaitable[None]]] = []
         """Told each saved conversation ID and title: every live session, which retitles the one it holds."""
+        self.usage_listeners: list[Callable[[str], Awaitable[None]]] = []
+        """Told each conversation ID whose naming usage was recorded, so live sessions refresh their cost."""
         self._pending: OrderedDict[str, NamingClient] = OrderedDict()
         self._wake = anyio.Event()
 
@@ -153,25 +179,31 @@ class SessionNamer:
                 self._wake = anyio.Event()
                 while self._pending:
                     conversation_id, client = self._pending.popitem(last=False)
-                    try:
-                        if not client.enabled():
-                            continue
-                        with anyio.fail_after(self.timeout):
-                            title = await self._name(conversation_id=conversation_id, client=client)
-                        if title is None:
-                            continue
-                        # Apart from naming: a session waits for its terminal to tell its plugins, and the
-                        # name is saved, so one busy session holds up no other session's naming.
-                        for listener in self.listeners:
-                            notices.start_soon(_announce, listener, conversation_id, title)
-                    except Exception:
-                        logging.getLogger(__name__).debug(
-                            'Session naming failed for %s', conversation_id, exc_info=True
-                        )
+                    await self._run_one(conversation_id, client, notices)
+
+    async def _run_one(self, conversation_id: str, client: NamingClient, notices: anyio.abc.TaskGroup) -> None:
+        try:
+            if not client.enabled():
+                return
+            with anyio.fail_after(self.timeout):
+                title, recorded = await self._name(conversation_id=conversation_id, client=client)
+            if recorded:
+                for usage_listener in self.usage_listeners:
+                    notices.start_soon(_announce_usage, usage_listener, conversation_id)
+            if title is None:
+                return
+            # Apart from naming: a session waits for its terminal to tell its plugins, and the
+            # name is saved, so one busy session holds up no other session's naming.
+            for listener in self.listeners:
+                notices.start_soon(_announce, listener, conversation_id, title)
+        except Exception:
+            logging.getLogger(__name__).debug('Session naming failed for %s', conversation_id, exc_info=True)
 
     async def name(self, *, conversation_id: str, client: NamingClient) -> bool:
         """Name a saved revision. Safe to drive directly in tests without a background loop."""
-        title = await self._name(conversation_id=conversation_id, client=client)
+        title, recorded = await self._name(conversation_id=conversation_id, client=client)
+        if recorded:
+            await self._notify_usage(conversation_id)
         if title is not None:
             await self._notify(conversation_id, title)
         return title is not None
@@ -180,17 +212,21 @@ class SessionNamer:
         for listener in tuple(self.listeners):
             await listener(conversation_id, title)
 
-    async def _name(self, *, conversation_id: str, client: NamingClient) -> str | None:
-        """Generate and save a name; the saved title, or `None` when nothing was saved."""
+    async def _notify_usage(self, conversation_id: str) -> None:
+        for listener in tuple(self.usage_listeners):
+            await listener(conversation_id)
+
+    async def _name(self, *, conversation_id: str, client: NamingClient) -> tuple[str | None, bool]:
+        """Generate and save a name; returns `(saved_title, recorded_usage)`."""
         saved = await self.store.get(conversation_id=conversation_id)
         if not self.needed(saved.summary):
-            return None
+            return None, False
         # A bounded current tail, rather than a message-count cursor, remains valid after
         # compaction and recovery. A generated name, or else the conversation's start, supplies older context.
         text = conversation_text(saved.messages)
         digest = text[-2400:]
         if not digest.strip():
-            return None
+            return None, False
         if saved.summary.title_source == 'generated':
             context = f'Previous title: {saved.summary.title}\nPrevious detail: {saved.summary.subtitle}\n'
         else:
@@ -200,11 +236,11 @@ class SessionNamer:
             context = f'Conversation start:\n{text[:400]}\n' if len(text) > len(digest) else ''
         siblings = await self._siblings(saved.summary)
         if not client.may_see(saved.summary):
-            return None
+            return None, False
         prompt = f'{context}{_sibling_titles(siblings, client=client)}Current conversation tail:\n{digest}'
         result = await client.generate(prompt)
         if result is None:
-            return None
+            return None, False
         if saved.summary.title_source == 'generated':
             # A generated title is how the user finds the session again; later turns only refresh its detail.
             title = saved.summary.title
@@ -218,7 +254,15 @@ class SessionNamer:
             tags=with_source_tags(saved.summary, result.name.tags),
             tokens=result.tokens,
         )
-        return title if named else None
+        recorded = (
+            result.usage is not None
+            and has_recorded_usage(result.usage)
+            and await self.auxiliary_usage.record(
+                conversation_id, 'naming', result.usage, unpriced=result.unpriced, only_if_saved=True
+            )
+            is not None
+        )
+        return (title if named else None), recorded
 
     async def _siblings(self, summary: ConversationSummary) -> list[ConversationSummary]:
         """The other unarchived sessions in `summary`'s workspace, newest first."""

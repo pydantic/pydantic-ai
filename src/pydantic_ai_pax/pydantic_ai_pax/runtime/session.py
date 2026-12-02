@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
-from anyio import get_cancelled_exc_class, move_on_after, to_thread
+from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
 
 from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext, capture_run_messages
 from pydantic_ai._context_size import context_tokens
@@ -46,7 +46,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
@@ -66,6 +66,13 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.runtime.auxiliary_usage import (
+    AuxiliaryUsage,
+    AuxiliaryUsageStore,
+    has_recorded_usage,
+    merge_auxiliary_usage,
+    normalize_usage,
+)
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
@@ -700,6 +707,11 @@ class Session(Generic[DepsT, OutputT]):
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        self.auxiliary_store: AuxiliaryUsageStore | None = (
+            AuxiliaryUsageStore(database=conversations.database) if conversations else None
+        )
+        self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
+        self._auxiliary_lock = Lock()
         self.repl_states: ReplStates | None = (
             ReplStates(directory=conversations.database.with_suffix('.repl'), session_id=current_session_id)
             if conversations
@@ -756,6 +768,8 @@ class Session(Generic[DepsT, OutputT]):
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
         """Told the conversation so far, history included, after each model response of a streamed run."""
+        self.on_usage_changed: Callable[[], None] | None = None
+        """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -770,6 +784,61 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Recorded auxiliary model usage for the current conversation, in first-recorded source order."""
+        return tuple(self._auxiliary_usage.values())
+
+    async def record_usage(
+        self,
+        source: str,
+        usage: RunUsage | RequestUsage,
+        *,
+        unpriced: Sequence[str] = (),
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record auxiliary model usage under `source` beside the saved history.
+
+        Usage for another conversation ID (such as a background `/fork` sharing this plugin) is
+        persisted only when that conversation exists in the store, leaving delegated task IDs out.
+        """
+        normalized = normalize_usage(usage)
+        if not has_recorded_usage(normalized):
+            return
+        target_id = conversation_id or self.summary.id
+        if target_id != self.summary.id:
+            if self.auxiliary_store is not None:
+                await self.auxiliary_store.record(target_id, source, normalized, unpriced=unpriced, only_if_saved=True)
+            return
+        async with self._auxiliary_lock:
+            saved = (
+                await self.auxiliary_store.record(target_id, source, normalized, unpriced=unpriced)
+                if self.auxiliary_store is not None
+                else None
+            )
+            if target_id != self.summary.id:
+                return
+            self._auxiliary_usage[source] = (
+                saved
+                if saved is not None
+                else merge_auxiliary_usage(self._auxiliary_usage.get(source), source, normalized, unpriced)
+            )
+            if self.on_usage_changed is not None:
+                self.on_usage_changed()
+
+    async def refresh_auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Reload persisted auxiliary usage for the current conversation so background updates appear."""
+        if self.auxiliary_store is None:
+            return self.auxiliary_usage
+        async with self._auxiliary_lock:
+            conversation_id = self.summary.id
+            loaded = await self.auxiliary_store.get(conversation_id)
+            if self.summary.id == conversation_id:
+                self._auxiliary_usage = {entry.source: entry for entry in loaded}
+                if self.on_usage_changed is not None:
+                    self.on_usage_changed()
+            return self.auxiliary_usage
 
     @property
     def conversation_id(self) -> str:
@@ -801,8 +870,11 @@ class Session(Generic[DepsT, OutputT]):
             if self.repl_states is not None:
                 # A REPL left by a session deleted outside Pax must not reach the new conversation.
                 await to_thread.run_sync(self.repl_states.delete, conversation_id)
+            if self.auxiliary_store is not None:
+                await self.auxiliary_store.delete(conversation_id)
         cleared = len(self._messages)
         self.replace_messages(())
+        self._auxiliary_usage.clear()
         telemetry.record('conversation cleared', messages=cleared)
         self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         await self._publish()
@@ -831,6 +903,7 @@ class Session(Generic[DepsT, OutputT]):
             model=self.model,
         )
         self.summary = await self.conversations.save(summary=await self._with_checkout(copy), messages=self._messages)
+        self._auxiliary_usage.clear()
         await self._copy_repl(source.id, self.summary.id)
         telemetry.record('conversation forked', messages=len(self._messages))
         await self._publish()
@@ -876,6 +949,8 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
         finally:
             self._running = False
+        if self.on_usage_changed is not None:
+            self.on_usage_changed()
 
     async def resume(
         self,
@@ -987,8 +1062,10 @@ class Session(Generic[DepsT, OutputT]):
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
                 )
+            loaded_auxiliary = await self._load_auxiliary(summary.id, forking=forking is not None)
             self._messages = list(messages)
             self.summary = summary
+            self._auxiliary_usage = loaded_auxiliary
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1003,6 +1080,11 @@ class Session(Generic[DepsT, OutputT]):
             return notice
         finally:
             self._running = False
+
+    async def _load_auxiliary(self, conversation_id: str, *, forking: bool) -> dict[str, AuxiliaryUsage]:
+        if forking or self.auxiliary_store is None:
+            return {}
+        return {entry.source: entry for entry in await self.auxiliary_store.get(conversation_id)}
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""

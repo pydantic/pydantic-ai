@@ -4,6 +4,7 @@ import os
 from builtins import BaseExceptionGroup
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from uuid import UUID, uuid5
@@ -20,6 +21,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, StepEvent, ToolEffectRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
@@ -27,7 +29,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.runtime.session_naming import SessionNamer
+from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionName, SessionNamer
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from tests.pax.cli_runner import CliRunner
@@ -91,7 +93,41 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
     assert 'Resumed' in await service.command([saved_id])
     monkeypatch.setattr(SessionBrowser, 'run', cancel_browser)
     assert await service.command([]) == ''
-    assert 'Background naming:' in await service.usage(console=Console(file=StringIO()))
+    assert (await service.usage(console=Console(file=StringIO()))).startswith('Retained history cost ')
+    assert (await service.cost()).startswith('Retained history cost ')
+
+    # Background naming usage is included in `/usage`, `/cost`, and refreshed for the held session only.
+    other = await store.save(
+        summary=ConversationSummary(workspace=str(tmp_path)),
+        messages=[ModelRequest(parts=[UserPromptPart('other session')])],
+    )
+
+    async def generate_priced(prompt: str) -> NamingResult:
+        return NamingResult(
+            name=SessionName(title='Other named'),
+            tokens=60,
+            usage=RunUsage(requests=1, input_tokens=50, output_tokens=10, cost=Decimal('0.0005')),
+        )
+
+    assert await service.namer.name(conversation_id=other.id, client=NamingClient(generate=generate_priced))
+    assert session.auxiliary_usage == ()
+    assert session.auxiliary_store is not None
+    assert await session.auxiliary_store.record(
+        saved_id, 'naming', RunUsage(requests=1, input_tokens=40, output_tokens=8, cost=Decimal('0.0004'))
+    )
+    await service.usage_recorded(saved_id)
+    assert [entry.source for entry in session.auxiliary_usage] == ['naming']
+    usage_out = StringIO()
+    usage_line = await service.usage(console=Console(file=usage_out, width=120))
+    assert 'naming' in usage_out.getvalue() and 'naming 1 request, $0.0004' in usage_line
+    assert await service.cost() == usage_line
+
+    # Deleting a saved session removes its persisted auxiliary usage rows too.
+    await service.delete(other.id)
+    assert await session.auxiliary_store.get(other.id) == ()
+    service.close()
+    service.join()
+
     result = await service.generate('Fix tests')
     assert result is not None
     context.set_setting(['sessions.naming_model', 'test'])
@@ -293,7 +329,7 @@ async def test_empty_usage_missing_model_and_recovery_preview(tmp_path: Path, mo
     )
     service = Sessions(session=session, store=store, context=context)
     assert await service.generate('no model') is None
-    assert 'Background naming:' not in await service.usage(console=Console(file=StringIO()))
+    assert await service.usage(console=Console(file=StringIO())) == 'No usage yet.'
     saved = await store.save(summary=replace(session.summary, outcome='running', run_id='interrupted'), messages=[])
     steps = session.step_store
     assert steps is not None
