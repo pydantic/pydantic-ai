@@ -211,12 +211,19 @@ def test_alibaba_other_models_have_no_thinking_body():
         pytest.param('qwen3-235b-a22b-thinking-2507', ModelSettings(thinking=False), {}, id='always-on-false'),
         # No thinking setting sends nothing.
         pytest.param('qwen3.7-flash', ModelSettings(), {}, id='unset'),
-        # Keys the caller sets in `extra_body` win and reach `thinking_budget`.
+        # `thinking_budget` from the caller's `extra_body` reaches the request next to the body.
         pytest.param(
             'qwen3.7-flash',
-            ModelSettings(thinking=True, extra_body={'thinking_budget': 512, 'enable_thinking': True}),
+            ModelSettings(thinking=True, extra_body={'thinking_budget': 512}),
             {'enable_thinking': True, 'thinking_budget': 512},
             id='extra-body-budget',
+        ),
+        # A key the caller sets in `extra_body` wins over the profile's body.
+        pytest.param(
+            'qwen3.7-flash',
+            ModelSettings(thinking=True, extra_body={'enable_thinking': False}),
+            {'enable_thinking': False},
+            id='extra-body-wins',
         ),
         # An explicit `openai_reasoning_effort` wins over the body.
         pytest.param(

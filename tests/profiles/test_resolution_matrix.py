@@ -4295,6 +4295,10 @@ def test_alibaba_qwen():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'openai_chat_supports_document_input': False,
             'ignore_streamed_leading_whitespace': True,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'thinking_enabled_by_default': True,
+            'openai_chat_thinking_on_body': {'enable_thinking': True},
         }
     )
 
