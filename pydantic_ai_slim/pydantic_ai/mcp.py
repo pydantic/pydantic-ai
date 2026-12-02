@@ -38,6 +38,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
+from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
@@ -86,7 +87,7 @@ else:
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
-from . import _mcp, _utils, exceptions, messages, models
+from . import _mcp, _usage_attribution, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
@@ -2221,12 +2222,18 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         run_context = get_current_run_context()
         if run_context is None and (current_toolset := toolset_ref()) is not None:
             run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+        # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
+        # limits and counted in its usage, like the run's own model requests.
+        if run_context is not None and run_context.usage_limits is not None:
+            run_context.usage_limits.check_before_request(run_context.usage)
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
         with (
             set_current_run_context(run_context),
             suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
         ):
             model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+        if run_context is not None:
+            _record_sampling_request(run_context, model_response)
         return mcp_types.CreateMessageResult(
             role='assistant',
             content=_mcp.map_from_model_response(model_response),
@@ -2234,6 +2241,17 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         )
 
     return handler
+
+
+def _record_sampling_request(run_context: RunContext[object], response: messages.ModelResponse) -> None:
+    """Count a sampling request in the usage of the run it was served in, then check the run's token and cost limits."""
+    _usage_attribution.record_request(run_context.usage)
+    fill_response_cost(response)
+    _usage_attribution.record_usage(run_context.usage, response.usage)
+    if (usage_limits := run_context.usage_limits) is not None:
+        usage_limits.check_tokens(run_context.usage)
+        # The run warns about a missing cost once it ends, when every response that may carry one is in.
+        usage_limits.check_cost(run_context.usage, warn_if_cost_unavailable=False)
 
 
 def _raise_mcp_tool_error(

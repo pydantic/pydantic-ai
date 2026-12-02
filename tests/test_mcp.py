@@ -22,6 +22,7 @@ import sys
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -42,7 +43,7 @@ from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     InstructionDeltaPart,
     InstructionId,
@@ -71,7 +72,7 @@ from pydantic_ai.toolsets._instruction_collection import (
     flatten_instruction_contributions,
     make_contribution,
 )
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
@@ -1247,6 +1248,118 @@ class TestMCPToolsetIntegration:
                 tg.start_soon(functools.partial(holding_agent.run, 'Hello', deps='holding run'))
                 await toolset.read_resource('sampled://text')
         assert seen_deps == [None]
+
+    @pytest.fixture
+    def sampling_server(self) -> FastMCP[None]:
+        """A server whose tool makes three sampling requests, each asking for up to 50 tokens."""
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_three_times(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            for _ in range(3):
+                # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+                await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            return 'sampled'
+
+        return server
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.parametrize(
+        'usage_limits,error,expected_sampled,expected_usage',
+        [
+            pytest.param(
+                None,
+                None,
+                3,
+                RunUsage(requests=5, input_tokens=320, output_tokens=130, tool_calls=1),
+                id='no-limit',
+            ),
+            pytest.param(
+                UsageLimits(request_limit=2),
+                'The next request would exceed the request_limit of 2',
+                1,
+                RunUsage(requests=2, input_tokens=110, output_tokens=45),
+                id='request-limit',
+            ),
+            pytest.param(
+                UsageLimits(total_tokens_limit=100),
+                r'The next request would exceed the total_tokens_limit of 100 \(total_tokens=155\)',
+                1,
+                RunUsage(requests=2, input_tokens=110, output_tokens=45),
+                id='token-limit',
+            ),
+        ],
+    )
+    async def test_in_process_sampling_counts_in_the_run_usage_and_limits(
+        self,
+        sampling_server: FastMCP[None],
+        usage_limits: UsageLimits | None,
+        error: str | None,
+        expected_sampled: int,
+        expected_usage: RunUsage,
+    ):
+        """A server's sampling requests are the run's own model requests, counted in its usage and checked against its limits.
+
+        A request the limits refuse fails the tool call, and the run stops at its next model request, which the same
+        limits refuse.
+        """
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_three_times', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(sampling_server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match=error) if error is not None else nullcontext():
+                await agent.run('Hello', usage_limits=usage_limits, usage=usage)
+        assert len(sampled) == expected_sampled
+        assert usage == expected_usage
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.parametrize(
+        'in_run_context,expected_usage',
+        [
+            pytest.param(False, RunUsage(), id='no-run-context'),
+            pytest.param(
+                True, RunUsage(requests=3, input_tokens=300, output_tokens=120), id='run-context-without-limits'
+            ),
+        ],
+    )
+    async def test_in_process_sampling_from_a_direct_tool_call(
+        self, sampling_server: FastMCP[None], run_context: RunContext, in_run_context: bool, expected_usage: RunUsage
+    ):
+        """A direct tool call's sampling requests count in the current run context's usage, when there is one.
+
+        Outside any run there is no usage to count them in, and a run context without `usage_limits` checks none.
+        """
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(sampling_server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), set_current_run_context(run_context if in_run_context else None):
+            async with toolset:
+                assert await toolset.direct_call_tool('sample_three_times', {}) == 'sampled'
+        assert sampled == ['sampled', 'sampled', 'sampled']
+        assert run_context.usage == expected_usage
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
