@@ -569,6 +569,7 @@ LatestBedrockModelNames = Literal[
     'global.zai.glm-5.3',
     'zai.glm-4.7',
     # Amazon
+    'global.amazon.ergo-1.0',
     'global.amazon.nova-2-lite-v1:0',
     'us.amazon.nova-premier-v1:0',
     'us.amazon.nova-pro-v1:0',
@@ -2258,7 +2259,7 @@ class BedrockConverseModel(Model[BaseClient]):
 
         try:
             format = file.format
-        except (KeyError, ValueError):
+        except ValueError:
             format = file.media_type.split('/', 1)[1]
 
         if isinstance(file, ImageUrl):
