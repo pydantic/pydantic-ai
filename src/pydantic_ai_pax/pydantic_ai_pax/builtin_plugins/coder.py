@@ -25,16 +25,29 @@ from pydantic import (
 )
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityOrdering,
+    CombinedCapability,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import (
+    FallbackCompaction,
+    RelevanceCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
@@ -390,6 +403,21 @@ class _ProjectSkills(WrapperCapability[DepsT]):
         return await super().for_run(ctx)
 
 
+@dataclass
+class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
+    """Order `WrapUpAtLimits` after history compaction so summary requests count before it decides.
+
+    The `WrapUpAtLimits` sits in a group rather than a subclass, so core still sees a plain
+    `WrapUpAtLimits` and combines it with another `WrapUpAtLimits` bound on the agent instead of
+    rejecting a class-crossing `id`.
+    """
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(
+            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
+        )
+
+
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -531,8 +559,13 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             sub_agents=sub_agents,
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+            detect_loops=False,
+            wrap_up_at_limits=False,
         )
-        capabilities: list[AgentCapability[DepsT]] = [coder]
+        capabilities: list[AgentCapability[DepsT]] = [
+            coder,
+            _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
+        ]
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)

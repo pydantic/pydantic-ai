@@ -47,7 +47,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
 Most are integrated with the shell; other harness capabilities are added on purpose with `/plugins add` or a plugin
 module unless Pax ships them as curated built-ins.
 
-`coder` leaves out its own `RepoContext` because `repo_context` binds one, so instruction files load once.
+`coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
 `compaction` runs alongside `coder`, whose `ClearToolResults` only empties old tool results; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
