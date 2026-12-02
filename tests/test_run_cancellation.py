@@ -1865,109 +1865,49 @@ async def test_run_stream_events_external_cancel_caught_in_task():
     assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
 
 
-class _BlockingExitToolset(FunctionToolset[Any]):
-    def __init__(
-        self,
-        exit_started: asyncio.Event,
-        release_exit: asyncio.Event,
-        exit_finished: asyncio.Event,
-    ) -> None:
-        super().__init__()
-        self.exit_started = exit_started
-        self.release_exit = release_exit
-        self.exit_finished = exit_finished
+@pytest.mark.parametrize(
+    'teardown_aborts',
+    [
+        pytest.param(True, id='teardown-aborts'),
+        # Control: the run's own `CancelledError` already carries the state.
+        pytest.param(False, id='teardown-propagates'),
+    ],
+)
+async def test_run_stream_events_external_cancel_during_teardown(teardown_aborts: bool):
+    """Cancelling the consumer task while a toolset's teardown blocks, after the body exited
+    normally, still attaches the run state. A teardown that lets the cancellation propagate hands
+    back the run's own `CancelledError`, which carries it already. One that turns the cancellation
+    into another error leaves `asyncio` to raise a bare `CancelledError` instead."""
+    in_teardown = asyncio.Event()
 
-    async def __aexit__(self, *args: Any) -> bool | None:
-        self.exit_started.set()
-        try:
+    class SlowExitToolset(FunctionToolset[object]):
+        async def __aexit__(self, *args: Any) -> bool | None:
+            in_teardown.set()
             try:
-                await self.release_exit.wait()
+                await asyncio.Event().wait()
             except asyncio.CancelledError:
-                raise RuntimeError('toolset teardown aborted') from None
-            raise RuntimeError('toolset teardown aborted')
-        finally:
-            self.exit_finished.set()
+                if teardown_aborts:
+                    raise RuntimeError('toolset teardown aborted') from None
+                raise
 
-
-async def test_run_stream_events_external_cancel_during_aclose_teardown_attaches_run_state():
-    """A cancel landing while `aclose()` is parked in toolset teardown still surfaces the
-    run state on the `CancelledError` that reaches the host task."""
-    tool_started = asyncio.Event()
-    exit_started = asyncio.Event()
-    release_exit = asyncio.Event()
-    exit_finished = asyncio.Event()
-    toolset = _BlockingExitToolset(exit_started, release_exit, exit_finished)
-    agent = Agent(TestModel(call_tools=['slow_tool']), toolsets=[toolset])
-
-    @agent.tool_plain
-    async def slow_tool() -> str:
-        tool_started.set()
-        await asyncio.Event().wait()
-        return 'never reached'  # pragma: no cover
+    agent = Agent(TestModel(), toolsets=[SlowExitToolset()])
 
     async def consume() -> None:
         async with agent.run_stream_events('go') as events:
-            # Drain so the tool actually starts: the events iterator runs only as
-            # fast as it is consumed.
-            async for _event in events:
-                pass
+            await anext(events)
 
     task = asyncio.create_task(consume())
-    try:
-        await asyncio.wait_for(tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        task.cancel()
-        await asyncio.wait_for(exit_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        # Second cancel lands while `aclose()` is parked inside toolset teardown.
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError) as exc_info:
-            await task
-    finally:
-        release_exit.set()
-        await asyncio.wait_for(exit_finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
-
-    cancelled = RunCancelled.from_cancellation(exc_info.value)
-    assert cancelled is not None
-    assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
-
-
-async def test_run_stream_events_external_cancel_absorbed_by_teardown_drain_attaches_run_state():
-    """A single cancel absorbed while `aclose()` drains toolset teardown still surfaces the
-    run state on the `CancelledError` that reaches the host task."""
-    tool_started = asyncio.Event()
-    exit_started = asyncio.Event()
-    release_exit = asyncio.Event()
-    exit_finished = asyncio.Event()
-    toolset = _BlockingExitToolset(exit_started, release_exit, exit_finished)
-    agent = Agent(TestModel(call_tools=['slow_tool']), toolsets=[toolset])
-
-    @agent.tool_plain
-    async def slow_tool() -> str:
-        tool_started.set()
-        await asyncio.Event().wait()
-        return 'never reached'  # pragma: no cover
-
-    async def consume() -> None:
-        async with agent.run_stream_events('go') as events:
-            # Drain so the tool actually starts: the events iterator runs only as
-            # fast as it is consumed.
-            async for _event in events:
-                pass
-
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    await asyncio.wait_for(in_teardown.wait(), timeout=READINESS_WAIT_TIMEOUT)
     task.cancel()
-    try:
-        await asyncio.wait_for(exit_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        release_exit.set()
-        await asyncio.wait_for(exit_finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        with pytest.raises(asyncio.CancelledError) as exc_info:
-            await task
-    finally:
-        release_exit.set()
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
 
+    assert task.cancelled()
     cancelled = RunCancelled.from_cancellation(exc_info.value)
     assert cancelled is not None
-    assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
+    # The drain finishes the run before the state is read: the prompt and the interrupted response.
+    assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse]
+    assert cancelled.usage.requests == 1
 
 
 async def test_run_stream_events_external_cancel_before_iteration_attaches_nothing():

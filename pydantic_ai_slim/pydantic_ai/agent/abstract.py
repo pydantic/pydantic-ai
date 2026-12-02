@@ -383,9 +383,12 @@ class _RunStreamEventsContext(Generic[OutputDataT], AbstractAsyncContextManager[
             try:
                 await self._iterator.aclose()
             except asyncio.CancelledError as exc:
-                self._iterator._attach_run_state(exc)  # pyright: ignore[reportPrivateUsage]
+                # An external cancellation landing during teardown escapes the drain. It's the run's own
+                # `CancelledError`, already carrying the run state, unless the run's teardown turned its
+                # cancellation into another error: `asyncio.gather` then raises a fresh, bare one.
+                if RunCancelled.from_cancellation(exc) is None:
+                    self._iterator._attach_run_state(exc)  # pyright: ignore[reportPrivateUsage]
                 raise
-
             # An external cancellation of the consumer task keeps propagating as `CancelledError`;
             # ride the run state along on it, mirroring the translation funnel's behavior for
             # `run()`/`iter()`. Attached after `aclose()` so teardown-committed history is included.
