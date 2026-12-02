@@ -61,18 +61,15 @@ from pydantic_ai.messages import (
     tool_return_ta,
 )
 from pydantic_ai.models._continuation import observe_continuation_segments
-from pydantic_ai.tools import ToolDefinition, ToolDenied
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .abstract import (
     AbstractCapability,
-    AgentNode,
     CapabilityOrdering,
-    NodeResult,
     RawToolArgs,
     ValidatedToolArgs,
     WrapModelRequestHandler,
-    WrapNodeRunHandler,
     WrapOutputProcessHandler,
     WrapRunHandler,
     WrapToolExecuteHandler,
@@ -830,8 +827,8 @@ class Instrumentation(AbstractCapability[Any]):
             if ctx.tool_call_approved:
                 # The call runs because a deferred approval was granted, so this span is where
                 # the decision is applied: record it as an event on the span. (A denied call
-                # never reaches this hook; its decision is recorded by `wrap_node_run`
-                # instead.)
+                # never reaches this hook; its decision is recorded by the tool-execution
+                # path when the batch's results are applied.)
                 _record_approval_decision(
                     get_current_span(), tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True
                 )
@@ -847,52 +844,6 @@ class Instrumentation(AbstractCapability[Any]):
             run_context=ctx,
             handle_tool_control_flow=True,
         )
-
-    async def wrap_node_run(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        node: AgentNode[AgentDepsT],
-        handler: WrapNodeRunHandler[AgentDepsT],
-    ) -> NodeResult[AgentDepsT]:
-        # A `CallToolsNode` carrying deferred tool results is where approval decisions are
-        # applied. An approved call's decision is recorded on its `execute_tool` span in
-        # `wrap_tool_execute`, but a denied call never reaches that hook — the tool does not
-        # run — so record its decision here, on a span opened for the attempt. Record before
-        # the handler runs the node: if processing a sibling call raises or the run is
-        # cancelled, the decision would otherwise never be recorded, and its time would
-        # otherwise wait for every other call in the batch.
-        # Local import: `_agent_graph` imports the capabilities package.
-        from pydantic_ai._agent_graph import CallToolsNode
-
-        if isinstance(node, CallToolsNode) and node.tool_call_results:
-            calls_by_id = {call.tool_call_id: call for call in node.model_response.tool_calls}
-            for tool_call_id, tool_call_result in node.tool_call_results.items():
-                if isinstance(tool_call_result, ToolDenied) and (call := calls_by_id.get(tool_call_id)):
-                    self._record_denied_tool_call(call)
-        return await handler(node)
-
-    def _record_denied_tool_call(self, call: ToolCallPart) -> None:
-        """Open an `execute_tool` span for a denied deferred tool call, recording the denial.
-
-        Like `on_tool_validate_error`'s span for a call that failed validation, the span
-        keeps the `execute_tool` operation name and the usual `gen_ai.tool.*` attributes so
-        backends group it with the tool's other spans, and it carries the approval decision
-        event with `approved=False`.
-        """
-        names = self._instrumentation_names
-        attributes = self._tool_span_attributes(call)
-        # The tool never ran: keep the `execute_tool` operation name so backends find the
-        # span, but say so in the message.
-        attributes['logfire.msg'] = f'denied tool call: {call.tool_name}'
-        with start_as_current_span(
-            self.settings.tracer,
-            names.get_tool_span_name(call.tool_name),
-            attributes=attributes,
-            record_exception=False,
-            set_status_on_exception=False,
-        ) as span:
-            _record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=False)
 
     # ------------------------------------------------------------------
     # wrap_output_process — output tool execution span (tool-mode only)

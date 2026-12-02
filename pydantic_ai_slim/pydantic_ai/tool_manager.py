@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal
 
 import pydantic
 import pydantic_core
+from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
@@ -298,6 +299,39 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     if 'number' in types:
         types.add('integer')
     return types
+
+
+def record_denied_tool_call(tracer: Tracer, call: ToolCallPart) -> None:
+    """Open an `execute_tool` span for a denied deferred tool call, recording the denial.
+
+    A denied call never executes, so no tool span would otherwise exist for the attempt.
+    The span keeps the `execute_tool` operation name and the usual `gen_ai.tool.*`
+    attributes so backends group it with the tool's other spans, and it carries the
+    `pydantic_ai.tool.approval_decision` event with `approved=False`, so the trace shows
+    that a decision was obtained for the call and what it was. Only the decision is
+    recorded, never who made it: `DeferredToolResults.answered_by` is not read.
+
+    The tracer is the run context's: a `NoOpTracer` unless instrumentation is configured
+    for the run, so this records nothing for runs without telemetry.
+    """
+    with tracer.start_as_current_span(
+        f'execute_tool {call.tool_name}',
+        attributes={
+            'gen_ai.operation.name': 'execute_tool',
+            'gen_ai.tool.name': call.tool_name,
+            'gen_ai.tool.call.id': call.tool_call_id,
+            'logfire.msg': f'denied tool call: {call.tool_name}',
+        },
+    ) as span:
+        if span.is_recording():
+            span.add_event(
+                'pydantic_ai.tool.approval_decision',
+                {
+                    'gen_ai.tool.call.id': call.tool_call_id,
+                    'gen_ai.tool.name': call.tool_name,
+                    'approved': False,
+                },
+            )
 
 
 @dataclass
@@ -1691,6 +1725,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
+            record_denied_tool_call(executed.ctx.tracer, call)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.

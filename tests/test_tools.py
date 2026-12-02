@@ -2266,6 +2266,99 @@ def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
     assert denial_event_times[0] <= sibling_span_start
 
 
+def _deny_all_deferred(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    """A deferred handler that denies every approval request it is given."""
+    return requests.build_results(approvals={call.tool_call_id: False for call in requests.approvals})
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_denial_recorded_when_handler_denies_inline():
+    """A denial returned by an inline `HandleDeferredToolCalls` handler is recorded."""
+    exporter = InMemorySpanExporter()
+    executed: list[str] = []
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider)),
+            HandleDeferredToolCalls(_deny_all_deferred),
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append('my_tool')
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Done!'
+    assert executed == []
+    assert _approval_decision_events(exporter) == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+            )
+        ]
+    )
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_denial_recorded_on_single_call_path():
+    """A denial resolved for one call through `ToolManager.handle_call` is recorded."""
+    exporter = InMemorySpanExporter()
+    executed: list[str] = []
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('outer', {}, tool_call_id='call-0')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider)),
+            HandleDeferredToolCalls(_deny_all_deferred),
+        ],
+    )
+
+    @agent.tool
+    async def outer(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        outcome = await ctx.tool_manager.handle_call(ToolCallPart('my_tool', {'x': 1}, tool_call_id='inner-1'))
+        return 'denied' if isinstance(outcome, ToolDenied) else 'not denied'
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append('my_tool')
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Done!'
+    assert executed == []
+    assert _approval_decision_events(exporter) == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'inner-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+            )
+        ]
+    )
+
+
 @pytest.mark.parametrize('approval', [None, 'yes'])
 def test_invalid_deferred_tool_approval_does_not_execute(approval: object):
     """Not a VCR test: invalid approval values are application inputs, not provider responses."""
