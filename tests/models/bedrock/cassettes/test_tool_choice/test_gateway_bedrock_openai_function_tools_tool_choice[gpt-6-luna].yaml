@@ -3,14 +3,14 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-sol/converse
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-luna/converse
     headers:
       amz-sdk-invocation-id:
-      - f5eb64f3-8305-4fea-8650-4d70b3cb6858
+      - 797062b0-322c-4ada-a8bc-6c1f5576795a
       amz-sdk-request:
       - attempt=1
       content-length:
-      - "378"
+      - "350"
       content-type:
       - application/json
     body:
@@ -35,8 +35,6 @@ interactions:
                   required:
                   - city
                   type: object
-          toolChoice:
-            auto: {}
   response:
     status: 200
     headers:
@@ -45,11 +43,11 @@ interactions:
       content-type:
       - application/json
       logfire-ai-gateway-cost:
-      - 0.000272USD
+      - 0.0000136USD
       pydantic-ai-gateway-active-provider:
       - bedrock
       pydantic-ai-gateway-price-estimate:
-      - 0.0003USD
+      - 0.0000USD
       strict-transport-security:
       - max-age=63072000
       transfer-encoding:
@@ -58,7 +56,7 @@ interactions:
       type: json
       content:
         metrics:
-          latencyMs: 1957
+          latencyMs: 644
         output:
           message:
             content:
@@ -66,7 +64,7 @@ interactions:
                 input:
                   city: Paris
                 name: get_weather
-                toolUseId: call_02c9a7d41dd053729f19668597e23c87
+                toolUseId: call_406e5dc1db5e5d549015b036054f24c2
             role: assistant
         stopReason: tool_use
         usage:
@@ -79,21 +77,21 @@ interactions:
           serverToolUsage: {}
           totalTokens: 64
           logfire_ai_gateway:
-            cost: "0.000272"
+            cost: "0.0000136"
           pydantic_ai_gateway:
-            cost_estimate: "0.000272"
-  recorded_at: 2026-12-02T01:06:07.960709+00:00
+            cost_estimate: "0.0000136"
+  recorded_at: 2026-12-02T02:54:39.910105+00:00
 - request:
     method: POST
     uri: >-
-      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-sol/converse
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-luna/converse
     headers:
       amz-sdk-invocation-id:
-      - 0ab53032-0dd4-44e1-ba4b-10461a6668d5
+      - 39eba5d2-4be2-44e4-995a-b11982ce7403
       amz-sdk-request:
       - attempt=1
       content-length:
-      - "695"
+      - "667"
       content-type:
       - application/json
     body:
@@ -106,14 +104,14 @@ interactions:
         - role: assistant
           content:
           - toolUse:
-              toolUseId: call_02c9a7d41dd053729f19668597e23c87
+              toolUseId: call_406e5dc1db5e5d549015b036054f24c2
               name: get_weather
               input:
                 city: Paris
         - role: user
           content:
           - toolResult:
-              toolUseId: call_02c9a7d41dd053729f19668597e23c87
+              toolUseId: call_406e5dc1db5e5d549015b036054f24c2
               content:
               - text: "Paris: 21C"
               status: success
@@ -132,8 +130,6 @@ interactions:
                   required:
                   - city
                   type: object
-          toolChoice:
-            auto: {}
   response:
     status: 200
     headers:
@@ -142,11 +138,11 @@ interactions:
       content-type:
       - application/json
       logfire-ai-gateway-cost:
-      - 0.00028USD
+      - 0.000014USD
       pydantic-ai-gateway-active-provider:
       - bedrock
       pydantic-ai-gateway-price-estimate:
-      - 0.0003USD
+      - 0.0000USD
       strict-transport-security:
       - max-age=63072000
       transfer-encoding:
@@ -155,7 +151,7 @@ interactions:
       type: json
       content:
         metrics:
-          latencyMs: 960
+          latencyMs: 521
         output:
           message:
             content:
@@ -172,7 +168,7 @@ interactions:
           serverToolUsage: {}
           totalTokens: 92
           logfire_ai_gateway:
-            cost: "0.00028"
+            cost: "0.000014"
           pydantic_ai_gateway:
-            cost_estimate: "0.00028"
-  recorded_at: 2026-12-02T01:06:09.320583+00:00
+            cost_estimate: "0.000014"
+  recorded_at: 2026-12-02T02:54:40.656842+00:00

@@ -6,7 +6,7 @@ interactions:
       https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6.1-terra/converse
     headers:
       amz-sdk-invocation-id:
-      - 3da6acaa-a19a-4aa5-9a37-ab9a5085388f
+      - aa5f9277-84c5-47ce-a4bf-81a2361c477b
       amz-sdk-request:
       - attempt=1
       content-length:
@@ -64,7 +64,7 @@ interactions:
       type: json
       content:
         metrics:
-          latencyMs: 928
+          latencyMs: 972
         output:
           message:
             content:
@@ -72,7 +72,7 @@ interactions:
                 input:
                   city: Paris
                 name: get_weather
-                toolUseId: call_416ae9179d05533d85a12248dc075906
+                toolUseId: call_40cdd46e838355428e9c65205816978e
             role: assistant
         stopReason: tool_use
         usage:
@@ -88,4 +88,4 @@ interactions:
             cost: "0.000146"
           pydantic_ai_gateway:
             cost_estimate: "0.000146"
-  recorded_at: 2026-12-02T00:23:03.535267+00:00
+  recorded_at: 2026-12-02T02:54:52.089867+00:00

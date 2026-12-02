@@ -98,7 +98,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json, single_request_body
 from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, TestEnv, legacy_retry_prompt_part, try_import
-from .conftest import stream_bedrock_converse_mock
+from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mock
 
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
@@ -375,32 +375,6 @@ def _capture_bedrock_request_headers(
         yield captured
     finally:
         model.client.meta.events.unregister(event, capture)
-
-
-@contextmanager
-def _capture_bedrock_request_bodies(
-    model: BedrockConverseModel, operation: Literal['Converse', 'ConverseStream'] | None = None
-) -> Generator[list[dict[str, Any]]]:
-    """Record final request bodies of `operation`, or of either operation, unregistering after the request.
-
-    `request()` uses `ConverseStream` for a Claude model whose maximum output it sends as the default `maxTokens`.
-    """
-    captured: list[dict[str, Any]] = []
-
-    def capture(request: Any, **_: Any) -> None:
-        body = request.body.decode() if isinstance(request.body, bytes) else request.body
-        captured.append(json.loads(body))
-
-    events = [
-        f'before-send.bedrock-runtime.{op}' for op in ([operation] if operation else ['Converse', 'ConverseStream'])
-    ]
-    for event in events:
-        model.client.meta.events.register_last(event, capture)
-    try:
-        yield captured
-    finally:
-        for event in events:
-            model.client.meta.events.unregister(event, capture)
 
 
 def _decode_header(value: str | bytes) -> str:
@@ -3076,7 +3050,7 @@ async def test_bedrock_adaptive_thinking_keeps_tool_output_unforced(
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
     agent = Agent(model, output_type=ToolOutput(int), model_settings={'thinking': True})
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         if stream:
             async with agent.run_stream('Return the number 42.') as result:
                 output = await result.get_output()
@@ -3099,7 +3073,7 @@ async def test_bedrock_opus_5_thinking_uses_native_output(
     model = BedrockConverseModel('us.anthropic.claude-opus-5', provider=bedrock_provider)
     agent = Agent(model, output_type=int)
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Return the number 42.', model_settings=model_settings)
 
     assert len(sent_requests) == 1
@@ -3126,7 +3100,7 @@ async def test_bedrock_native_output_unsupported_regex_pattern(
     model = BedrockConverseModel('us.anthropic.claude-opus-4-7', provider=bedrock_provider)
     agent = Agent(model, output_type=Code, model_settings={'thinking': True})
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Return the code 123.')
 
     [sent] = sent_requests
@@ -3140,7 +3114,7 @@ async def test_bedrock_anthropic_unified_max_effort(allow_model_requests: None, 
     model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking='max'))
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('What is 2+2? Reply with just the number.')
 
     assert result.output
@@ -3766,7 +3740,7 @@ async def test_bedrock_output_tool_with_extended_thinking_is_unforced(
 
     agent = Agent(m, output_type=ToolOutput(int))
 
-    with _capture_bedrock_request_bodies(m) as sent_requests:
+    with capture_bedrock_request_bodies(m) as sent_requests:
         result = await agent.run('What is 3 + 3?')
     assert sent_requests[0]['toolConfig']['toolChoice'] == {'auto': {}}
     assert result.output == 6
@@ -3789,7 +3763,7 @@ async def test_bedrock_output_tool_with_unified_extended_thinking_is_unforced(
 
     agent = Agent(m, output_type=ToolOutput(int))
 
-    with _capture_bedrock_request_bodies(m) as sent_requests:
+    with capture_bedrock_request_bodies(m) as sent_requests:
         result = await agent.run('What is 3 + 3?')
     assert sent_requests[0]['toolConfig']['toolChoice'] == {'auto': {}}
     assert result.output == 6
@@ -4222,7 +4196,7 @@ async def test_bedrock_tool_choice_none_after_tool_call_claude(
         """Look something up. Must be called twice."""
         return 'partial; call lookup again with q="y" to get the answer'
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Use lookup with q="x" and follow its instructions, then answer.')
 
     assert [
@@ -4271,7 +4245,7 @@ async def test_bedrock_tool_choice_none_after_tool_call_nova(
         """Look something up."""
         return 'the answer is 42'
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Use lookup with q="x", then tell me the answer.')
 
     assert '42' in result.output
@@ -4622,7 +4596,7 @@ async def test_bedrock_thinking_openai_responses_variant(
     """
     model = BedrockConverseModel('us.openai.gpt-5.6-luna', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking=thinking))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(
             'How many positive integers below 10000 have a digit sum of exactly 20? Reply with only the number.'
         )
@@ -4647,7 +4621,7 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
 
     model = BedrockConverseModel('us.openai.gpt-5.6-luna', provider=bedrock_provider)
     agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
 
     assert result.output == snapshot(DigitCount(count=633))
@@ -4666,138 +4640,13 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
     )
 
 
-async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
-    allow_model_requests: None, gateway_api_key: str | None
-) -> None:
-    """GPT-6 Sol's profile enables forced tool choice, so the output tool is forced while the model reasons."""
-
-    class DigitCount(BaseModel):
-        count: int
-
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel('global.openai.gpt-6-sol', provider=provider)
-    agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
-        result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
-
-    assert result.output == snapshot(DigitCount(count=633))
-    assert [
-        (
-            sent['additionalModelRequestFields'],
-            [tool['toolSpec']['name'] for tool in sent['toolConfig']['tools']],
-            sent['toolConfig'].get('toolChoice'),
-        )
-        for sent in sent_requests
-    ] == snapshot([({'reasoning': {'effort': 'low'}}, ['final_result'], {'any': {}})])
-
-
-async def test_gateway_bedrock_openai_tool_choice_required(
-    allow_model_requests: None, gateway_api_key: str | None
-) -> None:
-    """GPT-6.1 Terra's profile enables forced tool choice, so `tool_choice='required'` is sent instead of raising."""
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=provider)
-    weather = ToolDefinition(
-        name='get_weather', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
-    )
-    with _capture_bedrock_request_bodies(model) as sent_requests:
-        response = await model.request(
-            [ModelRequest.user_text_prompt('Say hello.')],
-            BedrockModelSettings(tool_choice='required'),
-            ModelRequestParameters(function_tools=[weather]),
-        )
-
-    assert [sent['toolConfig'].get('toolChoice') for sent in sent_requests] == snapshot([{'any': {}}])
-    assert response.parts[-1] == snapshot(
-        ToolCallPart(tool_name='get_weather', args={}, tool_call_id='call_056aa2a803db5fa5ac926733d3ca0ab1')
-    )
-
-
-@pytest.mark.parametrize(
-    ('model_name', 'tool_choice'),
-    [
-        pytest.param('global.openai.gpt-6-sol', {'auto': {}}, id='gpt-6-sol'),
-        pytest.param('global.openai.gpt-6-luna', None, id='gpt-6-luna'),
-    ],
-)
-async def test_gateway_bedrock_openai_function_tools_tool_choice(
-    allow_model_requests: None,
-    gateway_api_key: str | None,
-    model_name: str,
-    tool_choice: dict[str, dict[str, str]] | None,
-) -> None:
-    """Function tools in a run that can end with text go out under `toolChoice: auto` where the profile enables forcing.
-
-    GPT-6 Luna's profile leaves forcing off, so its requests carry no `toolChoice`.
-    """
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel(model_name, provider=provider)
-    agent = Agent(model)
-
-    @agent.tool_plain
-    def get_weather(city: str) -> str:
-        return f'{city}: 21C'
-
-    with _capture_bedrock_request_bodies(model) as sent_requests:
-        result = await agent.run('What is the weather in Paris? Use get_weather.')
-
-    assert '21' in result.output
-    assert [sent['toolConfig'].get('toolChoice') for sent in sent_requests] == [tool_choice, tool_choice]
-
-
-async def test_gateway_bedrock_openai_single_forced_tool(
-    allow_model_requests: None, gateway_api_key: str | None
-) -> None:
-    """GPT-6.1 Terra's profile enables forced tool choice, so a single forced tool is sent as Converse's `tool` choice."""
-    provider = gateway_provider(
-        'bedrock',
-        api_key=gateway_api_key or 'test-api-key',
-        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
-    )
-    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=provider)
-    weather = ToolDefinition(
-        name='get_weather', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
-    )
-    clock = ToolDefinition(
-        name='get_time', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
-    )
-    with _capture_bedrock_request_bodies(model) as sent_requests:
-        response = await model.request(
-            [ModelRequest.user_text_prompt('What time is it in Paris?')],
-            BedrockModelSettings(tool_choice=['get_weather']),
-            ModelRequestParameters(function_tools=[weather, clock]),
-        )
-
-    assert [
-        ([tool['toolSpec']['name'] for tool in sent['toolConfig']['tools']], sent['toolConfig'].get('toolChoice'))
-        for sent in sent_requests
-    ] == snapshot([(['get_weather', 'get_time'], {'tool': {'name': 'get_weather'}})])
-    assert response.parts[-1] == snapshot(
-        ToolCallPart(
-            tool_name='get_weather', args={'city': 'Paris'}, tool_call_id='call_416ae9179d05533d85a12248dc075906'
-        )
-    )
-
-
 async def test_bedrock_thinking_false_openai_responses_variant_always_on(
     allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
 ) -> None:
     """GPT-6 Astra rejects `effort='none'`, so `thinking=False` sends its lowest effort instead."""
     model = BedrockConverseModel('global.openai.gpt-6-astra', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking=False))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         await agent.run('Reply with the single word: ok')
 
     assert [sent['additionalModelRequestFields'] for sent in sent_requests] == [{'reasoning': {'effort': 'low'}}]
@@ -4943,7 +4792,7 @@ async def test_bedrock_default_max_tokens(
     response that long can outlast the read timeout. An explicit `max_tokens` and other models keep `Converse`, and an
     explicit `max_tokens` above Claude's maximum output is lowered to it."""
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
-    with _capture_bedrock_request_bodies(model, expected_operation) as bodies:
+    with capture_bedrock_request_bodies(model, expected_operation) as bodies:
         result = await Agent(model).run('Reply with the single word: ok', model_settings=model_settings)
 
     assert [body['inferenceConfig'] for body in bodies] == [expected_inference_config]
@@ -5549,7 +5398,7 @@ async def test_unified_cache_writes_then_reads_real_api(
         return f'Sunny in {city}'
 
     prompt = 'Name one Python web framework, in one word.'
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run(prompt)
         second = await agent.run(prompt)
 
@@ -5594,7 +5443,7 @@ async def test_unified_cache_reads_history_after_wide_turn_real_api(
         ),
     ]
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await model.request([first_request], ModelSettings(cache=True), params)
         second = await model.request(history, ModelSettings(cache=True), params)
 
@@ -5655,7 +5504,7 @@ async def test_bedrock_cache_messages_with_document_as_last_content(
         document2,
     ]
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(run_args)
     assert result.output == snapshot("""\
 I'd be happy to analyze the documents you've provided.
@@ -5693,7 +5542,7 @@ Is there a specific aspect of these documents you'd like me to focus on, or any 
 
     messages = result.all_messages()
 
-    with _capture_bedrock_request_bodies(model) as sent_requests_2:
+    with capture_bedrock_request_bodies(model) as sent_requests_2:
         result = await agent.run('How long is the doc?', message_history=messages)
     assert result.output == snapshot("""\
 Based on the documents provided:
@@ -5746,7 +5595,7 @@ async def test_bedrock_cache_messages_trailing_text_document(
     agent = Agent(model, model_settings=BedrockModelSettings(bedrock_cache_messages=True, max_tokens=4000))
     document = BinaryContent(data=b'The quarterly report shows revenue grew by 12 percent.', media_type='text/plain')
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run([f'Session: trailing txt.\n{_DOCUMENT_ANALYST_PROMPT}', 'Summarize this:', document])
         second = await agent.run('How much did revenue grow?', message_history=first.all_messages())
 
@@ -5768,7 +5617,7 @@ async def test_bedrock_cache_messages_trailing_pdf_document(
     model = BedrockConverseModel('us.anthropic.claude-opus-5-5', provider=bedrock_provider)
     agent = Agent(model, model_settings=BedrockModelSettings(bedrock_cache_messages=True, max_tokens=4000))
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run(
             [f'Session: trailing PDF.\n{_DOCUMENT_ANALYST_PROMPT}', 'Summarize this:', document_content]
         )
@@ -5824,7 +5673,7 @@ async def test_bedrock_cache_point_after_trailing_pdf_document(
     model = BedrockConverseModel('us.anthropic.claude-opus-5-5', provider=bedrock_provider)
     agent = Agent(model, model_settings=BedrockModelSettings(max_tokens=4000))
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run(
             [
                 f'Session: explicit cache point after PDF.\n{_DOCUMENT_ANALYST_PROMPT}',
@@ -5854,7 +5703,7 @@ async def test_bedrock_cache_messages_trailing_text_document_after_cache_point(
     agent = Agent(model, model_settings=BedrockModelSettings(bedrock_cache_messages=True, max_tokens=4000))
     document = BinaryContent(data=b'The quarterly report shows revenue grew by 12 percent.', media_type='text/plain')
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(
             [f'Session: explicit cache point.\n{_DOCUMENT_ANALYST_PROMPT}', CachePoint(), 'Summarize this:', document]
         )
@@ -7852,7 +7701,7 @@ while True:
         ]
     )
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result2 = await agent.run(
             'In one sentence: what did the code interpreter return?', message_history=result1.all_messages()
         )
@@ -8611,7 +8460,7 @@ async def test_bedrock_ergo_native_output(allow_model_requests: None, bedrock_pr
 
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     agent = Agent(model, output_type=NativeOutput(Answer))
-    with _capture_bedrock_request_bodies(model, 'Converse') as sent_requests:
+    with capture_bedrock_request_bodies(model, 'Converse') as sent_requests:
         result = await agent.run('Return code ERGO-842, count 4, and a list of codes containing only ERGO.')
 
     assert result.output == Answer(code='ERGO-842', count=4, codes=['ERGO'])
@@ -9194,7 +9043,7 @@ async def test_bedrock_specific_tool_choice_with_adaptive_thinking_runs(
         allow_text_output=True,
     )
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         response = await model.request(
             [ModelRequest.user_text_prompt('What is the weather in Paris?')], settings, params
         )
@@ -9552,7 +9401,7 @@ async def test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects(
         pickups.append(pickup)
         return 'scheduled'
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(
             'Schedule a return pickup for order A-1001. Pickup address: street 12 Main St, city Springfield.'
         )
@@ -9606,7 +9455,7 @@ async def test_bedrock_zai_explicit_tool_output_while_thinking_on(
 
     model = BedrockConverseModel('zai.glm-5', provider=bedrock_provider)
     agent = Agent(model, output_type=ToolOutput(City))
-    with _capture_bedrock_request_bodies(model, 'Converse') as sent:
+    with capture_bedrock_request_bodies(model, 'Converse') as sent:
         result = await agent.run('What is the capital of France?', model_settings={'thinking': True})
 
     assert result.output == City(city='Paris', country='France')
@@ -9639,7 +9488,7 @@ async def test_bedrock_reasoning_effort_thinking(
     `thinking=False` sends `'none'` and gets none back.
     """
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
-    with _capture_bedrock_request_bodies(model, 'Converse') as sent:
+    with capture_bedrock_request_bodies(model, 'Converse') as sent:
         result = await Agent(model).run('What is 17 * 23?', model_settings={'thinking': thinking})
 
     assert '391' in result.output
