@@ -1831,7 +1831,7 @@ async def test_native_output_sends_response_format(allow_model_requests: None):
     agent = Agent(m, output_type=NativeOutput(SimpleOutput))
     result = await agent.run('Hello')
     assert result.output == SimpleOutput(name='Sam')
-    chat_kwargs = mock_client.chat_kwargs[0]
+    chat_kwargs = cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
     assert chat_kwargs['response_format']['type'] == 'json_object'
     assert chat_kwargs['response_format']['json_schema']['type'] == 'object'
 
@@ -1849,10 +1849,10 @@ async def test_native_output_with_tools_sends_response_format(allow_model_reques
 
     @agent.tool_plain
     async def get_location(loc_name: str) -> str:
-        return json.dumps({'lat': 51, 'lng': 0})
+        return json.dumps({'lat': 51, 'lng': 0})  # pragma: no cover
 
     await agent.run('Hello')
-    chat_kwargs = mock_client.chat_kwargs[0]
+    chat_kwargs = cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
     assert chat_kwargs['response_format']['type'] == 'json_object'
     assert len(chat_kwargs['tools']) == 1
 
@@ -1896,7 +1896,7 @@ async def test_prompted_output_sends_json_object_response_format(allow_model_req
     agent = Agent(m, output_type=PromptedOutput(SimpleOutput))
     result = await agent.run('Hello')
     assert result.output == SimpleOutput(name='Sam')
-    assert mock_client.chat_kwargs[0]['response_format'] == {'type': 'json_object'}
+    assert cast(MockAsyncClientV2, mock_client).chat_kwargs[0]['response_format'] == {'type': 'json_object'}
 
 
 async def test_tool_output_omits_response_format(allow_model_requests: None):
@@ -1909,7 +1909,7 @@ async def test_tool_output_omits_response_format(allow_model_requests: None):
     mock_client = MockAsyncClientV2.create_mock(c)
     m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
     await Agent(m).run('Hello')
-    assert 'response_format' not in mock_client.chat_kwargs[0]
+    assert 'response_format' not in cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
 
 
 def test_native_output_transformer_merges_descriptions():
@@ -1919,6 +1919,7 @@ def test_native_output_transformer_merges_descriptions():
             'a': {'type': 'string', 'description': 'Outer.', 'allOf': [{'description': 'Inner.', 'minLength': 2}]},
             'b': {'type': 'string', 'allOf': [{'description': 'Only inner.'}]},
             'c': {'type': 'integer', 'description': 'Count.', 'minimum': 1},
+            'd': {'type': 'string', 'allOf': [{'enum': ['x', 'y']}]},
         },
     }
     result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
@@ -1935,6 +1936,7 @@ def test_native_output_transformer_merges_descriptions():
                     'type': 'integer',
                     'description': 'Count. (enforced client-side, not by the API: `minimum`: 1)',
                 },
+                'd': {'type': 'string', 'enum': ['x', 'y']},
             },
         }
     )
