@@ -8403,6 +8403,38 @@ async def test_stream_rejection_under_eager_task_factory():
     assert [(event.response.text, event.run_step) for event in rejected] == [('hello back', 1)]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='`asyncio.eager_task_factory` needs Python 3.12')
+async def test_stream_wrap_replacement_under_eager_task_factory():
+    """Abandoning a streamed handler synchronously under an eager task factory must find `_wrap_response`."""
+
+    async def chunks(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'streamed'
+
+    class DrivesHandlerByHand(AbstractCapability[None]):
+        async def wrap_model_request(
+            self,
+            ctx: RunContext[None],
+            *,
+            request_context: ModelRequestContext,
+            handler: WrapModelRequestHandler,
+        ) -> ModelResponse:
+            coro = handler(request_context)
+            coro.send(None)  # type: ignore[union-attr]
+            try:
+                coro.throw(RuntimeError('stop'))  # type: ignore[union-attr]
+            except RuntimeError:
+                pass
+            return ModelResponse(parts=[TextPart('replacement')])
+
+    agent = Agent(FunctionModel(stream_function=chunks), deps_type=NoneType, capabilities=[DrivesHandlerByHand()])
+
+    with _eager_task_factory():
+        async with agent.run_stream('hi') as result:
+            output = await result.get_output()
+
+    assert output == 'replacement'
+
+
 # endregion
 
 
