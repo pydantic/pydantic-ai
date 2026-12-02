@@ -735,7 +735,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             result = await call_declaration(
                                 declaration,
                                 recovered,
-                                params=semantic_params,
+                                params=replace(semantic_params, run_context=durable_ctx),
                                 model_request_context=request_context,
                             )
                             operation_result = self._model_request_hook_result(declaration, result, model)
