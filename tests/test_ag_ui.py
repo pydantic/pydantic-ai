@@ -131,6 +131,7 @@ from .conftest import (
     message,
     message_part,
     server_history_agent,
+    tool_return_identities,
     try_import,
 )
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
@@ -13195,16 +13196,6 @@ class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
     """A successful result of `_PLACE_KIND` loads as this class."""
 
 
-def _tool_returns(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
-    """The class, tool name and tool kind of each tool return in `messages`."""
-    return [
-        (type(part), part.tool_name, part.tool_kind)
-        for message in messages
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-
-
 @pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
 @pytest.mark.parametrize(
     ('tool_name', 'tool_kind'),
@@ -13244,7 +13235,11 @@ async def test_server_message_history_frontend_tool_result_is_rebuilt_from_the_s
         stored = await _server_history_turn(agent, create_input(where, tools=tools), None)
         persisted = await _server_history_turn(agent, create_input(*answered, tools=tools), stored)
 
-    assert _tool_returns(requests[-1]) == _tool_returns(persisted) == [(ToolReturnPart, 'get_location', None)]
+    assert (
+        tool_return_identities(requests[-1])
+        == tool_return_identities(persisted)
+        == [(ToolReturnPart, 'get_location', None)]
+    )
 
 
 @pytestmark_interrupts

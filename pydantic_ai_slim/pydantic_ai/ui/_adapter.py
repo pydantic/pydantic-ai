@@ -713,7 +713,8 @@ def _answering_parts(
     """The parts of a new-turn `message` that `_take_new_turn` keeps, and how many tool results it drops with a warning.
 
     Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`. A kept
-    `ToolReturnPart` is rebuilt from that call, by its id in `calls`, so it takes the stored call's tool name.
+    `ToolReturnPart` that doesn't match that call, found by its id in `calls`, is rebuilt from it, so it takes the
+    stored call's tool name.
     """
     parts: list[ModelRequestPart] = []
     dropped = 0
@@ -726,9 +727,12 @@ def _answering_parts(
                 continue
             answerable.discard(part.tool_call_id)
             pending.discard(part.tool_call_id)
-            # TODO(v3): drop this check along with `RetryPromptPart`, which no built-in adapter loads.
-            if isinstance(part, ToolReturnPart):
-                call = calls[part.tool_call_id]
+            call = calls[part.tool_call_id]
+            # TODO(v3): drop the `ToolReturnPart` check along with `RetryPromptPart`, which no built-in adapter loads.
+            if isinstance(part, ToolReturnPart) and (part.tool_name, part.tool_kind) != (
+                call.tool_name,
+                call.tool_kind,
+            ):
                 # `replace` would keep the class the client's part was loaded as.
                 part = copy_dataclass_fields(part, ToolReturnPart, tool_name=call.tool_name, tool_kind=call.tool_kind)
         parts.append(part)

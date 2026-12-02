@@ -128,6 +128,7 @@ from .conftest import (
     message,
     message_part,
     server_history_agent,
+    tool_return_identities,
     try_import,
 )
 from .rejected_response_utils import (
@@ -15074,36 +15075,27 @@ class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
     """A successful result of `_PLACE_KIND` loads as this class."""
 
 
-def _tool_returns(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
-    """The class, tool name and tool kind of each tool return in `messages`."""
-    return [
-        (type(part), part.tool_name, part.tool_kind)
-        for message in messages
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-
-
 @pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
 @pytest.mark.parametrize(
-    ('tool_name', 'tool_kind'),
+    ('tool_name', 'tool_kind', 'stored_kind'),
     [
-        pytest.param('get_location', None, id='same-call'),
-        pytest.param('other_tool', None, id='other-tool-name'),
-        pytest.param('get_location', _PLACE_KIND.id, id='other-tool-kind'),
+        pytest.param('get_location', None, None, id='same-call'),
+        pytest.param('other_tool', None, None, id='other-tool-name'),
+        pytest.param('get_location', _PLACE_KIND.id, None, id='other-tool-kind'),
+        pytest.param('get_location', _PLACE_KIND.id, _PLACE_KIND.id, id='same-typed-call'),
+        pytest.param('get_location', None, _PLACE_KIND.id, id='typed-call-without-kind'),
     ],
 )
 async def test_server_message_history_frontend_tool_output_is_rebuilt_from_the_stored_call(
-    held: str, tool_name: str, tool_kind: str | None
+    held: str, tool_name: str, tool_kind: str | None, stored_kind: str | None
 ):
     """A frontend tool's output is rebuilt from the stored call it answers, whatever call the client's message names.
 
-    The model and the stored history get the stored call's tool name. Not VCR-backed: no provider response changes
-    which parts the adapter keeps.
+    The model and the stored history get the stored call's tool name. `stored_kind` is the stored call's own, from
+    its tool definition. Not VCR-backed: no provider response changes which parts the adapter keeps.
     """
-    agent, requests, _ = server_history_agent(
-        [ExternalToolset([ToolDefinition(name='get_location'), ToolDefinition(name='other_tool')])]
-    )
+    location = ToolDefinition(name='get_location', tool_kind=stored_kind)
+    agent, requests, _ = server_history_agent([ExternalToolset([location, ToolDefinition(name='other_tool')])])
     where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
     answered = UIMessage(
         id='client-made-up',
@@ -15132,7 +15124,8 @@ async def test_server_message_history_frontend_tool_output_is_rebuilt_from_the_s
         stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
         persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
 
-    assert _tool_returns(requests[-1]) == _tool_returns(persisted) == [(ToolReturnPart, 'get_location', None)]
+    expected = (PlaceReturnPart if stored_kind else ToolReturnPart, 'get_location', stored_kind)
+    assert tool_return_identities(requests[-1]) == tool_return_identities(persisted) == [expected]
 
 
 @pytest.mark.parametrize('approved', [True, False])
