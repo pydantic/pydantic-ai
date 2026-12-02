@@ -96,6 +96,7 @@ def test_untested_cells_are_pinned() -> None:
             'pgtask': 51,
             'azure_durable_task': 51,
             'render': 51,
+            'hatchet': 51,
         }
     )
 
@@ -107,7 +108,7 @@ def test_untested_cells_are_pinned() -> None:
         (lambda: Support('refused', 'no id'), 'names what the engine raises'),
         (lambda: Support('supported', raises='boom'), 'names what the engine raises'),
         (lambda: Support('broken', 'wrong order'), 'a `broken` cell needs the `issue`'),
-        (lambda: Support('untested', 'no suite'), 'an? `untested` cell needs the `issue`'),
+        (lambda: Support('untested', 'no suite'), 'a `untested` cell needs the `issue`'),
     ],
 )
 def test_a_cell_says_what_its_level_needs(make: Callable[[], Support], error: str) -> None:

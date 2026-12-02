@@ -167,7 +167,7 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
 
     original_log_read = InMemoryWorkLogStore.read
 
-    # Each read is its own request: a read of an unknown entry reads the log again to name the valid range.
+    # Each read is its own request, numbered in order, so the case pins how many reads its calls make.
     log_reads = 0
 
     async def counted_log_read(
