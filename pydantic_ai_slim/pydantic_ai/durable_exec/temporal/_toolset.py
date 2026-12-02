@@ -17,8 +17,7 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
-from pydantic_ai.durable_exec import _non_retryable
-from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS
+from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
@@ -179,7 +178,7 @@ def is_non_retryable(
             is_non_retryable(member, non_retryable_model_errors, retry_policy, policy_type)
             for member in error.exceptions
         )
-    if _non_retryable.is_non_retryable(error) or isinstance(error, non_retryable_model_errors):
+    if _shared_is_non_retryable(error) or isinstance(error, non_retryable_model_errors):
         return True
     return retry_policy is not None and policy_type(error) in (retry_policy.non_retryable_error_types or ())
 
