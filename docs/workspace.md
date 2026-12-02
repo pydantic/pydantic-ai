@@ -437,7 +437,9 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 ### Retries and timeouts
 
-- A workspace call can run again if a worker dies during it.
+- A workspace call can run again if a worker dies during it. A `move` that finished before its result was
+  recorded then finds `src` gone, and the retry raises `FileNotFoundError` for a move that worked: check
+  whether `dst` exists before treating it as a failure.
 - Timeouts, output-limit failures, read-only refusals and a lost environment are not retried.
 - Other errors, such as `FileNotFoundError`, follow the engine's retry policy. On Temporal that retries
   without limit by default. Raise `ModelRetry` from them, or set `maximum_attempts` on the

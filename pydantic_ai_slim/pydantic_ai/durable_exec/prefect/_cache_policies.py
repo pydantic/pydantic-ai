@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
+from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BaseToolCallPart,
@@ -19,6 +20,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
     CapabilitySource,
+    ModelResponse,
     RunInstructionSource,
     ToolsetInstructionSource,
 )
@@ -199,6 +201,9 @@ _CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
 Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind's own fields stay in the key.
 """
 
+_MODEL_RESPONSE_EXCLUDED_FIELDS = frozenset({'request_timestamp', 'duration'})
+"""A [`ModelResponse`][pydantic_ai.messages.ModelResponse]'s request timing, which varies per run like its `timestamp`."""
+
 _INSTRUCTION_SOURCE_EXCLUDED_FIELDS = frozenset({'kind'})
 """An instruction source's type tag, left out so the keys of instruction ids stay what they were before it was added."""
 
@@ -221,11 +226,11 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
         return '<framework-generated>'
     if (
         name == 'capability_id'
-        and isinstance(obj, CapabilityPart | CapabilitySource)
+        and isinstance(obj, CapabilityPart | CapabilitySource | ToolDefinition)
         and _SYNTHETIC_CAPABILITY_ID.fullmatch(value)
     ):
-        # Stamped on a capability part, or its source, by a capability with no `id`: it never reaches the model, and
-        # only tells that run's capabilities apart.
+        # Stamped on a capability part, its source, or a tool it contributes by a capability with no `id`: it never
+        # reaches the model, and only tells that run's capabilities apart.
         return '<unnamed-capability>'
     return value
 
@@ -235,12 +240,17 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_framework else frozenset()
     if isinstance(obj, CapabilityPart):
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
+    elif isinstance(obj, ModelResponse):
+        excluded_fields |= _MODEL_RESPONSE_EXCLUDED_FIELDS
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
+    elif isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
+        excluded_fields |= {'destination'}
     return excluded_fields
 
 
