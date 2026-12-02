@@ -38,7 +38,7 @@ def _marks(case: CapabilityCase) -> list[pytest.MarkDecorator]:
     if case.calls is None:
         return []
     marks: list[pytest.MarkDecorator] = []
-    if reason := case.calls.moves_cache_prefix:
+    if reason := case.moves_cache_prefix:
         marks.append(pytest.mark.moves_cache_prefix(reason=reason))
     if reason := case.launches_python:
         marks.append(pytest.mark.subprocess(reason=reason, conditional=True))

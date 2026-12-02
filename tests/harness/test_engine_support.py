@@ -112,7 +112,9 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render'))
+    assert PENDING_ENGINES == snapshot(
+        ('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
+    )
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -138,6 +140,7 @@ def test_measured_cells_only_go_up() -> None:
             'pgtask': 0,
             'azure_durable_task': 0,
             'render': 0,
+            'hatchet': 0,
         }
     )
 
@@ -263,7 +266,9 @@ def test_the_cases_refer_to_the_public_calls() -> None:
             case = cases[name].calls
             assert name in PUBLIC and case is not None, f'{name} has public calls but no case that refers to them'
             assert (case.made, case.build, case.follow_ups) == (calls.made, calls.build, calls.follow_ups), name
-            assert case.build is calls.build, f'{name} defines its calls again instead of `Calls.of(CALLS[{name!r}])`'
+            assert case.build is calls.build, (
+                f'{name} defines its calls again instead of referring to `CALLS[{name!r}]`'
+            )
 
 
 def test_test_only_cases_only_shrink() -> None:
