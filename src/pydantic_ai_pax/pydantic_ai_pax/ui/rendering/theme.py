@@ -217,7 +217,7 @@ def roles(name: str) -> tuple[tuple[str, str], ...]:
 
     Roles are the background and foreground, the user's messages' background, diff lines and markers,
     Pax's brand colours, and the 16 ANSI slots. The default theme leaves the background, foreground,
-    and slots to the terminal, and has no message background.
+    and slots to the terminal, and tints the message background only from a reported terminal background.
     Output painted in one theme repaints in another by translating its colours role by role.
     """
     with use(lambda: name):
@@ -267,7 +267,7 @@ def use(
     active = _ACTIVE
     token = active.set(get_name)
     light = _LIGHT_BACKGROUND.set(background if _is_light_colour(background) else None) if background else None
-    shown = _REPORTED_BACKGROUND.set(background) if background and reported else None
+    shown = _REPORTED_BACKGROUND.set(background if reported else None) if background else None
     try:
         if output is not None and get_name() != 'default':
             apply(get_name(), output=output)
