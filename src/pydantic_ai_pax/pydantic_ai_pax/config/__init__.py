@@ -173,11 +173,11 @@ class Settings(BaseModel):
         default=[],
         description='User-only JSON list of trusted target directories for external instruction symlinks. Autoload only.',
     )
-    repo_context_global_files: list[_UserPath] = Field(
+    repo_context_global_file_paths: list[_UserPath] = Field(
         default=list(DEFAULT_GLOBAL_INSTRUCTION_FILES),
         description=(
             'User-only JSON list of user-global instruction files or directories loaded before repository '
-            'instructions. Use [] to turn them off.'
+            'instructions when repo_context global_files is on. Use [] to turn them off.'
         ),
     )
     session_namer: bool = Field(
@@ -341,7 +341,7 @@ SETTING_FIELDS = {
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
-    'repo_context.global_files': 'repo_context_global_files',
+    'repo_context.global_file_paths': 'repo_context_global_file_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
     'input.bindings': 'input_bindings',
     'input.keyboard_labels': 'keyboard_labels',
@@ -362,7 +362,7 @@ USER_ONLY_SETTINGS = frozenset(
         'busy_delivery',
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
-        'repo_context_global_files',
+        'repo_context_global_file_paths',
         'worktree_remove_commands',
         'update_channel',
     }

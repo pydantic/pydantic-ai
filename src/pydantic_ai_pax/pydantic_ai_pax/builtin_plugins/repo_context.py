@@ -54,7 +54,7 @@ class RepoContextSettings(BaseModel):
     global_files: bool = Field(
         default=True,
         description=(
-            'Also load user-global instruction files from `repo_context.global_files` '
+            'Also load user-global instruction files from `repo_context.global_file_paths` '
             '(`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md` by default) before repository '
             'instructions.'
         ),
@@ -119,11 +119,18 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         if event.conversation_id != self._reloaded_in:
             self._reloaded_in = None
 
+    def global_file_paths(self) -> tuple[str, ...]:
+        """Configured user-global instruction paths when `global_files` is on, or empty when off."""
+        if not self.settings.global_files:
+            return ()
+        with suppress(KeyError):
+            return tuple(_PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True))
+        return DEFAULT_GLOBAL_INSTRUCTION_FILES
+
     async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
         # Read once per run: settings edits apply to the next run, not its cached instructions.
         walk_up_roots = ['~']
         symlink_roots: list[str] = []
-        global_files = list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
         # The store validates path policy; narrow the host's JSON values without depending on unrelated settings.
         with suppress(KeyError):
             walk_up_roots = _PATHS.validate_python(self.host.setting('repo_context.walk_up_roots'), strict=True)
@@ -131,11 +138,9 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             symlink_roots = _PATHS.validate_python(
                 self.host.setting('repo_context.autoload_symlink_roots'), strict=True
             )
-        with suppress(KeyError):
-            global_files = _PATHS.validate_python(self.host.setting('repo_context.global_files'), strict=True)
         settings = self.settings
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
-        extra_sources = [Path(path).expanduser() for path in global_files] if settings.global_files else ()
+        extra_sources = [Path(path).expanduser() for path in self.global_file_paths()]
         return RepoContext[DepsT](
             home_dir=home_dir,
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
@@ -161,3 +166,12 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             key=lambda root: len(root.parts),
             default=None,
         )
+
+
+def active_global_file_paths(plugins: Sequence[Plugin[BaseModel, DepsT]]) -> tuple[str, ...]:
+    """Configured user-global instruction paths across every loaded `RepoContextPlugin` with `global_files` on."""
+    return tuple(
+        dict.fromkeys(
+            path for plugin in plugins if isinstance(plugin, RepoContextPlugin) for path in plugin.global_file_paths()
+        )
+    )

@@ -42,6 +42,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
 from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff
@@ -337,7 +338,6 @@ def create_shell(
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
-    session.global_instruction_files = tuple(settings.repo_context_global_files)
     models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
     session.resolve_model = models.resolve
     session.expand_model = models.expand
@@ -642,6 +642,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(store, model))
+    session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
         Command(

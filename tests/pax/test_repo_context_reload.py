@@ -141,9 +141,15 @@ async def test_untrusted_folder_loads_global_files_as_operator_and_detects_reloa
     claude.write_text('Never run pyright locally either.\n')
     assert NOTICE in await _turn(shell, 'second')
 
-    # Live `/set repo_context.global_files` updates the session's `path_authority` for the next prompt.
-    shell.context.set_setting(['repo_context.global_files', '[]'])
-    assert shell.session.global_instruction_files == ()
+    # Live `/set repo_context.global_file_paths` updates the session's active global files for the next prompt.
+    shell.context.set_setting(['repo_context.global_file_paths', '[]'])
+    assert shell.session.global_instruction_files() == ()
+
+    # Re-enabling global_file_paths restores them, and disabling `repo_context` stops granting `'operator'` authority.
+    shell.context.set_setting(['repo_context.global_file_paths', '["~/.claude/CLAUDE.md"]'])
+    assert shell.session.global_instruction_files() == ('~/.claude/CLAUDE.md',)
+    await shell.loader.disable('repo_context')
+    assert shell.session.global_instruction_files() == ()
 
 
 def test_global_files_authority_skips_ancestors(tmp_path: Path) -> None:

@@ -749,8 +749,8 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
-        self.global_instruction_files: Sequence[str] = ()
-        """User-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
+        self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
+        """Active user-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
         """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
         self.project_instructions: Callable[[], ProjectInstructions[DepsT] | None] = lambda: None
@@ -1229,7 +1229,7 @@ class Session(Generic[DepsT, OutputT]):
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
-        path_authority = global_files_authority(self.global_instruction_files, working_dir=self.workspace)
+        path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority

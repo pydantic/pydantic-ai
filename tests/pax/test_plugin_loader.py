@@ -1787,8 +1787,8 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert isinstance(tool_return.content, AgentContextInventory)
     assert tool_return.content.loaded_files == [claude_file.as_posix(), agents_file.as_posix(), 'AGENTS.md']
 
-    # Clearing `repo_context.global_files` turns them off on the next run.
-    store.set('repo_context.global_files', [])
+    # Clearing `repo_context.global_file_paths` turns them off on the next run.
+    store.set('repo_context.global_file_paths', [])
     model_off = TestModel(call_tools=[])
     await Agent(model_off, deps_type=type(None), capabilities=loaded.capabilities).run(
         'probe off', workspace=LocalWorkspaceBackend(working_dir=workspace)
@@ -1798,8 +1798,8 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert 'Global claude rule.' not in text_off
     assert 'Repo rule.' in text_off
 
-    # Turning `global_files` off in plugin settings also skips them even when `repo_context.global_files` is set.
-    store.reset('repo_context.global_files')
+    # Turning `global_files` off in plugin settings also skips them even when `repo_context.global_file_paths` is set.
+    store.reset('repo_context.global_file_paths')
     host_off = PluginHost[None](
         name='repo_context',
         console=Console(file=io.StringIO()),
@@ -1819,3 +1819,25 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert 'Global claude rule.' not in text_plugin_off
     assert 'Repo rule.' in text_plugin_off
     assert 'AGENTS.md' in text
+
+    # A host without `repo_context.global_file_paths` falls back to `DEFAULT_GLOBAL_INSTRUCTION_FILES`.
+    empty_settings: dict[str, str] = {}
+    host_default = PluginHost[None](
+        name='repo_context',
+        console=Console(file=io.StringIO()),
+        settings={},
+        setting=empty_settings.__getitem__,
+        workspace=lambda: workspace,
+    )
+    loaded_default = load_plugin(RepoContextPlugin, host_default)
+    model_default = TestModel(call_tools=[])
+    await Agent(model_default, deps_type=type(None), capabilities=loaded_default.capabilities).run(
+        'probe default', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_default.last_model_request_parameters is not None
+    text_default = '\n'.join(
+        part.content for part in model_default.last_model_request_parameters.instruction_parts or []
+    )
+    assert text_default.count('Global claude rule.') == 1
+    assert text_default.index('Global claude rule.') < text_default.index('Global agents rule.')
+    assert text_default.index('Global agents rule.') < text_default.index('Repo rule.')

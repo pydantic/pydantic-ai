@@ -21,11 +21,12 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax import warm_imports
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.commands import (
     Commands,
 )
-from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES, PluginSettings, Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -160,11 +161,8 @@ async def open_stock_agent(
                 for declaration in declarations:
                     await loader.load(declaration.id)
                 bound: list[AgentCapability[None]] = [*loader.run_capabilities(), *capabilities, NON_STRICT_SCHEMAS]
-                global_enabled = overrides.get('repo_context', {}).get('global_files') is not False
-                path_authority = (
-                    global_files_authority(DEFAULT_GLOBAL_INSTRUCTION_FILES, working_dir=root)
-                    if global_enabled
-                    else None
+                path_authority = global_files_authority(
+                    active_global_file_paths(loader.loaded_plugins()), working_dir=root
                 )
                 if (local := local_workspace(bound, root, path_authority=path_authority)) is not None:
                     bound.append(local)

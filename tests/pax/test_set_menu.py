@@ -470,7 +470,7 @@ def test_repo_context_settings_edit_paths_and_json_lists(tmp_path: Path) -> None
     rows = {row.key: row for row in menu.rows}
     roots = rows['repo_context.walk_up_roots']
     targets = rows['repo_context.autoload_symlink_roots']
-    globals_row = rows['repo_context.global_files']
+    globals_row = rows['repo_context.global_file_paths']
     assert roots.default == '["~"]'
     assert targets.default == '[]'
     assert globals_row.default == '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'
@@ -487,7 +487,7 @@ def test_repo_context_settings_edit_paths_and_json_lists(tmp_path: Path) -> None
     raw = '["~/shared tooling", "/offline instructions"]'
     assert source.apply(targets, raw) == 'Saved repo_context.autoload_symlink_roots. Applied.'
     raw_globals = '["~/.claude/CLAUDE.md", "/offline mount/AGENTS.md"]'
-    assert source.apply(globals_row, raw_globals) == 'Saved repo_context.global_files. Applied.'
+    assert source.apply(globals_row, raw_globals) == 'Saved repo_context.global_file_paths. Applied.'
     assert source.current(roots) == raw_roots
     assert source.current(targets) == raw
     assert source.current(globals_row) == raw_globals
@@ -496,13 +496,13 @@ def test_repo_context_settings_edit_paths_and_json_lists(tmp_path: Path) -> None
     assert menu.initial(globals_row) == raw_globals, 'lists must roundtrip as JSON, not Python repr'
     assert context.store.load().repo_context_walk_up_roots == ['~/my projects', '/offline mount']
     assert context.store.load().repo_context_autoload_symlink_roots == ['~/shared tooling', '/offline instructions']
-    assert context.store.load().repo_context_global_files == ['~/.claude/CLAUDE.md', '/offline mount/AGENTS.md']
+    assert context.store.load().repo_context_global_file_paths == ['~/.claude/CLAUDE.md', '/offline mount/AGENTS.md']
     source.reset(roots)
     source.reset(targets)
     source.reset(globals_row)
     assert context.settings.repo_context_walk_up_roots == ['~']
     assert context.settings.repo_context_autoload_symlink_roots == []
-    assert context.settings.repo_context_global_files == [
+    assert context.settings.repo_context_global_file_paths == [
         '~/.claude/CLAUDE.md',
         '~/.agents/AGENTS.md',
         '~/.codex/AGENTS.md',

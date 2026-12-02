@@ -311,7 +311,7 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().instructions == ''
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
-    assert store.load().repo_context_global_files == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
+    assert store.load().repo_context_global_file_paths == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
     assert store.overrides() == {'model': 'test', 'display.thinking': False}
     assert store.plugins() == [PluginSettings(id='notify', factory='notify', enabled=False, settings={'sound': False})]
     assert store.models() == []
@@ -1759,7 +1759,7 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
     saved: dict[str, JsonValue] = {
         'repo_context.walk_up_roots': ['~', '/offline mount/projects'],
         'repo_context.autoload_symlink_roots': ['~/shared tooling', '/offline mount/instructions'],
-        'repo_context.global_files': ['~/.claude/CLAUDE.md', '/offline mount/global.md'],
+        'repo_context.global_file_paths': ['~/.claude/CLAUDE.md', '/offline mount/global.md'],
     }
     for key, value in saved.items():
         store.set(key, value)
@@ -1813,17 +1813,17 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
         ('repo_context.autoload_symlink_roots', ['./']),
         ('repo_context.autoload_symlink_roots', ['~another-user/path']),
         ('repo_context.autoload_symlink_roots', ['/', 'bad']),
-        ('repo_context.global_files', '/'),
-        ('repo_context.global_files', ['relative/CLAUDE.md']),
-        ('repo_context.global_files', ['~another-user/CLAUDE.md']),
-        ('repo_context.global_files', ['/bad\x00path']),
+        ('repo_context.global_file_paths', '/'),
+        ('repo_context.global_file_paths', ['relative/CLAUDE.md']),
+        ('repo_context.global_file_paths', ['~another-user/CLAUDE.md']),
+        ('repo_context.global_file_paths', ['/bad\x00path']),
     ],
 )
 def test_invalid_repo_context_boundary_writes_preserve_data(tmp_path: Path, key: str, value: JsonValue) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.set('repo_context.walk_up_roots', ['~/projects'])
     store.set('repo_context.autoload_symlink_roots', ['/offline/shared'])
-    store.set('repo_context.global_files', ['~/.claude/CLAUDE.md'])
+    store.set('repo_context.global_file_paths', ['~/.claude/CLAUDE.md'])
     store.set('model', 'test')
     snapshot = store.path.read_bytes()
     with pytest.raises(ValidationError):
@@ -1836,17 +1836,17 @@ def test_repo_context_paths_are_stored_without_requiring_existence(tmp_path: Pat
     store = SettingsStore(tmp_path / 'config.db')
     config_command(store, ['set', 'repo_context.walk_up_roots', f'["{path}"]'])
     config_command(store, ['set', 'repo_context.autoload_symlink_roots', f'["{path}"]'])
-    config_command(store, ['set', 'repo_context.global_files', f'["{path}"]'])
+    config_command(store, ['set', 'repo_context.global_file_paths', f'["{path}"]'])
     settings = SettingsStore(store.path).load()
     assert settings.repo_context_walk_up_roots == [path]
     assert settings.repo_context_autoload_symlink_roots == [path]
-    assert settings.repo_context_global_files == [path]
+    assert settings.repo_context_global_file_paths == [path]
     config_command(store, ['reset', 'repo_context.walk_up_roots'])
     config_command(store, ['reset', 'repo_context.autoload_symlink_roots'])
-    config_command(store, ['reset', 'repo_context.global_files'])
+    config_command(store, ['reset', 'repo_context.global_file_paths'])
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
-    assert store.load().repo_context_global_files == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
+    assert store.load().repo_context_global_file_paths == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
 
 
 def test_worktree_command_setting_validation(tmp_path: Path) -> None:

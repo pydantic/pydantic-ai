@@ -627,3 +627,22 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
 
     assert 'Global ACP rule.' in seen[0]
     assert 'Untrusted repo rule.' not in seen[0]
+
+    # Saving `repo_context.global_file_paths = []` disables global files and their `path_authority` in ACP too.
+    store.set('repo_context.global_file_paths', [])
+    seen_off: list[str] = []
+
+    async def stream_off(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_off.append(info.instructions or '')
+        yield 'done'
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream_off), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+
+    assert 'Global ACP rule.' not in seen_off[0]
+    assert 'Untrusted repo rule.' not in seen_off[0]

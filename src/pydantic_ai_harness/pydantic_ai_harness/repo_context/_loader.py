@@ -69,15 +69,8 @@ def coerce_context_source(source: object) -> ContextSource:
         return source
     if isinstance(source, (str, Path)):
         return ContextSource(source)
-    if (
-        is_str_dict(source)
-        and set(source) <= {'path', 'position'}
-        and isinstance(raw_path := source.get('path'), (str, Path))
-    ):
-        position = source.get('position', 'before')
-        if position in ('before', 'after'):
-            return ContextSource(raw_path, position=position)
-        raise UserError(f"`ContextSource.position` must be 'before' or 'after', not {position!r}.")
+    if is_str_dict(source) and set(source) <= {'path', 'position'} and isinstance(source.get('path'), (str, Path)):
+        return ContextSource(**source)
     raise UserError(f'`RepoContext.extra_sources` entries must be paths or `ContextSource`s, not {source!r}.')
 
 
@@ -279,7 +272,7 @@ async def _collect_resolved_extras(
     seen_hashes: set[tuple[Authority, str]],
     found: list[LoadedContextFile],
     loaded_extra_dirs: set[str],
-    accepted_sources: list[ContextSource],
+    accepted_sources: list[tuple[ContextSource, Authority]],
 ) -> None:
     for extra in resolved_extras:
         if extra.position != position:
@@ -287,7 +280,7 @@ async def _collect_resolved_extras(
         level: Authority = 'operator' if authority_of is None else await authority_of(extra.label)
         if extra.requires_operator_authority and level != 'operator':
             continue
-        accepted_sources.append(ContextSource(extra.source_path.as_posix(), position=extra.position))
+        accepted_sources.append((ContextSource(extra.source_path.as_posix(), position=extra.position), level))
         if extra.is_dir_source:
             loaded_extra_dirs.add(str(extra.directory))
         await _record_candidate(
@@ -313,17 +306,18 @@ async def discover_autoload_files(
     include_walk_up: bool = True,
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
-) -> tuple[list[LoadedContextFile], set[str], list[ContextSource]]:
+) -> tuple[list[LoadedContextFile], set[str], list[tuple[ContextSource, Authority]]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
     Returns the deduped files with their resolved authorities, the stringified directories of directory extra
-    sources that contributed a file (so Strategy 3 does not repeat them), and the accepted resolved extra sources.
+    sources that contributed a file (so Strategy 3 does not repeat them), and the accepted resolved extra sources
+    paired with their resolved authorities.
     """
     seen_paths: set[tuple[Authority, Path]] = set()
     seen_hashes: set[tuple[Authority, str]] = set()
     found: list[LoadedContextFile] = []
     loaded_extra_dirs: set[str] = set()
-    accepted_sources: list[ContextSource] = []
+    accepted_sources: list[tuple[ContextSource, Authority]] = []
     await _collect_resolved_extras(
         workspace,
         resolved_extras,
@@ -365,39 +359,6 @@ async def discover_autoload_files(
         accepted_sources=accepted_sources,
     )
     return found, loaded_extra_dirs, accepted_sources
-
-
-async def discover_instruction_files(
-    workspace: Workspace,
-    workspace_dir: Path,
-    home_dir: Path | None,
-    filenames: Sequence[str],
-    *,
-    autoload_symlink_roots: Sequence[Path] = (),
-    authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
-) -> list[ContextFile]:
-    """Collect one instruction file per directory from `home_dir` down to `workspace_dir`.
-
-    Precedence is ancestor-first, workspace-last: the broadest context comes first and the
-    most specific (closest to the model's recency window) comes last. Each directory contributes the first of
-    `filenames` that exists there and is an accepted file or link.
-
-    Files are deduped by resolved target and content hash, so an ancestor file with the same content as an
-    earlier one loads once. Same-directory links use the target's name. External targets must be beneath a
-    resolved `autoload_symlink_roots` path and keep the scanned entry's name.
-
-    With `authority_of`, files are only deduped against files at the same level, so a copy at a lower
-    [authority][pydantic_ai.workspaces.Workspace.authority_of] can't drop a higher one from the result.
-    """
-    loaded, _, _ = await discover_autoload_files(
-        workspace,
-        workspace_dir,
-        home_dir,
-        filenames,
-        autoload_symlink_roots=autoload_symlink_roots,
-        authority_of=authority_of,
-    )
-    return [item.file for item in loaded]
 
 
 async def _dir_context_file(

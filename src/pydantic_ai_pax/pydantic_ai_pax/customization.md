@@ -187,7 +187,7 @@ one containing the workspace, or at the repository root when none does.
 Authorize shared instruction targets with
 `/set repo_context.autoload_symlink_roots '["~/agent-context"]'` (default `[]`).
 Configure user-global instruction files loaded before repository instructions with
-`/set repo_context.global_files '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'`
+`/set repo_context.global_file_paths '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'`
 (default; use `[]` or `{"global_files": false}` on `repo_context` to turn them off).
 
 Use absolute paths, `~`, or `~/...`, and single-quote the whole JSON list,

@@ -936,6 +936,12 @@ CASES: dict[str, CapabilityCase] = {
         calls=_hosted_calls(LogfireMCP, 'logfire_search', 'logfire-mcp'),
     ),
     'RepoContext': CapabilityCase(Anonymous('one per workspace root'), build=_repo_context),
+    '_InheritedExtraSources': CapabilityCase(
+        Anonymous(
+            'one per position, authority, and policy bucket; `SubAgents` attaches them to carry parent '
+            '`RepoContext.extra_sources` into child runs'
+        )
+    ),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')

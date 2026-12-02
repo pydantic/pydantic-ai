@@ -84,7 +84,9 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSessionConfig[None]:
+async def _session_config(
+    session: ACPSession, *, store: SettingsStore, global_files_enabled: bool = True
+) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
@@ -98,7 +100,9 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    path_authority = global_files_authority(DEFAULT_GLOBAL_INSTRUCTION_FILES, working_dir=folder)
+    path_authority = (
+        global_files_authority(DEFAULT_GLOBAL_INSTRUCTION_FILES, working_dir=folder) if global_files_enabled else None
+    )
     workspace: AgentCapability[None] | None = local_workspace(
         [], folder, authority=trust.authority, path_authority=path_authority
     )
@@ -134,18 +138,21 @@ async def open_acp_agent(
     (https://github.com/pydantic/pydantic-ai/issues/4302).
     """
     models = await _advertised_models(model, store=store)
+    global_files_enabled = bool((await to_thread.run_sync(store.load)).repo_context_global_file_paths)
     async with open_stock_agent(
         workspace=workspace,
         model=model,
         capabilities=[Permissions[None]('read-only')],
-        plugin_settings={'coder': {'sub_agents': False}},
+        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': global_files_enabled}},
     ) as agent:
         yield PaxACPAgent(
             agent,
             # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
             name=agent_name(),
             version=installed().version,
-            session_config=lambda session: _session_config(session, store=store),
+            session_config=lambda session: _session_config(
+                session, store=store, global_files_enabled=global_files_enabled
+            ),
             prompt_capabilities=_PROMPT_CAPABILITIES,
             models=models,
             usage_limits=usage_limits,
