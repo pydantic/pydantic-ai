@@ -131,9 +131,9 @@ so no hook can skip it. If your own hook already asked and the call was approved
 `ComputerUse` sends two [capability events](https://pydantic.dev/docs/ai/capabilities/overview/#capability-events) in the
 `computer_use` namespace, so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
 
-- [`ActionsPerformedEvent`][pydantic_ai_harness.computer_use.ActionsPerformedEvent]: a call finished with a screenshot.
-  Its `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
-- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted, so the
+- `ActionsPerformedEvent`: a call finished with a screenshot.
+  Its `result` is the call's [`ComputerResult`](https://pydantic.dev/docs/ai/api/pydantic-ai/computer_use/#pydantic_ai.computer_use.ComputerResult).
+- `DisplayRestartedEvent`: the display restarted, so the
   windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call that restarted it, or of the
   next call that succeeds, whose result has `display_restarted` set. The model isn't told: it sees the new screen in
   the screenshot.
