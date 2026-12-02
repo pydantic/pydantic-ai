@@ -4310,7 +4310,8 @@ class CompactionPart:
 
     For Anthropic: a readable text summary of compacted messages.
     For OpenAI: `None` (the compacted history is in `encrypted_content`).
-    For a `'truncation'`: an optional note saying the history was dropped.
+    For a `'truncation'`: a note saying what history was dropped. It's required, since a truncation without one
+    replaces nothing.
     """
 
     _: KW_ONLY
