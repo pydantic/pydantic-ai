@@ -12,8 +12,8 @@ consecutive `main` runs, which `pyright-trend.yml` covers by running this hourly
 half a window of `main` runs is never reported.
 
 A check judges only when the newest `main` run finished within `FRESH_FOR`, so a window stops being judged `FRESH_FOR`
-after its newest run. `FRESH_FOR` is longer than the hourly schedule because GitHub delays scheduled runs, so more than
-one check can judge the same window.
+after the newest `main` run. `FRESH_FOR` is longer than the hourly schedule because GitHub delays scheduled runs, so
+more than one check can judge the same window.
 
 Usage:
     python .github/scripts/pyright_trend.py
@@ -50,7 +50,12 @@ def gh_api(arguments: Sequence[str]) -> list[str]:
 
 
 def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
-    """Judge the newest `main` runs as the module docstring says, and return `0`; a failed API call raises."""
+    """Judge the newest `main` runs as the module docstring says, and return `0`.
+
+    A failed call to list the runs raises. A run whose jobs cannot be listed is left out of the windows: GitHub can
+    answer one run's job list with a 502 on every try, which would otherwise fail every check while that run is among
+    the newest.
+    """
     repo = os.environ['GITHUB_REPOSITORY']
     runs = [
         line.split('\t')
@@ -70,17 +75,22 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
         )
     else:
         durations: list[tuple[str, float]] = []
+        unlisted = 0
         for run_id, _ in runs:
-            step = api(
-                [
-                    '--paginate',
-                    f'repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100',
-                    '--jq',
-                    f'.jobs[] | select(.name == "{JOB_NAME}") | .steps[]'
-                    f' | select(.name == "{STEP_NAME}" and .conclusion == "success")'
-                    ' | [.started_at, .completed_at] | @tsv',
-                ]
-            )
+            try:
+                step = api(
+                    [
+                        '--paginate',
+                        f'repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100',
+                        '--jq',
+                        f'.jobs[] | select(.name == "{JOB_NAME}") | .steps[]'
+                        f' | select(.name == "{STEP_NAME}" and .conclusion == "success")'
+                        ' | [.started_at, .completed_at] | @tsv',
+                    ]
+                )
+            except subprocess.CalledProcessError:
+                unlisted += 1
+                continue
             if step:
                 started, completed = step[0].split('\t')
                 durations.append(
@@ -105,6 +115,8 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
                 f'{newer / older:.2f} times as long, '
                 f'{"at or over" if slower else "under"} the {SLOWDOWN_FACTOR:g} times that reports a slowdown.'
             )
+        if unlisted:
+            report += f' GitHub did not list the jobs of {unlisted} `main` run(s), which were left out.'
     print(report)
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(summary, 'a', encoding='utf-8') as file:

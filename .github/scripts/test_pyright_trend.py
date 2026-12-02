@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,11 +20,17 @@ WORKFLOW = Path(__file__).parents[1] / 'workflows' / pyright_trend.WORKFLOW_FILE
 
 
 class FakeApi:
-    """Serves `main` runs newest first, each finished a minute before the next, with the step's duration or none."""
+    """Serves `main` runs newest first, each finished a minute before the next, with the step's duration or none.
 
-    def __init__(self, durations: Sequence[float | None], newest_finished: datetime = NOW) -> None:
+    Listing the jobs of a run in `unlisted` fails, as `gh api` does on an HTTP error.
+    """
+
+    def __init__(
+        self, durations: Sequence[float | None], newest_finished: datetime = NOW, unlisted: Collection[int] = ()
+    ) -> None:
         self.durations = durations
         self.newest_finished = newest_finished
+        self.unlisted = unlisted
         self.calls: list[str] = []
 
     def __call__(self, arguments: Sequence[str]) -> list[str]:
@@ -34,7 +41,10 @@ class FakeApi:
                 f'{run_id}\t{(self.newest_finished - timedelta(minutes=run_id)).isoformat()}'
                 for run_id in range(len(self.durations))
             ]
-        seconds = self.durations[int(path.split('/')[-2])]
+        run_id = int(path.split('/')[-2])
+        if run_id in self.unlisted:
+            raise subprocess.CalledProcessError(1, ['gh', 'api', *arguments])
+        seconds = self.durations[run_id]
         if seconds is None:
             return []
         return [
@@ -86,6 +96,17 @@ def test_runs_that_skipped_the_step_are_left_out(outputs: Path):
 
     assert (outputs / 'output').read_text() == 'slower=true\n'
     assert len(api.calls) == 1 + 44
+
+
+def test_a_run_whose_jobs_github_does_not_list_is_left_out(outputs: Path):
+    api = FakeApi([300.0, 300.0, *[300.0] * 19, *[200.0] * 20], unlisted={1})
+
+    pyright_trend.main(api, NOW)
+
+    assert (outputs / 'output').read_text() == 'slower=true\n'
+    assert (
+        'GitHub did not list the jobs of 1 `main` run(s), which were left out.' in (outputs / 'summary.md').read_text()
+    )
 
 
 def test_too_few_runs_with_the_step_are_not_judged(outputs: Path):
