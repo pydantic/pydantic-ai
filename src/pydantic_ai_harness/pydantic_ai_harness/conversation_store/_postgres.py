@@ -62,7 +62,8 @@ class PostgresConversationStore(ConversationStore):
 
     On a `connection=`, every call runs in the transaction the caller has open, if any, so what the
     store writes is committed or rolled back with the caller's own writes. A save or delete runs in a
-    savepoint, so a `ConversationConflict` undoes only its own writes and the transaction stays usable.
+    savepoint, so a `ConversationConflict` undoes its writes to the conversation tables and the transaction
+    stays usable; media it externalized stays, as on a pool.
     This store's calls take turns on the connection, as it runs one statement at a time; the caller must
     not use it, directly or through another store, while one is running. The locks a call takes are held
     until the caller's transaction ends: the ones on the histories a save or delete touches, and on first
