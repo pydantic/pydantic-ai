@@ -727,7 +727,13 @@ def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) 
         parent = uuid
     entries.append(claude_attachment('empty', parent, {'type': 'skill_listing'}))
     path = write_jsonl(tmp_path / 'config.jsonl', entries)
-    imported = [context(p) for m in claude_code_sessions.messages(path) for p in m.parts if is_imported_context(p)]
+    imported = [
+        context(p)
+        for m in claude_code_sessions.messages(path)
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if is_imported_context(p)
+    ]
     imported = [(kind, body) for kind, body in imported if not kind.startswith('import_')]
     assert [kind for kind, _ in imported] == [*kinds, 'instructions']
     assert imported == (
