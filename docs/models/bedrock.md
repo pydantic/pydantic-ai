@@ -165,9 +165,9 @@ setting that changes from step to step doesn't add or remove the output tool bet
 [invalidate the prompt cache](../capabilities/caching.md#what-invalidates-a-cache). A Claude run that starts with tool
 output keeps it once thinking turns on, with the output tool offered under `toolChoice={'auto': {}}`. OpenAI GPT-5.6,
 GPT-6 and GPT-6.1 accept output tools while they think, so they keep tool output, with the same `toolChoice` as
-without thinking (see [OpenAI GPT tool choice](#openai-gpt-tool-choice)). Models other than Claude, xAI Grok, and OpenAI GPT-5.6, GPT-6
-and GPT-6.1 don't accept output tools alongside thinking, so there a request that thinks switches to
-[`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
+without thinking (see [OpenAI GPT tool choice](#openai-gpt-tool-choice)). Models other than Claude, xAI Grok, and
+OpenAI GPT-5.6, GPT-6 and GPT-6.1 don't accept output tools alongside thinking, so there a request that thinks switches
+to [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
 
 xAI Grok 4.6 and 4.7 (`us.xai.grok-4.6`, `global.xai.grok-4.6`, `us.xai.grok-4.7`, `global.xai.grok-4.7`) always
 reason, and Pydantic AI keeps forcing tool choice with them, since Converse accepts a forced tool choice with Grok 4.6
@@ -181,10 +181,10 @@ without thinking: `tool_choice='required'`, a single forced tool, and an output 
 function tools in a run that can end with text are offered under `toolChoice={'auto': {}}`.
 
 GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna accept a forced `toolChoice` too, but Pydantic AI doesn't send one to them:
-in live runs, forcing made GPT-5.6 Terra and GPT-6 Luna answer wrong more often while they reasoned, and GPT-5.6 Luna
-take extra requests to finish runs with both function tools and an output tool. Their output tool is offered without a
-forced `toolChoice`, and `tool_choice='required'` or a single forced tool raises a
-[`UserError`][pydantic_ai.exceptions.UserError]. To force tool use with them anyway, set the profile flag:
+in live runs, forcing made GPT-5.6 Terra (at `thinking='low'` and `'high'`) and GPT-6 Luna (at `thinking='low'`)
+answer wrong more often, and GPT-5.6 Luna take extra requests to finish runs with both function tools and an output
+tool. Their output tool is offered without a forced `toolChoice`, and `tool_choice='required'` or a single forced tool
+raises a [`UserError`][pydantic_ai.exceptions.UserError]. To force tool use with them anyway, set the profile flag:
 `BedrockConverseModel('global.openai.gpt-6-luna', profile={'bedrock_supports_tool_choice': True})`.
 
 ### Claude thinking from other platforms
