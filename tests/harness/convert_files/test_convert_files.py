@@ -212,7 +212,28 @@ class TestConvertFiles:
 
         sent = _images(recorder.requests[0])
         assert [_format(item) for item in sent] == ['PNG', 'PNG']
-        assert Image.open(io.BytesIO(sent[1].data)).mode == 'RGBA'
+        assert [Image.open(io.BytesIO(item.data)).mode for item in sent] == ['P', 'RGBA']
+
+    @pytest.mark.parametrize(('target_type', 'expected_format'), [('image/png', 'PNG'), ('image/jpeg', 'JPEG')])
+    async def test_exif_orientation_is_applied_during_conversion(self, target_type: str, expected_format: str) -> None:
+        raw = Image.new('RGB', (20, 10), (0, 0, 0))
+        raw.putpixel((0, 0), (255, 0, 0))
+        exif = raw.getexif()
+        exif[274] = 6  # Orientation = Rotate 90 CW
+        buffer = io.BytesIO()
+        raw.save(buffer, format='WEBP', lossless=True, exif=exif)
+        webp = BinaryContent(buffer.getvalue(), media_type='image/webp')
+
+        recorder = _Recorder(_profile(target_type))
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', webp])
+
+        (sent,) = _images(recorder.requests[0])
+        assert sent.media_type == target_type
+        with Image.open(io.BytesIO(sent.data)) as converted:
+            assert converted.format == expected_format
+            assert converted.size == (10, 20)
+            if expected_format == 'PNG':
+                assert converted.getpixel((9, 0)) == (255, 0, 0)
 
     async def test_corrupt_image_is_sent_unchanged_and_run_completes(self) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))

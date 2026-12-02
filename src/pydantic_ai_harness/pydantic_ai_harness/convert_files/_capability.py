@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, TypeVar
 import anyio.to_thread
 
 try:
-    from PIL import Image, UnidentifiedImageError
+    from PIL import Image, ImageOps, UnidentifiedImageError
     from pillow_heif import register_heif_opener  # pyright: ignore[reportUnknownVariableType]
 except ImportError as _import_error:
     raise ImportError(
@@ -262,11 +262,13 @@ def _converted(data: bytes, target: str, max_pixels: int) -> bytes:
         if image.width * image.height > max_pixels:
             raise ValueError(f'{image.width}x{image.height} image has more than {max_pixels} pixels')
         image.load()
-        output = io.BytesIO()
-        if target == 'image/jpeg':
-            image.convert('RGB').save(output, format='JPEG', quality=_JPEG_QUALITY)
-        else:
-            # An animated GIF keeps its first frame; a mode PNG can't hold, such as a CMYK TIFF, becomes RGBA.
-            # `copy()` also keeps `save` from reading the source's `filename`, which asks the OS for the working directory.
-            (image.copy() if image.mode in _PNG_MODES else image.convert('RGBA')).save(output, format='PNG')
-        return output.getvalue()
+        # Apply EXIF orientation before re-encoding, since the output carries no EXIF metadata.
+        # `exif_transpose` returns a fresh copy without `filename`, so `save` won't ask the OS for the cwd.
+        with ImageOps.exif_transpose(image) as oriented:
+            output = io.BytesIO()
+            if target == 'image/jpeg':
+                oriented.convert('RGB').save(output, format='JPEG', quality=_JPEG_QUALITY)
+            else:
+                # An animated GIF keeps its first frame; a mode PNG can't hold, such as a CMYK TIFF, becomes RGBA.
+                (oriented if oriented.mode in _PNG_MODES else oriented.convert('RGBA')).save(output, format='PNG')
+            return output.getvalue()
