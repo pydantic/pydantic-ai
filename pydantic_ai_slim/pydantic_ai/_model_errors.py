@@ -81,10 +81,13 @@ _QUOTA_CODES = (
     'organization_spend_limit_exceeded',
     'project_spend_limit_exceeded',
     'organization_usage_limit_exceeded',
+    'usage_limit_reached',
 )
 """OpenAI error codes that say the account's quota, credits or spend limit is exhausted, rather than a rate limit.
 
 OpenAI sends them with a 429, like a rate limit; see https://developers.openai.com/api/docs/guides/error-codes.
+`usage_limit_reached` is the error `type` a ChatGPT subscription's backend sends when the plan's usage window is used
+up, with a `resets_at` in the body.
 """
 
 _OPENAI_COMPATIBLE_STATUSES: dict[str, int] = {
@@ -513,6 +516,16 @@ def connection_error(model_name: str, message: str, error: BaseException, *, tim
     """A `ModelConnectionError` (or `ModelTimeoutError`) for a transport `error`, with its phase if known."""
     error_class = ModelTimeoutError if timeout else ModelConnectionError
     return error_class(model_name=model_name, message=message, phase=transport_phase(error))
+
+
+def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnectionError:
+    """A `ModelConnectionError` for a botocore `error` retrieving AWS credentials, with a fixed message.
+
+    botocore refreshes temporary credentials while it signs a request. Its message can hold a credential command's
+    stderr or the metadata endpoint's response body, so it's only on `__cause__`.
+    """
+    message = f'Failed to retrieve AWS credentials (`{type(error).__name__}`)'
+    return connection_error(model_name, message, error, timeout=False)
 
 
 class HTTPStatusResponse(Protocol):

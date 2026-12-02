@@ -904,8 +904,9 @@ class ModelConnectionError(ModelAPIError):
     - `'read'`: receiving the response, including a stream that broke off. The request was sent, so the provider
       may have acted on it.
 
-    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, and for a timeout the
-    provider reports, which is not a transport error.
+    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, when retrieving
+    credentials fails before the request is sent, and for a timeout the provider reports, which is not a transport
+    error.
     """
 
     def __init__(
