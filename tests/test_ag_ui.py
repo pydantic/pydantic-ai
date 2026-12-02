@@ -2414,6 +2414,20 @@ _ACTIVITY_SNAPSHOT_DICT: dict[str, Any] = {
                 tool_name='send_events',
                 content='ok',
                 tool_call_id='call_1',
+                metadata=[
+                    _STATE_SNAPSHOT_DICT,
+                    {'type': 'MESSAGES_SNAPSHOT', 'messages': [{'id': 'msg_1', 'role': 'user', 'content': 'hi'}]},
+                ],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='messages-snapshot',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
                 metadata=[_STATE_SNAPSHOT_DICT, _ACTIVITY_SNAPSHOT_DICT],
             ),
             '0.1.18',

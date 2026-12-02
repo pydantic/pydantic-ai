@@ -682,9 +682,9 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
 
         A JSON round trip, such as a durable engine journaling the tool result, turns a metadata event into
         a dict, so a metadata dict whose `type` names a state, custom or activity event is validated back
-        into that event. Lifecycle and message events (`RUN_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`, ...) are
-        never rebuilt, as the stream itself opens and closes those. Tool content is model-facing output,
-        so it is never rebuilt.
+        into that event. Lifecycle and message events (`RUN_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`,
+        `MESSAGES_SNAPSHOT`, ...) are never rebuilt, as the stream itself writes the run and its messages.
+        Tool content is model-facing output, so it is never rebuilt.
         """
         if isinstance(value, BaseEvent):
             return value
