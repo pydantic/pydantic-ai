@@ -6,11 +6,13 @@ external LLM provider requests are made.
 
 from __future__ import annotations
 
+import pytest
+
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver
+from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _driver as driver_module
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
     choice_model,
@@ -213,7 +215,8 @@ class TestCDPDriver:
         assert 'status: done' in report
         assert 'Clicked button "Option B" [tiebreak]' in report
 
-    async def test_drive_dismisses_consent_banner(self, chrome: FakeChrome) -> None:
+    async def test_drive_dismisses_consent_banner(self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(driver_module, 'CONSENT_PAUSE_SECONDS', 0)
         dismissed = False
 
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:

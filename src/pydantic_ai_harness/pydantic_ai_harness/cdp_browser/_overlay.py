@@ -25,6 +25,8 @@ BINDING = '__agentOverlayShown'
 CALL_TIMEOUT = 0.5
 STAGED_GRACE = 1.5
 DRIVER_OVERLAY_DELAY = 0.2
+OVERLAY_DELAY = 0.4
+"""Seconds each interaction is shown before it takes effect, unless `OverlaySession` is given `delay`."""
 
 _T = TypeVar('_T')
 
@@ -58,10 +60,12 @@ class OverlaySession(CDPSession):
     before it takes effect; with 0 nothing waits and clicks aren't staged, so only what has just happened is shown.
     """
 
-    def __init__(self, session: CDPSession, *, cursor: bool = True, box: bool = True, delay: float = 0.4) -> None:
+    def __init__(
+        self, session: CDPSession, *, cursor: bool = True, box: bool = True, delay: float | None = None
+    ) -> None:
         super().__init__(session.client, session.session_id)
-        self._delay: float = delay
-        config = {'cursor': cursor, 'box': box, 'delay': delay * 1000}
+        self._delay: float = OVERLAY_DELAY if delay is None else delay
+        config = {'cursor': cursor, 'box': box, 'delay': self._delay * 1000}
         self._source = f'{OVERLAY_JS}({json.dumps(config)})'
         self._armed = 0
         self._cursor: Point | None = None
