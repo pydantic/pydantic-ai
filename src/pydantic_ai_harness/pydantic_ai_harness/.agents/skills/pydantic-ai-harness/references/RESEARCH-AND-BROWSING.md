@@ -429,7 +429,15 @@ agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']),
 Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
 `chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
-`pydantic_ai_harness.cdp_browser` too).
+`pydantic_ai_harness.cdp_browser` too), `cdp_url=None` (attach to a running Chrome instead of launching one),
+`cdp_context='new'`.
+
+- `cdp_url` takes a `ws(s)://` browser endpoint, the `http(s)://` address of a DevTools server, or a sync or async
+  function of the run context that returns one (called once per run, to provision a managed browser such as Browser
+  Use Cloud's). The run opens its own tab and only disconnects at the end: the app stops what the function created
+  (record it on `ctx.deps`). `cdp_context='new'` gives the run its own browser context and guards only that;
+  `'default'` uses the browser's sign-ins. WebSockets are outside the egress guard on an attached browser, and the
+  launch options (`chrome_path`, `user_data_dir`, `extra_args`) cannot be combined with it.
 
 - Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
   its own. A missing Chrome fails the run with `FileNotFoundError`.

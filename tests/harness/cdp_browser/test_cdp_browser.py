@@ -26,7 +26,7 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import UserError
@@ -688,6 +688,132 @@ class TestCDPBrowserLaunch:
         monkeypatch.setenv('CHROME_PATH', '/env/chrome')
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
         assert chrome.launches[0][0] == '/env/chrome'
+
+
+NAVIGATE: dict[str, object] = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
+
+
+class TestCDPBrowserAttach:
+    """`cdp_url` attaches to a Chrome that is already running, here the fake one, instead of launching one."""
+
+    async def test_new_context_guards_only_its_own_targets(self, chrome: FakeChrome):
+        chrome.browser_events = [
+            {
+                'method': 'Target.attachedToTarget',
+                'params': {
+                    'sessionId': 'foreign-session',
+                    'targetInfo': {'targetId': 'FOREIGN', 'type': 'page', 'browserContextId': 'someone-elses'},
+                    'waitingForDebugger': True,
+                },
+            }
+        ]
+        agent = Agent(
+            calls_then_reply(NAVIGATE, evaluate('document.title')),
+            capabilities=[CDPBrowser(cdp_url=f'ws://127.0.0.1:{chrome.port}/devtools/browser/fake')],
+        )
+        result = await agent.run('title?')
+        assert tool_returns(result.all_messages()) == snapshot(
+            [{'frameId': 'PAGE-TARGET'}, {'result': {'type': 'string', 'value': 'Example Domain'}}]
+        )
+        assert chrome.verdicts == [('https://example.com', 'continue')]
+        assert chrome.launches == []
+        browser_commands = [(method, params) for session, method, params in chrome.received if session is None]
+        assert browser_commands == snapshot(
+            [
+                ('Target.createBrowserContext', {'disposeOnDetach': True}),
+                ('Browser.setDownloadBehavior', {'behavior': 'deny', 'browserContextId': 'context-1'}),
+                ('Target.createTarget', {'url': 'about:blank', 'browserContextId': 'context-1'}),
+                ('Target.setAutoAttach', {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': True}),
+                ('Target.attachToTarget', {'targetId': 'extra-target-3', 'flatten': True}),
+                ('Target.detachFromTarget', {'sessionId': 'foreign-session'}),
+                ('Target.detachFromTarget', {'sessionId': 'page-session'}),
+                ('Target.disposeBrowserContext', {'browserContextId': 'context-1'}),
+            ]
+        )
+        # The tab that was already open and the other context's tab are resumed and let go, unguarded.
+        for session in ('foreign-session', PAGE_SESSION):
+            assert commands(chrome, session)[0] == 'Runtime.runIfWaitingForDebugger'
+            assert 'Fetch.enable' not in commands(chrome, session)
+
+    async def test_default_context_over_an_http_endpoint(self, chrome: FakeChrome):
+        agent = Agent(
+            calls_then_reply(NAVIGATE),
+            capabilities=[CDPBrowser(cdp_url=f'http://127.0.0.1:{chrome.port}/?apiKey=k', cdp_context='default')],
+        )
+        await agent.run('go')
+        assert chrome.requested_paths[0] == '/json/version?apiKey=k'
+        assert chrome.launches == []
+        assert commands(chrome, None) == snapshot(
+            ['Target.createTarget', 'Target.setAutoAttach', 'Target.attachToTarget', 'Target.closeTarget']
+        )
+        assert commands(chrome, PAGE_SESSION)[0] == 'Fetch.enable'
+
+    @pytest.mark.parametrize('is_async', [True, False])
+    async def test_a_function_provisions_the_browser_once_per_run(self, chrome: FakeChrome, is_async: bool):
+        users: list[str] = []
+
+        def endpoint(ctx: RunContext[str]) -> str:
+            users.append(ctx.deps)
+            return f'ws://127.0.0.1:{chrome.port}'
+
+        async def endpoint_async(ctx: RunContext[str]) -> str:
+            return endpoint(ctx)
+
+        agent = Agent(
+            calls_then_reply(NAVIGATE, evaluate('document.title')),
+            deps_type=str,
+            capabilities=[CDPBrowser[str](cdp_url=endpoint_async if is_async else endpoint)],
+        )
+        await agent.run('go', deps='alice')
+        await agent.run('go', deps='bob')
+        assert users == ['alice', 'bob']
+
+    async def test_a_function_that_raises_ends_the_run(self, chrome: FakeChrome):
+        def no_browser(ctx: RunContext[object]) -> str:
+            raise ValueError('provider is down')
+
+        agent = Agent(calls_then_reply(NAVIGATE), capabilities=[CDPBrowser(cdp_url=no_browser)])
+        with pytest.raises(ValueError, match='provider is down'):
+            await agent.run('go')
+
+    async def test_a_function_needs_a_run(self):
+        toolset = CDPBrowserToolset[None](cdp_url=lambda ctx: 'ws://127.0.0.1:1')
+        with pytest.raises(UserError, match='A `cdp_url` function needs a run context'):
+            await toolset.__aenter__()
+
+    @pytest.mark.parametrize(
+        ('cdp_url', 'setup', 'message'),
+        [
+            ('ws://127.0.0.1:{closed}/?token=hunter2', {}, '`cdp_url`: ConnectionRefusedError'),
+            ('ws://127.0.0.1:{port}/?token=hunter2', {'http_status': 401}, 'refused the connection: HTTP 401'),
+            ('http://127.0.0.1:{port}/?token=hunter2', {'http_status': 500}, '`cdp_url`: HTTPStatusError'),
+            ('http://127.0.0.1:{port}/?token=hunter2', {'version': {'Browser': 'x'}}, '`cdp_url`: ValueError'),
+            ('ftp://127.0.0.1:{port}/?token=hunter2', {}, '`cdp_url`: ValueError'),
+            ('ws://127.0.0.1:{port}/?token=hunter2', {'hang_handshake': True}, r'did not answer within 0\.05s'),
+        ],
+    )
+    async def test_a_failed_connection_does_not_name_the_endpoint(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, cdp_url: str, setup: dict[str, object], message: str
+    ):
+        if 'hang_handshake' in setup:
+            monkeypatch.setattr(client_module, 'CONNECT_TIMEOUT_SECONDS', 0.05)
+        for name, value in setup.items():
+            monkeypatch.setattr(chrome, name, value)
+        capability = CDPBrowser(cdp_url=cdp_url.format(port=chrome.port, closed=reserve_loopback_port()))
+        with pytest.raises(RuntimeError, match=message) as exc_info:
+            await Agent(calls_then_reply(), capabilities=[capability]).run('hi')
+        assert 'hunter2' not in str(exc_info.value)
+        assert 'hunter2' not in repr(capability)
+
+    def test_options_that_cannot_be_combined(self):
+        with pytest.raises(UserError, match='`cdp_context="default"` requires `cdp_url`'):
+            CDPBrowser(cdp_context='default')
+        with pytest.raises(UserError, match='`chrome_path`, `allow_keep_open` cannot be combined with `cdp_url`'):
+            CDPBrowser(cdp_url='ws://127.0.0.1:1', chrome_path='/chrome', allow_keep_open=True)
+
+    def test_from_spec(self):
+        capability = CDPBrowser[None].from_spec(cdp_url='http://127.0.0.1:9222', cdp_context='default')
+        assert (capability.cdp_url, capability.cdp_context) == ('http://127.0.0.1:9222', 'default')
 
 
 def proxy_port(chrome: FakeChrome) -> int:

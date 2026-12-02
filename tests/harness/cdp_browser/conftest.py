@@ -39,7 +39,7 @@ if not collect_ignore:  # pragma: no branch
     async def chrome(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[FakeChrome]:
         """A fake Chrome behind a real websocket, which every launch in the test connects to."""
         fake = FakeChrome()
-        async with serve(fake.handle, '127.0.0.1', 0) as server:
+        async with serve(fake.handle, '127.0.0.1', 0, process_request=fake.process_request) as server:
             address: tuple[str, int] = next(iter(server.sockets)).getsockname()
             fake.port = address[1]
             # No test depends on a Chrome being installed; the ones about finding it unset this.

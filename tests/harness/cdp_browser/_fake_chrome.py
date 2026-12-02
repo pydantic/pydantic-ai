@@ -1,7 +1,8 @@
 """An in-process stand-in for Chrome: a DevTools websocket endpoint, and the process `launch_chrome` starts.
 
 `FakeChrome` answers the commands `CDPBrowser` sends the way Chrome does, over a real websocket, so the client's
-framing, response matching, event fan-out and teardown all run for real. Only the browser is faked: what Chrome
+framing, response matching, event fan-out and teardown all run for real. The same port answers `/json/version`, the
+DevTools discovery request a `cdp_url` attach makes. Only the browser is faked: what Chrome
 itself does with these commands is checked against a real one by `scripts/cdp_browser_smoke.py`.
 
 A `Runtime.evaluate` expression that is a JSON object scripts the page: `{"pause": {...}}` makes it issue a request
@@ -22,6 +23,8 @@ from typing import TypeGuard
 
 import anyio
 from websockets.asyncio.server import ServerConnection
+from websockets.datastructures import Headers
+from websockets.http11 import Request, Response
 
 PAGE_TARGET_ID = 'PAGE-TARGET'
 PAGE_SESSION = 'page-session'
@@ -102,6 +105,14 @@ class FakeChrome:
     """Optional handler for `Runtime.callFunctionOn` driver JS ops: `(op, id, value) -> result dict`."""
     mouse_dialog: str | None = None
     """Dialog type `FakeChrome` opens on the first `mousePressed`, or `None` to open none."""
+    version: object = None
+    """What `/json/version` answers with, as JSON; `None` names this fake's own websocket endpoint, as Chrome does."""
+    http_status: int | None = None
+    """Answer every HTTP request, the websocket handshake included, with this status instead."""
+    hang_handshake: bool = False
+    """Never answer an HTTP request."""
+    requested_paths: list[str] = field(default_factory=list[str])
+    """The path, with its query, of every HTTP request received."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
@@ -111,6 +122,7 @@ class FakeChrome:
         default_factory=dict[str, tuple[anyio.Event, list[str]]]
     )
     _dialog_answer: tuple[anyio.Event, list[bool]] | None = None
+    _target_contexts: dict[str, object] = field(default_factory=dict[str, object])
 
     @property
     def process(self) -> FakeProcess:
@@ -136,6 +148,20 @@ class FakeChrome:
             raise ProcessLookupError(pgid)
         self.killed_groups.append(pgid)
         process.exit(-signal.SIGKILL)
+
+    async def process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        """Answer DevTools discovery over HTTP, and let the websocket handshake through."""
+        self.requested_paths.append(request.path)
+        if self.hang_handshake:
+            await anyio.sleep_forever()
+        if self.http_status is not None:
+            return connection.respond(self.http_status, '')
+        if request.path.split('?')[0] != '/json/version':
+            return None
+        version = self.version or {'webSocketDebuggerUrl': f'ws://127.0.0.1:{self.port}/devtools/browser/fake'}
+        body = json.dumps(version).encode()
+        headers = Headers({'Content-Type': 'application/json', 'Content-Length': str(len(body))})
+        return Response(200, 'OK', headers, body)
 
     async def handle(self, ws: ServerConnection) -> None:
         self._ws = ws
@@ -248,8 +274,12 @@ class FakeChrome:
             await self._reply(message, {'frameTree': {'frame': {'id': PAGE_TARGET_ID}}})
         elif method == 'Page.createIsolatedWorld':
             await self._reply(message, {'executionContextId': 42})
+        elif method == 'Target.createBrowserContext':
+            await self._reply(message, {'browserContextId': f'context-{len(self.received)}'})
         elif method == 'Target.createTarget':
             target_id = f'extra-target-{len(self.received)}'
+            if 'browserContextId' in params:
+                self._target_contexts[target_id] = params['browserContextId']
             await self._reply(message, {'targetId': target_id})
         elif method == 'Target.attachToTarget':
             target_id = str(params['targetId'])
@@ -261,6 +291,8 @@ class FakeChrome:
                 'url': 'about:blank',
                 'sessionId': extra_session,
             }
+            if target_id in self._target_contexts:
+                child['browserContextId'] = self._target_contexts[target_id]
             self.child_targets.append(child)
             await self._attach(child, None)
             await self._reply(message, {'sessionId': extra_session})

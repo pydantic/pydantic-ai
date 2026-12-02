@@ -37,15 +37,17 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import anyio
+import httpx2
 from anyio.abc import Process
 
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 
 try:
     from websockets.asyncio.client import ClientConnection, connect
-    from websockets.exceptions import ConnectionClosed
+    from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 except ImportError as _import_error:
     raise ImportError(
         'websockets is required for CDPBrowser. Install it with: pip install "pydantic-ai-harness[cdp-browser]"'
@@ -56,6 +58,12 @@ MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 
 STARTUP_TIMEOUT_SECONDS = 15.0
 """How long Chrome gets to open its DevTools port."""
+
+CONNECT_TIMEOUT_SECONDS = 30.0
+"""How long a `cdp_url` endpoint gets to answer discovery and the websocket handshake.
+
+Longer than a local launch: a managed provider can start the browser on connection.
+"""
 
 SHUTDOWN_GRACE_SECONDS = 5.0
 """How long Chrome gets to exit after `Browser.close`, before its process group is killed."""
@@ -209,6 +217,49 @@ async def connect_or_launch_chrome(
         keep_open=keep_open,
     ) as client:
         yield client, False
+
+
+@asynccontextmanager
+async def attach_chrome(cdp_url: str) -> AsyncGenerator[CDPClient]:
+    """Connect to a Chrome that is already running at `cdp_url`, and only disconnect from it on exit.
+
+    `cdp_url` is the browser's websocket endpoint (`ws://` or `wss://`), or the `http(s)://` address of its DevTools
+    server, whose `/json/version` names that endpoint. Nothing browser-wide is changed: the caller scopes what it
+    sets to the context or tab it opens.
+
+    The endpoint can carry credentials, so a failure names its cause and not the URL.
+    """
+    try:
+        with anyio.fail_after(CONNECT_TIMEOUT_SECONDS):
+            ws = await connect(await discover_devtools_url(cdp_url), max_size=MAX_MESSAGE_SIZE)
+    except TimeoutError:
+        raise RuntimeError(f'The browser at `cdp_url` did not answer within {CONNECT_TIMEOUT_SECONDS:g}s') from None
+    except InvalidStatus as e:
+        raise RuntimeError(f'The browser at `cdp_url` refused the connection: HTTP {e.response.status_code}') from None
+    except (OSError, ValueError, httpx2.HTTPError, WebSocketException) as e:
+        raise RuntimeError(f'Could not connect to the browser at `cdp_url`: {type(e).__name__}') from None
+    async with ws:
+        client = CDPClient(ws)
+        async with client.run():
+            yield client
+
+
+async def discover_devtools_url(cdp_url: str) -> str:
+    """Return the browser websocket URL for `cdp_url`, asking an `http(s)` DevTools server's `/json/version` for it."""
+    parts = urlsplit(cdp_url)
+    if parts.scheme in ('ws', 'wss'):
+        return cdp_url
+    if parts.scheme not in ('http', 'https'):
+        raise ValueError('unsupported scheme')
+    # The query is kept: a managed provider can take its API key there.
+    version_url = urlunsplit(parts._replace(path=f'{parts.path.rstrip("/")}/json/version'))
+    async with httpx2.AsyncClient() as http:
+        response = await http.get(version_url)
+    response.raise_for_status()
+    version: object = response.json()
+    if not is_str_keyed_dict(version) or not isinstance(ws_url := version.get('webSocketDebuggerUrl'), str):
+        raise ValueError('no webSocketDebuggerUrl')
+    return ws_url
 
 
 def find_chrome() -> str:

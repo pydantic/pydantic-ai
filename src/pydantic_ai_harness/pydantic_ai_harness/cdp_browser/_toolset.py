@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self, TypeAlias
 from urllib.parse import urlparse
 
 import anyio
 from pydantic import Field
 
 from pydantic_ai import RunContext
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
@@ -31,6 +31,7 @@ from pydantic_ai_harness.cdp_browser._client import (
     CDPClient,
     CDPError,
     CDPSession,
+    attach_chrome,
     connect_or_launch_chrome,
     launch_chrome,
 )
@@ -70,6 +71,12 @@ Anything else is refused, including `Browser.*` and `Target.*` (which reach beyo
 `Network.*` (which could lift the egress guard), and `DOM.setFileInputFiles` and `Input.dispatchDragEvent` (which
 take host file paths).
 """
+
+CDPUrl: TypeAlias = str | Callable[[RunContext[AgentDepsT]], str | Awaitable[str]]
+"""A CDP endpoint to attach to, or a function of the run context, sync or async, that returns one."""
+
+CDPContext: TypeAlias = Literal['new', 'default']
+"""Where the tab opens in a browser reached over `cdp_url`: a browser context of its own, or the default one."""
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 """How long one `browser_cdp` call waits for its command and its awaited event, unless the model passes `timeout`."""
@@ -164,6 +171,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     Each run gets its own throwaway Chrome, launched when the run starts and closed when it ends. Every request
     any of its targets makes is paused until `policy` allows or refuses it.
+
+    With `cdp_url`, each run instead attaches to a Chrome that is already running, opens a tab in the browser
+    context `cdp_context` names, and disconnects when the run ends.
     """
 
     def __init__(
@@ -177,6 +187,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         user_data_dir: str | Path | None = None,
         extra_args: Sequence[str] = (),
         overlay: bool | None = None,
+        cdp_url: CDPUrl[AgentDepsT] | None = None,
+        cdp_context: CDPContext = 'new',
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         driver: CDPDriver | None = None,
@@ -193,6 +205,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.user_data_dir = user_data_dir
         self.extra_args = tuple(extra_args)
         self.overlay = overlay
+        self.cdp_url = cdp_url
+        self.cdp_context: CDPContext = cdp_context
         self.allowed_methods = frozenset(allowed_methods)
         self.driver = driver
         self._lazy = False
@@ -206,6 +220,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._wanted_target_id: str | None = None
         self._owned_target_id: str | None = None
+        self._context_id: str | None = None
+        self._run_ctx: RunContext[AgentDepsT] | None = None
+        self._endpoint: str | None = None
         self._targets: dict[str, AttachedTarget] = {}
         self._start_lock = anyio.Lock()
         self._drive_lock = anyio.Lock()
@@ -234,41 +251,41 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             policy=self.policy,
             driver=self.driver,
             overlay=self.overlay,
+            cdp_url=self.cdp_url,
+            cdp_context=self.cdp_context,
             id=self.id,
         )
         toolset._lazy = self._lazy
+        toolset._run_ctx = ctx
         return toolset
+
+    async def _resolve_endpoint(self) -> str | None:
+        """Return the run's CDP endpoint, calling a `cdp_url` function once and reusing its answer for the run.
+
+        Kept apart from connecting, so an exception the function raises ends the run instead of becoming a retry
+        that would call it, and provision a browser, again.
+        """
+        if self._endpoint is None and self.cdp_url is not None:
+            if isinstance(self.cdp_url, str):
+                self._endpoint = self.cdp_url
+            else:
+                if self._run_ctx is None:
+                    raise UserError('A `cdp_url` function needs a run context: use the toolset through an agent run.')
+                endpoint = self.cdp_url(self._run_ctx)
+                self._endpoint = await endpoint if isinstance(endpoint, Awaitable) else endpoint
+        return self._endpoint
 
     async def _start(self, *, headless: bool | None = None, attach: bool = True) -> None:
         effective_headless = self.headless if headless is None else headless
         self._effective_headless = effective_headless
+        endpoint = await self._resolve_endpoint()
         stack = AsyncExitStack()
         try:
-            proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
-            if attach:
-                self._client, attached = await stack.enter_async_context(
-                    connect_or_launch_chrome(
-                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
-                        headless=effective_headless,
-                        chrome_path=self.chrome_path,
-                        sandbox=self.chrome_sandbox,
-                        user_data_dir=self.user_data_dir,
-                        keep_open=lambda: self._keep_open,
-                    )
-                )
+            if endpoint is not None:
+                self._client = await stack.enter_async_context(attach_chrome(endpoint))
+                tab = await self._open_tab(self._client, create_tab=True, new_context=self.cdp_context == 'new')
             else:
-                self._client = await stack.enter_async_context(
-                    launch_chrome(
-                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
-                        headless=effective_headless,
-                        chrome_path=self.chrome_path,
-                        sandbox=self.chrome_sandbox,
-                        user_data_dir=self.user_data_dir,
-                        keep_open=lambda: self._keep_open,
-                    )
-                )
-                attached = False
-            tab = await self._open_tab(self._client, create_tab=attached)
+                tab = await self._launch(stack, effective_headless, attach)
             use_overlay = (not effective_headless) if self.overlay is None else self.overlay
             if use_overlay:
                 overlay_tab = OverlaySession(tab)
@@ -280,10 +297,39 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise
         self._exit_stack = stack
 
+    async def _launch(self, stack: AsyncExitStack, headless: bool, attach: bool) -> CDPSession:
+        """Launch Chrome behind the WebSocket proxy, or attach to the one already running on `user_data_dir`."""
+        proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
+        if attach:
+            self._client, attached = await stack.enter_async_context(
+                connect_or_launch_chrome(
+                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
+                    headless=headless,
+                    chrome_path=self.chrome_path,
+                    sandbox=self.chrome_sandbox,
+                    user_data_dir=self.user_data_dir,
+                    keep_open=lambda: self._keep_open,
+                )
+            )
+        else:
+            self._client = await stack.enter_async_context(
+                launch_chrome(
+                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
+                    headless=headless,
+                    chrome_path=self.chrome_path,
+                    sandbox=self.chrome_sandbox,
+                    user_data_dir=self.user_data_dir,
+                    keep_open=lambda: self._keep_open,
+                )
+            )
+            attached = False
+        return await self._open_tab(self._client, create_tab=attached)
+
     async def _restart_with_headless(self, headless: bool) -> None:
         """Close the current Chrome instance and relaunch with the requested `headless` mode."""
         stack, self._exit_stack = self._exit_stack, None
         self._client, self._tab, self._owned_target_id, self._wanted_target_id = None, None, None, None
+        self._context_id = None
         self._targets.clear()
         prev_keep = self._keep_open
         self._keep_open = False
@@ -299,6 +345,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             return self._tab
         if self._entered == 0:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        await self._resolve_endpoint()
         async with self._start_lock:
             try:
                 if self._tab is None:
@@ -321,30 +368,47 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if self._entered == 0 and self._exit_stack is not None:
             stack, self._exit_stack = self._exit_stack, None
             client, owned_target_id, keep_open = self._client, self._owned_target_id, self._keep_open
+            context_id, self._context_id = self._context_id, None
             self._client, self._tab, self._owned_target_id, self._wanted_target_id = None, None, None, None
             self._targets.clear()
             if client is not None and owned_target_id is not None and not keep_open:
                 with suppress(CDPError, OSError):
-                    await client.send('Target.closeTarget', {'targetId': owned_target_id})
+                    # Disposing the context closes its tabs, the run's own and any popup it opened.
+                    if context_id is not None:
+                        await client.send('Target.disposeBrowserContext', {'browserContextId': context_id})
+                    else:
+                        await client.send('Target.closeTarget', {'targetId': owned_target_id})
             await stack.aclose()
         return None
 
-    async def _open_tab(self, client: CDPClient, *, create_tab: bool = False) -> CDPSession:
+    async def _open_tab(self, client: CDPClient, *, create_tab: bool = False, new_context: bool = False) -> CDPSession:
         """Guard every target Chrome has or opens, and return the session of this run's tab.
 
         When `create_tab` is `True` (attached to an already-running Chrome), opens a fresh `about:blank` tab and
         attaches to it so parallel instances do not fight over each other's tabs.
+
+        With `new_context`, the tab opens in a browser context of its own, with its own cookies and storage, and
+        only that context's targets are guarded: the browser's other tabs are left as they are. Downloads are
+        denied for the context alone. `disposeOnDetach` has Chrome drop the context if the connection is lost.
         """
         self._first_page = client.session_future()
         self._wanted_target_id = None
         self._owned_target_id = None
+        self._context_id = None
         client.on('Target.attachedToTarget', self._attached)
         client.on('Fetch.requestPaused', self._request_paused)
         client.on('Page.javascriptDialogOpening', self._dialog_opening)
         try:
             with anyio.fail_after(SETUP_TIMEOUT_SECONDS):
                 if create_tab:
-                    created = await client.send('Target.createTarget', {'url': 'about:blank'})
+                    new_target: dict[str, object] = {'url': 'about:blank'}
+                    if new_context:
+                        context = await client.send('Target.createBrowserContext', {'disposeOnDetach': True})
+                        self._context_id = new_target['browserContextId'] = str(context.get('browserContextId'))
+                        await client.send(
+                            'Browser.setDownloadBehavior', {'behavior': 'deny', 'browserContextId': self._context_id}
+                        )
+                    created = await client.send('Target.createTarget', new_target)
                     target_id = created.get('targetId')
                     if not isinstance(target_id, str):  # pragma: no cover
                         raise RuntimeError(f'Chrome did not return a targetId from Target.createTarget: {created!r}')
@@ -358,16 +422,24 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         except TimeoutError:
             raise RuntimeError(f'Chrome did not attach its first tab within {SETUP_TIMEOUT_SECONDS:g}s') from None
 
-    async def _attached(self, _parent_session_id: str | None, params: dict[str, object]) -> None:
+    async def _attached(self, parent_session_id: str | None, params: dict[str, object]) -> None:
         """Pause a new target's requests for the egress guard, then let it run.
 
         A dedicated worker has no `Fetch` domain of its own: its requests are paused on the session of the page that
         started it. Any other target whose requests cannot be paused is never resumed, so it makes none: the guard
         fails closed.
+
+        A top-level target outside the run's own browser context belongs to someone else: it is resumed and
+        detached from, untouched. A child target is in its parent's context, so it is never one of those.
         """
         session_id = params.get('sessionId')
         info = params.get('targetInfo')
         if self._client is None or not isinstance(session_id, str) or not is_str_keyed_dict(info):
+            return
+        foreign = self._context_id is not None and info.get('browserContextId') != self._context_id
+        if parent_session_id is None and foreign:
+            await self._client.send('Runtime.runIfWaitingForDebugger', session_id=session_id)
+            await self._client.send('Target.detachFromTarget', {'sessionId': session_id})
             return
         target = AttachedTarget(target_id=str(info.get('targetId')), type=str(info.get('type')))
         self._targets[session_id] = target

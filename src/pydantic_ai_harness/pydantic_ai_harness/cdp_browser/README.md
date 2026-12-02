@@ -3,6 +3,8 @@
 `CDPBrowser` gives an agent a Chrome tab driven with raw
 [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) (CDP) commands, through one
 `browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends.
+It can also [attach to a browser that is already running](#attaching-to-a-running-browser), such as one a
+managed-browser provider hosts.
 
 Raw CDP is a low-level API: a click is several commands, and extracting data means evaluating JavaScript. Models do
 best with it when they write code that calls `browser_cdp` in loops, so pair it with [Code Mode](../code_mode/). For
@@ -103,6 +105,8 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | Persistent Chrome profile directory reused across launches (`--user-data-dir`). When `None`, each run uses a throwaway profile deleted on exit. |
+| `cdp_url` | `None` | Attach to a Chrome already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
+| `cdp_context` | `'new'` | With `cdp_url`: `'new'` opens the tab in a browser context of its own, `'default'` in the browser's default context, with its sign-ins. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
@@ -132,6 +136,108 @@ to break close ties when the decision model is uncertain. While `drive` is runni
 
 The `drive` tool shares the same Chrome tab and egress policy as `browser_cdp`, so the agent can use `drive` for
 multi-step navigation and forms and switch to `browser_cdp` for screenshots or exact JavaScript extraction.
+
+## Attaching to a running browser
+
+Set `cdp_url` to attach to a Chrome that is already running instead of launching one. It takes the browser's
+websocket endpoint (`ws://` or `wss://`), or the `http(s)://` address of its DevTools server, whose `/json/version`
+names that endpoint:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser, CodeMode
+
+agent = Agent(
+    'anthropic:claude-sonnet-4-6',
+    capabilities=[CDPBrowser(cdp_url='http://localhost:9222'), CodeMode()],
+)
+```
+
+Each run opens its own tab, closes it when the run ends, and disconnects. The browser keeps running: stopping it
+is up to whoever started it. The endpoint can carry credentials, so it is left out of the capability's `repr` and
+of error messages; keep it out of source control and logs yourself.
+
+By default (`cdp_context='new'`) the tab opens in a browser context created for the run, with its own cookies and
+storage, which is disposed of at the end. Only that context's tabs, frames and workers are put under the egress
+guard and denied downloads. The browser's other tabs are left as they are.
+
+Set `cdp_context='default'` to open the tab in the browser's default context instead. The agent then acts with the
+sign-ins of the profile the browser runs on, so one prompt injection reaches every account signed in there: attach
+to a browser dedicated to the agent, not your everyday one. In this mode every tab of the browser is under the
+egress guard for the length of the run, and the browser's own download setting applies.
+
+The launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override` and `allow_keep_open`)
+raise a `UserError` when combined with `cdp_url`. `headless` and `chrome_sandbox` do not apply, since the browser is
+already running under its own.
+
+The egress guard is weaker on an attached browser than on a launched one:
+
+- WebSockets are not covered. The proxy that guards them is a launch flag, so a page in an attached browser can
+  open a WebSocket to any host the browser can reach, whatever `allowed_domains` says.
+- A hostname is checked against `block_private_addresses` by resolving it where the agent runs. A remote browser
+  resolves it again on its own network, where the answer can differ.
+
+### Provisioning a browser per run
+
+Pass a function of the run context, sync or async, as `cdp_url` to create or resume a provider's browser for each
+run. It is called once per run, before the browser is first needed, and an exception it raises ends the run. At
+run end the capability only disconnects, so record what the function created on the run's deps, and stop it once
+`agent.run` returns. A spec cannot carry a function, so `from_spec` takes only an endpoint string.
+
+### Browser Use Cloud
+
+[Browser Use Cloud](https://docs.browser-use.com/cloud/browser/quickstart) hosts Chrome browsers you reach over
+CDP. Create one through its API from a `cdp_url` function, and stop it when the run is over:
+
+```python
+import os
+from dataclasses import dataclass, field
+
+import httpx2
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import CDPBrowser, CodeMode
+
+BROWSERS_URL = 'https://api.browser-use.com/api/v4/browsers'
+HEADERS = {'X-Browser-Use-API-Key': os.environ['BROWSER_USE_API_KEY']}
+
+
+@dataclass
+class Deps:
+    http: httpx2.AsyncClient
+    browser_ids: list[str] = field(default_factory=list[str])
+
+
+async def cloud_browser(ctx: RunContext[Deps]) -> str:
+    response = await ctx.deps.http.post(BROWSERS_URL, headers=HEADERS, json={'timeout': 15})
+    response.raise_for_status()
+    browser = response.json()
+    ctx.deps.browser_ids.append(browser['id'])
+    return browser['cdpUrl']
+
+
+agent = Agent(
+    'anthropic:claude-sonnet-4-6',
+    deps_type=Deps,
+    capabilities=[CDPBrowser(cdp_url=cloud_browser, cdp_context='default'), CodeMode()],
+)
+
+
+async def main():
+    async with httpx2.AsyncClient(timeout=60) as http:
+        deps = Deps(http)
+        try:
+            result = await agent.run('What are the top three stories on news.ycombinator.com?', deps=deps)
+            print(result.output)
+        finally:
+            for browser_id in deps.browser_ids:
+                await http.patch(f'{BROWSERS_URL}/{browser_id}', headers=HEADERS, json={'action': 'stop'})
+```
+
+The browser is created for the run and nothing else uses it, so `cdp_context='default'` is the one to use: a
+[profile](https://docs.browser-use.com/cloud/guides/authentication) passed as `profileId` loads its sign-ins into the
+default context. A cloud browser is billed until it is stopped or its `timeout` (in minutes) passes, whether or not
+anything is connected to it.
 
 ## Two of them
 
@@ -193,6 +299,9 @@ never load or use the capability start no browser, and a launch failure is retur
 failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and its
 profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
+With `cdp_url` nothing is launched: the run connects at the same point, a failed connection fails the run or is a
+retry in the same way, and at the end the run's tab or browser context is closed and the connection dropped.
+
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
 at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
@@ -248,5 +357,5 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   Don't run it on a host shared with untrusted users, and don't give the same agent a tool that reaches the host's
   loopback, such as `Shell` on `BubblewrapWorkspace(network=True)`. The pipe transport is tracked in
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
-- It cannot attach to a browser that is already running; that is tracked in
-  [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+- On a browser attached with `cdp_url`, WebSockets are outside the egress guard; see
+  [Attaching to a running browser](#attaching-to-a-running-browser).

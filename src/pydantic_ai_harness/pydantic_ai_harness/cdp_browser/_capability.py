@@ -18,7 +18,12 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver import CDPDriver, DriverModel
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    CDPBrowserToolset,
+    CDPContext,
+    CDPUrl,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.agent import AbstractAgent
@@ -53,6 +58,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     rebinding is not closed.
 
     WebSocket connections go through a local proxy that applies the same policy.
+
+    Set `cdp_url` to attach to a Chrome that is already running, such as one a managed-browser provider hosts,
+    instead of launching one. The run then opens its tab in a browser context of its own and disconnects at the
+    end, leaving the browser running; `cdp_context='default'` uses the browser's default context, with its
+    sign-ins.
 
     Durable execution (e.g. `TemporalDurability`) is not supported: a live browser cannot survive activity replay
     or worker restart, so combining both on one agent, or wrapping the agent in a deprecated wrapper agent such as
@@ -99,6 +109,33 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Defaults to `None`, which enables the overlay automatically when running headed (`headless=False`) and disables it
     when headless. Set `True` or `False` to force it on or off.
+    """
+
+    cdp_url: CDPUrl[AgentDepsT] | None = field(default=None, repr=False)
+    """Attach to a Chrome already running at this CDP endpoint instead of launching one.
+
+    Either the browser's websocket endpoint (`ws://` or `wss://`), or the `http(s)://` address of its DevTools
+    server, whose `/json/version` names that endpoint. A function of the run context, sync or async, can return the
+    endpoint instead, to create or resume a provider's browser for each run: it is called once per run, before the
+    browser is first needed.
+
+    The run opens its own tab, closes it when the run ends, and disconnects: the browser keeps running, and
+    stopping it is the caller's job. The endpoint can carry credentials, so it is kept out of `repr` and of error
+    messages.
+
+    The launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override`,
+    `allow_keep_open`) cannot be combined with it, and `headless` and `chrome_sandbox` do not apply. WebSockets
+    the pages open are not covered by the egress policy, since the local proxy that guards them is a launch flag.
+    """
+
+    cdp_context: CDPContext = 'new'
+    """Where the tab opens in a browser reached over `cdp_url`.
+
+    `'new'` (default) creates a browser context for the run, with its own cookies and storage, and disposes of it
+    at the end. Only that context's targets are guarded and denied downloads; the browser's other tabs are left
+    alone. `'default'` opens the tab in the browser's default context, so the agent acts with the sign-ins of the
+    profile the browser runs on, every tab of the browser is put under the egress guard for the length of the run,
+    and the browser's download setting is left as it is. `'default'` requires `cdp_url`.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
@@ -153,6 +190,22 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
+        if self.cdp_url is None:
+            if self.cdp_context == 'default':
+                raise UserError('`cdp_context="default"` requires `cdp_url`.')
+        else:
+            launch_options = {
+                'chrome_path': self.chrome_path is not None,
+                'user_data_dir': self.user_data_dir is not None,
+                'extra_args': bool(self.extra_args),
+                'allow_headless_override': self.allow_headless_override,
+                'allow_keep_open': self.allow_keep_open,
+            }
+            if conflicts := [f'`{name}`' for name, is_set in launch_options.items() if is_set]:
+                raise UserError(
+                    f'{", ".join(conflicts)} cannot be combined with `cdp_url`: '
+                    'they configure a Chrome this capability launches, and that browser is already running.'
+                )
         # Tuples, so list and tuple inputs compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = tuple(self.extra_args)
@@ -201,6 +254,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             user_data_dir=self.user_data_dir,
             extra_args=self.extra_args,
             overlay=self.overlay,
+            cdp_url=self.cdp_url,
+            cdp_context=self.cdp_context,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             driver=self._driver,
@@ -221,6 +276,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         user_data_dir: str | None = None,
         extra_args: list[str] | None = None,
         overlay: bool | None = None,
+        cdp_url: str | None = None,
+        cdp_context: CDPContext = 'new',
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -229,7 +286,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
     ) -> CDPBrowser[AgentDepsT]:
-        """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
+        """Construct the capability from serializable spec options.
+
+        `policy` is left out, as it can carry code, and `cdp_url` takes only an endpoint string, not a function.
+        """
         return cls(
             headless=headless,
             allow_headless_override=allow_headless_override,
@@ -239,6 +299,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             user_data_dir=user_data_dir,
             extra_args=() if extra_args is None else extra_args,
             overlay=overlay,
+            cdp_url=cdp_url,
+            cdp_context=cdp_context,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
