@@ -15,6 +15,7 @@ from pydantic_ai import _utils
 from .._instrumentation import record_exception
 from ..exceptions import RunCancelled
 from ..messages import (
+    _OUTPUT_TOOL_PART_KIND,  # pyright: ignore[reportPrivateUsage]
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
     CapabilityEvent,
@@ -65,6 +66,7 @@ from ..output import OutputDataT
 from ..run import AgentRunResult, AgentRunResultEvent
 from ..tools import AgentDepsT
 from ._utils import (
+    TOOL_INTERRUPTED_BY_ERROR,
     client_response_part,
     client_tool_return,
     return_ui_visibility,
@@ -180,6 +182,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     _closeout_hid_tools: bool = field(default=False, init=False)
     """Whether the error path's closeout hid or redacted a tool result, so the warning goes out after the error."""
+
+    _on_cancel_failed: bool = field(default=False, init=False)
+    """Whether the `on_cancel` callback raised, so `on_error` is closing a cancelled run rather than a failed one."""
 
     _turn: Literal['request', 'response'] | None = None
 
@@ -520,7 +525,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         error_part = ToolReturnPart(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else 'Tool execution was interrupted by an error.',
+            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else TOOL_INTERRUPTED_BY_ERROR,
+            tool_kind=_OUTPUT_TOOL_PART_KIND if kind == 'output' else None,
             outcome='interrupted' if cancelled else 'failed',
         )
         client_part = client_tool_return(
@@ -543,17 +549,31 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     async def _closing_events(
         self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[EventT] | None
     ) -> AsyncGenerator[EventT, None]:
-        """The events that end a stream `exc` interrupted: `on_error`'s, or for a cancellation, `on_cancel`'s then `on_cancelled`'s."""
+        """The events that end a stream `exc` interrupted: `on_error`'s, or for a cancellation, `on_cancel`'s then `on_cancelled`'s.
+
+        An exception `on_cancel` raises goes to `on_error` in place of `on_cancelled`, as one `on_complete` raises does.
+        """
         if cancelled is None:
-            async for e in self.on_error(exc):
+            closing = self.on_error(exc)
+        else:
+            self._cancelled = cancelled
+            callback_error: Exception | None = None
+            if on_cancel is not None:
+                try:
+                    async for e in dispatch_callback(on_cancel, cancelled):
+                        yield e
+                except Exception as error:
+                    self._record_callback_error(error)
+                    self._on_cancel_failed = True
+                    callback_error = error
+            closing = self.on_cancelled(cancelled) if callback_error is None else self.on_error(callback_error)
+        # `on_error` and `on_cancelled` are typed as async iterators, so `aclosing` can't take them, but an override's
+        # generator still has to be closed here when the consumer closes the stream, not by the event loop's finalizer.
+        try:
+            async for e in closing:
                 yield e
-            return
-        self._cancelled = cancelled
-        if on_cancel is not None:
-            async for e in dispatch_callback(on_cancel, cancelled):
-                yield e
-        async for e in self.on_cancelled(cancelled):
-            yield e
+        finally:
+            await _utils.aclose_if_supported(closing)
 
     async def _dispatch_on_complete(
         self, on_complete: OnCompleteFunc[EventT] | None, result: AgentRunResult[Any]
@@ -564,12 +584,18 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             async for event in dispatch_callback(on_complete, result):
                 yield event
         except Exception as complete_error:
-            # The agent run's span has already ended, so record the failure on the span that's current now (the HTTP
-            # request's on an instrumented server), as `on_error` only tells the client. The stream doesn't know the
-            # run's `include_content` setting, and the message can quote the run's output, so only the exception's
-            # type is recorded.
-            record_exception(get_current_span(), complete_error, include_content=False, escaped=False)
+            self._record_callback_error(complete_error)
             raise
+
+    @staticmethod
+    def _record_callback_error(error: Exception) -> None:
+        """Record an exception `on_complete` or `on_cancel` raised on the span that's current now, as its type only.
+
+        The agent run's span has already ended, so that's the HTTP request's span on an instrumented server; `on_error`
+        only tells the client. The stream doesn't know the run's `include_content` setting, and the message can quote
+        the run's output or messages, so only the exception's type is recorded.
+        """
+        record_exception(get_current_span(), error, include_content=False, escaped=False)
 
     async def _end_rejected_response(self) -> AsyncIterator[EventT]:
         """End the part a rejected response left open, as one cut short mid-part does, and forget its final result.
