@@ -587,8 +587,10 @@ class PageDriver:
         if candidates:
             tiebreak_model = self._tiebreak_model()
             if tiebreak_model is not None and _has_request_room(self.ctx):
-                picked = await self._tiebreak(tiebreak_model, snapshot, descriptions, candidates)
-                note = 'tiebreak'
+                tiebroken = await self._tiebreak(tiebreak_model, snapshot, descriptions, candidates)
+                if tiebroken is not None and tiebroken in actions:
+                    picked = tiebroken
+                    note = 'tiebreak'
         return picked, actions[picked], note
 
     async def _tiebreak(
@@ -597,14 +599,14 @@ class PageDriver:
         snapshot: _Snapshot,
         descriptions: dict[str, str],
         candidates: list[str],
-    ) -> str:
+    ) -> str | None:
         narrowed = {key: descriptions[key] for key in candidates}
         choice_type = Choices(narrowed, name='browser_action', description='Pick the best action.')
         agent: Agent[None, str] = Agent(
             model,
             name='cdp_driver_tiebreak',
             output_type=choice_type,
-            retries=1,
+            retries=2,
             instructions=TIEBREAK_INSTRUCTIONS,
             model_settings=_default_settings(model),
         )
@@ -616,11 +618,16 @@ class PageDriver:
                 'title': snapshot.title,
                 'text': snapshot.text[:4000],
                 'history': self._history[-10:],
+                'options': narrowed,
             },
             ensure_ascii=False,
         )
-        result = await agent.run(payload, usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))
-        return result.output
+        try:
+            result = await agent.run(payload, usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))
+            return result.output
+        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError):
+            # Fall back to the decision model's top choice instead of aborting the whole drive.
+            return None
 
     async def _write_text(self, snapshot: _Snapshot, el: _Element) -> _TextEntry | None:
         model = self._text_model()
