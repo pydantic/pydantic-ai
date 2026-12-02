@@ -2,7 +2,7 @@
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 
 from anyio import CancelScope
@@ -61,6 +61,7 @@ async def run_headless(
     agent: AbstractAgent[None, object] | None = None,
     session_id: str | None = None,
     fork_session: bool = False,
+    only_plugins: Collection[str] | None = None,
     output_format: OutputFormat = 'text',
     launch_plugins: Sequence[str] = (),
 ) -> int:
@@ -69,7 +70,8 @@ async def run_headless(
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
     A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
-    `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
+    `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
+    `resume` needs an ID.
     Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
@@ -98,6 +100,7 @@ async def run_headless(
             project=project,
             headless=True,
             load_plugins=load_plugins,
+            only_plugins=only_plugins,
             launch_plugins=launch_plugins,
         )
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
