@@ -87,7 +87,6 @@ from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
-    _CURRENT_RUN_CONTEXT,  # pyright: ignore[reportPrivateUsage]
     RealtimeEventBuffer,
     check_realtime_durability,
     dispatch_event_stream,
@@ -303,25 +302,6 @@ def _set_context_vars(
 def _reset_context_vars(context_tokens: list[tuple[ContextVar[Any], contextvars.Token[Any]]]) -> None:
     for var, token in context_tokens:
         var.reset(token)
-
-
-def _install_current_run_context(stack: AsyncExitStack, run_ctx: RunContext[Any]) -> None:
-    """Make `run_ctx` the current run context until `stack` exits.
-
-    Installed before `_run_lifecycle_hooks` starts `wrap_run`, so its task, the run body and every task they start
-    inherit it. It's the run's context as built there; a step that builds its own (a model request, a tool call)
-    installs that one for its duration.
-    """
-    stack.callback(_reset_current_run_context, _CURRENT_RUN_CONTEXT.set(run_ctx))
-
-
-def _reset_current_run_context(token: contextvars.Token[RunContext[Any] | None]) -> None:
-    try:
-        _CURRENT_RUN_CONTEXT.reset(token)
-    except ValueError:
-        # A caller that abandons the run closes its generator from another context, which the var then isn't
-        # set in: there is nothing of the run's left to reset.
-        pass
 
 
 async def _cancel_wrap_run_without_result(wrap: _utils.ScopedTask[AgentRunResult[Any]]) -> None:
@@ -4706,7 +4686,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 await session_stack.enter_async_context(run_edge.translate_cancellation())
                 cancellation.bind()
                 session_stack.callback(cancellation.finish)
-                _install_current_run_context(session_stack, run_context)
                 lifecycle = await session_stack.enter_async_context(
                     _run_lifecycle_hooks(
                         run_capability,
@@ -5518,7 +5497,6 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 assert result is not None
                 return result
 
-            _install_current_run_context(stack, run_ctx)
             async with _run_lifecycle_hooks(
                 self.run_capability,
                 run_ctx,

@@ -13,7 +13,7 @@ from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ModelMessage, ModelResponse, models
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
-from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponsePart, repair_messages
@@ -201,10 +201,12 @@ class TemporalModel(WrapperModel):
                     agent=self._agent,
                 )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            async with managed_model_scope(
-                model_for_request, owned=not self._is_registered_model(model_for_request)
-            ) as active_model:
-                await active_model.cancel_suspended_response(params.response)
+            # An old payload carries no context, and then none is current, as before.
+            with set_current_run_context(run_context):
+                async with managed_model_scope(
+                    model_for_request, owned=not self._is_registered_model(model_for_request)
+                ) as active_model:
+                    await active_model.cancel_suspended_response(params.response)
 
         self.cancel_suspended_response_activity = activity.defn(
             name=f'{activity_name_prefix}__model_cancel_suspended_response'

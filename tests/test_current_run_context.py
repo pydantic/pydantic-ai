@@ -111,7 +111,6 @@ async def _current() -> RunContext[Any] | None:
 
 
 LOCATIONS = [
-    'wrap_run:before',
     'before_run',
     'wrap_node_run',
     'history_processor',
@@ -143,6 +142,17 @@ async def test_set_at_every_location_in_run():
     await agent.run('hi', event_stream_handler=await event_handler_for(recorder))
     assert {location: _is_set(recorder.seen, location) for location in LOCATIONS} == dict.fromkeys(LOCATIONS, True)
     assert get_current_run_context() is None
+
+
+async def test_not_set_in_wrap_run_before_its_handler():
+    """`wrap_run` has `ctx` as an argument; before it calls its handler there is no current run context.
+
+    So a `durable_operation` that takes no `RunContext`, called there, runs inline as it always has, and a
+    workflow recorded before this change replays the same sequence of durable units.
+    """
+    recorder = Recorder()
+    await build_agent(recorder).run('hi')
+    assert recorder.seen['wrap_run:before'] is None
 
 
 async def test_set_at_every_location_in_run_stream():
