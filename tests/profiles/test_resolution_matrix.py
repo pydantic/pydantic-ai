@@ -1875,6 +1875,51 @@ def test_bedrock_openai():
 
 
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+def test_bedrock_openai_gpt_converse():
+    """Bedrock-hosted GPT-5.6, GPT-6 and GPT-6.1 on Converse force tool use, except GPT-5.6 Terra and Luna.
+
+    Converse accepts a forced `toolChoice` from those two as well, but forcing regressed them in live runs.
+    """
+    assert _normalize(BedrockProvider.model_profile('global.openai.gpt-6-luna')) == snapshot(
+        {
+            'bedrock_supports_tool_choice': True,
+            'bedrock_disallows_sampling_settings': True,
+            'bedrock_supports_stop_sequences': False,
+            'bedrock_thinking_variant': 'openai_responses',
+            'supports_thinking': True,
+            'default_cache_retention': timedelta(seconds=1800),
+            'supports_video_input': False,
+        }
+    )
+    assert {
+        name: _normalize(BedrockProvider.model_profile(f'global.openai.{name}')).get(
+            'bedrock_supports_tool_choice', False
+        )
+        for name in (
+            'gpt-5.6-sol',
+            'gpt-5.6-terra',
+            'gpt-5.6-luna',
+            'gpt-6-sol',
+            'gpt-6-luna',
+            'gpt-6-astra',
+            'gpt-6.1-sol',
+            'gpt-6.1-terra',
+        )
+    } == snapshot(
+        {
+            'gpt-5.6-sol': True,
+            'gpt-5.6-terra': False,
+            'gpt-5.6-luna': False,
+            'gpt-6-sol': True,
+            'gpt-6-luna': True,
+            'gpt-6-astra': True,
+            'gpt-6.1-sol': True,
+            'gpt-6.1-terra': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
 def test_bedrock_qwen_qwq():
     profile = BedrockProvider.model_profile('qwen.qwq-32b-v1:0')
     assert _normalize(profile) == snapshot(

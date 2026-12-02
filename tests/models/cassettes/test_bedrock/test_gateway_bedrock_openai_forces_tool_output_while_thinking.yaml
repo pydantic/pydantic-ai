@@ -1,0 +1,89 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-luna/converse
+    headers:
+      amz-sdk-invocation-id:
+      - 2c5b881c-629a-495c-9ab8-aba440befcb0
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "529"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: How many positive integers below 10000 have a digit sum of exactly 20?
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: final_result
+              inputSchema:
+                json:
+                  properties:
+                    count:
+                      type: integer
+                  required:
+                  - count
+                  title: DigitCount
+                  type: object
+              description: The final response which ends this conversation
+          toolChoice:
+            any: {}
+        additionalModelRequestFields:
+          reasoning:
+            effort: low
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.0000151USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0000USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 356
+        output:
+          message:
+            content:
+            - toolUse:
+                input:
+                  count: 615
+                name: final_result
+                toolUseId: call_f785df94aed1501c92bf48bf1d93af5b
+            role: assistant
+        stopReason: tool_use
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 61
+          outputTokens: 18
+          serverToolUsage: {}
+          totalTokens: 79
+          logfire_ai_gateway:
+            cost: "0.0000151"
+          pydantic_ai_gateway:
+            cost_estimate: "0.0000151"
+  recorded_at: 2026-12-01T23:57:45.771177+00:00

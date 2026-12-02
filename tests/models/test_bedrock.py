@@ -4638,8 +4638,8 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
 ) -> None:
     """GPT-5.6 and GPT-6 accept output tools while they reason, so `thinking` leaves Tool Output in place.
 
-    The guards for the other non-Anthropic variants would raise a `UserError` here or switch to prompted output. The
-    profile doesn't enable forced tool choice for these models, so the output tool is offered without forcing it.
+    The guards for the other non-Anthropic variants would raise a `UserError` here or switch to prompted output.
+    GPT-5.6 Luna's profile doesn't enable forced tool choice, so the output tool is offered without forcing it.
     """
 
     class DigitCount(BaseModel):
@@ -4664,6 +4664,59 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
             ({'reasoning': {'effort': 'low'}}, ['final_result'], None),
         ]
     )
+
+
+async def test_gateway_bedrock_openai_forces_tool_output_while_thinking(
+    allow_model_requests: None, gateway_api_key: str | None
+) -> None:
+    """GPT-6 Luna's profile enables forced tool choice, so the output tool is forced while the model reasons."""
+
+    class DigitCount(BaseModel):
+        count: int
+
+    provider = gateway_provider(
+        'bedrock',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+    model = BedrockConverseModel('global.openai.gpt-6-luna', provider=provider)
+    agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
+
+    assert result.output == snapshot(DigitCount(count=615))
+    assert [
+        (
+            sent['additionalModelRequestFields'],
+            [tool['toolSpec']['name'] for tool in sent['toolConfig']['tools']],
+            sent['toolConfig'].get('toolChoice'),
+        )
+        for sent in sent_requests
+    ] == snapshot([({'reasoning': {'effort': 'low'}}, ['final_result'], {'any': {}})])
+
+
+async def test_gateway_bedrock_openai_tool_choice_required(
+    allow_model_requests: None, gateway_api_key: str | None
+) -> None:
+    """GPT-6.1 Terra's profile enables forced tool choice, so `tool_choice='required'` is sent instead of raising."""
+    provider = gateway_provider(
+        'bedrock',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+    model = BedrockConverseModel('global.openai.gpt-6.1-terra', provider=provider)
+    weather = ToolDefinition(
+        name='get_weather', parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}}
+    )
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        response = await model.request(
+            [ModelRequest.user_text_prompt('Say hello.')],
+            BedrockModelSettings(tool_choice='required'),
+            ModelRequestParameters(function_tools=[weather]),
+        )
+
+    assert [sent['toolConfig'].get('toolChoice') for sent in sent_requests] == snapshot([{'any': {}}])
+    assert [type(part).__name__ for part in response.parts] == snapshot(['ThinkingPart', 'ToolCallPart'])
 
 
 async def test_bedrock_thinking_false_openai_responses_variant_always_on(
