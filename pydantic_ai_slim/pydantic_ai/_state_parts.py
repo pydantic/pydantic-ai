@@ -206,6 +206,29 @@ def record_state(
         target.parts = [*target.parts, *changes]
 
 
+def record_state_after_compaction(
+    history: Sequence[ModelMessage],
+    sent: Sequence[ModelMessage],
+    committed: Sequence[ModelMessage],
+    statements: Sequence[StateStatement],
+    producers: Collection[str],
+) -> None:
+    """Restate the live keys a `compact_history` hook removed, on the compacted request and the history it commits.
+
+    `history` is the persisted history before the compaction, which still has every key's statements, and `sent` and
+    `committed` the compacted messages: what the attempt sends and what replaces the history once it's kept. Their last
+    requests are where the restatements go, as `record_state` records them for any key out of the window. A tail
+    request that is the persisted original is changed before the compaction commits; if the attempt is dropped it keeps
+    the restatement, which the next request finds in the window and doesn't repeat.
+    """
+    targets: list[ModelRequest] = []
+    for messages in (sent, committed):
+        last = messages[-1] if messages else None
+        if isinstance(last, ModelRequest) and not any(last is target for target in targets):
+            targets.append(last)
+    record_state(sent, history, targets, statements, producers)
+
+
 def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[str, StatePart]:
     """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise."""
     wanted = {

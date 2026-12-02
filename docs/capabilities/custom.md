@@ -633,7 +633,7 @@ A few things to keep in mind:
 
 - State is never in the instructions, so a change to it never moves the cached prefix. To leave earlier statements off the request instead, for a value where the history itself would mislead the model or leak something, set [`on_change='rewrite'`][pydantic_ai.messages.StatePart.on_change]: the model is sent only the latest statement of the key, where it was recorded, which moves the cache from the first statement it leaves off.
 - A UI that sends the whole history back with each request gets the full value each time, because [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops capability parts a client sends back. Changes need history kept on the server, for example with [conversation storage](../persistence.md).
-- A capability that [defers loading](on-demand.md) states its state once it's loaded. A realtime session is sent each statement in full.
+- A capability that [defers loading](on-demand.md) states its state once it's loaded, and the keys of one that isn't loaded stay live until it states or withdraws them. A realtime session is sent each statement in full.
 - A key is shown to the model as an attribute of the frame: letters, digits and `_.:-`, by convention namespaced by its producer, such as `ui_state` or `mcp.server.tool`. When two capabilities state the same key, the later one's value is recorded.
 
 ## Framing data in prompt text

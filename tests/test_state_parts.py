@@ -48,6 +48,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 
 from ._inline_snapshot import snapshot
+from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 from .test_history_properties import MAPPER_CASES, MapperCase
 
 INLINE = ModelProfile(supports_inline_system_prompts=True)
@@ -508,6 +509,44 @@ async def test_a_live_key_with_no_producer_is_restated_after_a_compaction():
     # Stated in the window now.
     again = await agent.run('Three', message_history=result.all_messages())
     assert len(records(again.all_messages())) == 2
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_live_key_with_no_producer_survives_a_hook_compaction_in_the_same_request():
+    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+
+    @dataclass
+    class CompactOnce(AbstractCapability[Deps]):
+        """Requests a compaction on the first step, and summarizes all but the latest exchange."""
+
+        async def before_model_request(self, ctx: RunContext[Deps], request_context: Any) -> Any:
+            ctx.request_compaction()
+            return request_context
+
+        async def compact_history(self, ctx: RunContext[Deps], request: CompactionRequest) -> CompactionResult:
+            part = CompactionPart(content='Summary.')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='summary'
+            )
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[CompactOnce()],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), StatePart(key='mcp.docs', content='The doc.', source=UserSource())]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    result = await agent.run('Two', message_history=history)
+
+    # The statement was in the history the compaction replaced, and the model is still sent it, on the compacted request.
+    assert received.texts(0)[-1] == '<state key="mcp.docs">The doc.</state>'
+    assert [part.content for part in records(result.all_messages())] == ['The doc.']
+    assert StatePart.current(result.all_messages(), 'mcp.docs') is not None
 
 
 @pytest.mark.moves_cache_prefix(

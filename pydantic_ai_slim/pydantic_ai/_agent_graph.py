@@ -142,7 +142,7 @@ from ._run_context import (
     set_current_request_attempt,
     set_current_run_context,
 )
-from ._state_parts import StateStatement, record_state, statement_content
+from ._state_parts import StateStatement, record_state, record_state_after_compaction, statement_content
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
 from .exceptions import ToolRetryError
@@ -5081,6 +5081,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A response that is only a compaction leaves behind just its summary, not the history it was given, so
             # its context size is the summary's: a size trigger reading it doesn't fire again straight away.
             mark_context_input_tokens(holder, 0)
+        record_state_after_compaction(history, sent, committed, *self._step_state)
         compaction.result = result
         compaction.committed = committed
         compaction.sent = sent
