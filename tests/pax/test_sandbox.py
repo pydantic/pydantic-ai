@@ -6,7 +6,6 @@ proxy would send it to GitHub.
 """
 
 import base64
-import importlib.machinery as machinery
 import io
 import itertools
 import json
@@ -21,6 +20,7 @@ import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -1222,7 +1222,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 
     control = FakeE2B()
     module = control.module
-    module.__spec__ = machinery.ModuleSpec('e2b', None)
+    module.__spec__ = ModuleSpec('e2b', None)
     module.E2B = lambda api_key: control.client(api_key)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, 'e2b', module)
     monkeypatch.setattr('pydantic_ai_harness.e2b_sandbox._backend.e2b', module)
@@ -1903,7 +1903,7 @@ async def fake_modal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncI
 
     control = FakeModal()
     control.host_root = tmp_path.resolve()
-    control.module.__spec__ = machinery.ModuleSpec('modal', None)
+    control.module.__spec__ = ModuleSpec('modal', None)
     monkeypatch.setitem(sys.modules, 'modal', control.module)
     yield control
     for made in control.sandboxes:
