@@ -13193,7 +13193,11 @@ _PLACE_KIND = ToolKind('ag_ui_test', 'place', content=dict[str, str])
 
 
 class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
-    """A successful result of `_PLACE_KIND` loads as this class."""
+    """A successful result of `_PLACE_KIND` loads as this class, so the test never names it.
+
+    Registering it is its use: it makes the `other-tool-kind` case's result load as a typed part, and the test then
+    checks that the result kept for the stored call is a plain `ToolReturnPart`, class included.
+    """
 
 
 @pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
