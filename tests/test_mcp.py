@@ -43,14 +43,7 @@ from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability, Instrumentation
-from pydantic_ai.exceptions import (
-    ModelAPIError,
-    ModelRetry,
-    ToolFailed,
-    UnexpectedModelBehavior,
-    UsageLimitExceeded,
-    UserError,
-)
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     InstructionDeltaPart,
     InstructionId,
@@ -69,7 +62,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
-from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -1397,43 +1389,6 @@ class TestMCPToolsetIntegration:
                 assert await toolset.direct_call_tool('sample_three_times', {}) == 'sampled'
         assert sampled == ['sampled', 'sampled', 'sampled']
         assert run_context.usage == expected_usage
-
-    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
-    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
-    async def test_in_process_sampling_counts_a_fallback_models_rejected_attempts(
-        self, sampling_server: FastMCP[None], run_context: RunContext
-    ):
-        """A response a `FallbackModel` rejected was billed too, so it counts in the run's usage, as for the run's own requests.
-
-        A model that failed before responding reported no usage, so it adds none.
-        """
-
-        def unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raise ModelAPIError(model_name='unavailable', message='unavailable')
-
-        def rejected(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart('rejected')], usage=RequestUsage(input_tokens=100, output_tokens=40))
-
-        def accepted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=10, output_tokens=5))
-
-        def reject_first(response: ModelResponse) -> bool:
-            return response.text == 'rejected'
-
-        # Only a legacy session lets the server send a request in the middle of a tool call.
-        toolset = MCPToolset(make_legacy_client(sampling_server))
-        toolset.set_sampling_model(
-            FallbackModel(
-                FunctionModel(unavailable),
-                FunctionModel(rejected),
-                FunctionModel(accepted),
-                fallback_on=[ModelAPIError, reject_first],
-            )
-        )
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT), set_current_run_context(run_context):
-            async with toolset:
-                assert await toolset.direct_call_tool('sample_three_times', {}) == 'sampled'
-        assert run_context.usage == RunUsage(requests=3, input_tokens=330, output_tokens=135)
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):

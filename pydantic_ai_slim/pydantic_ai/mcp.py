@@ -2255,10 +2255,6 @@ def _record_sampling_request(run_context: RunContext[object], response: messages
     """
     _usage_attribution.record_request(run_context.usage)
     fill_response_cost(response)
-    # Attempts a `FallbackModel` moved on from were billed too.
-    for attempt in response.failed_attempts or ():
-        if attempt.usage is not None:
-            _usage_attribution.record_usage(run_context.usage, attempt.usage)
     _usage_attribution.record_usage(run_context.usage, response.usage)
     if (usage_limits := run_context.usage_limits) is not None:
         usage_limits.check_tokens(run_context.usage)
