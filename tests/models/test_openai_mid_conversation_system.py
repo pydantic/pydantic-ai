@@ -201,7 +201,9 @@ async def test_gpt_oss_on_a_compatible_endpoint_gets_the_announcement_first(
 async def test_gpt_oss_announcement_joins_a_standing_system_prompt(allow_model_requests: None):
     """With a standing system prompt, gpt-oss gets the announcement ahead of it in the same leading system message.
 
-    gpt-oss's reference chat template keeps only the first system message, so a second one would be dropped.
+    gpt-oss's reference chat template keeps only the first system message, so a second one would be dropped. A mock
+    transport stands in for a cassette because the claim is the leading system message the code builds, not how a
+    server answers; `ignore_hosts` keeps the module's `vcr` mark from answering `nim.example` before the mock sees it.
     """
     bodies: list[dict[str, Any]] = []
 
