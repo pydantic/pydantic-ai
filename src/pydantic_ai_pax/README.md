@@ -170,6 +170,7 @@ These are on from the start:
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
+- `current_time`: tells the model today's date in your time zone
 - `refinement`: `/refine`, which has the model review and revise its last answer
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
 - `persistence`: extra checkpoints so an interrupted session can recover
