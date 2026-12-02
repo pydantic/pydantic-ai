@@ -1313,8 +1313,11 @@ instead of failing to load `coder`.
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.
 Models, accounts, saved chains, and saved settings
-resolve through the session's model services. An empty mapping preserves inheritance and the
-existing delegate schema. The menu does not add specialists or enable directory selection.
+resolve through the session's model services. With `sub_agents` enabled and an empty mapping, Pax
+automatically offers every saved `/model` entry by its `/model` name (read in name order when the plugin
+loads) whenever another model besides the active one is saved; an empty mapping preserves inheritance and
+the existing delegate schema when no other model is saved, and a non-empty mapping replaces the automatic
+list. The menu does not add specialists or enable directory selection.
 With `sub_agents` enabled, `review_agent=true` separately adds the isolated, one-shot `Review`
 specialist. Only that specialist accepts `working_directory`, with a plain local parent workspace (optionally
 wrapped in `ReadOnlyWorkspace`). Sandbox and custom policy wrappers are rejected. Its read-only
