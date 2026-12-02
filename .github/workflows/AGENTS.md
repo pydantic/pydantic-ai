@@ -398,14 +398,19 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   answer reruns the review on the next link of its chain, from scratch; on the last link it fails the review. The
   check's `max_steps` and
   `max_minutes` end a review as `INCOMPLETE`; the defaults are permissive starting values, to be
-  tuned down from recorded runs. Token totals are recorded and never capped. With `LOGFIRE_TOKEN`
+  tuned down from recorded runs. On every link, an answer that fails the schema at `max_steps` first gets one
+  [step-budget turn](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan) in its own session. A valid
+  answer at `max_steps` keeps its findings, and the review stays `INCOMPLETE`. Token totals are recorded and never
+  capped. With `LOGFIRE_TOKEN`
   set, OpenCode exports its own spans and logs over OTLP, and the runner exports one span per review
   on every outcome, a failed, rejected or cancelled review included. The span names the provider,
   model and plan of the review's last OpenCode run, such as `the Coding Plan`, and how many runs the
   review took. When the review's run completes or reaches its time budget, the span adds its steps,
   tokens, its input, output and cache-read tokens, and its duration. A validated answer adds the
   outcome, the number of findings, and how many findings the review dropped as outside its files or
-  changed lines. A review that
+  changed lines. An `INCOMPLETE` review adds why, as `pr_review_checks.incomplete_reason`: `time_budget` when it
+  reached `max_minutes`, `step_budget` when it reached `max_steps` with a valid answer, `step_budget_invalid_answer`
+  when its answer at `max_steps` still failed the schema, and `model` when the model returned `INCOMPLETE`. A review that
   raised has the outcome `FAILED`, the exception's class name, and an error status. The class is `AnswerInvalid` for
   an answer that failed the schema, and `AnswerRejected` for any other rejected answer. When the last
   run's process failed, the span adds the type, status and provider code of its stream's last
@@ -535,6 +540,24 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
     normally, hands the review on without a turn. The job log says the turn started.
 
+A `PR Review Checks` run that reaches its step budget with an answer that fails the schema gets one step-budget turn,
+on every link, the last included. On the step that reaches an agent's `steps`, OpenCode 2.2.5 withdraws the tools and
+adds [`MAX_STEPS_PROMPT`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/max-steps.ts),
+which asks for a prose summary in place of the review's JSON object; see `runStep` in
+[`llm.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/llm.ts).
+
+- `run_with_fallback` continues the run's session with `opencode run --session`, and sends the correction turn's
+  message. The job log says the turn started.
+- The turn's config allows 2 steps and no tools. OpenCode 2.2.5 offers no tool that a `*` deny covers (`Tool.snapshot`
+  in [`tool.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/tool.ts)), so the turn's first
+  step answers without `MAX_STEPS_PROMPT`.
+- The turn gets only the rest of the time budget. Its steps and tokens count toward its run's.
+- A valid answer from the turn keeps its findings, and the review stays `INCOMPLETE`. An answer that still fails the
+  schema ends the review `INCOMPLETE` without findings. Neither hands the review on.
+- A turn whose OpenCode process exits non-zero does not hand the review on either, and the review stays `INCOMPLETE`.
+  The job log and the run's span name its error as for any failed run.
+- A correction turn that reaches the step budget gets no step-budget turn.
+
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
 `PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
 `provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts a run. The chain
@@ -590,7 +613,8 @@ every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` 
 or handed-over run's included. A run that did not serve has an error status. A run whose answer `PR Review Checks`
 rejected before it handed the review on adds `opencode_fallback.rejected`. A run that took a correction turn adds
 `opencode_fallback.correction_turn`. A served run with it served the turn's answer, unless the review span's outcome is
-`INCOMPLETE` because the turn reached the time or step budget. When the run's process failed, the span
+`INCOMPLETE` because the turn reached the time or step budget. A run that took a step-budget turn adds
+`opencode_fallback.step_budget_turn`. When the run's process failed, the span
 adds the error type, status, provider code, Go usage window and retry-after the job log names, as
 `opencode_fallback.error_type`, `opencode_fallback.error_status`, `opencode_fallback.error_code`,
 `opencode_fallback.limit_name` and `opencode_fallback.retry_after_ms`, and whether the stream holds a `step_finish`, as
