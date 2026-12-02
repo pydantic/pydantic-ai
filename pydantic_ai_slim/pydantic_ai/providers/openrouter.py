@@ -403,8 +403,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
         # 2. Upstream profile — model-specific traits from the lab's profile function.
         # 3. OpenRouter's model list: the image, audio and video input flags, and `supports_forced_tool_choice=False`
         #    for a model with no `tool_choice` endpoint, from the snapshot in `_openrouter_input_modalities`, for a
-        #    model it lists. OpenRouter routes only to endpoints that take the
-        #    request's kinds of file, so what it lists beats the upstream profile, which describes the lab's own API.
+        #    model it lists. OpenRouter routes only to endpoints that take the request's kinds of file, so what it
+        #    lists beats the upstream profile, which describes the lab's own API.
         # 4. Gateway-specific overrides — wins on every key it sets, because the upstream profile can't know what
         #    the OpenRouter gateway adds (web plugin, file URLs, custom thinking field, cache capabilities). OpenRouter
         #    accepts `reasoning` universally, so the gate also forces `supports_thinking=True` so the unified `thinking`
