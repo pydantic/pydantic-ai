@@ -78,6 +78,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
 from ..model_lifecycle_utils import LifecycleTrackingModel
+from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
     RunAndStreamResult,
     StructuredOutput,
@@ -96,6 +97,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
+    from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
 
@@ -115,10 +117,11 @@ else:
         from prefect import flow
 
         from pydantic_ai.durable_exec.prefect import PrefectDurability
+        from pydantic_ai.durable_exec.prefect._types import default_task_config
 
         prefect_available = True
     except ImportError:  # pragma: lax no cover
-        flow = PrefectDurability = cast(Any, None)
+        flow = PrefectDurability = default_task_config = cast(Any, None)
         prefect_available = False
 
     try:
@@ -769,14 +772,28 @@ async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them(
                         TextPart(content='Let me look that up.'),
                         ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
                     ],
-                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
                 ],
                 stream_responses=[
                     [
                         TextPart(content='Let me look that up.'),
                         ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
                     ],
-                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
                 ],
             ),
             RunAndStreamResult(
@@ -786,13 +803,23 @@ async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them(
                 run_responses=[
                     [
                         TextPart(content='Preamble text.'),
-                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
                     ]
                 ],
                 stream_responses=[
                     [
                         TextPart(content='Preamble text.'),
-                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
                     ]
                 ],
             ),
@@ -1962,6 +1989,37 @@ async def test_decorated_model_request_hook_round_trips_request_only_mutation() 
     assert sent_request.parts[0].content == 'replaced'
 
 
+class EnqueueInBeforeModelRequest(AbstractCapability[Any]):
+    id = 'enqueue_before_model'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue('later')
+        return request_context  # pragma: no cover
+
+
+async def test_decorated_model_request_hook_rejects_enqueue() -> None:
+    """A durable model request hook gets the guarded run context, like every other durable unit.
+
+    The unit's recorded result is replayed without re-running the hook, so an enqueued message would
+    reach the model on the first run and be dropped on replay.
+    """
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='enqueue_before_model',
+        capabilities=[EnqueueInBeforeModelRequest(), RecordingDurability()],
+    )
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('test')
+
+    assert str(exc_info.value) == snapshot(
+        "`ctx.enqueue()` is not supported inside a durable unit: the durable runtime replays the unit's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from journal-level code instead."
+    )
+
+
 class RecordModelInBeforeModelRequest(AbstractCapability[Any]):
     id = 'record_model'
 
@@ -2806,3 +2864,89 @@ async def test_file_understanding_reads_a_recorded_description_instead_of_descri
     durability = RecordingDurability.from_agent(continued)
     assert durability is not None
     assert [name for name, _ in durability.calls if '__capability__' in name] == []
+
+
+_TEXT_DOWNLOAD_CASES = [
+    pytest.param({f'small{i}': 5 for i in range(11)}, None, id='within-the-total'),
+    pytest.param(
+        {f'doc{i}': 1000 for i in range(11)},
+        'File URL downloads for one model request exceed the total of 10240 bytes; '
+        'pass large files as `BinaryContent` instead.',
+        id='past-the-total',
+    ),
+]
+
+
+def _text_document_agent(name: str, durability: AbstractCapability[Any]) -> Agent[None, str]:
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_document_input=False),
+    )
+    return Agent(
+        text_only,
+        name=name,
+        capabilities=[FileUnderstanding(fallback_subagent_model=TestModel()), durability],
+    )
+
+
+@requires_dbos
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_dbos_file_understanding_text_downloads_share_one_total(
+    dbos: DBOS, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DBOS step runs in the workflow's context, so `describe` steps download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    agent = _text_document_agent('dbos_file_understanding', DBOSDurability())
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow(name=f'file_understanding_{workflow_id}')
+    async def workflow() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    with SetWorkflowID(workflow_id):
+        if error is None:
+            await workflow()
+        else:
+            with pytest.raises(ValueError) as exc_info:
+                await workflow()
+            assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_prefect_file_understanding_text_downloads_share_one_total(
+    prefect_test_server: None, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Prefect task runs in the flow's context, so `describe` tasks download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    # A refused download cancels the request's other `describe` tasks, and Prefect leaves a task's result file open
+    # when the task is cancelled while writing it, which fails this test's teardown. The total doesn't depend on
+    # results being persisted.
+    monkeypatch.setitem(default_task_config, 'persist_result', False)
+    agent = _text_document_agent('prefect_file_understanding', PrefectDurability())
+
+    @flow
+    async def run() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    if error is None:
+        await run()
+    else:
+        with pytest.raises(ValueError) as exc_info:
+            await run()
+        assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
