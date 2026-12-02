@@ -75,7 +75,7 @@ Dynamic schema at runtime?
 
 ### Choosing How Many Agents
 
-Ask this before choosing a multi-agent pattern. Take the first rung that does the job, and cache model output when the input repeats, whichever rung you land on: each one down adds model calls that can disagree, and state that more than one place writes.
+Ask this before choosing a multi-agent pattern. Take the first rung that does the job: each one down adds model calls that can disagree, and state that more than one place writes. Whichever rung you land on, cache model output when the input repeats.
 
 ```
 Can plain code decide it (a rule, a lookup, a calculation)?
@@ -85,7 +85,7 @@ Can plain code decide it (a rule, a lookup, a calculation)?
     └── No → Can one structured answer cover it?
         ├── Yes → One agent with output_type=MyModel (field and model validators check it, and a failed check is a retry)
         └── No → Do the steps need different models, instructions, tools/permissions or budgets?
-            ├── No → One agent with tools (or output_type validators if it needs no lookups)
+            ├── No → One agent with tools
             └── Yes → Several agents → see Choosing a Multi-Agent Pattern
 ```
 
