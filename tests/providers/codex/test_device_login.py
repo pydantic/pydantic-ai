@@ -152,7 +152,7 @@ async def test_pending_login_keeps_polling_until_cancelled(delays: list[float]) 
             async with anyio.create_task_group() as tg:
 
                 async def wait() -> None:
-                    await flow.wait_for_authorization()  # pragma: no cover
+                    await flow.wait_for_authorization()
 
                 tg.start_soon(wait)
                 await polled_twice.wait()
