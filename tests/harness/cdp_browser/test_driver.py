@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from pydantic_ai import Agent, AgentRunResult, UsageLimits
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver
@@ -560,6 +561,16 @@ class TestCDPDriver:
             for part in getattr(msg, 'parts', ())
         )
 
+        calls = 0
+        result = await Agent(FunctionModel(outer), capabilities=[CDPBrowser(headless=True, allow_keep_open=True)]).run(
+            'go'
+        )
+        assert any(
+            'keep_open requires user_data_dir' in str(getattr(part, 'content', ''))
+            for msg in result.all_messages()
+            for part in getattr(msg, 'parts', ())
+        )
+
     async def test_overlay_explicit_override(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
             return _base_snapshot() if op == 'snapshot' else {}
@@ -758,7 +769,9 @@ class TestCDPDriver:
 
     async def test_tiebreak_error_falls_back_to_top_choice(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
-            return _base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Save'}]) if op == 'snapshot' else {}
+            if op == 'snapshot':
+                return _base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Save'}])
+            return {'x': 10.0, 'y': 10.0} if op == 'locate' else {}
 
         chrome.driver_op_handler = handle_op
         calls = 0
@@ -772,16 +785,17 @@ class TestCDPDriver:
                     parts=[ToolCallPart(tool_name=tool.name, args={'response': 'click_1'})],
                     provider_details={'probabilities': {'response': {'click_1': 0.4, 'done': 0.35}}},
                 )
-            raise RuntimeError('tiebreak unavailable')
+            raise UnexpectedModelBehavior('tiebreak unavailable')
 
         result = await Agent(
             _outer_agent_model('Finish'),
             capabilities=[CDPBrowser(driver=CDPDriver(FunctionModel(flaky_tiebreak), max_steps=1))],
         ).run('go')
-        assert 'status: max_steps' in _drive_report(result)
+        report = _drive_report(result)
+        assert 'Clicked button "Save"' in report
+        assert 'tiebreak' not in report
 
-    async def test_drive_refuses_invalid_url_and_covers_branches(self, chrome: FakeChrome) -> None:
-        # Bad URL scheme and malformed IPv6 URL hit `validate_driver_url`.
+    async def test_drive_refuses_malformed_url(self, chrome: FakeChrome) -> None:
         calls = 0
 
         def bad_url_outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -795,9 +809,10 @@ class TestCDPDriver:
             FunctionModel(bad_url_outer),
             capabilities=[CDPBrowser(driver=_choice_model(['done']))],
         ).run('go')
-        assert res.output == 'refused'
+        returns = [p.content for m in res.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == ["'http://[' is not a valid URL"]
 
-        # Prompt dialog + submit=True text entry + error handling
+    async def test_drive_declines_prompt_dialog_and_submits_text(self, chrome: FakeChrome) -> None:
         chrome.mouse_dialog = 'prompt'
 
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:

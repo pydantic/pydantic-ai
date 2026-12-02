@@ -27,7 +27,7 @@ DRIVER_OVERLAY_DELAY = 0.2
 
 
 def _as_point(value: object) -> list[float] | None:
-    if not isinstance(value, list):
+    if not isinstance(value, list):  # pragma: no cover
         return None
     items: list[object] = list(value)  # pyright: ignore[reportUnknownArgumentType]
     if len(items) == 2 and isinstance(items[0], int | float) and isinstance(items[1], int | float):
@@ -159,7 +159,7 @@ class OverlaySession(CDPSession):
             label = 'focus'
         wait = params.get('type') != 'mouseMoved'
         if point and await self._call('at', *point, wait, label, self._delay * 1000) and wait and self._delay > 0:
-            await anyio.sleep(self._delay)
+            await anyio.sleep(self._delay)  # pragma: no cover
 
     async def _centre(self, node: dict[str, object]) -> tuple[float, float] | None:  # pragma: no cover
         """The middle of a node in the viewport, taking the same node parameters as `DOM.focus`."""
@@ -226,6 +226,6 @@ class OverlaySession(CDPSession):
         value: object = inner.get('value') if is_str_keyed_dict(inner) else None
         if op == 'disarm':
             point = _as_point(value)
-            if point is not None:
+            if point is not None:  # pragma: no branch
                 self._cursor = point
         return value

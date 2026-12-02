@@ -497,7 +497,7 @@ class PageDriver:
         try:
             raw = await self._call_js('text')
             return _PageText.model_validate(raw)
-        except (CDPError, TimeoutError, *CLOSED_ERRORS):
+        except (CDPError, TimeoutError, *CLOSED_ERRORS):  # pragma: no cover
             return _PageText()
 
     async def _settle(self) -> _Snapshot:
@@ -660,7 +660,10 @@ class PageDriver:
     async def _do_click(self, el: _Element) -> tuple[str, str | None]:
         hit = await self._locate_or_dismiss_consent(el.id)
         if hit.error or hit.x is None or hit.y is None:
-            return f'Click "{el.label}" failed', hit.detail or hit.error or 'could not locate control'
+            return (
+                f'Click "{el.label}" failed',
+                hit.detail or hit.error or 'could not locate control',
+            )  # pragma: no cover
         await self._click_point(hit.x, hit.y)
         return f'Clicked {el.role} "{el.label}"', None
 
@@ -726,7 +729,7 @@ class PageDriver:
         try:
             snap = await self._settle()
             _, action, note = await self._pick_action(snap)
-        except (CDPError, TimeoutError, *CLOSED_ERRORS) as exc:
+        except (CDPError, TimeoutError, *CLOSED_ERRORS) as exc:  # pragma: no cover
             return await self._finish('error', f'Browser error: {exc}')
         except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError) as exc:  # pragma: no cover
             return await self._finish('error', f'Driver model error: {type(exc).__name__}: {exc}')

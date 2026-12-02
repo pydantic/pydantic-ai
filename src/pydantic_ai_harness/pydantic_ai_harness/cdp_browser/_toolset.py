@@ -463,8 +463,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 self._active_driver = None
 
     def _check_keep_open(self, keep_open: bool) -> None:
-        if keep_open and (not self.allow_keep_open or self.user_data_dir is None):
-            raise ModelRetry('keep_open is disabled or requires user_data_dir')
+        if not keep_open:
+            return
+        if not self.allow_keep_open:
+            raise ModelRetry('keep_open is disabled on this CDPBrowser capability')
+        if self.user_data_dir is None:
+            raise ModelRetry('keep_open requires user_data_dir')
 
     async def _send_cdp(
         self,
