@@ -2158,6 +2158,106 @@ def test_deferred_tool_denial_recorded_on_tool_span():
     )
 
 
+def _approval_batch_test_agent(
+    exporter: InMemorySpanExporter, executed: list[str], *, sibling_raises: bool = False
+) -> Agent[None, str | DeferredToolRequests]:
+    """An instrumented agent whose model requests two approval-required tools in one batch."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1'),
+                    ToolCallPart('other_tool', {'y': 2}, tool_call_id='call-2'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append('my_tool')
+        return x * 42
+
+    @agent.tool_plain(requires_approval=True)
+    def other_tool(y: int) -> int:
+        executed.append('other_tool')
+        if sibling_raises:
+            raise RuntimeError('boom')
+        return y * 10
+
+    return agent
+
+
+def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
+    """A denied call's decision is recorded even when another call in the batch raises."""
+    exporter = InMemorySpanExporter()
+    executed: list[str] = []
+    agent = _approval_batch_test_agent(exporter, executed, sibling_raises=True)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    with pytest.raises(RuntimeError, match='boom'):
+        agent.run_sync(
+            message_history=result.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
+        )
+    assert executed == ['other_tool']
+    assert _approval_decision_events(exporter) == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+            ),
+            (
+                'execute_tool other_tool',
+                {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'approved': True},
+            ),
+        ]
+    )
+
+
+def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
+    """A denied call's decision event is timestamped no later than the start of the batch's other tool span."""
+    exporter = InMemorySpanExporter()
+    executed: list[str] = []
+    agent = _approval_batch_test_agent(exporter, executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == ['other_tool']
+    spans = exporter.get_finished_spans()
+    denial_event_times = [
+        event.timestamp
+        for span in spans
+        if span.name == 'execute_tool my_tool'
+        for event in span.events
+        if event.name == 'pydantic_ai.tool.approval_decision'
+    ]
+    sibling_span_starts = [span.start_time for span in spans if span.name == 'execute_tool other_tool']
+    assert len(denial_event_times) == 1
+    assert len(sibling_span_starts) == 1
+    sibling_span_start = sibling_span_starts[0]
+    assert sibling_span_start is not None
+    assert denial_event_times[0] <= sibling_span_start
+
+
 @pytest.mark.parametrize('approval', [None, 'yes'])
 def test_invalid_deferred_tool_approval_does_not_execute(approval: object):
     """Not a VCR test: invalid approval values are application inputs, not provider responses."""

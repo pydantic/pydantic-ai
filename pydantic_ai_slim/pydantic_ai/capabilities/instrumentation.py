@@ -855,11 +855,13 @@ class Instrumentation(AbstractCapability[Any]):
         node: AgentNode[AgentDepsT],
         handler: WrapNodeRunHandler[AgentDepsT],
     ) -> NodeResult[AgentDepsT]:
-        result = await handler(node)
         # A `CallToolsNode` carrying deferred tool results is where approval decisions are
         # applied. An approved call's decision is recorded on its `execute_tool` span in
         # `wrap_tool_execute`, but a denied call never reaches that hook — the tool does not
-        # run — so record its decision here, on a span opened for the attempt.
+        # run — so record its decision here, on a span opened for the attempt. Record before
+        # the handler runs the node: if processing a sibling call raises or the run is
+        # cancelled, the decision would otherwise never be recorded, and its time would
+        # otherwise wait for every other call in the batch.
         # Local import: `_agent_graph` imports the capabilities package.
         from pydantic_ai._agent_graph import CallToolsNode
 
@@ -868,7 +870,7 @@ class Instrumentation(AbstractCapability[Any]):
             for tool_call_id, tool_call_result in node.tool_call_results.items():
                 if isinstance(tool_call_result, ToolDenied) and (call := calls_by_id.get(tool_call_id)):
                     self._record_denied_tool_call(call)
-        return result
+        return await handler(node)
 
     def _record_denied_tool_call(self, call: ToolCallPart) -> None:
         """Open an `execute_tool` span for a denied deferred tool call, recording the denial.
