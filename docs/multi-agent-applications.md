@@ -21,15 +21,17 @@ stop at the first row that fits.
 
 | Approach | Use it when | Do not use it when |
 |---|---|---|
-| **Single agent with tools** | One model decides which tools to call, and every tool is cheap to retry. This covers most applications. | Separate steps need different instructions, different output types, or different models, and you are encoding that choice in one prompt. |
+| **Single agent with tools** | One model decides which tools to call: one set of instructions, one output type, one model choosing between them. This covers most applications. | Separate steps need different instructions, different output types, or different models, and you are encoding that choice in one prompt. |
 | **[Agent delegation](#agent-delegation)** | A sub-task has its own instructions and output type, and the parent should keep control of the conversation. The parent's model decides when to call it. | You need to decide in code which agent runs next, or the parent should not be able to skip the step. |
-| **[Programmatic hand-off](#programmatic-agent-hand-off)** | Your code decides the order, so the choice is a branch in Python rather than a model decision, and each agent keeps its own message history. | The flow loops, needs to resume from the middle, or has state that outlives one request. |
+| **[Programmatic hand-off](#programmatic-agent-hand-off)** | Your code decides the order, so the choice is a branch in Python rather than a model decision, and each agent keeps its own message history. | The flow needs to resume from the middle, or has state that outlives one request. |
 | **[Graph based control flow](graph.md)** | The flow has states and transitions you want to name, inspect and test as a unit, and it is complex enough that reading the Python no longer tells you the shape. | A linear sequence of calls would do. A graph is more to write and more to read. |
 | **[Deep Agents](#deep-agents)** | The work is open-ended and long-running, with planning, file edits and sub-tasks the model schedules itself. | The task has a known shape. An autonomous planner is harder to predict and to cost than a loop you wrote. |
 
 **None of these is durable on its own.** A run in flight dies with the process at every level above. If starting a run
-over would repeat expensive work or re-fire side effects, put the one you chose inside a
-[durable execution](durable_execution/overview.md) engine; that is a property you add to a shape, not a sixth shape.
+over would repeat expensive work or re-fire side effects, you have two options, and neither is a sixth shape:
+[`StepPersistence`](harness/step-persistence.md) continues from the last settled step in the same process or
+another one, and a [durable execution](durable_execution/overview.md) engine takes over the scheduling as well.
+Durability is a property you add to whichever shape you chose.
 [Going to Production](production.md#crash) covers what a crash costs and when that trade is worth it.
 
 ## Agent delegation
