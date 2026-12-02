@@ -1094,6 +1094,7 @@ def test_agent_setup_checkout_rejects_each_setup_step_after_the_pr_head(tmp_path
         {'run': 'python3 -m venv .venv'},
         {'run': 'python -c "import sys"'},
         {'run': 'python3 -P -m pip install x'},
+        {'run': 'python3 -I scripts/a.py'},
         {'run': 'pyenv which python3.12'},
         {'run': 'import sys', 'shell': 'python'},
         {'run': 'bash -c "corepack enable"'},
@@ -1128,6 +1129,9 @@ def test_agent_setup_checkout_reads_the_rest_of_the_checkout_step(tmp_path: Path
     'step',
     [
         {'run': 'python3 -I "$RUNNER_TEMP/a.py"'},
+        {'run': 'python3 -I -c "import sys"'},
+        {'run': 'python3 -P -m json.tool /tmp/a.json'},
+        {'run': 'python3 -P /tmp/a.py'},
         {'run': 'bash "${RUNNER_TEMP}/gh-aw/actions/start_cli_proxy.sh"'},
         {'run': 'gh api "repos/${REPO}/contents/.github/workflows/a.md"'},
         {'run': '# npm ci\necho done'},
