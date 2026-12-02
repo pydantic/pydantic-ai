@@ -633,7 +633,7 @@ image or script URL carries whatever the page puts in it). A hostname is
 classified on the answer this process gets, while Chromium resolves it again
 before connecting, so a record that changes in between (DNS rebinding) still
 wins. That, and the proxy-based enforcement mode which is what closes it, are
-tracked in [#415](https://github.com/pydantic/pydantic-ai-harness/issues/415).
+tracked in [#9204](https://github.com/pydantic/pydantic-ai/issues/9204).
 
 For untrusted-input scenarios, also run the browser in a container or VM with
 an egress firewall, or front it with a proxy, and pair it with the harness's
