@@ -18,7 +18,7 @@ from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import AgentCapability, Plugin, SessionEnd, SessionStart, loader
+from pydantic_ai_pax.plugins import AgentCapability, Plugin, PluginInfo, SessionEnd, SessionStart, loader
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.cli_runner import CliRunner
@@ -133,11 +133,33 @@ async def test_launched_plugin_that_fails_reports_its_error(tmp_path: Path) -> N
     assert await shell.loader.command([]) == snapshot(
         'probe: tests.pax.test_plugin_flag:Broken (built-in) (disabled, failed for this launch: RuntimeError: boom)'
     )
-    [info] = shell.loader.listing()
-    assert (info.status, info.error) == ('failed', 'RuntimeError: boom')
+    assert shell.loader.listing() == snapshot(
+        [
+            PluginInfo(
+                name='probe',
+                description='Fails to build, as a plugin with a bad factory or settings does.',
+                origin='built-in',
+                source='tests.pax.test_plugin_flag:Broken',
+                status='failed',
+                error='RuntimeError: boom',
+            )
+        ]
+    )
     # Turned off for the launch, it is a plain disabled plugin again.
     await shell.loader.disable('probe')
     assert await shell.loader.command([]) == snapshot('probe: tests.pax.test_plugin_flag:Broken (built-in) (disabled)')
+    assert shell.loader.listing() == snapshot(
+        [
+            PluginInfo(
+                name='probe',
+                description='Fails to build, as a plugin with a bad factory or settings does.',
+                origin='built-in',
+                source='tests.pax.test_plugin_flag:Broken',
+                status='off',
+                error='RuntimeError: boom',
+            )
+        ]
+    )
     await shell.close('exit')
 
 

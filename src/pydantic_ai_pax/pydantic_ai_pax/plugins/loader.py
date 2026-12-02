@@ -148,7 +148,7 @@ class PluginEntry(Generic[DepsT]):
 
     @property
     def own_status(self) -> Literal['on', 'off', 'idle', 'failed']:
-        """Loaded, turned off, on but not loaded, or on but failed to load, whether or not another plugin includes it."""
+        """Loaded, turned off, on but not loaded, or on (or named by `pax -x` for this launch) but failed to load, whether or not another plugin includes it."""
         if self.loaded is not None:
             return 'on'
         if not self.declaration.enabled:

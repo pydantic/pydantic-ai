@@ -194,7 +194,7 @@ class SidePanel:
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
 """Where a plugin's declaration came from, as `/plugins` labels it."""
 PluginStatus = Literal['on', 'off', 'idle', 'failed', 'included']
-"""Loaded; turned off; on but not loaded; on but failed to load; kept off because another loaded plugin includes it."""
+"""Loaded; turned off; on but not loaded; on, or named by `pax -x` for this launch, but failed to load; kept off because another loaded plugin includes it."""
 
 
 @dataclass(frozen=True, kw_only=True)
