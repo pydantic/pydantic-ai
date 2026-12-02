@@ -4,12 +4,10 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, overload
 
-from opentelemetry.trace import NoOpTracer
 from typing_extensions import TypeVar
 
 from pydantic_ai._run_context import CapabilityEventT, CustomEventT, set_current_run_context
-from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
+from pydantic_ai.durable_exec._run_context import DurableRunContext, restore_tracer
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent
 from pydantic_ai.tools import RunContext
@@ -84,7 +82,7 @@ def deserialize_run_context(
     know about the agent.
     """
     ctx = run_context_type.restore(serialized, deps=deps, agent=agent, engine_spec=TEMPORAL_ENGINE_SPEC)
-    _restore_tracer(ctx, agent)
+    restore_tracer(ctx, agent)
     return ctx
 
 
@@ -103,24 +101,3 @@ def activity_run_context(
     ctx = deserialize_run_context(run_context_type, serialized, deps=deps, agent=agent)
     with set_current_run_context(ctx):
         yield ctx
-
-
-def _restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) -> None:
-    """Give `ctx.tracer` the tracer the worker's agent would trace a run with.
-
-    A run always has a tracer, a no-op one when it isn't instrumented, so tools open spans without checking
-    for one. The live tracer can't cross the activity boundary, so it's resolved here the way model units
-    resolve their instrumentation: from the worker's agent, which can't see an `Instrumentation` passed to a
-    single `run()`. A tracer the subclass already restored is left alone, and so is the content flag beside it.
-
-    The run's `trace_include_content` crosses the boundary, but the activity's spans go to this worker's
-    tracer, so they record content only if this worker's instrumentation allows it too, as model requests do.
-    """
-    if 'tracer' in ctx.__dict__:
-        return
-    settings = agent_instrumentation_settings(agent) if agent is not None else None
-    if 'trace_include_content' in ctx.__dict__:
-        ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
-    ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
-    assert isinstance(ctx, DurableRunContext)
-    ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]
