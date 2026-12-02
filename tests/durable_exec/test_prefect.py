@@ -2773,6 +2773,25 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     assert key_for(incomplete_history) != key_for(history)
 
 
+def test_cache_policy_keys_leave_out_a_responses_request_timing():
+    """A response's `request_timestamp` and `duration` vary per run like its `timestamp`, so they stay out of the key.
+
+    Its key is the one pinned before the fields existed, so a flow retried across the upgrade still hits.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1')],
+            request_timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+            duration=timedelta(seconds=1.5),
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_weather', content='sunny', tool_call_id='call_1')]),
+    ]
+    key = cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': history}, flow_parameters={})
+    assert key == snapshot('b738f0514ffcdc82afbe3d15062093a1')
+
+
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()

@@ -179,6 +179,7 @@ try:
     from temporalio.api.enums.v1 import EventType
     from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
     from temporalio.common import RetryPolicy
+    from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.exceptions import ActivityError, ApplicationError, RetryState
     from temporalio.worker import (
         Interceptor,
@@ -8675,6 +8676,7 @@ async def test_durability_batch_model_replay_does_not_submit_again(client: Clien
         workflows=[DurabilityBatchWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
         plugins=[AgentPlugin(_batch_agent)],
+        data_converter=pydantic_data_converter,
     ).replay_workflow(history)
 
     assert (len(_batch_wrapped_model.created), _batch_wrapped_model.status_checks) == (1, 2)

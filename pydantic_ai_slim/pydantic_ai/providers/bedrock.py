@@ -10,7 +10,7 @@ from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import CodeExecutionTool
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import AnthropicModelProfile, anthropic_model_profile
 from pydantic_ai.profiles.cohere import cohere_model_profile
@@ -438,6 +438,10 @@ def bedrock_anthropic_model_profile(model_name: str) -> ModelProfile | None:
 def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
+    if model_name == 'ergo-1.0':
+        # Ergo accepts numeric and array bounds in native output schemas on Converse.
+        return merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+
     if 'nova' in model_name:
         # Bedrock-specific overrides apply on top of the upstream Amazon profile.
         # Nova is intentionally left at the default `bedrock_supported_media_kinds_in_tool_returns`
@@ -469,10 +473,15 @@ def bedrock_deepseek_model_profile(model_name: str) -> ModelProfile | None:
         return merge_profile(profile, BedrockModelProfile(bedrock_send_back_thinking_parts=True))
     if model_name == 'v3.2':
         # Bedrock's id doesn't match the native DeepSeek names, and V3.2 only reasons with `reasoning_effort='high'`.
+        # It also sends an object argument whose schema is a `$ref` as a JSON string, which fails validation, so tool
+        # schemas go inline (https://github.com/pydantic/pydantic-ai/issues/12273).
         return merge_profile(
             profile,
             BedrockModelProfile(
-                supports_thinking=True, bedrock_thinking_variant='deepseek', bedrock_supports_stop_sequences=False
+                supports_thinking=True,
+                bedrock_thinking_variant='deepseek',
+                bedrock_supports_stop_sequences=False,
+                json_schema_transformer=InlineDefsJsonSchemaTransformer,
             ),
         )
     return profile  # pragma: no cover
