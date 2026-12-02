@@ -1014,6 +1014,11 @@ history as it is, so a message the summary didn't replace is never left out. So 
 before this release, without the record: the next summary has one. The record grows with the parts a
 summary covers since the summary before it, a 32-character digest each.
 
+The record is kept in the summary's reserved `__pydantic_ai__` metadata, which `sanitize_messages`
+and the UI adapters drop from client-supplied history, so only history your server kept is read from
+its summary. Even a record that matches is never read in a way that leaves out a system prompt,
+instruction or other part in your application's voice: such a history is compacted as it is.
+
 ## A history larger than the summarizer's window
 
 When the summary request wouldn't fit the summarizer model's context window with room left for the

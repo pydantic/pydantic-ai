@@ -21,8 +21,10 @@ from weakref import WeakValueDictionary
 
 from pydantic import TypeAdapter
 
+from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -30,10 +32,12 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     _merge_consecutive_messages,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
 from pydantic_ai_harness.compaction._summary import is_summary_part
 
 REPLAY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.replay.v1'
-"""`CompactionPart.metadata` key recording the full history a summary's compaction stood for and the one it left.
+"""Key, in the reserved `__pydantic_ai__` namespace of `CompactionPart.metadata`, recording the full history a summary's
+compaction stood for and the one it left.
 
 Its value is a dict:
 
@@ -52,6 +56,16 @@ in is compacted as it is.
 
 _DIGEST_CHARS = 32
 """Hex characters kept of a part's SHA-256 digest: 128 bits, so two different parts don't share one."""
+
+_MAX_BASES = 1_000
+"""The most earlier summaries a record's chain of bases can go back through before the history is compacted as it is."""
+
+_RESERVED_METADATA_KEY = _PYDANTIC_AI_METADATA_KEY
+"""The framework-reserved `CompactionPart.metadata` namespace the record is kept in.
+
+`sanitize_messages` and the UI adapters drop it from client-supplied messages, so only server-side history can claim
+a record.
+"""
 
 _UNDIGESTED = {'timestamp'}
 """Part fields a digest leaves out: see `_digest`."""
@@ -132,7 +146,10 @@ def record_compaction(
     }
     if base is not None:
         record['base'] = base
-    recorded = replace(summary, metadata={**(summary.metadata or {}), REPLAY_METADATA_KEY: record})
+    metadata = dict(summary.metadata or {})
+    namespace = metadata.get(_RESERVED_METADATA_KEY)
+    metadata[_RESERVED_METADATA_KEY] = {**(namespace if is_str_dict(namespace) else {}), REPLAY_METADATA_KEY: record}
+    recorded = replace(summary, metadata=metadata)
     _written[id(recorded)] = recorded
     return [_with_part(message, summary, recorded) for message in left]
 
@@ -209,9 +226,13 @@ def _record(part: ModelRequestPart | ModelResponsePart) -> _Record | None:
     if not is_summary_part(part):
         return None
     assert part.metadata is not None
-    record = part.metadata.get(REPLAY_METADATA_KEY)
-    if not is_str_dict(record):
-        return None
+    namespace = part.metadata.get(_RESERVED_METADATA_KEY)
+    record = namespace.get(REPLAY_METADATA_KEY) if is_str_dict(namespace) else None
+    return _parse_record(record) if is_str_dict(record) else None
+
+
+def _parse_record(record: dict[str, object]) -> _Record | None:
+    """*record* as stored, read, or `None` if it isn't one this release wrote."""
     base, given, size, left = record.get('base'), record.get('given'), record.get('size'), record.get('left')
     if not (base is None or isinstance(base, str)) or not isinstance(size, int):
         return None
@@ -243,18 +264,26 @@ def _parse_left(item: object, size: int) -> _Left | None:
 
 
 def _resolve(record: _Record, records: dict[str, _Record]) -> list[str] | None:
-    """Every digest of the full history *record* stands for, its base's from *records*, or `None` if one is missing.
+    """Every digest of the full history *record* stands for, its bases' from *records*, or `None` if it can't be read.
 
-    A base is named by its digest, which covers its own record, so a chain of bases can't loop.
+    That is when a base is missing, the chain of bases is longer than `_MAX_BASES`, or a record's `size` doesn't
+    match the parts it and its bases name. The chain is walked in a loop and each record's digests are copied once,
+    so the work is linear in the records' size.
     """
-    full = record.given
-    if record.base is not None:
-        base = records.get(record.base)
-        base_full = None if base is None else _resolve(base, records)
-        if base_full is None:
+    chain = [record]
+    while (base := chain[-1].base) is not None:
+        if len(chain) > _MAX_BASES or (found := records.get(base)) is None:
             return None
-        full = [*base_full, *record.given]
-    return full if len(full) == record.size else None
+        chain.append(found)
+    full: list[str] = []
+    for link in reversed(chain):
+        full.extend(link.given)
+        if len(full) != link.size:
+            return None
+    if any(item.kind in ('given', 'copy') and full[item.index] != item.digest for item in record.left):
+        # The record names a part of the history it left as a given part that isn't that part.
+        return None
+    return full
 
 
 def effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | None:
@@ -283,16 +312,42 @@ def effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | 
     matched = _match(record, full, candidates, earlier)
     if matched is None or matched.end < summary_index:
         return None
+    left = _left_entries(record, entries[summary_index], matched)
+    if _drops_operator_text(candidates[: matched.end], left):
+        return None
+    return _merge_consecutive_messages(_messages([*left, *candidates[matched.end :]]))
+
+
+def _left_entries(record: _Record, summary: _Entry, matched: _Matched) -> list[_Entry]:
+    """The history the compaction that wrote *summary* left, from the parts *matched* found for its *record*."""
     added = iter(matched.added)
-    left = [
-        entries[summary_index]
-        if item.kind == 'summary'
-        else next(added)
-        if item.kind == 'added'
-        else matched.given[item.index]
+    return [
+        summary if item.kind == 'summary' else next(added) if item.kind == 'added' else matched.given[item.index]
         for item in record.left
     ]
-    return _merge_consecutive_messages(_messages([*left, *candidates[matched.end :]]))
+
+
+def _drops_operator_text(replaced: list[_Entry], left: list[_Entry]) -> bool:
+    """Whether reading the history as *left* would leave out text in the application's voice that *replaced* holds.
+
+    That is a system prompt, an instruction, or any other part with operator authority that *left* doesn't hold,
+    itself or an identical copy: a store keeps a copy of the standing system prompt each compaction keeps, and only
+    one of them is sent. A compaction receipt is the one exception: it only describes an earlier compaction, which
+    the newer summary's own receipt supersedes.
+
+    Summaries never leave such a part out, so this only stops a record that doesn't describe the history, such as
+    one a client forged, from taking the application's text out of what the model is sent.
+    """
+    kept = {id(entry.part) for entry in left}
+    kept_digests = {_digest(entry) for entry in left}
+    return any(
+        isinstance(entry.message, ModelRequest)
+        and id(entry.part) not in kept
+        and not isinstance(entry.part, CompactionReceiptPart)
+        and effective_authority(entry.part) == 'operator'  # pyright: ignore[reportArgumentType]
+        and _digest(entry) not in kept_digests
+        for entry in replaced
+    )
 
 
 @dataclass

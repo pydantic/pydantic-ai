@@ -1092,9 +1092,24 @@ POLICY: dict[type, Fields | Dropped] = {
                     ),
                 ),
             ),
-            'metadata': Keep(
-                "Data for the application, not sent to the model. Harness's `SummarizingCompaction` marks its "
-                'summaries here; the summary itself is client content, kept as `content` says.'
+            'metadata': Rewrite(
+                'strip',
+                "Data for the application, not sent to the model, so it's kept. Its reserved `__pydantic_ai__` key "
+                "is dropped: capabilities keep state they act on there, like the record Harness's "
+                '`SummarizingCompaction` reads a stored summary back with, so a client could otherwise forge it.',
+                (
+                    Sentinel(
+                        before=[
+                            _response(CompactionPart('Summary.', metadata={'__pydantic_ai__': {'x': 1}, 'mine': 1})),
+                            _LAST,
+                        ],
+                        after=[_response(CompactionPart('Summary.', metadata={'mine': 1})), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_request(CompactionPart('Summary.', metadata={'__pydantic_ai__': {'x': 1}}))],
+                        after=[_request(CompactionPart('Summary.'))],
+                    ),
+                ),
             ),
             'part_kind': _KIND,
         }

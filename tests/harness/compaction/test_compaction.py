@@ -125,7 +125,6 @@ from pydantic_ai_harness.compaction._shared import (
     iter_tool_pairs,
     prepend_first_user_message,
 )
-from pydantic_ai_harness.compaction._stored_summaries import REPLAY_METADATA_KEY
 from pydantic_ai_harness.compaction._summarizing_compaction import (
     _DEFAULT_SUMMARY_PROMPT,  # pyright: ignore[reportPrivateUsage]
     _KEPT_USER_MESSAGE_METADATA,  # pyright: ignore[reportPrivateUsage]
@@ -269,7 +268,7 @@ def _ours(summary: str) -> CompactionPart:
         metadata={
             SUMMARY_METADATA_KEY: True,
             SUMMARY_TIME_METADATA_KEY: IsStr(),
-            REPLAY_METADATA_KEY: IsInstance(dict),
+            '__pydantic_ai__': {'pydantic-ai-harness.compaction.summary.replay.v1': IsInstance(dict)},
         },
     )
 
