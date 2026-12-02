@@ -207,6 +207,35 @@ def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resour
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
+warned_duration_ignored: set[str] = set()
+"""The engines whose ignored `max_duration_seconds` this process has already warned about."""
+
+
+def _warn_duration_ignored(
+    configured: CodeModeResourceLimits | Literal['unlimited'] | None, spec: DurabilityEngineSpec
+) -> None:
+    """Warn, once per engine per process, that an explicit `max_duration_seconds` is dropped in replayed code.
+
+    Once per engine rather than per `CodeMode` or per run: the run copies the toolset, so an instance
+    can't remember it warned, and a long-running worker would otherwise repeat the same line on every run.
+    A `None` value asks for no limit, so there is nothing to ignore.
+    """
+    if (
+        not isinstance(configured, dict)
+        or configured.get('max_duration_seconds') is None
+        or spec.engine_name in warned_duration_ignored
+    ):
+        return
+    warned_duration_ignored.add(spec.engine_name)
+    warnings.warn(
+        f'`max_duration_seconds` is ignored under {spec.engine_name}: Code Mode runs in '
+        f'{spec.durable_container_noun} code there, which is replayed, so a time limit could make a replay '
+        f'diverge. Put long-running work in a tool, which runs as a durable {spec.durable_unit_noun}.',
+        category=UserWarning,
+        stacklevel=2,
+    )
+
+
 def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
     """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
     return tuple(
@@ -1558,6 +1587,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
+        if (spec := durable_engine_spec(ctx)) is not None and spec.replays_orchestrator_code:
+            _warn_duration_ignored(self.resource_limits, spec)
         session = await run_state.get_session(
             type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=use_portal
         )

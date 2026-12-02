@@ -239,7 +239,7 @@ CodeMode(
 `run_code` executes in workflow code and is re-run on replay. Keep snippets deterministic: put external
 reads, writes, and clock access in wrapped tools (which become activities), not in `mount`/`os_access`.
 Under an engine whose reruns must take the recorded path (all but Prefect and Render Workflows) `max_duration_seconds` is
-disabled for code run in workflow code (memory and suspension caps still apply), because an elapsed timer could make a replay take a
+disabled for code run in workflow code (a value you set is ignored with a `UserWarning`, once per engine per process; memory and suspension caps still apply), because an elapsed timer could make a replay take a
 different path. Inside a Temporal workflow a workflow task that does
 not yield within 2 seconds fails, so move heavy computation into a tool. A replay that diverges from the recorded
 steps fails the run, even inside a snippet's `try`/`except`: with `DBOSUnexpectedStepError` under DBOS and

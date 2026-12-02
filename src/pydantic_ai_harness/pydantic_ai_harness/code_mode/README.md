@@ -302,7 +302,7 @@ warning.
 
 When snippets run in workflow code the engine replays, as under Temporal, Azure Durable Task, DBOS,
 AWS Lambda, Absurd, and pgtask, `CodeMode` disables `max_duration_seconds`, even an explicit
-override: measuring elapsed time could make replay diverge from the recorded workflow. Prefect and
+override (which warns once per engine per process that it's ignored): measuring elapsed time could make replay diverge from the recorded workflow. Prefect and
 Render Workflows don't need a rerun to take the recorded path (Prefect caches task results by input,
 and a retried Render run starts over), so the limit applies there. Turns that run as activities keep
 it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable

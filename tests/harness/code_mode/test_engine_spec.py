@@ -12,6 +12,7 @@ pins the real values:
 from __future__ import annotations
 
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import pytest
@@ -156,9 +157,31 @@ class TestCodeModeEngineSpec:
     @pytest.mark.parametrize('engine', _ALLOWED)
     async def test_replayed_workflow_code_has_no_elapsed_time_limit(self, engine: _Engine) -> None:
         """A limit that fires on one execution but not its replay would make them diverge."""
-        part = await _run_code(_BUSY, engine, resource_limits={'max_duration_seconds': 1e-6})
+        with pytest.warns(UserWarning, match='ignored') if engine.replays else nullcontext():
+            part = await _run_code(_BUSY, engine, resource_limits={'max_duration_seconds': 1e-6})
 
         assert (part.outcome == 'retried') is not engine.replays
+
+    @pytest.mark.parametrize('engine', _ALLOWED)
+    async def test_a_set_time_limit_that_replayed_code_ignores_warns_once(self, engine: _Engine) -> None:
+        """The user's limit is dropped for replay, so say so, but only once per engine per process."""
+        limits: CodeModeResourceLimits = {'max_duration_seconds': 5}
+        if not engine.replays:
+            await _run_code('1 + 1', engine, resource_limits=limits)  # applies there: no warning (errors if one)
+            return
+        message = (
+            rf'`max_duration_seconds` is ignored under {engine.name}: Code Mode runs in .* code there, '
+            r'which is replayed.* Put long-running work in a tool'
+        )
+        with pytest.warns(UserWarning, match=message):
+            await _run_code('1 + 1', engine, resource_limits=limits)
+        await _run_code('1 + 1', engine, resource_limits=limits)  # warning filter is "error": would raise
+
+    async def test_the_default_time_limit_and_an_explicit_none_do_not_warn(self) -> None:
+        engine = _ENGINES[0]
+        await _run_code('1 + 1', engine)
+        await _run_code('1 + 1', engine, resource_limits={'max_memory': 64 * 1024 * 1024})
+        await _run_code('1 + 1', engine, resource_limits={'max_duration_seconds': None})  # pyright: ignore[reportArgumentType]
 
     @pytest.mark.parametrize('engine', _ALLOWED)
     async def test_an_unwakeable_loop_calls_monty_through_the_portal(self, engine: _Engine) -> None:
@@ -205,7 +228,8 @@ class TestCodeModeEngineSpec:
             durable.append(in_durable_execution(ctx))
             return 'recorded'
 
-        part = _run_code_part((await agent.run('go')).all_messages())
+        with pytest.warns(UserWarning, match='ignored under DBOS'):
+            part = _run_code_part((await agent.run('go')).all_messages())
 
         assert durable == [True]
         assert part.outcome != 'retried'
