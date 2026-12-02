@@ -146,8 +146,8 @@ async def dispatch_callback(
         async for event in events:
             yield event
     finally:
-        # Shielded, so the callback's cleanup finishes when the stream is closed inside a cancelled `anyio` scope,
-        # as it did when the event loop's async generator finalizer ran it in another task.
+        # Shielded: a cancelled `anyio` scope is level-triggered, so it would cut the callback's cleanup at its first
+        # checkpoint when the stream is closed inside one.
         with anyio.CancelScope(shield=True):
             await _utils.aclose_if_supported(events)
 
