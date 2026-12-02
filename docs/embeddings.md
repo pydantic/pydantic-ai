@@ -523,6 +523,8 @@ Authentication with AWS Bedrock uses standard AWS credentials. See the [Bedrock 
 
 Ensure your AWS account has access to the Bedrock embedding models you want to use. See [AWS Bedrock model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) for details.
 
+boto3 retries a failed request as its client is [configured to](models/bedrock.md#configuring-retries), and starts no further retry once the request is cancelled.
+
 #### Basic Usage
 
 ```python {title="bedrock_embeddings.py" test="skip"}
