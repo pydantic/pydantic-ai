@@ -117,6 +117,7 @@ from .conftest import (
     legacy_retry_prompt_part,
     message_part,
 )
+from .durable_exec.streamed_deferred_call import approve_all, deferred_call_then_text
 from .realtime.simulation._loop import SimulatedLoop
 
 
@@ -5804,19 +5805,6 @@ async def test_deferred_tool_requests_and_results_events():
     assert len(results_event.results.approvals) == 1
 
 
-async def stream_deferred_call_then_text(
-    messages: list[ModelMessage], info: AgentInfo
-) -> AsyncIterator[str | DeltaToolCalls]:
-    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-        yield 'done'
-    else:
-        yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='c1')}
-
-
-def approve_all(ctx: RunContext, requests: DeferredToolRequests) -> DeferredToolResults:
-    return requests.build_results(approve_all=True)
-
-
 def approve_all_hook(ctx: RunContext, *, requests: DeferredToolRequests) -> DeferredToolResults:
     return requests.build_results(approve_all=True)
 
@@ -5831,7 +5819,7 @@ def approve_all_hook(ctx: RunContext, *, requests: DeferredToolRequests) -> Defe
     ],
 )
 async def test_run_stream_deferred_tool_call_goes_to_handlers_first(
-    output_type: OutputSpec[Any], capability: AbstractCapability[None]
+    output_type: OutputSpec[str | DeferredToolRequests], capability: AbstractCapability[None]
 ):
     """`run_stream()` gives a deferred tool call to the deferred tool call handlers first, as `run()` does.
 
@@ -5839,7 +5827,7 @@ async def test_run_stream_deferred_tool_call_goes_to_handlers_first(
     https://github.com/pydantic/pydantic-ai/issues/12686
     """
     agent = Agent(
-        FunctionModel(stream_function=stream_deferred_call_then_text),
+        FunctionModel(stream_function=deferred_call_then_text),
         deps_type=type(None),
         output_type=output_type,
         capabilities=[capability],
@@ -5865,7 +5853,7 @@ async def test_run_stream_deferred_tool_call_ends_the_run_when_no_handler_resolv
         seen.append(requests)
 
     agent = Agent(
-        FunctionModel(stream_function=stream_deferred_call_then_text),
+        FunctionModel(stream_function=deferred_call_then_text),
         output_type=[str, DeferredToolRequests],
         capabilities=[HandleDeferredToolCalls(handler=decline)],
     )
@@ -5891,7 +5879,7 @@ async def test_run_stream_deferred_tool_call_ends_the_run_when_its_handler_is_no
         raise NotImplementedError
 
     agent = Agent(
-        FunctionModel(stream_function=stream_deferred_call_then_text),
+        FunctionModel(stream_function=deferred_call_then_text),
         output_type=[str, DeferredToolRequests],
         capabilities=[
             HandleDeferredToolCalls(handler=handle, id='approver', description='Approves calls.', defer_loading=True)
@@ -5913,6 +5901,41 @@ async def test_run_stream_deferred_tool_call_ends_the_run_when_its_handler_is_no
     assert isinstance(output, DeferredToolRequests)
     assert [call.tool_call_id for call in output.approvals] == ['c1']
     assert event_kinds == ['part_start', 'final_result']
+
+
+async def test_run_stream_deferred_tool_call_after_streamed_text_ends_the_run_without_its_handler():
+    """A deferred tool call streamed after text never reaches the handler: `run_stream()` ends the run on it unresolved.
+
+    This pins the documented limit. Flip this test if a deferred call after streamed text is made to reach the handlers.
+    """
+    seen: list[DeferredToolRequests] = []
+
+    def record(ctx: RunContext, requests: DeferredToolRequests) -> None:
+        seen.append(requests)
+
+    async def text_then_deferred_call(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        yield 'Deleting a.txt.'
+        yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='c1')}
+
+    agent = Agent(
+        FunctionModel(stream_function=text_then_deferred_call),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(handler=record)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        raise NotImplementedError
+
+    async with agent.run_stream('rm a.txt') as result:
+        output = await result.get_output()
+    assert output == DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name='delete_file', args='{"path": "a.txt"}', tool_call_id='c1')]
+    )
+    assert seen == []
+    assert len(result.all_messages()) == 2
 
 
 async def test_tool_raises_call_deferred_approval_required_iter():

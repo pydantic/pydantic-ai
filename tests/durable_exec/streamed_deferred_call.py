@@ -1,6 +1,7 @@
 """An agent with a deferred tool call handler whose model streams a call to a tool that requires approval.
 
-The engine suites use it to pin that `run_stream()` gives the call to the handler only in a durable run recorded with
+`tests/test_streaming.py` builds its `run_stream()` agents from the same stream function and handler, and the engine
+suites use the agent to pin that `run_stream()` gives the call to the handler only in a durable run recorded with
 the `pydantic_ai:run_stream_deferred_handlers` patch, so a run recorded while it ended on the call replays as recorded.
 """
 
@@ -19,15 +20,15 @@ async def deferred_call_then_text(
     if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         yield 'done'
     else:
-        yield {0: DeltaToolCall(name='remove_file', json_args='{"path": "a.txt"}', tool_call_id='call_1')}
+        yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='c1')}
 
 
 def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
     return requests.build_results(approve_all=True)
 
 
-def remove_file(path: str) -> str:
-    return f'removed {path}'
+def delete_file(path: str) -> str:
+    return f'deleted {path}'
 
 
 def streamed_deferred_call_agent(
@@ -40,12 +41,12 @@ def streamed_deferred_call_agent(
         output_type=[str, DeferredToolRequests],
         capabilities=[durability, HandleDeferredToolCalls(handler=approve_all)],
     )
-    agent.tool_plain(requires_approval=True)(remove_file)
+    agent.tool_plain(requires_approval=True)(delete_file)
     return agent
 
 
 async def run_stream_output(agent: Agent[None, str | DeferredToolRequests]) -> str:
     """What `run_stream()` ends on: the text after the handler approved the call, or `'deferred'` for the call itself."""
-    async with agent.run_stream('Remove a.txt') as result:
+    async with agent.run_stream('rm a.txt') as result:
         output = await result.get_output()
     return output if isinstance(output, str) else 'deferred'
