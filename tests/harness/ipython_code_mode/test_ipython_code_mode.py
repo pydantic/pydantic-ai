@@ -24,7 +24,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolReturn
+from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -480,6 +480,34 @@ def book(*, trip: Trip, travellers: int) -> str:
         await agent.run('Hi')
         assert sorted(tool.name for tool in seen[0].function_tools) == ['outside', 'run_code']
         assert 'def inside()' in (seen[0].function_tools[-1].description or '')
+
+    async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def show_chart() -> str:
+            return 'chart'  # pragma: no cover
+
+        def not_model_facing() -> str:
+            return 'sandboxed'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[
+                Tool(inside),
+                Tool(show_chart, annotations=ToolAnnotations(model_facing=True)),
+                Tool(not_model_facing, annotations=ToolAnnotations(model_facing=False)),
+            ],
+        )
+        await agent.run('Hi')
+        by_name = {tool.name: tool for tool in seen[0].function_tools}
+        assert sorted(by_name) == ['run_code', 'show_chart']
+        description = by_name['run_code'].description or ''
+        assert 'def inside()' in description
+        assert 'def not_model_facing()' in description
+        assert 'show_chart' not in description
 
     async def test_a_failed_tool_call_raises_in_the_kernel(self, kernel: IPythonKernel) -> None:
         def flaky() -> str:
