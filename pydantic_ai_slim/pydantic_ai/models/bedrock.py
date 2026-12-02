@@ -28,7 +28,9 @@ try:
         ClientError,
         ConnectionError as BotocoreConnectionError,
         ConnectTimeoutError,
+        CredentialRetrievalError,
         HTTPClientError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from botocore.model import StructureShape
@@ -230,6 +232,9 @@ def _map_api_errors(
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+    except (CredentialRetrievalError, MetadataRetrievalError) as e:
+        # `TokenRetrievalError` stays raw: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.

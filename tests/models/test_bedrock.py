@@ -103,16 +103,24 @@ from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mo
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
+    from botocore.credentials import RefreshableCredentials
     from botocore.eventstream import ParserError as EventStreamParserError
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        NoCredentialsError,
         ParamValidationError,
+        PartialCredentialsError,
         ReadTimeoutError,
+        SSOTokenLoadError,
+        TokenRetrievalError,
+        UnauthorizedSSOTokenError,
     )
     from botocore.hooks import HierarchicalEmitter
+    from botocore.session import Session as BotocoreSession
     from cassetter import Cassette
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
     from mypy_boto3_bedrock_runtime.type_defs import MessageUnionTypeDef, SystemContentBlockTypeDef, ToolTypeDef
@@ -795,16 +803,78 @@ async def test_bedrock_count_tokens_transport_error(allow_model_requests: None):
     assert exc_info.value.message == snapshot('Read timeout on endpoint URL: "https://bedrock.stub"')
 
 
-async def test_bedrock_request_param_validation_error_not_wrapped(allow_model_requests: None):
-    """Only transport failures become `ModelAPIError`; client-side botocore errors still surface as themselves.
+@pytest.mark.parametrize(
+    'make_error',
+    [
+        pytest.param(lambda: ParamValidationError(report='bad params'), id='param-validation'),
+        pytest.param(lambda: NoCredentialsError(), id='no-credentials'),
+        pytest.param(
+            lambda: PartialCredentialsError(provider='env', cred_var='AWS_SECRET_ACCESS_KEY'), id='partial-credentials'
+        ),
+        pytest.param(lambda: SSOTokenLoadError(error_msg='Token for s does not exist'), id='no-sso-login'),
+        # An expired SSO login raises `TokenRetrievalError` with an `sso_session` profile, and
+        # `UnauthorizedSSOTokenError` with a legacy profile.
+        pytest.param(
+            lambda: TokenRetrievalError(provider='sso', error_msg='Token has expired and refresh failed'),
+            id='expired-sso-session-login',
+        ),
+        pytest.param(lambda: UnauthorizedSSOTokenError(), id='expired-legacy-sso-login'),
+    ],
+)
+async def test_bedrock_request_client_side_error_not_wrapped(
+    allow_model_requests: None, make_error: Callable[[], BotoCoreError]
+):
+    """Invalid parameters, missing credentials and interactive SSO logins surface as the botocore error.
 
     Not a VCR test: a real request never raises a client-side botocore error on demand.
     """
-    error = ParamValidationError(report='bad params')
+    error = make_error()
     model = _bedrock_model_with_error(error)
 
-    with pytest.raises(ParamValidationError):
+    with pytest.raises(type(error)) as exc_info:
         await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value is error
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_bedrock_credential_refresh_error_falls_back(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, stream: bool
+):
+    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the API call.
+
+    botocore's message, which can hold a credential command's stderr, stays out of the failed attempt in the history.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
+
+    def refresh() -> dict[str, str]:
+        raise CredentialRetrievalError(provider='custom-process', error_msg='stderr of the credential command')
+
+    credentials = RefreshableCredentials(
+        access_key='test-access-key',
+        secret_key='test-secret-key',
+        token='test-token',
+        expiry_time=datetime.now(UTC) - timedelta(minutes=1),
+        refresh_using=refresh,
+        method='custom-process',
+    )
+    mocker.patch.object(BotocoreSession, 'get_credentials', return_value=credentials)
+    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1'))
+    agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
+
+    if stream:
+        async with agent.run_stream('hi') as result:
+            output = await result.get_output()
+    else:
+        result = await agent.run('hi')
+        output = result.output
+
+    assert output == 'from fallback'
+    assert [attempt.error for attempt in result.response.failed_attempts or []] == snapshot(
+        ['ModelConnectionError: Failed to retrieve AWS credentials (`CredentialRetrievalError`)']
+    )
 
 
 def _bedrock_arn(resource: str) -> str:
