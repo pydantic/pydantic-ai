@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Pax's default `coder.skill_folders` now lists personal folders before project ones, so a repository's skill can't shadow a personal skill with the same name, as in Claude Code. A saved `coder.skill_folders` keeps its own order.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15994"
+}
