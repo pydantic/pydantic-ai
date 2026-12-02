@@ -12,7 +12,7 @@ import anyio
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, _utils
+from pydantic_ai import Agent, RunContext, ToolOutput, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ReinjectSystemPrompt
@@ -419,6 +419,32 @@ async def test_event_stream_close_finalizes_native_stream_without_protocol_trail
 
     with anyio.fail_after(5):
         await finalized.wait()
+
+
+async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
+    """Closing the stream while it's suspended in an `on_error` override finalizes the override before `aclose()` returns."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    class ErrorEventStream(DummyUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[str]:
+            try:
+                yield '<error>'
+                yield '<unreachable>'  # pragma: no cover
+            finally:
+                finalized_in.append(asyncio.current_task())
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        raise ValueError('boom')
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    transformed = ErrorEventStream(run_input=request).transform_stream(event_generator())
+    async for event in transformed:  # pragma: no branch
+        if event == '<error>':
+            break
+    await _utils.aclose_if_supported(transformed)
+
+    assert finalized_in == [asyncio.current_task()]
 
 
 async def test_event_stream_error_closes_open_text():
@@ -1537,6 +1563,47 @@ async def test_run_stream_on_complete_error_is_recorded_on_current_span():
     assert events[-2:] == snapshot(
         ["<error type='ValueError'>Could not save 'success (no tool calls)'</error>", '</stream>']
     )
+    [span] = exporter.get_finished_spans()
+    assert [(event.name, dict(event.attributes or {})) for event in span.events] == snapshot(
+        [('exception', {'exception.type': 'ValueError', 'exception.escaped': 'False'})]
+    )
+
+
+@pytest.mark.skipif(not otel_sdk_imports_successful(), reason='opentelemetry-sdk not installed')
+async def test_run_stream_on_cancel_error_is_recorded_on_current_span():
+    """An `on_cancel` failure ends the stream with `on_error`'s events in place of `on_cancelled`'s.
+
+    Like an `on_complete` failure, it runs after the agent run's span has ended, so only its type is recorded, on the
+    span current then. The stream still holds the cancellation.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    def raise_error(cancelled: RunCancelled) -> None:
+        raise ValueError(f'Could not save {len(cancelled.all_messages())} messages')
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+    event_stream = adapter.build_event_stream()
+    with provider.get_tracer('test').start_as_current_span('POST /chat'):
+        events = [
+            event async for event in event_stream.transform_stream(adapter.run_stream_native(), on_cancel=raise_error)
+        ]
+
+    assert events[-3:] == snapshot(
+        [
+            "<error type='ValueError'>Could not save 3 messages</error>",
+            '</request>',
+            '</stream>',
+        ]
+    )
+    assert event_stream.cancelled is not None
     [span] = exporter.get_finished_spans()
     assert [(event.name, dict(event.attributes or {})) for event in span.events] == snapshot(
         [('exception', {'exception.type': 'ValueError', 'exception.escaped': 'False'})]
@@ -3846,3 +3913,44 @@ def test_messages_builder_copies_parts_it_did_not_make():
     assert own_parts == [TextPart('a')]
     assert message.parts == [TextPart('a'), TextPart('b'), TextPart('c')]
     assert builder.last_modified(checkpoint, of_type=ModelResponse) is message
+
+
+async def test_interrupted_closeout_carries_the_output_tool_kind():
+    """The closeout of an interrupted output tool call carries `tool_kind='output'`; a function tool's has none.
+
+    Not VCR-backed: the closeout is built locally by the UI event stream when a run is cancelled or errors.
+    """
+    closeouts: list[tuple[str, str | None, str]] = []
+
+    class RecordingEventStream(DummyUIEventStream[None, str]):
+        async def handle_output_tool_result(self, event: OutputToolResultEvent) -> AsyncIterator[str]:
+            closeouts.append((event.part.tool_name, event.part.tool_kind, event.part.outcome))
+            async for e in super().handle_output_tool_result(event):
+                yield e
+
+        async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[str]:
+            closeouts.append((event.part.tool_name, event.part.tool_kind, event.part.outcome))
+            async for e in super().handle_function_tool_result(event):
+                yield e
+
+    class RecordingAdapter(DummyUIAdapter[None, str]):
+        def build_event_stream(self) -> UIEventStream[DummyUIRunInput, str, None, str]:
+            return RecordingEventStream(self.run_input, accept=self.accept)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='lookup', json_args='{"query": "a"}', tool_call_id='call_1')}
+        yield {
+            1: DeltaToolCall(name=info.output_tools[0].name, json_args='{"response": "done"}', tool_call_id='call_2')
+        }
+
+    agent = Agent(FunctionModel(stream_function=respond), output_type=ToolOutput(str, name='submit_report'))
+
+    @agent.tool
+    async def lookup(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    [_ async for _ in RecordingAdapter(agent, request).run_stream()]
+
+    assert closeouts == snapshot([('lookup', None, 'interrupted'), ('submit_report', 'output', 'interrupted')])

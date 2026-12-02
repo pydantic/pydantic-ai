@@ -60,8 +60,12 @@ _BUILT_FROM_MESSAGE: dict[str, Callable[[str], Exception]] = {
 
 
 def failure_record(error: Exception) -> dict[str, str]:
-    """The JSON record of the non-retryable `error`: its message, and its class or the listed class it subclasses."""
-    error_type = next(cls for cls in type(error).__mro__ if cls in NON_RETRYABLE_ERRORS)
+    """The JSON record of the non-retryable `error`: its message, and its class or the listed class it subclasses.
+
+    An error [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts without its class being listed,
+    like a `FallbackExceptionGroup` whose every error is non-retryable, is recorded with its own class.
+    """
+    error_type = next((cls for cls in type(error).__mro__ if cls in NON_RETRYABLE_ERRORS), type(error))
     return {'type': error_type.__name__, 'message': str(error)}
 
 

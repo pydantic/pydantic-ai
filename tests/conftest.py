@@ -13,7 +13,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -28,6 +28,7 @@ import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
 from coverage import Coverage
+from genai_prices.types import ModelInfo, ModelPrice, PriceContext
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
@@ -93,6 +94,10 @@ with suppress(ImportError):
 # https://github.com/pydantic/pydantic-ai/issues/7660.
 with suppress(ImportError):
     import openai  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# Every request a test prepares checks that no text below `'operator'` reaches the model as a system message (C2 in
+# `agent_docs/capability-conformance.md`).
+pydantic_ai.models._check_system_voice = True  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -1071,6 +1076,30 @@ def fresh_cache_mark_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prompt-cache marks are kept process-wide per conversation; tests that reuse a fixed conversation
     id (or pin the clock) must not see each other's."""
     monkeypatch.setattr(instrumentation_capability, '_conversation_cache_marks', ConversationCacheMarkStore())
+
+
+PRICES_AS_OF = datetime(2026, 12, 1, tzinfo=UTC)
+"""The latest date tests price a request at, so a price change genai-prices schedules can't break them."""
+
+
+@pytest.fixture(autouse=True)
+def prices_as_of_a_fixed_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price every request at its own time, or at `PRICES_AS_OF` if that is earlier.
+
+    A response's timestamp is the current time in most tests, so without this a cost they pin changes on
+    the day genai-prices' data schedules a new price, with no code change. A test that prices at an earlier
+    date on purpose keeps that date. Raise `PRICES_AS_OF`, and update the costs it changes, to test newer
+    prices.
+    """
+    get_prices = ModelInfo.get_prices
+
+    def get_prices_as_of(
+        self: ModelInfo, request_timestamp: datetime, price_context: PriceContext | None = None
+    ) -> ModelPrice:
+        aware = request_timestamp if request_timestamp.tzinfo else request_timestamp.replace(tzinfo=UTC)
+        return get_prices(self, min(aware, PRICES_AS_OF), price_context)
+
+    monkeypatch.setattr(ModelInfo, 'get_prices', get_prices_as_of)
 
 
 DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (

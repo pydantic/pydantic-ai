@@ -205,7 +205,7 @@ A chained task run whose operation raises an error a retry can't fix
 (`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as `UserError` or `UsageLimitExceeded`)
 isn't retried: a task's `Retry` applies to every failure, so the task run finishes with the error as its result
 instead, and the calling task run raises it again: its class, or the listed class it subclasses, with its message. A
-`FallbackExceptionGroup`, `PydanticUserError` or `WorkspaceOutputLimitError` comes back as a `UserError` that names
+`FallbackExceptionGroup` whose every error is one of these, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names
 it, and other attributes of the error are dropped.
 
 Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
@@ -480,9 +480,10 @@ class Room(BaseModel):
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
-- **Batched requests:** Under [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution), the waits between checks of a batch are plain
-  sleeps, so the task has to stay up for as long as the batch takes, and a retried entry task submits a waiting
-  request again in a new batch.
+- **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
+  response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
+  long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
+  batch.
 
 Retry behavior is described in [Configure retries and timeouts](#6-configure-retries-and-timeouts).
 

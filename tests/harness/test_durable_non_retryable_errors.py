@@ -1,4 +1,4 @@
-"""Every durable engine fails a unit that raised one of `NON_RETRYABLE_ERRORS` once, without retrying it.
+"""Every durable engine fails a unit that raised an error `is_non_retryable` counts once, without retrying it.
 
 Each engine is driven in process: through its retry policy where the engine decides from one (Temporal, Prefect),
 through a real in-process engine (DBOS on SQLite), or through the in-process fakes the engine's own tests use, which
@@ -17,11 +17,14 @@ import pytest
 from pydantic.errors import PydanticUserError
 
 from pydantic_ai import Agent
+from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS, is_non_retryable
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
+    ModelHTTPError,
     SuspendedResponseExpired,
     UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
@@ -63,11 +66,10 @@ from .aws_lambda.conftest import FakeDurableContext
 from .azure_durable_task.worker import InMemoryWorker, completed, registered_agent, schedule_agent
 from .render.conftest import TaskBoundary, run_agent_in_task
 
-ERRORS: list[Callable[[], Exception]] = [
+LISTED_ERRORS: list[Callable[[], Exception]] = [
     lambda: UserError('misconfigured'),
     lambda: PydanticUserError('bad schema', code=None),
     lambda: UnexpectedModelBehavior('bad response'),
-    lambda: FallbackExceptionGroup('all models failed', [RuntimeError('down')]),
     lambda: UsageLimitExceeded('over the limit'),
     lambda: SuspendedResponseExpired('expired'),
     lambda: WorkspaceTimeoutError('slow'),
@@ -75,6 +77,14 @@ ERRORS: list[Callable[[], Exception]] = [
     lambda: WorkspaceReadOnlyError('read-only'),
     lambda: WorkspaceUnavailableError('gone'),
 ]
+"""One error of each class in `NON_RETRYABLE_ERRORS`."""
+ERRORS: list[Callable[[], Exception]] = [
+    *LISTED_ERRORS,
+    # Every model in the chain failed with an error a retry can't fix, so a retry runs the chain to the same end.
+    lambda: FallbackExceptionGroup('all models failed', [UserError('misconfigured'), UsageLimitExceeded('over')]),
+]
+"""Every kind of error each engine fails once, which `is_non_retryable` counts."""
+LISTED_ERROR_PARAMS = [pytest.param(make, id=type(make()).__name__) for make in LISTED_ERRORS]
 ERROR_PARAMS = [pytest.param(make, id=type(make()).__name__) for make in ERRORS]
 NOT_REBUILT_FROM_MESSAGE = (FallbackExceptionGroup, PydanticUserError, WorkspaceOutputLimitError)
 """The non-retryable errors that take more than a message to build, so they cross a boundary as a `UserError`."""
@@ -91,9 +101,36 @@ def assert_rebuilt(error: BaseException, original: Exception) -> None:
 
 
 def test_every_non_retryable_error_is_covered() -> None:
-    assert {type(make()) for make in ERRORS} == set(NON_RETRYABLE_ERRORS)
+    assert {type(make()) for make in LISTED_ERRORS} == set(NON_RETRYABLE_ERRORS)
     assert all(is_non_retryable(make()) for make in ERRORS)
     assert not is_non_retryable(RuntimeError('transient'))
+
+
+def rate_limited() -> ModelHTTPError:
+    return ModelHTTPError(429, 'model', 'rate limited')
+
+
+def test_fallback_exception_group_is_non_retryable_only_when_every_error_in_it_is() -> None:
+    """A chain that ran into a rate limit or an outage may succeed on another attempt, so it's still retried."""
+    assert FallbackExceptionGroup not in NON_RETRYABLE_ERRORS
+    assert not is_non_retryable(FallbackExceptionGroup('all models failed', [UserError('bad'), rate_limited()]))
+    assert not is_non_retryable(FallbackExceptionGroup('all models failed', [rate_limited()]))
+    assert is_non_retryable(FallbackExceptionGroup('all models failed', [UserError('bad'), UsageLimitExceeded('over')]))
+
+
+def unsupported_setting_warning() -> UnsupportedSettingWarning:
+    """The warning a model raises, rather than emits, for a `fallback_on` that names `UnsupportedSettingWarning`."""
+    with pytest.raises(UnsupportedSettingWarning) as raised:
+        with raise_warnings():
+            warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
+    return raised.value
+
+
+def test_unsupported_setting_warning_is_non_retryable_only_when_raised_for_fallback() -> None:
+    """Another attempt at the same model raises it again; one a warnings filter turned into an error is retried."""
+    assert is_non_retryable(unsupported_setting_warning())
+    assert not is_non_retryable(UnsupportedSettingWarning('filtered'))
+    assert is_non_retryable(FallbackExceptionGroup('all models failed', [unsupported_setting_warning()]))
 
 
 def tool_then_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -119,7 +156,7 @@ def failing_tool_agent(
 
 
 class TestTemporal:
-    @pytest.mark.parametrize('make_error', ERROR_PARAMS)
+    @pytest.mark.parametrize('make_error', LISTED_ERROR_PARAMS)
     def test_retry_policy_names_the_error(self, make_error: Callable[[], Exception]) -> None:
         policy = temporal_retry_policy(None)
         assert policy.non_retryable_error_types is not None
@@ -137,6 +174,16 @@ class TestPrefect:
         assert configured is not None
         condition = cast(Callable[[Any, Any, Any], Awaitable[bool]], configured)
         assert await condition(None, None, State()) is False
+
+    async def test_retry_condition_retries_a_fallback_chain_a_retry_can_fix(self) -> None:
+        class State:
+            def result(self, raise_on_failure: bool = True) -> object:
+                return FallbackExceptionGroup('all models failed', [UserError('bad'), rate_limited()])
+
+        configured = prefect_retry_policy(TaskConfig(retries=3)).get('retry_condition_fn')
+        assert configured is not None
+        condition = cast(Callable[[Any, Any, Any], Awaitable[bool]], configured)
+        assert await condition(None, None, State()) is True
 
 
 @pytest.fixture(scope='module')

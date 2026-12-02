@@ -17,6 +17,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import quote
 
 import pytest
@@ -33,6 +34,7 @@ from douwebot_opencode_run import (
     OPENCODE_GO,
     OPENCODE_ZEN_FREE,
     ZAI,
+    AnswerInvalid,
     AnswerRejected,
     Provider,
     run_with_fallback,
@@ -853,6 +855,216 @@ def test_rejected_answer_restarts_the_review_on_the_next_link(
     assert [run.get('status') for run in runs] == [{'code': 2}, None]
 
 
+def _in_session(session: str, text: str, tokens: int) -> list[str]:
+    """The text and `step_finish` events of an answer, each naming its session as OpenCode 2.2.5 does."""
+    part = {'messageID': f'msg_{tokens}', 'sessionID': session}
+    return [
+        json.dumps({'type': 'text', 'sessionID': session, 'part': {**part, 'text': text}}),
+        json.dumps(
+            {
+                'type': 'step_finish',
+                'sessionID': session,
+                'part': {**part, 'reason': 'stop', 'tokens': {'input': tokens}},
+            }
+        ),
+    ]
+
+
+def _correcting_go(tmp_path: Path, first: list[str], corrected: list[str], status: int = 0) -> str:
+    """A Go script that serves `first`, then `corrected` and exits with `status` when continued in its session.
+
+    It records the step budget of each run's config, and the message that continued the session.
+    """
+    printed = ' '.join(shlex.quote(line) for line in first)
+    fixed = ' '.join(shlex.quote(line) for line in corrected)
+    config = '"$XDG_CONFIG_HOME/opencode/opencode.json"'
+    return (
+        f'grep -o \'"steps": [0-9]*\' {config} >> {shlex.quote(str(tmp_path / "budgets"))}; '
+        f'case " $* " in *" --session ses_review "*) cat > {shlex.quote(str(tmp_path / "correction"))}; '
+        f'printf "%s\\n" {fixed}; exit {status} ;; *) printf "%s\\n" {printed} ;; esac'
+    )
+
+
+INVALID = 'The review answer was rejected: validation failed: json_invalid (expected value at line 1 column 1)'
+
+
+def test_invalid_answer_gets_one_correction_turn_in_its_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An answer that fails the schema continues its own session once, in the rest of its step budget.
+
+    The correction names only the validation error, the corrected answer serves the review, and the run's span and the
+    review's count both turns.
+    """
+    go = _correcting_go(
+        tmp_path, _in_session('ses_review', 'Still reading.', 7), _in_session('ses_review', _result('a.py'), 5)
+    )
+    launches = _fake_opencode(tmp_path, monkeypatch, go, 'exit 1')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model] * 2
+    assert (tmp_path / 'budgets').read_text().splitlines() == ['"steps": 100', '"steps": 99']
+    correction = (tmp_path / 'correction').read_text()
+    assert correction == run_pr_review_check.CORRECTION.format(rejection=INVALID)
+    assert 'Still reading' not in correction
+    assert (
+        f'{INVALID}, from {OPENCODE_GO.model}; continuing its session once to correct the answer.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    assert _span_attributes(span) == {
+        **REVIEW_ATTRIBUTES,
+        'pr_review_checks.outcome': 'COMPLETE',
+        'pr_review_checks.findings': '0',
+        'pr_review_checks.dropped_findings': '1',
+        'pr_review_checks.steps': '2',
+        'pr_review_checks.tokens': '12',
+        'pr_review_checks.input_tokens': '12',
+        'pr_review_checks.output_tokens': '0',
+        'pr_review_checks.cache_read_tokens': '0',
+        'pr_review_checks.provider': 'opencode-go',
+        'pr_review_checks.model': OPENCODE_GO.model,
+        'pr_review_checks.plan': 'OpenCode Go',
+        'pr_review_checks.attempts': '1',
+    }
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, {'correction_turn': True}, steps=2, tokens=12)]
+    assert runs[0].get('status') is None
+
+
+@pytest.mark.parametrize(
+    ('first', 'corrected', 'status', 'failure', 'usage', 'reason'),
+    [
+        pytest.param(
+            _in_session('ses_review', 'Still reading.', 7),
+            _in_session('ses_review', '{"outcome": "COMPLETE"}', 9),
+            0,
+            {'correction_turn': True, 'rejected': True},
+            (2, 16),
+            'The review answer was rejected: validation failed: missing',
+            id='still-invalid',
+        ),
+        pytest.param(
+            _in_session('-ses_review', 'Still reading.', 7),
+            [],
+            0,
+            {'rejected': True},
+            (1, 7),
+            INVALID,
+            id='session-not-shaped-like-opencodes',
+        ),
+        pytest.param(
+            _in_session('ses_review', 'Still reading.', 7),
+            [GO_REFUSAL],
+            1,
+            {'correction_turn': True, 'rejected': True, **GO_LIMIT, 'step_finish': True},
+            (1, 7),
+            INVALID,
+            id='turn-refused',
+        ),
+    ],
+)
+def test_invalid_answer_without_a_corrected_one_restarts_the_review_on_the_next_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+    first: list[str],
+    corrected: list[str],
+    status: int,
+    failure: dict[str, object],
+    usage: tuple[int, int],
+    reason: str,
+) -> None:
+    """An invalid answer whose correction turn fails or cannot start hands the review on, as before the turn existed.
+
+    So does one still invalid after the turn. A turn Go refused before its own step names Go's error on the run's span.
+    """
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    launches = _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, first, corrected, status), answer)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    steps, tokens = usage
+    go_runs = [OPENCODE_GO.model] * (2 if corrected else 1)
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [*go_runs, ZAI.model]
+    assert (
+        f'{reason}, from {OPENCODE_GO.model}; restarting the run on {ZAI.model} on {ZAI.plan}.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    assert _span_attributes(span)['pr_review_checks.restarted'] is True
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, failure, steps=steps, tokens=tokens),
+        _run(ZAI, 2, {}, steps=1, tokens=5),
+    ]
+
+
+def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A correction turn that reaches the time budget ends the review `INCOMPLETE`, as a first run does.
+
+    Its run served, so its span marks the turn without marking the run rejected.
+    """
+    _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, _in_session('ses_review', 'Still reading.', 7), []))
+    review = run_pr_review_check.run_opencode
+
+    def stopped_turn(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        if '--session' in command:
+            # `test_time_budget_stops_the_review` shows `run_opencode` stopping a run at its budget this way.
+            return Usage(stopped=True)
+        return review(command, prompt, cwd=cwd, env=env, log=log, seconds=seconds)
+
+    monkeypatch.setattr(run_pr_review_check, 'run_opencode', stopped_turn)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert (
+        f'{INVALID}, from {OPENCODE_GO.model}; continuing its session once to correct the answer.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.attempts']) == ('INCOMPLETE', '1')
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, {'correction_turn': True}, steps=1, tokens=7)]
+    assert runs[0].get('status') is None
+    result = json.loads((tmp_path / 'runner-temp' / 'pr-review-checks-result' / 'general.json').read_text())
+    assert result['coverage'] == 'Review stopped at its time budget of 25 minutes.'
+
+
+def test_last_links_invalid_answer_fails_the_review_without_a_correction_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """The caller checks the last link's answer after the chain returns, so it gets no correction turn.
+
+    An answer there that fails the schema fails the review, and the review span names `AnswerInvalid`.
+    """
+    invalid = ' '.join(shlex.quote(line) for line in _in_session('ses_review', 'Still reading.', 7))
+    launches = _fake_opencode(
+        tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', f'printf "%s\\n" {invalid}'
+    )
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    with pytest.raises(AnswerInvalid):
+        run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.exception']) == (
+        'FAILED',
+        'AnswerInvalid',
+    )
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
+        _run(ZAI, 2, {}, steps=1, tokens=7),
+    ]
+
+
 def test_review_stopped_at_its_time_budget_is_not_restarted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]], expire_budget: list[float]
 ) -> None:
@@ -1029,26 +1241,47 @@ def test_unparseable_answer_at_the_step_budget_is_incomplete(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ('text', 'finish', 'reason'),
+    ('text', 'finish', 'rejected', 'reason'),
     [
-        pytest.param('Still reading.', 'stop', 'validation failed: json_invalid', id='not-json'),
-        pytest.param('{"outcome": "COMPLETE"}', 'stop', 'validation failed: missing', id='not-the-schema'),
-        pytest.param(_result('a.py'), 'tool-calls', 'OpenCode review did not stop normally', id='not-stopped'),
+        pytest.param(
+            'Still reading.',
+            'stop',
+            AnswerInvalid,
+            'validation failed: json_invalid (expected value at line 1 column 1)',
+            id='not-json',
+        ),
+        pytest.param(
+            '{"outcome": "COMPLETE"}', 'stop', AnswerInvalid, 'validation failed: missing', id='not-the-schema'
+        ),
+        pytest.param(
+            f'{_result("a.py")}\nDone.',
+            'stop',
+            AnswerInvalid,
+            'validation failed: json_invalid (trailing characters at line 2 column 1)',
+            id='text-after-the-json',
+        ),
+        pytest.param(
+            _result('a.py'), 'tool-calls', AnswerRejected, 'OpenCode review did not stop normally', id='not-stopped'
+        ),
         pytest.param(
             f'```json\n{_result("a.py")}\n```\nDone.',
             'stop',
-            'validation failed: json_invalid',
+            AnswerInvalid,
+            'validation failed: json_invalid (expected value at line 1 column 1)',
             id='text-after-the-fence',
         ),
     ],
 )
 def test_rejected_answer_under_the_budget_fails_with_its_reason(
-    tmp_path: Path, text: str, finish: str, reason: str
+    tmp_path: Path, text: str, finish: str, rejected: type[AnswerRejected], reason: str
 ) -> None:
-    """A rejected answer is a reviewer error, and the error says why without repeating the answer."""
-    with pytest.raises(ValueError) as error:
+    """A rejected answer is a reviewer error, and the error says why without repeating the answer.
+
+    Only an answer that failed the schema can get a correction turn.
+    """
+    with pytest.raises(AnswerRejected) as error:
         check_result(CHECK, ['a.py'], _stream(tmp_path, text, finish=finish), Usage(steps=1), changed=CHANGED)
-    assert str(error.value) == f'The review answer was rejected: {reason}'
+    assert (type(error.value), str(error.value)) == (rejected, f'The review answer was rejected: {reason}')
 
 
 @pytest.mark.parametrize(
@@ -1093,6 +1326,15 @@ def test_code_fence_inside_a_json_string_stays_in_the_answer(tmp_path: Path, fen
     text = f'```json\n{answer}\n```' if fenced else answer
     result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, text), Usage(steps=2), changed=CHANGED)
     assert (result.outcome, result.coverage) == ('COMPLETE', coverage)
+
+
+def test_malformed_stream_line_rejects_the_stream_without_a_correction_turn(tmp_path: Path) -> None:
+    """Only an answer read from a well-formed stream failed the schema; a correction turn cannot mend the stream."""
+    stream = _stream(tmp_path, _result('a.py'))
+    stream.write_text('not an event\n' + stream.read_text(encoding='utf-8'), encoding='utf-8')
+    with pytest.raises(AnswerRejected) as error:
+        check_result(CHECK, ['a.py'], stream, Usage(steps=1), changed=CHANGED)
+    assert type(error.value) is AnswerRejected
 
 
 def test_undecodable_stream_names_only_its_error_type(tmp_path: Path) -> None:
