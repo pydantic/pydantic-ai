@@ -417,13 +417,15 @@ def record_compacted_size(compacted: Sequence[ModelMessage]) -> None:
 
 
 def _left_out_of_anchor(messages: Sequence[ModelMessage], index: int) -> Sequence[ModelMessage]:
-    """The earliest messages before the anchor at *index* that its compacted request didn't hold."""
-    for message in reversed(messages[:index]):
-        if isinstance(message, ModelRequest):
-            size = (message.metadata or {}).get(_COMPACTED_SIZE_KEY)
-            if isinstance(size, int) and 0 < size < index:
-                return messages[: index - size]
-            return ()
+    """The earliest messages before the anchor at *index* that its compacted request didn't hold.
+
+    The anchor's request is the message right before it, which records the size if a compaction left it.
+    """
+    previous = messages[index - 1 : index]
+    request = previous[0] if previous and isinstance(previous[0], ModelRequest) else None
+    size = (request.metadata or {}).get(_COMPACTED_SIZE_KEY) if request is not None else None
+    if isinstance(size, int) and 0 < size < index:
+        return messages[: index - size]
     return ()
 
 
