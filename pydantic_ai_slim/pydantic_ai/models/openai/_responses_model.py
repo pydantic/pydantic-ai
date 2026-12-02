@@ -3108,12 +3108,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_model_response(
         self, message_index: int, message: ModelResponse, context: _ResponsesMapMessagesContext
     ) -> None:
-        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
-        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
-        same_endpoint = message.provider_name != self.system or self.accepts_server_state(message)
         response_context = _ResponsesMapModelResponseContext(
             message=message,
-            same_endpoint=same_endpoint,
+            same_endpoint=self._same_endpoint(message),
             response_start=len(context.openai_messages),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
@@ -3134,15 +3131,56 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 responses.EasyInputMessageParam(role='user', content='\n\n'.join(response_context.carried_thinkings)),
             )
 
+    def _same_endpoint(self, message: ModelResponse) -> bool:
+        """Whether `message`'s server-side state may be sent back to this model's endpoint."""
+        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
+        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
+        return message.provider_name != self.system or self.accepts_server_state(message)
+
+    def _from_same_provider(self, message: ModelResponse, part: ModelResponsePart, *, same_endpoint: bool) -> bool:
+        """Whether `part` of `message` came from this provider, at an endpoint that shares its state (`same_endpoint`)."""
+        return same_endpoint and (
+            part.provider_name == self.system or (part.provider_name is None and message.provider_name == self.system)
+        )
+
+    def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
+        same_endpoint = self._same_endpoint(response)
+        return [
+            (part, text)
+            for part in response.parts
+            if isinstance(part, NativeToolCallPart)
+            and (
+                text := self._web_search_results_sent_back(
+                    part,
+                    response,
+                    from_same_provider=self._from_same_provider(response, part, same_endpoint=same_endpoint),
+                )
+            )
+        ]
+
+    def _web_search_results_sent_back(
+        self, item: NativeToolCallPart, message: ModelResponse, *, from_same_provider: bool
+    ) -> str | None:
+        """The results text `item` is sent back with, as a function call and its output, or `None` if it isn't.
+
+        One condition for both the pair (`_map_response_native_tool_call_part`) and its lookalike note
+        (`_native_results_as_tool_output`). Chaining isn't part of it: a request that continues from a stored response
+        sends the note without the pair.
+        """
+        if self._map_native_tool_call_replay(item, message) is not None:
+            return None
+        if not (from_same_provider or self.accepts_stateless_artifacts(message, item)):
+            return None
+        return web_search_results_for_replay(item, message)
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
     ) -> None:
-        message = response_context.message
-        from_same_provider = response_context.same_endpoint and (
-            item.provider_name == self.system or (item.provider_name is None and message.provider_name == self.system)
+        from_same_provider = self._from_same_provider(
+            response_context.message, item, same_endpoint=response_context.same_endpoint
         )
         # Two distinct gates. For native tool items whose state lives server-side
         # (web search, code interpreter, image generation, MCP), the item ID *is*
@@ -3386,7 +3424,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and item.id:
                 tool_search_call['id'] = item.id
             context.openai_messages.append(tool_search_call)
-        elif replays_inline_state and (results := web_search_results_for_replay(item, response_context.message)):
+        elif results := self._web_search_results_sent_back(
+            item, response_context.message, from_same_provider=from_same_provider
+        ):
             self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
