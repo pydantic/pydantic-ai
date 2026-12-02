@@ -418,6 +418,69 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
 
+    async def test_after_model_request_sees_the_settings_before_model_request_set(self):
+        """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class SetTemperature(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model_settings={'temperature': 0.5})
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        agent = Agent(
+            FunctionModel(model_function),
+            deps_type=type(None),
+            model_settings={'temperature': 0.1},
+            capabilities=[SetTemperature()],
+        )
+        await agent.run('hello')
+        assert seen == [('model', {'temperature': 0.5}), ('after_model_request', {'temperature': 0.5})]
+
+    async def test_request_hooks_after_the_before_chain_see_no_settings_when_none_are_configured(self):
+        """With no settings configured, `prepare_model_request` and `after_model_request` get `None`, as the model does."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class RecordSettings(AbstractCapability[None]):
+            async def prepare_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                seen.append(('prepare_model_request', request_context.model_settings))
+                return request_context
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        await Agent(FunctionModel(model_function), deps_type=type(None), capabilities=[RecordSettings()]).run('hello')
+        assert seen == [('prepare_model_request', None), ('model', None), ('after_model_request', None)]
+
     async def test_wrapper_recovery_keeps_provider_usage(self):
         class RecoverAfterRejection(AbstractCapability[Any]):
             async def wrap_model_request(self, ctx: RunContext[Any], *, request_context: Any, handler: Any) -> Any:
@@ -735,6 +798,34 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'from swap model'
         assert call_log == ['swap_model']
+
+    async def test_before_model_request_returning_a_copy_with_another_model(self):
+        """A hook returning a copy with another model and its `model_id` sends the request to that model.
+
+        The response is recorded under that `model_id`, the string the hook selected the model by.
+        """
+        call_log: list[str] = []
+
+        def swap_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            call_log.append('swap_model')
+            return make_text_response('from swap model')
+
+        swap_target = FunctionModel(swap_model_fn)
+
+        @dataclass
+        class SwapModelCap(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model=swap_target, model_id='swap-alias')
+
+        agent = Agent(FunctionModel(simple_model_function), deps_type=type(None), capabilities=[SwapModelCap()])
+        result = await agent.run('hello')
+        assert result.output == 'from swap model'
+        assert call_log == ['swap_model']
+        assert [message.model_id for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+            'swap-alias'
+        ]
 
     async def test_wrap_model_request_swaps_model(self):
         call_log: list[str] = []
