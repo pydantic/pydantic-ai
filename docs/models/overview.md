@@ -25,6 +25,8 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Microsoft Azure / Foundry](azure.md) | Cloud platform | `azure:`, `azure-responses:`; Anthropic client |
 | [Alibaba Cloud / Qwen (DashScope)](compatible-apis.md#alibaba-cloud-model-studio-dashscope) | Cloud platform; model developer | `alibaba:` |
 | [Cerebras](cerebras.md) | Inference platform | `cerebras:` |
+| [Cloudflare Workers AI](cloudflare.md) | Inference platform, with separate embedding and image interfaces | `cloudflare:` |
+| [Cloudflare Workers AI decisions](cloudflare.md#decisions) | [Decision model](decision.md) | `cloudflare-decisions:` |
 | [Cohere](cohere.md) | Model developer | `cohere:` |
 | [Crusoe](crusoe.md) | Inference platform | `crusoe:` |
 | [DeepSeek](deepseek.md) | Model developer | `deepseek:`; explicit Responses model |
@@ -40,7 +42,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Moonshot AI / Kimi](moonshotai.md) | Model developer | `moonshotai:` |
 | [Nebius AI Studio](compatible-apis.md#nebius-ai-studio) | Inference platform | `nebius:` |
 | [Ollama](ollama.md) | Local inference; cloud inference | `ollama:` |
-| [OpenAI ChatGPT plan usage](openai-chatgpt.md) | Subscription access for your app's users | `openai-chatgpt:` with an explicit provider |
+| [OpenAI ChatGPT sign-in](openai-chatgpt.md) | Subscription access for your app's users | `openai-chatgpt:` with an explicit provider |
 | [OpenAI Codex](openai-codex.md) | Subscription access | `openai-codex:` |
 | [OpenAI Decisions API](openai.md#decisions-api) | [Decision model](decision.md) | `openai-decisions:` |
 | [OpenRouter](openrouter.md) | Gateway | `openrouter:` |
@@ -453,7 +455,7 @@ that OpenAI and Anthropic send to say whether retrying may help. A status a
 [retrying transport](../retries.md#error-handling) gave up on carries its body and headers too.
 
 When [OpenAI](openai.md), [Anthropic](anthropic.md), the [Google Gemini API](google.md),
-[Amazon Bedrock](bedrock.md), or [Groq](groq.md) reports that a requested model identifier is
+[Amazon Bedrock](bedrock.md), [Groq](groq.md), or [Mistral](mistral.md) reports that a requested model identifier is
 unavailable, Pydantic AI adds a close known match to the error message when one exists. The
 suggestion is also available as
 [`suggested_model_id`][pydantic_ai.exceptions.ModelHTTPError.suggested_model_id]. This is
@@ -698,7 +700,7 @@ except ModelContextWindowExceededError:
 
 ### Failed attempts and usage
 
-The response that answers lists every attempt the `FallbackModel` moved on from in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts], in order. Each [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] records the model and provider it tried, whether it raised an error (with the error as `'ExceptionType: message'`) or returned a response a [response handler](#response-based-fallback) rejected, when it started and how long it took, and the usage the provider reported for it. An attempt that raised has no usage, as the provider reported none. When every model fails, the same attempts are on the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]'s `attempts`.
+The response that answers lists every attempt the `FallbackModel` moved on from in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts], in order. Each [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] records the model and provider it tried, whether it raised an error (with the error as `'ExceptionType: message'`) or returned a response a [response handler](#response-based-fallback) rejected, when it started and how long it took, and the usage the provider reported for it. An attempt that raised usually has no usage, as the provider reported none. A streamed attempt can fail after the provider reported some, like the input tokens it reports on opening the stream, before any output: it has that usage, which counts in the run's usage like a rejected response's. When every model fails, the same attempts are on the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]'s `attempts`.
 
 A rejected response was still generated and billed, so its tokens and cost are added to the run's [`RunUsage`][pydantic_ai.usage.RunUsage] and count towards the token and cost limits in [`UsageLimits`][pydantic_ai.usage.UsageLimits]. They stay on the attempt rather than being folded into the answering response's `usage`, and the rejected response itself is not added to the message history. A fallback attempt isn't a response the agent acted on, so it doesn't count towards [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit].
 

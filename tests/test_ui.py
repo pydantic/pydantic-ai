@@ -421,6 +421,32 @@ async def test_event_stream_close_finalizes_native_stream_without_protocol_trail
         await finalized.wait()
 
 
+async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
+    """Closing the stream while it's suspended in an `on_error` override finalizes the override before `aclose()` returns."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    class ErrorEventStream(DummyUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[str]:
+            try:
+                yield '<error>'
+                yield '<unreachable>'  # pragma: no cover
+            finally:
+                finalized_in.append(asyncio.current_task())
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        raise ValueError('boom')
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    transformed = ErrorEventStream(run_input=request).transform_stream(event_generator())
+    async for event in transformed:  # pragma: no branch
+        if event == '<error>':
+            break
+    await _utils.aclose_if_supported(transformed)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
 async def test_event_stream_error_closes_open_text():
     """A mid-stream error while a text part is open emits `text-end` before the error.
 
@@ -1537,6 +1563,47 @@ async def test_run_stream_on_complete_error_is_recorded_on_current_span():
     assert events[-2:] == snapshot(
         ["<error type='ValueError'>Could not save 'success (no tool calls)'</error>", '</stream>']
     )
+    [span] = exporter.get_finished_spans()
+    assert [(event.name, dict(event.attributes or {})) for event in span.events] == snapshot(
+        [('exception', {'exception.type': 'ValueError', 'exception.escaped': 'False'})]
+    )
+
+
+@pytest.mark.skipif(not otel_sdk_imports_successful(), reason='opentelemetry-sdk not installed')
+async def test_run_stream_on_cancel_error_is_recorded_on_current_span():
+    """An `on_cancel` failure ends the stream with `on_error`'s events in place of `on_cancelled`'s.
+
+    Like an `on_complete` failure, it runs after the agent run's span has ended, so only its type is recorded, on the
+    span current then. The stream still holds the cancellation.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    def raise_error(cancelled: RunCancelled) -> None:
+        raise ValueError(f'Could not save {len(cancelled.all_messages())} messages')
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+    event_stream = adapter.build_event_stream()
+    with provider.get_tracer('test').start_as_current_span('POST /chat'):
+        events = [
+            event async for event in event_stream.transform_stream(adapter.run_stream_native(), on_cancel=raise_error)
+        ]
+
+    assert events[-3:] == snapshot(
+        [
+            "<error type='ValueError'>Could not save 3 messages</error>",
+            '</request>',
+            '</stream>',
+        ]
+    )
+    assert event_stream.cancelled is not None
     [span] = exporter.get_finished_spans()
     assert [(event.name, dict(event.attributes or {})) for event in span.events] == snapshot(
         [('exception', {'exception.type': 'ValueError', 'exception.escaped': 'False'})]
