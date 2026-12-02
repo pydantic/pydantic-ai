@@ -15,6 +15,7 @@ import base64
 import itertools
 import json
 import signal
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeGuard
@@ -24,6 +25,8 @@ from websockets.asyncio.server import ServerConnection
 
 PAGE_TARGET_ID = 'PAGE-TARGET'
 PAGE_SESSION = 'page-session'
+OVERLAY_CALL = 'window.__agentOverlay?.('
+OVERLAY_BINDING = '__agentOverlayShown'
 
 
 @dataclass
@@ -97,6 +100,28 @@ class FakeChrome:
     exit_on_start: bool = False
     ignore_close: bool = False
     screenshot: bytes = b'\x89PNG fake image'
+    driver_op_handler: Callable[[str, int | None, str | None], dict[str, object]] = lambda op, element_id, value: {}
+    """Answers `Runtime.callFunctionOn` driver JS ops: `(op, id, value) -> result dict`."""
+    stale_contexts: int = 0
+    """How many of the next `Runtime.callFunctionOn` calls fail as if a navigation destroyed their context."""
+    throwing_ops: set[str] = field(default_factory=set[str])
+    """Driver JS ops that throw in the page, answered with `exceptionDetails`."""
+    mouse_dialog: str | None = None
+    """Dialog type `FakeChrome` opens on the first `mousePressed`, or `None` to open none."""
+    dialog_answers: list[bool] = field(default_factory=list[bool])
+    """How each dialog opened by `mouse_dialog` was answered."""
+    overlay_ops: list[str] = field(default_factory=list[str])
+    """Every call into the page's overlay, by op."""
+    overlay_reports: list[dict[str, object]] = field(
+        default_factory=lambda: [{'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': [12.0, 34.0], 'eta': 0})}]
+    )
+    """`Runtime.bindingCalled` params the overlay sends after it shows an interaction (`arm` or `place`)."""
+    overlay_cursor: object = field(default_factory=lambda: [12.0, 34.0])
+    """What the overlay answers to `disarm`: where its cursor now is."""
+    failing_overlay_ops: set[str] = field(default_factory=set[str])
+    content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
+    """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
+    """Overlay ops answered with a protocol error, as when a navigation destroys the page mid-call."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
@@ -239,16 +264,34 @@ class FakeChrome:
             else:
                 await self._reply(message, {'frameId': PAGE_TARGET_ID})
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
+        elif method == 'Page.getFrameTree':
+            await self._reply(message, {'frameTree': {'frame': {'id': PAGE_TARGET_ID}}})
+        elif method == 'Page.createIsolatedWorld':
+            await self._reply(message, {'executionContextId': 42})
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
+        elif method == 'Runtime.callFunctionOn':
+            await self._call_function_on(message, params)
         elif method == 'Page.handleJavaScriptDialog':
             assert self._dialog_answer is not None
             answered, accepted = self._dialog_answer
             accepted.append(bool(params['accept']))
             answered.set()
             await self._reply(message, {})
+        elif method == 'DOM.getContentQuads':
+            await self._reply(message, {'quads': self.content_quads})
         elif method == 'Page.captureScreenshot':
             await self._reply(message, {'data': base64.b64encode(self.screenshot).decode()})
+        elif method == 'Input.dispatchMouseEvent' and params.get('type') == 'mousePressed' and self.mouse_dialog:
+            dialog_type, self.mouse_dialog = self.mouse_dialog, None
+            answered, _ = self._dialog_answer = (anyio.Event(), self.dialog_answers)
+            await self._event(
+                'Page.javascriptDialogOpening',
+                {'type': dialog_type, 'message': 'Continue?'},
+                session_id,
+            )
+            await answered.wait()
+            await self._reply(message, {})
         elif method == 'Browser.close':
             if not self.ignore_close:
                 self.process.exit(0)
@@ -257,7 +300,45 @@ class FakeChrome:
         else:
             await self._reply(message, {})
 
+    async def _call_function_on(self, message: dict[str, object], params: dict[str, object]) -> None:
+        if self.stale_contexts:
+            self.stale_contexts -= 1
+            await self.send_raw(
+                {'id': message['id'], 'error': {'code': -32000, 'message': 'Cannot find context with specified id'}}
+            )
+            return
+        raw_args = params['arguments']
+        assert isinstance(raw_args, list)
+        arguments: list[dict[str, object]] = raw_args  # pyright: ignore[reportUnknownVariableType]
+        op, element_id, value = (argument['value'] for argument in arguments)
+        assert isinstance(op, str)
+        assert element_id is None or isinstance(element_id, int)
+        assert value is None or isinstance(value, str)
+        if op in self.throwing_ops:
+            await self._reply(message, {'exceptionDetails': {'text': f'{op} threw'}})
+            return
+        result = self.driver_op_handler(op, element_id, value)
+        await self._reply(message, {'result': {'type': 'object', 'value': result}})
+
+    async def _overlay_call(self, message: dict[str, object], args: list[object], session_id: str | None) -> None:
+        """Answer a call into the page's overlay as `_overlay.js` does, reporting what it showed through its binding."""
+        op = args[0]
+        self.overlay_ops.append(str(op))
+        if op in self.failing_overlay_ops:
+            await self.send_raw(
+                {'id': message['id'], 'error': {'code': -32000, 'message': 'Execution context destroyed'}}
+            )
+            return
+        if op in ('arm', 'place'):
+            for report in self.overlay_reports:
+                await self._event('Runtime.bindingCalled', report, session_id)
+        value = self.overlay_cursor if op == 'disarm' else None
+        await self._reply(message, {'result': {'type': 'object', 'value': value}})
+
     async def _evaluate(self, message: dict[str, object], expression: str, session_id: str | None) -> None:
+        if expression.startswith(OVERLAY_CALL):
+            await self._overlay_call(message, json.loads(f'[{expression[len(OVERLAY_CALL) : -1]}]'), session_id)
+            return
         if expression == 'hang':
             self.hanging.set()
             return

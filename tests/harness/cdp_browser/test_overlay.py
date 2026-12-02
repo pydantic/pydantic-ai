@@ -1,0 +1,95 @@
+"""The `overlay` that shows a person watching a headed browser where each command acts.
+
+Chrome is `FakeChrome`, whose page overlay answers each call at once and reports what it showed through the
+binding, so these cover what the overlay does with the page's answers, including ones a page should not send.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.cdp_browser import CDPBrowser, _overlay as overlay_module
+from tests.harness.cdp_browser._fake_chrome import OVERLAY_BINDING, FakeChrome
+
+NAVIGATE: dict[str, object] = {'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}
+FOCUS: dict[str, object] = {'method': 'DOM.focus', 'params': {'nodeId': 1}}
+CLICK: dict[str, object] = {'method': 'Input.dispatchMouseEvent', 'params': {'type': 'mousePressed', 'x': 10, 'y': 10}}
+EVALUATE: dict[str, object] = {'method': 'Runtime.evaluate', 'params': {'expression': '1'}}
+SCREENSHOT: dict[str, object] = {'method': 'Page.captureScreenshot', 'params': {}}
+
+
+async def _run(*turns: list[dict[str, object]]) -> None:
+    """Run an agent whose model sends each turn's `browser_cdp` calls together, on a browser with the overlay."""
+    pending = iter(turns)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls = next(pending, None)
+        if calls is None:
+            return ModelResponse(parts=[TextPart(content='ok')])
+        return ModelResponse(parts=[ToolCallPart(tool_name='browser_cdp', args=args) for args in calls])
+
+    result = await Agent(FunctionModel(model), capabilities=[CDPBrowser(headless=False, overlay=True)]).run('go')
+    assert result.output == 'ok'
+
+
+class TestOverlay:
+    async def test_it_shows_each_command_and_hides_for_screenshots(self, chrome: FakeChrome) -> None:
+        await _run([NAVIGATE], [FOCUS], [CLICK], [EVALUATE], [NAVIGATE], [SCREENSHOT])
+        assert {'arm', 'at', 'disarm', 'place', 'hide', 'show'} <= set(chrome.overlay_ops)
+        assert 'DOM.getContentQuads' in [m for _, m, _ in chrome.received]
+
+    async def test_concurrent_commands_disarm_it_once_both_finish(self, chrome: FakeChrome) -> None:
+        await _run([EVALUATE, EVALUATE])
+        assert chrome.overlay_ops.count('arm') == 2
+        assert chrome.overlay_ops.count('disarm') >= 1
+
+    @pytest.mark.parametrize('quads', [None, [], [[1, 2]]], ids=['missing', 'none', 'short'])
+    async def test_a_node_without_a_box_is_focused_without_being_shown(self, chrome: FakeChrome, quads: object) -> None:
+        chrome.content_quads = quads
+        await _run([FOCUS])
+        assert 'at' not in chrome.overlay_ops
+
+    async def test_a_node_whose_box_cannot_be_read_is_focused_without_being_shown(self, chrome: FakeChrome) -> None:
+        chrome.errors['DOM.getContentQuads'] = 'No node with given id found'
+        await _run([FOCUS])
+        assert 'at' not in chrome.overlay_ops
+        assert 'DOM.focus' in [m for _, m, _ in chrome.received]
+
+    async def test_reports_the_page_should_not_send_are_ignored(self, chrome: FakeChrome) -> None:
+        chrome.overlay_reports = [
+            {'name': 'someOtherBinding', 'payload': json.dumps({'cursor': [1, 2]})},
+            {'name': OVERLAY_BINDING, 'payload': 'not json'},
+            {'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': 'top left'})},
+        ]
+        chrome.overlay_cursor = 'nowhere'
+        await _run([CLICK], [NAVIGATE])
+        # No cursor was ever reported, so a navigation has none to put back.
+        assert 'place' not in chrome.overlay_ops
+
+    @pytest.mark.parametrize('cursor', [[3, 4], None], ids=['cursor', 'no-cursor'])
+    async def test_a_command_waits_for_a_staged_click_to_land(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, cursor: list[int] | None
+    ) -> None:
+        monkeypatch.setattr(overlay_module, 'STAGED_GRACE', 0)
+        chrome.overlay_reports = [{'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': cursor, 'eta': 1})}]
+        chrome.overlay_cursor = None
+        await _run([EVALUATE])
+        # The cursor is put back where the page last reported it, once the click has landed.
+        assert ('place' in chrome.overlay_ops) == (cursor is not None)
+
+    async def test_an_overlay_that_does_not_answer_in_time_is_no_longer_waited_on(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(overlay_module, 'CALL_TIMEOUT', 0)
+        await _run([CLICK], [CLICK])
+        assert [m for _, m, _ in chrome.received].count('Input.dispatchMouseEvent') == 2
+
+    async def test_a_page_that_goes_away_mid_call_does_not_fail_the_command(self, chrome: FakeChrome) -> None:
+        chrome.failing_overlay_ops = {'hide', 'show'}
+        await _run([SCREENSHOT])
+        assert 'Page.captureScreenshot' in [m for _, m, _ in chrome.received]

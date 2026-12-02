@@ -1,0 +1,230 @@
+"""How `drive` reports pages, dialogs and models that do not cooperate, and what it traces.
+
+Chrome is `FakeChrome` and every model is a `FunctionModel`, so no provider request is made: each case is a page or
+model failure that a recorded provider response cannot produce on demand.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from pydantic_ai import Agent, UsageLimits
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _driver as driver_module
+from tests.harness.cdp_browser._driver_helpers import (
+    base_snapshot,
+    choice_model,
+    drive_report,
+    outer_agent_model,
+    text_entry_model,
+)
+from tests.harness.cdp_browser._fake_chrome import FakeChrome
+
+BUTTON: dict[str, object] = {'id': 1, 'role': 'button', 'label': 'Go'}
+FIELD: dict[str, object] = {'id': 2, 'role': 'textbox', 'label': 'Search', 'editable': True}
+MENU: dict[str, object] = {'id': 3, 'role': 'combobox', 'label': 'Size', 'options': [{'value': 'm', 'label': 'Medium'}]}
+
+
+def _page(
+    *, locate: dict[str, object] | None = None, **answers: dict[str, object]
+) -> Callable[[str, int | None, str | None], dict[str, object]]:
+    """A page with a button, a text field and a menu, whose ops answer as given."""
+
+    def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+        if op == 'snapshot':
+            return base_snapshot(elements=[BUTTON, FIELD, MENU])
+        if op == 'locate':
+            return locate if locate is not None else {'x': 5.0, 'y': 5.0}
+        if op == 'text':
+            return {'url': 'https://example.com/', 'title': 'Example', 'text': 'Page text'}
+        return answers.get(op, {})
+
+    return handle_op
+
+
+async def _drive(cap: CDPBrowser[object], *, usage_limits: UsageLimits | None = None) -> str:
+    agent = Agent(outer_agent_model('Do it'), capabilities=[cap])
+    return drive_report(await agent.run('go', usage_limits=usage_limits))
+
+
+class TestDriveFailures:
+    async def test_a_control_it_cannot_locate_is_reported_to_the_model_and_the_drive_goes_on(
+        self, chrome: FakeChrome
+    ) -> None:
+        chrome.driver_op_handler = _page(locate={'error': 'hidden', 'detail': 'zero-size box'})
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'done']))))
+        assert 'Click "Go" failed: zero-size box' in report
+        assert 'status: done' in report
+
+    async def test_a_covering_banner_without_a_button_leaves_the_control_covered(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page(locate={'error': 'covered', 'consent': True})
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'done']))))
+        assert 'Click "Go" failed: covered' in report
+        assert 'Dismissed cookie banner' not in report
+
+    async def test_a_field_that_will_not_take_focus_fails_the_type_step(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page(prepare={'error': 'readonly'})
+        cap = CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done']), text_model=text_entry_model('shoes')))
+        report = await _drive(cap)
+        assert 'Type into "Search" failed: readonly' in report
+        assert not [m for _, m, _ in chrome.received if m == 'Input.insertText']
+
+    async def test_typing_without_enter_sends_no_key(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        cap = CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done']), text_model=text_entry_model('shoes')))
+        report = await _drive(cap)
+        assert 'Typed \'shoes\' into "Search"\n' in report
+        assert [p['key'] for _, m, p in chrome.received if m == 'Input.dispatchKeyEvent'] == ['Backspace', 'Backspace']
+
+    async def test_an_option_the_menu_refuses_fails_the_select_step(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page(select={'error': 'missing', 'detail': 'no option m'})
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['select_3_0', 'done']))))
+        assert 'Select "Medium" failed: no option m' in report
+
+    async def test_a_protocol_error_during_an_action_ends_the_drive(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.errors['Input.dispatchMouseEvent'] = 'Target closed'
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1']))))
+        assert 'status: error' in report
+        assert 'Action failed: Input.dispatchMouseEvent failed: Target closed' in report
+
+    async def test_a_script_error_in_the_page_ends_the_drive_without_page_text(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.throwing_ops = {'snapshot', 'text'}
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+        assert "Browser error: Driver JS error in 'snapshot'" in report
+        assert 'page_text' not in report
+
+    @pytest.mark.parametrize('bare', ['Page.getFrameTree', 'Page.createIsolatedWorld'])
+    async def test_a_frame_it_cannot_isolate_ends_the_drive(self, chrome: FakeChrome, bare: str) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.bare_replies.add(bare)
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+        assert 'status: error' in report
+        assert 'Browser error: Could not' in report
+
+    async def test_a_context_destroyed_by_navigation_is_recreated_once(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.stale_contexts = 1
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+        assert 'status: done' in report
+        assert [m for _, m, _ in chrome.received].count('Page.createIsolatedWorld') == 2
+
+    async def test_it_waits_for_a_busy_page_to_settle(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(driver_module, 'SETTLE_POLL_SECONDS', 0)
+        busy = iter([True, False])
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            return {**base_snapshot(), 'busy': next(busy, False)} if op == 'snapshot' else {}
+
+        chrome.driver_op_handler = handle_op
+        assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+        assert next(busy, None) is None
+
+    async def test_a_page_still_loading_at_the_deadline_is_stopped(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(driver_module, 'SETTLE_TIMEOUT_SECONDS', 0)
+        chrome.driver_op_handler = lambda op, element_id, value: {**base_snapshot(), 'readyState': 'loading'}
+        assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+        assert 'Page.stopLoading' in [m for _, m, _ in chrome.received]
+
+    async def test_long_page_text_is_truncated(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']), max_page_chars=4)))
+        assert report.endswith('page_text:\nPage\n... (truncated)')
+
+
+class TestDriveBudget:
+    async def test_no_budget_for_the_text_model_fails_the_type_step(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        cap = CDPBrowser(driver=CDPDriver(choice_model(['type_2']), text_model=text_entry_model('shoes')))
+        # The outer call, one pick, then nothing is left before the request the outer model needs for its answer.
+        report = await _drive(cap, usage_limits=UsageLimits(request_limit=3))
+        assert 'Type into "Search" failed: the run has no request budget left to compose text' in report
+
+    async def test_no_budget_for_a_dialog_dismisses_it(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.mouse_dialog = 'confirm'
+        report = await _drive(
+            CDPBrowser(driver=CDPDriver(choice_model(['click_1']))), usage_limits=UsageLimits(request_limit=3)
+        )
+        assert chrome.dialog_answers == [False]
+        assert 'status: stuck' in report
+
+    async def test_an_alert_is_accepted_without_asking_the_model(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.mouse_dialog = 'alert'
+        driver = choice_model(['click_1', 'done'])
+        await _drive(CDPBrowser(driver=CDPDriver(driver)))
+        assert chrome.dialog_answers == [True]
+
+    async def test_a_dialog_model_error_falls_back_to_staying_on_the_page(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.mouse_dialog = 'confirm'
+
+        picks = iter(['click_1', 'done'])
+
+        def picks_but_fails_dialogs(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tool = info.output_tools[0]
+            if 'dialog opened' in (info.instructions or ''):
+                raise UnexpectedModelBehavior('no dialog answers')
+            return ModelResponse(parts=[ToolCallPart(tool_name=tool.name, args={'response': next(picks)})])
+
+        report = await _drive(CDPBrowser(driver=CDPDriver(FunctionModel(picks_but_fails_dialogs), max_steps=2)))
+        assert chrome.dialog_answers == [False]
+        assert 'Clicked button "Go"' in report
+
+    async def test_an_unsure_pick_below_the_candidates_is_still_offered_to_the_tiebreak(
+        self, chrome: FakeChrome
+    ) -> None:
+        chrome.driver_op_handler = _page()
+        offered: list[list[str]] = []
+
+        def tiebreak(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            [prompt] = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)]
+            assert isinstance(prompt, str)
+            offered.append(list(json.loads(prompt)['options']))
+            return ModelResponse(parts=[ToolCallPart(tool_name=info.output_tools[0].name, args={'response': 'done'})])
+
+        probs = {'click_1': 0.45, 'type_2': 0.4, 'done': 0.05}
+        cap = CDPBrowser(
+            driver=CDPDriver(choice_model(['done'], probabilities=[probs]), tiebreak_model=FunctionModel(tiebreak))
+        )
+        report = await _drive(cap)
+        assert 'status: done' in report
+        assert offered == [['done', 'click_1', 'type_2']]
+
+
+class TestDriveTelemetry:
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_the_drive_span_records_how_it_ended(self, chrome: FakeChrome, include_content: bool) -> None:
+        chrome.driver_op_handler = _page()
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(
+            outer_agent_model('Click Go'),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'done'])))],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
+        await agent.run('go')
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'cdp_browser.drive']
+        attributes = dict(span.attributes or {})
+        assert attributes.pop('cdp_browser.drive.goal', None) == ('Click Go' if include_content else None)
+        assert attributes == {
+            'cdp_browser.drive.status': 'done',
+            'cdp_browser.drive.steps': 1,
+            'cdp_browser.drive.max_steps': 15,
+        }

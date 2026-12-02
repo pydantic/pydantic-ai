@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Sequence
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass
 from typing import Annotated, Self
 from urllib.parse import urlparse
@@ -27,6 +27,8 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
+from pydantic_ai_harness.cdp_browser._driver import MAX_STEPS, MIN_STEPS, CDPDriver, PageDriver
+from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
@@ -106,6 +108,13 @@ so if what you need is missing, wait briefly and evaluate again.
 {reach}: {hosts}. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.\
 """
 
+DRIVE_INSTRUCTIONS = """
+
+The `drive` tool takes a goal (and an optional starting `url`) and clicks, types, selects and scrolls on the page
+step by step until the goal is reached, then reports the steps and the page text. Use `drive` for interactive
+browsing, and `browser_cdp` for exact JavaScript extraction, screenshots, or fine-grained control.\
+"""
+
 
 DEFAULT_REACH = (
     "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
@@ -141,7 +150,7 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 
 
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
-    """A toolset with one `browser_cdp` tool, which sends CDP commands to a Chrome tab.
+    """A toolset with a `browser_cdp` tool, which sends CDP commands to a Chrome tab, and `drive` when `driver` is set.
 
     Each run gets its own throwaway Chrome, launched when the run starts and closed when it ends. Every request
     any of its targets makes is paused until `policy` allows or refuses it.
@@ -155,6 +164,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         chrome_sandbox: bool = True,
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
+        overlay: bool = False,
+        driver: CDPDriver | None = None,
         id: str | None = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
@@ -164,19 +175,26 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.allowed_methods = frozenset(allowed_methods)
+        self.overlay = overlay
+        self.driver = driver
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
+        if driver is not None:
+            self.add_function(self.drive, takes_ctx=True, name='drive')
         self._exit_stack: AsyncExitStack | None = None
         self._entered = 0
         self._client: CDPClient | None = None
         self._tab: CDPSession | None = None
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._targets: dict[str, AttachedTarget] = {}
+        self._tab_lock = anyio.Lock()
+        self._active_driver: PageDriver | None = None
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
         default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        return INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        instructions = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser."""
@@ -186,6 +204,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             chrome_sandbox=self.chrome_sandbox,
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
+            overlay=self.overlay,
+            driver=self.driver,
             id=self.id,
         )
 
@@ -202,7 +222,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                         sandbox=self.chrome_sandbox,
                     )
                 )
-                self._tab = await self._open_tab(self._client)
+                tab = await self._open_tab(self._client)
+                if self.overlay:
+                    tab = OverlaySession(tab)
+                    await tab.install()
+                self._tab = tab
             except BaseException:
                 await stack.aclose()
                 raise
@@ -282,9 +306,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _dialog_opening(self, session_id: str | None, params: dict[str, object]) -> None:
         """Dismiss a dialog, which would otherwise block the page until something answers it.
 
-        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through.
+        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through. While `drive` is
+        running on the tab, its driver answers instead.
         """
         if self._client is None or session_id is None:
+            return
+        if self._active_driver is not None and session_id == self._active_driver.tab.session_id:
+            await self._active_driver.handle_dialog(session_id, params)
             return
         accept = params.get('type') == 'beforeunload'
         await self._client.send('Page.handleJavaScriptDialog', {'accept': accept}, session_id)
@@ -320,9 +348,23 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
-        tab = self._tab
-        if tab is None:
+        tab = self._entered_tab()
+        # Only `drive` needs the tab to itself, so without a driver concurrent calls go through as before.
+        async with self._tab_lock if self.driver is not None else nullcontext():
+            result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
+        if method == 'Page.captureScreenshot':
+            return screenshot_return(result, params)
+        return result if wait_for_event is None else {'result': result, 'event': event_params}
+
+    def _entered_tab(self) -> CDPSession:
+        if self._tab is None:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        return self._tab
+
+    async def _send(
+        self, tab: CDPSession, method: str, params: dict[str, object], wait_for_event: str | None, timeout: float
+    ) -> tuple[dict[str, object], dict[str, object] | None]:
+        """Send one command, and wait for `wait_for_event` when given, turning failures into `ModelRetry`."""
         event = tab.wait_for_event(wait_for_event) if wait_for_event is not None else None
         result: dict[str, object] | None = None
         event_params: dict[str, object] | None = None
@@ -346,9 +388,41 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         finally:
             if event is not None:
                 event.cancel()
-        if method == 'Page.captureScreenshot':
-            return screenshot_return(result, params)
-        return result if event is None else {'result': result, 'event': event_params}
+        return result, event_params
+
+    async def drive(
+        self,
+        ctx: RunContext[AgentDepsT],
+        goal: str,
+        url: str | None = None,
+        max_steps: Annotated[int | None, Field(ge=MIN_STEPS, le=MAX_STEPS)] = None,
+    ) -> str:
+        """Drive the browser toward a goal, a step at a time, with a decision model picking each action.
+
+        Opens `url` when given, then clicks, types, selects or scrolls until the goal is reached, the driver gets
+        stuck, or `max_steps` actions have been taken. Returns the steps taken and the resulting page text.
+
+        Args:
+            ctx: The run context.
+            goal: What to accomplish on the page.
+            url: An `http://` or `https://` URL to open before driving.
+            max_steps: The most browser actions to take; defaults to the driver's configured limit.
+        """
+        assert self.driver is not None
+        if url is not None:
+            await self._check_navigation(url)
+        tab = self._entered_tab()
+        assert self._client is not None
+        async with self._tab_lock:
+            runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
+            self._active_driver = runner
+            try:
+                if isinstance(tab, OverlaySession):
+                    with tab.shown_for(DRIVER_OVERLAY_DELAY):
+                        return await runner.run(url=url, max_steps=max_steps)
+                return await runner.run(url=url, max_steps=max_steps)
+            finally:
+                self._active_driver = None
 
     async def _check_navigation(self, url: str) -> None:
         """Refuse a navigation before it is sent, so the model learns why rather than reading a network error."""
