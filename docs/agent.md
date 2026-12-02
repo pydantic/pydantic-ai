@@ -34,7 +34,10 @@ roulette_agent = Agent(  # (1)!
     '{{ openai:medium }}',
     deps_type=int,
     output_type=bool,
-    instructions=('Use the `roulette_wheel` function to see if the customer has won based on the number they provide.'),
+    instructions=(
+        'Use the `roulette_wheel` function to see if the '
+        'customer has won based on the number they provide.'
+    ),
 )
 
 
@@ -48,11 +51,11 @@ async def roulette_wheel(ctx: RunContext[int], square: int) -> str:  # (2)!
 success_number = 18  # (3)!
 result = roulette_agent.run_sync('Put my money on square eighteen', deps=success_number)
 print(result.output)  # (4)!
-# > True
+#> True
 
 result = roulette_agent.run_sync('I bet five is the winner', deps=success_number)
 print(result.output)
-# > False
+#> False
 ```
 
 1. Create an agent, which expects an integer dependency and produces a boolean output. This agent will have type `#!python Agent[int, bool]`.
@@ -85,20 +88,20 @@ agent = Agent('{{ openai:medium }}')
 
 result_sync = agent.run_sync('What is the capital of Italy?')
 print(result_sync.output)
-# > The capital of Italy is Rome.
+#> The capital of Italy is Rome.
 
 
 async def main():
     result = await agent.run('What is the capital of France?')
     print(result.output)
-    # > The capital of France is Paris.
+    #> The capital of France is Paris.
 
     async with agent.run_stream('What is the capital of the UK?') as response:
         async for text in response.stream_text():
             print(text)
-            # > The capital of
-            # > The capital of the UK is
-            # > The capital of the UK is London.
+            #> The capital of
+            #> The capital of the UK is
+            #> The capital of the UK is London.
 
     collected: list[AgentStreamEvent | AgentRunResultEvent] = []
     async with agent.run_stream_events('What is the capital of Mexico?') as events:
@@ -177,7 +180,6 @@ async def weather_forecast(
 
 output_messages: list[str] = []
 
-
 async def handle_event(event: AgentStreamEvent):
     if isinstance(event, PartStartEvent):
         output_messages.append(f'[Request] Starting part {event.index}: {event.part!r}')
@@ -204,7 +206,6 @@ async def event_stream_handler(
 ):
     async for event in event_stream:
         await handle_event(event)
-
 
 async def main():
     user_prompt = 'What will the weather be like in Paris on Tuesday?'
@@ -270,7 +271,6 @@ async def main():
                 output_messages.append(f'[Final Output] {event.result.output}')
             else:
                 await handle_event(event)
-
 
 if __name__ == '__main__':
     asyncio.run(main())
@@ -431,11 +431,21 @@ class SyncProgressEvent(CustomEvent):
     total: int
 
 
-async def model_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+async def model_function(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[DeltaToolCalls | str]:
+    if any(
+        isinstance(part, ToolReturnPart)
+        for message in messages
+        for part in message.parts
+    ):
         yield 'All 3 files synchronized.'
     else:
-        yield {0: DeltaToolCall(name='sync_files', json_args='{"count": 3}', tool_call_id='sync')}
+        yield {
+            0: DeltaToolCall(
+                name='sync_files', json_args='{"count": 3}', tool_call_id='sync'
+            )
+        }
 
 
 agent = Agent(FunctionModel(stream_function=model_function))
@@ -444,7 +454,9 @@ progress: list[str] = []
 
 @agent.on_event(SyncProgressEvent)
 async def record_progress(ctx: RunContext, event: SyncProgressEvent) -> None:
-    progress.append(f'{event.done}/{event.total} from {event.tool_name} ({event.tool_call_id})')
+    progress.append(
+        f'{event.done}/{event.total} from {event.tool_name} ({event.tool_call_id})'
+    )
 
 
 @agent.tool
@@ -592,7 +604,7 @@ async def main():
     """
     assert agent_run.result is not None
     print(agent_run.result.output)
-    # > The capital of France is Paris.
+    #> The capital of France is Paris.
 ```
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
@@ -850,7 +862,9 @@ async def slow_lookup() -> str:
 
 async def main():
     token = CancellationToken()
-    run = asyncio.create_task(agent.run('Look something up', cancellation_token=token))
+    run = asyncio.create_task(
+        agent.run('Look something up', cancellation_token=token)
+    )
     await tool_started.wait()
     token.cancel()  # (1)!
 
@@ -859,7 +873,7 @@ async def main():
     except RunCancelled as exc:
         messages = exc.all_messages()
         print(f'Cancelled after {len(messages)} messages')
-        # > Cancelled after 3 messages
+        #> Cancelled after 3 messages
         await agent.run(message_history=messages)  # (2)!
 ```
 
@@ -918,7 +932,7 @@ async def main():
         assert cancelled is not None
         messages = cancelled.all_messages()
         print(f'Cancelled after {len(messages)} messages')
-        # > Cancelled after 3 messages
+        #> Cancelled after 3 messages
         await agent.run(message_history=messages)  # (3)!
 ```
 
@@ -945,7 +959,7 @@ async def main():
                 events.cancel()  # (1)!
         except RunCancelled as exc:
             print(f'Cancelled after {len(exc.all_messages())} messages')
-            # > Cancelled after 2 messages
+            #> Cancelled after 2 messages
 ```
 
 1. Idempotent, a no-op once the run has finished, and callable before the first iteration to prevent the run from starting at all.
@@ -973,7 +987,7 @@ async def main():
         await agent.run('Stop now')
     except RunCancelled as exc:
         print(f'Cancelled after {len(exc.all_messages())} messages')
-        # > Cancelled after 2 messages
+        #> Cancelled after 2 messages
 ```
 
 !!! note "Cancellation is cooperative"
@@ -1001,7 +1015,7 @@ async def main():
         await task
     except RunCancelled as exc:  # (2)!
         print(f'Cancelled after {len(exc.all_messages())} messages')
-        # > Cancelled after 2 messages
+        #> Cancelled after 2 messages
     except asyncio.CancelledError as exc:  # (3)!
         cancelled = RunCancelled.from_cancellation(exc)
         if cancelled is not None:
@@ -1042,7 +1056,7 @@ async def main():
                     agent_run.cancel()  # (1)!
     except RunCancelled as exc:
         print(f'Cancelled after {len(exc.all_messages())} messages')  # (2)!
-        # > Cancelled after 2 messages
+        #> Cancelled after 2 messages
 ```
 
 1. `AgentRun.cancel()` is safe to call from another task and is a no-op once the run has finished.
@@ -1068,7 +1082,7 @@ async def main():
 
     messages = result.all_messages()  # (1)!
     print(messages[-1].state)  # (2)!
-    # > interrupted
+    #> interrupted
 ```
 
 1. The message history includes the interrupted response with any partial content that was received before cancellation.
@@ -1134,9 +1148,9 @@ result_sync = agent.run_sync(
     usage_limits=UsageLimits(output_tokens_limit=10),
 )
 print(result_sync.output)
-# > Rome
+#> Rome
 print(result_sync.usage)
-# > RunUsage(cost=Decimal('0.000134'), input_tokens=62, output_tokens=1, requests=1)
+#> RunUsage(cost=Decimal('0.000134'), input_tokens=62, output_tokens=1, requests=1)
 
 try:
     result_sync = agent.run_sync(
@@ -1185,8 +1199,7 @@ def infinite_retry_tool() -> int:
 
 try:
     result_sync = agent.run_sync(
-        'Begin infinite retry loop!',
-        usage_limits=UsageLimits(request_limit=3),  # (2)!
+        'Begin infinite retry loop!', usage_limits=UsageLimits(request_limit=3)  # (2)!
     )
 except UsageLimitExceeded as e:
     print(e)
@@ -1211,11 +1224,9 @@ from pydantic_ai.usage import UsageLimits
 
 agent = Agent('{{ anthropic:medium }}')
 
-
 @agent.tool_plain
 def do_work() -> str:
     return 'ok'
-
 
 try:
     # Allow at most one executed tool call in this run
@@ -1278,7 +1289,8 @@ class WrapUpNearRequestLimit(AbstractCapability[Any]):
             ctx.enqueue(  # (2)!
                 WrapUpPart(
                     content=OperatorText(
-                        f'{left} model request(s) left in this run: produce your final output now, using what you have.'
+                        f'{left} model request(s) left in this run: '
+                        'produce your final output now, using what you have.'
                     ),
                     source=OperatorSource(),
                     scope='request',
@@ -1286,7 +1298,9 @@ class WrapUpNearRequestLimit(AbstractCapability[Any]):
             )
         return request_context
 
-    async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    async def prepare_tools(
+        self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
         return [] if requests_left(ctx) == 1 else tool_defs  # (3)!
 
 
@@ -1304,7 +1318,7 @@ async def main():
         usage_limits=UsageLimits(request_limit=5),
     )
     print(result.output)
-    # > Solid-state batteries entered pilot production in 2032.
+    #> Solid-state batteries entered pilot production in 2032.
 ```
 
 1. A request is counted when its response arrives, so `ctx.usage.requests` doesn't include the request being prepared, and `left` is `1` on the last request the limit allows. With no `usage_limits`, a run gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose `request_limit` is 50.
@@ -1401,7 +1415,7 @@ from pydantic_ai.models.google import GoogleModel
 # 1. Model-level defaults
 model = GoogleModel(
     '{{ google:small.name }}',
-    settings=ModelSettings(temperature=0.8, max_tokens=500),  # Base defaults
+    settings=ModelSettings(temperature=0.8, max_tokens=500)  # Base defaults
 )
 
 # 2. Agent-level defaults (overrides model defaults by merging)
@@ -1410,10 +1424,10 @@ agent = Agent(model, model_settings=ModelSettings(temperature=0.5))
 # 3. Run-time overrides (highest priority)
 result_sync = agent.run_sync(
     'What is the capital of Italy?',
-    model_settings=ModelSettings(temperature=0.0),  # Final temperature: 0.0
+    model_settings=ModelSettings(temperature=0.0)  # Final temperature: 0.0
 )
 print(result_sync.output)
-# > The capital of Italy is Rome.
+#> The capital of Italy is Rome.
 ```
 
 The final request uses `temperature=0.0` (run-time), `max_tokens=500` (from model), demonstrating how settings merge with run-time taking precedence.
@@ -1488,9 +1502,9 @@ result = agent.run_sync(
     metadata=lambda ctx: {'num_requests': ctx.usage.requests},  # per-run metadata
 )
 print(result.output)
-# > The capital of France is Paris.
+#> The capital of France is Paris.
 print(result.metadata)
-# > {'tenant': 'tenant-123', 'num_requests': 1}
+#> {'tenant': 'tenant-123', 'num_requests': 1}
 ```
 
 #### Run user ID
@@ -1513,7 +1527,7 @@ def open_ticket_count(ctx: RunContext) -> str:
 
 result = agent.run_sync('How many open tickets do I have?', user_id='user-42')
 print(result.output)
-# > You have 3 open tickets.
+#> You have 3 open tickets.
 ```
 
 `user_id` is accepted by `run`, `run_sync`, `run_stream`, `run_stream_sync`, `run_stream_events`, `iter` and [`realtime()`](realtime/overview.md), and by the server-side entry points of the [UI adapters](ui/overview.md). It's identity, not authority: it names the user, but doesn't change what anyone or anything is allowed to do.
@@ -1567,9 +1581,11 @@ agent_with_backpressure = Agent(
 
 async def main():
     # These will be rate-limited to 10 concurrent runs
-    results = await asyncio.gather(*[agent.run(f'Question {i}') for i in range(20)])
+    results = await asyncio.gather(
+        *[agent.run(f'Question {i}') for i in range(20)]
+    )
     print(len(results))
-    # > 20
+    #> 20
 ```
 
 When the concurrency limit is reached, additional calls to [`agent.run()`][pydantic_ai.agent.AbstractAgent.run] or [`agent.iter()`][pydantic_ai.agent.Agent.iter]
@@ -1635,7 +1651,7 @@ agent = Agent('{{ openai:medium }}')
 # First run
 result1 = agent.run_sync('Who was Albert Einstein?')
 print(result1.output)
-# > Albert Einstein was a German-born theoretical physicist.
+#> Albert Einstein was a German-born theoretical physicist.
 
 # Second run, continuing the first one's conversation
 result2 = agent.run_sync(
@@ -1643,7 +1659,7 @@ result2 = agent.run_sync(
     conversation=result1.conversation,  # (1)!
 )
 print(result2.output)
-# > Albert Einstein's most famous equation is (E = mc^2).
+#> Albert Einstein's most famous equation is (E = mc^2).
 ```
 
 1. Continue the conversation; without it the model would not know who "his" was referring to. A [`Conversation`][pydantic_ai.conversation.Conversation] carries the messages along with the running usage and the conversation ID, and is what to [store](persistence.md#storing-a-conversation-yourself) between requests. Passing `message_history=result1.all_messages()` instead carries only the messages; see [Messages and chat history](message-history.md).
@@ -1756,7 +1772,7 @@ def add_the_date() -> str:  # (4)!
 
 result = agent.run_sync('What is the date?', deps='Frank')
 print(result.output)
-# > Hello Frank, the date today is 2032-01-02.
+#> Hello Frank, the date today is 2032-01-02.
 ```
 
 1. The agent expects a string dependency.
@@ -1795,7 +1811,7 @@ prompts = [
     if isinstance(part, SystemPromptPart)
 ]
 print(prompts)
-# > ["The user's name is Frank.", "The user's name is Bob."]
+#> ["The user's name is Frank.", "The user's name is Bob."]
 ```
 
 The first value stays where it was, and a changed value is added to the history as a new `SystemPromptPart` at the start of the run that saw it, so the start of the conversation stays the same. A run in which the value is unchanged adds nothing. Returning `None` or an empty string withdraws the prompt. The function still runs once per run, not before every request.
@@ -1853,7 +1869,7 @@ def add_the_date() -> str:  # (4)!
 
 result = agent.run_sync('What is the date?', deps='Frank')
 print(result.output)
-# > Hello Frank, the date today is 2032-01-02.
+#> Hello Frank, the date today is 2032-01-02.
 ```
 
 1. The agent expects a string dependency.
@@ -2046,7 +2062,7 @@ changes = [
     if isinstance(part, InstructionDeltaPart)
 ]
 print(changes)
-# > ['The user is on the settings page.']
+#> ['The user is on the settings page.']
 ```
 
 1. One of a fixed set of page names your application's routing resolved, never the raw URL: [keep untrusted text out of instructions](#untrusted-instruction-text).
@@ -2080,7 +2096,7 @@ changes = [
     if isinstance(part, InstructionDeltaPart)
 ]
 print(changes)
-# > ['The user is on the settings page.']
+#> ['The user is on the settings page.']
 ```
 
 1. The page comes from the application's own routing, as one of a fixed set of names, never the raw URL or anything else the user controls: instructions carry operator authority.
@@ -2157,7 +2173,7 @@ Be brief.
 Don't spawn sub-agents unless the user asks.
 """
 print(instructions_sent(TestModel()))
-# > Be brief.
+#> Be brief.
 ```
 
 1. [`delegates_unprompted`][pydantic_ai.profiles.ModelProfile.delegates_unprompted] is set for OpenAI's GPT models. `ctx.model` can also be a [realtime model](realtime/overview.md), which has no `Model.profile`. [Pydantic AI Harness `Coder`](harness/coder.md) uses the same pattern for its own rule against unrequested delegation. At `'max'` autonomy, it also has blocks of its own for the sentences it sends only to models with [`reinterprets_malformed_inputs`][pydantic_ai.profiles.ModelProfile.reinterprets_malformed_inputs], [`omits_handoff_evidence`][pydantic_ai.profiles.ModelProfile.omits_handoff_evidence], or [`ignores_stated_runtime_constraints`][pydantic_ai.profiles.ModelProfile.ignores_stated_runtime_constraints]. For a line whose text differs between models rather than being needed by only some, return the text each model needs from the same block.
@@ -2215,15 +2231,19 @@ agent = Agent(
 def get_user_by_name(ctx: RunContext[DatabaseConn], name: str) -> int:
     """Get a user's ID from their full name."""
     print(name)
-    # > John
-    # > John Doe
+    #> John
+    #> John Doe
     user_id = ctx.deps.users.get(name=name)
     if user_id is None:
-        raise ModelRetry(f'No user found with name {name!r}, remember to provide their full name')
+        raise ModelRetry(
+            f'No user found with name {name!r}, remember to provide their full name'
+        )
     return user_id
 
 
-result = agent.run_sync('Send a message to John Doe asking for coffee next week', deps=DatabaseConn())
+result = agent.run_sync(
+    'Send a message to John Doe asking for coffee next week', deps=DatabaseConn()
+)
 print(result.output)
 """
 user_id=123 message='Hello John, would you be free for coffee sometime next week? Let me know what works for you!'
@@ -2275,7 +2295,7 @@ dataset = Dataset(
     name='agent_eval',
     cases=[
         Case(name='capital_question', inputs='What is the capital of France?', expected_output='Paris'),
-    ],
+    ]
 )
 report = dataset.evaluate_sync(my_agent_function)
 ```
@@ -2320,7 +2340,7 @@ with capture_run_messages() as messages:  # (2)!
         Tool 'calc_volume' exceeded max retries count of 1. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries
         """
         print('cause:', repr(e.__cause__))
-        # > cause: ModelRetry('Please try again.')
+        #> cause: ModelRetry('Please try again.')
         print('messages:', messages)
         """
         messages:
@@ -2447,7 +2467,7 @@ with capture_run_messages() as messages:
         agent.run_sync('Calculate volume and mass.')
     except RuntimeError as exc:
         print(f'Run failed: {exc}')
-        # > Run failed: missing density
+        #> Run failed: missing density
 
 interrupted_request = next(
     message for message in messages if isinstance(message, ModelRequest) and message.state == 'interrupted'
@@ -2497,7 +2517,7 @@ def answer(prompt: str) -> str:
 
 
 print(answer('What is the status of order 1234?'))
-# > Order 1234 shipped on 2032-01-02.
+#> Order 1234 shipped on 2032-01-02.
 ```
 
 1. This run starts outside the `capture_run_messages` block, since within one block `messages` holds only the first run's messages. Given the history and no prompt, it continues from the `get_order_status` result the failed run already has.
