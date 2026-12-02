@@ -656,7 +656,9 @@ the `PR Review Checks` cases included:
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
 - A Mistral link runs on `api.mistral.ai` with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe
-  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every
+  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`, which reasons only when
+  a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the model's
+  `MODEL_DECLARATIONS` entry sends `reasoning_effort: "high"`. OpenCode 2.2.5 types every
   Mistral 402, such as a spent Vibe budget (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit
   or a `3505` lack of capacity, and types one that outlasts its retries `provider.rate-limit`; see Mistral's
   [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after

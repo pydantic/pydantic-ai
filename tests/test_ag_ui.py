@@ -72,6 +72,7 @@ from pydantic_ai import (
     UploadedFile,
     UserPromptPart,
     VideoUrl,
+    _utils,
     capture_run_messages,
 )
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
@@ -157,6 +158,7 @@ with try_import() as imports_successful:
         SystemMessage,
         TextInputContent,
         TextMessageContentEvent,
+        TextMessageEndEvent,
         TextMessageStartEvent,
         Tool,
         ToolCall,
@@ -830,6 +832,111 @@ async def test_run_stream_error_closes_open_tool_call() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+async def _run_with_on_error_override(error_events: list[BaseEvent]) -> list[EventType]:
+    """Event types of a run whose `on_complete` raises, with an `on_error` override that yields only `error_events`."""
+
+    class CustomErrorEventStream(AGUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
+            for event in error_events:
+                yield event
+
+    class CustomErrorAdapter(AGUIAdapter[None, str]):
+        def build_event_stream(self) -> AGUIEventStream[None, str]:
+            return CustomErrorEventStream(self.run_input, accept=self.accept)
+
+    def fail_to_save(result: AgentRunResult[Any]) -> None:
+        raise ValueError('database is down')
+
+    agent = Agent(TestModel(custom_output_text='hello'))
+    adapter = CustomErrorAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Hello')))
+    return [event.type async for event in adapter.run_stream(on_complete=fail_to_save)]
+
+
+async def test_on_error_override_run_error_ends_stream() -> None:
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_error` override yields without calling `super()`.
+
+    The AG-UI client rejects any event after `RUN_ERROR`. See #15354.
+    """
+    expected = snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_ERROR,
+        ]
+    )
+    assert await _run_with_on_error_override([RunErrorEvent(message='Something went wrong')]) == expected
+    assert await _run_with_on_error_override([BaseEvent(type=EventType.RUN_ERROR)]) == expected
+
+
+async def test_on_error_override_without_run_error_keeps_run_finished() -> None:
+    """An `on_error` override that turns the error into a text message still ends with `RUN_FINISHED`."""
+    assert await _run_with_on_error_override(
+        [
+            TextMessageStartEvent(message_id='error', role='assistant'),
+            TextMessageContentEvent(message_id='error', delta='Something went wrong'),
+            TextMessageEndEvent(message_id='error'),
+        ]
+    ) == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_FINISHED,
+        ]
+    )
+
+
+async def test_on_cancel_run_error_ends_stream() -> None:
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_cancel` callback yields."""
+
+    async def on_cancel(cancelled: RunCancelled) -> AsyncIterator[BaseEvent]:
+        yield RunErrorEvent(message='Cancelled')
+
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    adapter = AGUIAdapter(agent=_cancelling_agent(), run_input=run_input, ag_ui_version='0.1.10')
+    assert [event.type async for event in adapter.run_stream(on_cancel=on_cancel)] == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TOOL_CALL_START,
+            EventType.TOOL_CALL_ARGS,
+            EventType.TOOL_CALL_END,
+            EventType.TOOL_CALL_RESULT,
+            EventType.RUN_ERROR,
+        ]
+    )
+
+
+async def test_aclose_finalizes_native_stream_in_the_closing_task() -> None:
+    """Closing the AG-UI stream early finalizes the native stream before `aclose()` returns, in the task that closes it."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    async def native_stream() -> AsyncIterator[NativeEvent]:
+        try:
+            yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        finally:
+            finalized_in.append(asyncio.current_task())
+
+    event_stream = AGUIEventStream[None, str](create_input(UserMessage(id='msg_1', content='Hello')))
+    stream = event_stream.transform_stream(native_stream())
+    assert [(await anext(stream)).type for _ in range(2)] == snapshot(
+        [EventType.RUN_STARTED, EventType.TEXT_MESSAGE_START]
+    )
+
+    await _utils.aclose_if_supported(stream)
+
+    assert finalized_in == [asyncio.current_task()]
 
 
 async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
