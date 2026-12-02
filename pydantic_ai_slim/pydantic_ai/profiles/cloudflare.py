@@ -32,6 +32,9 @@ def cloudflare_model_profile(model_name: str) -> ModelProfile | None:
             supports_json_schema_output=is_llama_4_scout,
             supports_json_object_output=False,
             openai_supports_strict_tool_definition=False,
+            # Workers AI takes no `file` parts, so a document is refused
+            # before the request, like the generic flag says.
+            openai_chat_supports_document_input=False,
             # Each chunk counts its own tokens, and the last chunk counts the whole response.
             openai_chat_streaming_repeats_usage_totals=True,
         ),
