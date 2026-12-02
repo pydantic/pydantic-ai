@@ -211,8 +211,11 @@ def owned_toolsets(
 
 def _describe_error(error: BaseException) -> str:
     """`error` as `Type: message`, looking through the exception groups that task groups raise."""
-    while isinstance(error, BaseExceptionGroup) and error.exceptions:
-        error = error.exceptions[0]
+    while isinstance(error, BaseExceptionGroup):
+        group: BaseExceptionGroup[BaseException] = error
+        if not group.exceptions:
+            break
+        error = group.exceptions[0]
     return f'{type(error).__name__}: {error}'
 
 

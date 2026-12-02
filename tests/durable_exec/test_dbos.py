@@ -9239,6 +9239,7 @@ class _ActivationOperations(AbstractCapability[object]):
 
     def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
         self.id = capability_id
+        self.label = capability_id
         self.defer_loading = defer_loading
         if defer_loading:
             self.description = 'Loaded by the model.'
@@ -9246,12 +9247,12 @@ class _ActivationOperations(AbstractCapability[object]):
     @durable_operation('set_up')
     async def set_up(self, ctx: RunContext[object]) -> str:
         _activation_executions.append(f'{self.id}: set_up')
-        return self.id
+        return self.label
 
     @durable_operation('tear_down')
     async def tear_down(self, ctx: RunContext[object]) -> str:
         _activation_executions.append(f'{self.id}: tear_down')
-        return self.id
+        return self.label
 
     async def on_activate(self, ctx: RunContext[object]) -> None:
         await self.set_up(ctx)
