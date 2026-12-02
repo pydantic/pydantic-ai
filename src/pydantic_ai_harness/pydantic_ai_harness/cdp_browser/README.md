@@ -234,9 +234,9 @@ async def main():
                 await http.patch(f'{BROWSERS_URL}/{browser_id}', headers=HEADERS, json={'action': 'stop'})
 ```
 
-The browser is created for the run and nothing else uses it, so `cdp_context='default'` is the one to use: a
-[profile](https://docs.browser-use.com/cloud/guides/authentication) passed as `profileId` loads its sign-ins into the
-default context. A cloud browser is billed until it is stopped or its `timeout` (in minutes) passes, whether or not
+The browser is created for the run and nothing else uses it, so the example opens its tab in the default context
+with `cdp_context='default'`. That is also where a
+[profile](https://docs.browser-use.com/cloud/guides/authentication) passed as `profileId` loads its sign-ins. A cloud browser is billed until it is stopped or its `timeout` (in minutes) passes, whether or not
 anything is connected to it.
 
 ## Two of them

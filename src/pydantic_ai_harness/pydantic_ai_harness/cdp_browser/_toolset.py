@@ -283,7 +283,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         try:
             if endpoint is not None:
                 self._client = await stack.enter_async_context(attach_chrome(endpoint))
-                tab = await self._open_tab(self._client, create_tab=True, new_context=self.cdp_context == 'new')
+                tab = await self._open_tab(self._client, create_tab=True, new_context=self.cdp_context != 'default')
             else:
                 tab = await self._launch(stack, effective_headless, attach)
             use_overlay = (not effective_headless) if self.overlay is None else self.overlay
