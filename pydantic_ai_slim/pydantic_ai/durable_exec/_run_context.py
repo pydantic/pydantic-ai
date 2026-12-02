@@ -73,6 +73,7 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # already makes `None` mean "not available here". `_run_held_toolsets` is the same: a unit may run
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit.
+# `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -84,6 +85,7 @@ _NONE_UNLESS_ATTACHED = (
     '_run_capabilities_by_id',
     '_run_held_toolsets',
     '_dispatched_tool_name',
+    '_answered_by',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,

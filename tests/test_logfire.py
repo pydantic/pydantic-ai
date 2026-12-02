@@ -32,7 +32,13 @@ from pydantic_ai import (
 )
 from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    Hooks,
+    ProcessHistory,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import (
@@ -49,7 +55,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
-from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -4439,6 +4445,73 @@ def test_deferral_approval_required_v5(capfire: CaptureLogfire) -> None:
             },
         }
     )
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('decision', ['approved', 'approved-unattributed', 'denied'])
+def test_approval_answered_by_on_execute_tool_span(
+    capfire: CaptureLogfire, decision: Literal['approved', 'approved-unattributed', 'denied'], include_content: bool
+) -> None:
+    """`answered_by` is recorded on the resumed call's `execute_tool` span as identity, whatever `include_content` says.
+
+    A denied call never executes, so it has no `execute_tool` span to record it on.
+    """
+    agent = Agent(
+        TestModel(),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5, include_content=include_content))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x
+
+    first = agent.run_sync('Hello')
+    assert isinstance(first.output, DeferredToolRequests)
+    tool_call_id = first.output.approvals[0].tool_call_id
+    capfire.exporter.clear()
+
+    answered_by = {} if decision == 'approved-unattributed' else {tool_call_id: 'alice'}
+    approval = ToolDenied('No.') if decision == 'denied' else True
+    agent.run_sync(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={tool_call_id: approval}, answered_by=answered_by),
+    )
+
+    tool_spans = [s for s in _get_spans(capfire) if s['attributes'].get('gen_ai.operation.name') == 'execute_tool']
+    if decision == 'denied':
+        assert tool_spans == []
+    else:
+        [tool_span] = tool_spans
+        assert tool_span['attributes'].get('pydantic_ai.approval.answered_by') == (
+            None if decision == 'approved-unattributed' else 'alice'
+        )
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_handler_answered_by_on_execute_tool_span(capfire: CaptureLogfire) -> None:
+    """A handler's `answered_by` reaches the `execute_tool` span of the call it approves in the same run."""
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(
+            approvals={call.tool_call_id: True for call in requests.approvals},
+            answered_by={call.tool_call_id: 'policy' for call in requests.approvals},
+        )
+
+    agent = Agent(
+        TestModel(),
+        capabilities=[HandleDeferredToolCalls(handler), Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x
+
+    agent.run_sync('Hello')
+
+    tool_spans = [s for s in _get_spans(capfire) if s['attributes'].get('gen_ai.operation.name') == 'execute_tool']
+    assert [s['attributes'].get('pydantic_ai.approval.answered_by') for s in tool_spans] == ['policy']
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

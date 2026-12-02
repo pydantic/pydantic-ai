@@ -578,6 +578,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _answered_by: str | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
+    approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
