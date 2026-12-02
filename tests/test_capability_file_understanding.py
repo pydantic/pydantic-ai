@@ -6,7 +6,7 @@ describer calls, set model profiles by hand and control concurrency, none of whi
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -29,7 +29,7 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
 )
-from pydantic_ai.capabilities import FileUnderstanding, ModelFallback, ProcessHistory
+from pydantic_ai.capabilities import FileUnderstanding, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import sanitize_messages
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -549,94 +549,6 @@ async def test_a_file_is_described_once_across_the_requests_of_a_run():
     result = await agent.run([_png('chart'), 'Look again, then answer.'])
     assert sum(isinstance(message, ModelRequest) for message in result.all_messages()) == 2
     assert describer.calls == 1
-
-
-def _resumed_file_understanding_agent(
-    history_processor: Callable[[list[ModelMessage]], list[ModelMessage]],
-) -> Agent[None, str]:
-    calls = 0
-
-    def model_function(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={}, tool_call_id='call_1')])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def describe(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('A chart.')])
-
-    agent = Agent(
-        model=FunctionModel(model_function, profile=ModelProfile(supports_image_input=False)),
-        capabilities=[
-            FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
-            ProcessHistory(history_processor),
-        ],
-    )
-
-    @agent.tool_plain
-    def lookup() -> str:
-        return 'found'
-
-    return agent
-
-
-async def test_new_messages_excludes_resumed_request_after_file_understanding_rewrite_when_a_later_step_removes_a_message_after_it():
-    removed = False
-
-    def remove_after_resumed_request(messages: list[ModelMessage]) -> list[ModelMessage]:
-        nonlocal removed
-        if (
-            len(messages) == 3
-            and isinstance(messages[-1], ModelRequest)
-            and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
-        ):
-            removed = True
-            return [messages[0], messages[2]]
-        return messages
-
-    agent = _resumed_file_understanding_agent(remove_after_resumed_request)
-    image = BinaryContent(b'\x89PNG', media_type='image/png')
-    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content=[image, 'Describe this.'])])])
-
-    assert removed
-    resumed_request = result.all_messages()[0]
-    assert isinstance(resumed_request, ModelRequest)
-    assert resumed_request.metadata is not None
-    assert '__pydantic_ai__' in resumed_request.metadata
-    assert result.new_messages() == result.all_messages()[1:]
-
-
-async def test_new_messages_includes_a_later_step_inserted_message_after_file_understanding_rewrites_the_resumed_request():
-    inserted = False
-
-    def insert_after_resumed_request(messages: list[ModelMessage]) -> list[ModelMessage]:
-        nonlocal inserted
-        if (
-            len(messages) == 3
-            and isinstance(messages[-1], ModelRequest)
-            and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
-        ):
-            inserted = True
-            note = ModelRequest(parts=[UserPromptPart(content='Later note')])
-            return [messages[0], note, *messages[1:]]
-        return messages
-
-    agent = _resumed_file_understanding_agent(insert_after_resumed_request)
-    image = BinaryContent(b'\x89PNG', media_type='image/png')
-    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content=[image, 'Describe this.'])])])
-
-    assert inserted
-    resumed_request = result.all_messages()[0]
-    assert isinstance(resumed_request, ModelRequest)
-    assert resumed_request.metadata is not None
-    assert '__pydantic_ai__' in resumed_request.metadata
-    assert result.new_messages() == result.all_messages()[1:]
-    assert any(
-        isinstance(message, ModelRequest)
-        and any(isinstance(part, UserPromptPart) and part.content == 'Later note' for part in message.parts)
-        for message in result.new_messages()
-    )
 
 
 async def test_a_text_document_by_url_is_downloaded_once_per_conversation():

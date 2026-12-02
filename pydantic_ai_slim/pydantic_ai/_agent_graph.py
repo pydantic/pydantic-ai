@@ -4801,7 +4801,23 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         compacting failed, the rest of the preparation is skipped: the attempt fails with that error.
         """
         root_capability = ctx.deps.root_capability
-        processed_context = await root_capability.prepare_model_request(run_context, request_context)
+        history = ctx.state.message_history
+        resumed = ctx.deps.resumed_request
+        position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
+        length = len(history)
+        try:
+            processed_context = await root_capability.prepare_model_request(run_context, request_context)
+        finally:
+            # A hook can put a copy of the resumed request in its place through `ctx.messages`, as `FileUnderstanding`
+            # does to record a description, even on an attempt a later hook retries. Track the copy, so identity keeps
+            # finding it on later steps. Only in place: with a count change, the request may no longer be there.
+            if (
+                position is not None
+                and len(history) == length
+                and not any(m is resumed for m in history)
+                and isinstance(replacement := history[position], _messages.ModelRequest)
+            ):
+                ctx.deps.resumed_request = replacement
         _raise_if_output_submitted(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
@@ -7557,9 +7573,9 @@ def _first_new_message_index(
     progressively looser fallbacks, each robust to a different kind of mutation:
 
     1. Object identity (`is`) — survives reordering, insertion, and removal of *other* messages.
+       It also follows a `prepare_model_request` hook's in-place replacement of the request.
     2. Value match (`_is_same_request`) — survives loss of identity (e.g. a deep-copying
-       processor) as long as its parts, timestamp, instructions and caller metadata match;
-       framework metadata is ignored.
+       processor) as long as the request's fields are unchanged.
     3. Position (`resumed_request_index`, pinned while preparing the request) — survives an
        in-place rebuild that changes the request's fields (e.g. system-prompt reinjection),
        which defeats both matches above.
@@ -7594,13 +7610,9 @@ def _is_same_request(message: _messages.ModelMessage, request: _messages.ModelRe
         return True
     # Intentionally excludes `run_id`: the resumed request may not have `run_id` set yet when
     # this comparison is performed.
-    # Capabilities can add framework metadata to a copy after the request was tracked. Retain
-    # caller metadata as an equality constraint, but ignore the framework-owned namespace.
-    message_metadata = {key: value for key, value in (message.metadata or {}).items() if key != '__pydantic_ai__'}
-    request_metadata = {key: value for key, value in (request.metadata or {}).items() if key != '__pydantic_ai__'}
     return (
         message.parts == request.parts
         and message.timestamp == request.timestamp
         and message.instructions == request.instructions
-        and message_metadata == request_metadata
+        and message.metadata == request.metadata
     )
