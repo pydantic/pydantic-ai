@@ -11,7 +11,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime as _datetime
@@ -43,6 +43,7 @@ from pydantic_ai import (
     ModelRequestContext,
     ModelResponse,
     ModelResponsePart,
+    ModelResponseRejectedEvent,
     ModelResponseStreamEvent,
     OutputToolCallEvent,
     OutputToolResultEvent,
@@ -8327,6 +8328,79 @@ async def test_stream_cancelled_at_any_point_leaves_no_task_behind(
                 assert len([m for m in messages if isinstance(m, ModelResponse)]) <= 1
 
     await assert_cancellation_leaks_no_tasks(consume)
+
+
+@contextmanager
+def _eager_task_factory() -> Generator[None]:
+    """Run the block with `asyncio.eager_task_factory` set on the running event loop."""
+    assert sys.version_info >= (3, 12)
+    loop = asyncio.get_running_loop()
+    task_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(task_factory)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='`asyncio.eager_task_factory` needs Python 3.12')
+@pytest.mark.parametrize('entry', ['run_stream', 'iter'])
+async def test_stream_under_eager_task_factory(entry: Literal['run_stream', 'iter']):
+    """An eager task factory opens the model stream while the task that opens it is still being created.
+
+    Not a VCR test: the task factory, not the response, decides when the stream is opened.
+    """
+    agent = Agent(TestModel(custom_output_text='hello back'))
+
+    with _eager_task_factory():
+        if entry == 'run_stream':
+            async with agent.run_stream('hello') as result:
+                text = [chunk async for chunk in result.stream_text(delta=True, debounce_by=None)]
+        else:
+            async with agent.iter('hello') as run:
+                user_prompt = run.next_node
+                assert Agent.is_user_prompt_node(user_prompt)
+                node = await run.next(user_prompt)
+                assert Agent.is_model_request_node(node)
+                async with node.stream(run.ctx) as stream:
+                    text = [chunk async for chunk in stream.stream_text(delta=True, debounce_by=None)]
+
+    assert ''.join(text) == 'hello back'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='`asyncio.eager_task_factory` needs Python 3.12')
+async def test_stream_rejection_under_eager_task_factory():
+    """A streamed response a hook rejects is reported under an eager task factory too.
+
+    Reporting it waits on the task the hook ran in. Not a VCR test: the task factory decides when that task starts, and
+    the hook what it rejects.
+    """
+
+    @dataclass
+    class RejectsFirst(AbstractCapability[None]):
+        rejected: bool = False
+
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            if not self.rejected:
+                self.rejected = True
+                raise ModelRetry('Again, please.')
+            return response
+
+    agent = Agent(TestModel(custom_output_text='hello back'), deps_type=NoneType, capabilities=[RejectsFirst()])
+    rejected: list[ModelResponseRejectedEvent] = []
+
+    with _eager_task_factory():
+        async with agent.iter('hello') as run:
+            async for node in run:
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        rejected.extend([e async for e in stream if isinstance(e, ModelResponseRejectedEvent)])
+
+    assert run.result is not None
+    assert run.result.output == 'hello back'
+    assert [(event.response.text, event.run_step) for event in rejected] == [('hello back', 1)]
 
 
 # endregion
