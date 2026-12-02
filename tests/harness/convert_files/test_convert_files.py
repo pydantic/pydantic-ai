@@ -292,26 +292,75 @@ class TestConvertFiles:
         assert _images(recorder.requests[0])[0].data == _images(recorder.requests[1])[0].data
 
     async def test_max_cached_evicts_least_recently_used(self, capfire: CaptureLogfire) -> None:
-        async def hits(max_cached: int) -> list[object]:
-            capfire.exporter.clear()
-            recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
-            agent = Agent(
-                recorder.model,
-                capabilities=[ConvertFiles(max_cached=max_cached), Instrumentation(settings=InstrumentationSettings())],
-            )
+        a, b, c = _heic((200, 30, 30)), _heic((30, 200, 30)), _heic((30, 30, 200))
+        assert len({a.data, b.data, c.data}) == 3
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        agent = Agent(
+            recorder.model,
+            capabilities=[ConvertFiles(max_cached=2), Instrumentation(settings=InstrumentationSettings())],
+        )
 
-            @agent.tool_plain
-            def noop() -> str:
-                return 'ok'
+        # Fill both slots (A, B), promote A to most recently used, then insert C so B is evicted instead of A.
+        for image in (a, b, a, c, a, b):
+            await agent.run(['look', image])
 
-            await agent.run(['look', _heic((200, 30, 30)), _heic((30, 200, 30))])
-            return [a['convert_files.cache_hit'] is True for a in _convert_spans(capfire)]
+        hits: list[bool] = [span['convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
+        assert hits == [False, False, True, False, True, False]
 
-        assert await hits(2) == [False, False, True, True]
-        # The two images of a request are converted together, so which one the single slot keeps is not fixed.
-        one = await hits(1)
-        assert one[:2] == [False, False]
-        assert sorted(one[2:]) == [False, True]
+    async def test_max_cached_bytes_evicts_least_recently_used(self, capfire: CaptureLogfire) -> None:
+        a, b, c = _heic((200, 30, 30)), _heic((30, 200, 30)), _heic((30, 30, 200))
+        probe = _Recorder(_profile('image/jpeg', 'image/png'))
+        await Agent(probe.model, capabilities=[ConvertFiles()]).run(['look', a, b, c])
+        sizes = [len(item.data) for item in _images(probe.requests[0])]
+        # Budget holds any two converted images, but not all three.
+        budget = max(sizes[0] + sizes[1], sizes[0] + sizes[2])
+        assert budget < sum(sizes)
+
+        capfire.exporter.clear()
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        agent = Agent(
+            recorder.model,
+            capabilities=[ConvertFiles(max_cached_bytes=budget), Instrumentation(settings=InstrumentationSettings())],
+        )
+
+        for image in (a, b, a, c, a, b):
+            await agent.run(['look', image])
+
+        hits: list[bool] = [span['convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
+        assert hits == [False, False, True, False, True, False]
+
+    async def test_max_cached_bytes_skips_oversized_entry_without_evicting_existing(
+        self, capfire: CaptureLogfire
+    ) -> None:
+        small = BinaryContent(_image('BMP', (200, 30, 30)), media_type='image/bmp')
+        # A 64x64 gradient produces a larger PNG than the 16x16 solid BMP.
+        large_img = Image.new('RGB', (64, 64))
+        large_img.putdata([((i * 7) % 256, (i * 13) % 256, (i * 29) % 256) for i in range(64 * 64)])
+        large_buf = io.BytesIO()
+        large_img.save(large_buf, format='BMP')
+        large = BinaryContent(large_buf.getvalue(), media_type='image/bmp')
+
+        probe = _Recorder(_profile('image/png'))
+        await Agent(probe.model, capabilities=[ConvertFiles()]).run(['look', small, large])
+        small_size, large_size = (len(item.data) for item in _images(probe.requests[0]))
+        assert small_size < large_size
+
+        capfire.exporter.clear()
+        recorder = _Recorder(_profile('image/png'))
+        agent = Agent(
+            recorder.model,
+            capabilities=[
+                ConvertFiles(max_cached_bytes=small_size),
+                Instrumentation(settings=InstrumentationSettings()),
+            ],
+        )
+
+        # `small` is cached; `large` exceeds the budget so it is skipped without evicting `small`.
+        for image in (small, large, large, small):
+            await agent.run(['look', image])
+
+        hits: list[bool] = [span['convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
+        assert hits == [False, False, False, True]
 
     async def test_format_outside_the_raster_allowlist_is_sent_unchanged(self, capfire: CaptureLogfire) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))
@@ -357,6 +406,23 @@ class TestConvertFiles:
     async def test_max_cached_zero_or_less_keeps_nothing(self, capfire: CaptureLogfire, max_cached: int) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
         capability = ConvertFiles(max_cached=max_cached)
+        agent = Agent(recorder.model, capabilities=[capability, Instrumentation(settings=InstrumentationSettings())])
+
+        @agent.tool_plain
+        def noop() -> str:
+            return 'ok'
+
+        await agent.run(['look', _heic()])
+
+        assert [a['convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, False]
+        assert _format(_images(recorder.requests[1])[0]) == 'JPEG'
+
+    @pytest.mark.parametrize('max_cached_bytes', [0, -1])
+    async def test_max_cached_bytes_zero_or_less_keeps_nothing(
+        self, capfire: CaptureLogfire, max_cached_bytes: int
+    ) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
+        capability = ConvertFiles(max_cached_bytes=max_cached_bytes)
         agent = Agent(recorder.model, capabilities=[capability, Instrumentation(settings=InstrumentationSettings())])
 
         @agent.tool_plain

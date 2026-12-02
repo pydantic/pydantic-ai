@@ -74,6 +74,10 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
     again each turn, so the same image would otherwise be converted on every request. Not used under a durable
     execution engine, where the recorded operation takes its place."""
 
+    max_cached_bytes: int = 64 << 20
+    """Total bytes of converted images to keep in the cache (64 MiB by default); `0` keeps none. An image larger
+    than this is not cached, and older entries are evicted until both `max_cached` and `max_cached_bytes` hold."""
+
     max_pixels: int = 25_000_000
     """Images with more pixels than this (width times height) are sent as they are, without being decoded."""
 
@@ -81,6 +85,7 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
     """One per agent by default: two resolve to one through `combine`, which keeps the last."""
 
     _cache: OrderedDict[_Key, bytes] = field(default_factory=OrderedDict[_Key, bytes], init=False, repr=False)
+    _cached_bytes: int = field(default=0, init=False, repr=False)
 
     async def prepare_model_request(
         self,
@@ -185,9 +190,14 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
         return BinaryContent(data=data, media_type=target, identifier=item.identifier)
 
     def _remember(self, key: _Key, data: bytes) -> None:
+        if self.max_cached <= 0 or self.max_cached_bytes <= 0 or len(data) > self.max_cached_bytes:
+            return
+        self._cached_bytes -= len(self._cache.pop(key, b''))
         self._cache[key] = data
-        while len(self._cache) > max(self.max_cached, 0) and self._cache:
-            self._cache.popitem(last=False)
+        self._cached_bytes += len(data)
+        while len(self._cache) > self.max_cached or self._cached_bytes > self.max_cached_bytes:
+            _, evicted = self._cache.popitem(last=False)
+            self._cached_bytes -= len(evicted)
 
 
 class _ImageConversionError(Exception):

@@ -114,7 +114,7 @@ With `ModelFallback`, each candidate is judged on its own profile, so one that r
 
 ## Caching
 
-History sends the original image on every turn, so converted images are kept in a bounded cache, keyed by a hash of the media type and bytes plus the target type. `max_cached` (default `128`) is the number of converted images to keep; the least recently used is dropped first, and `0` keeps none. The cache lives on the `ConvertFiles` instance, so one instance shared by several runs shares its cache. It is not used under a durable execution engine; see Durable execution below.
+History sends the original image on every turn, so converted images are kept in a bounded cache, keyed by a hash of the media type and bytes plus the target type. `max_cached` (default `128`) bounds the entry count and `max_cached_bytes` (default `64 << 20`, 64 MiB) bounds the total cached bytes; setting either to `0` keeps none. An image whose converted bytes exceed `max_cached_bytes` is skipped without evicting existing entries, and older entries are dropped least recently used first until both limits hold. The cache lives on the `ConvertFiles` instance, so one instance shared by several runs shares its cache. It is not used under a durable execution engine; see Durable execution below.
 
 ## Telemetry
 
@@ -133,6 +133,5 @@ Under a durable execution engine, each conversion runs as a durable operation na
 The image goes through the engine's payloads as base64, into the operation and back out as the converted image. On Temporal, the payload size limit applies, so an image larger than about 1.5 MB, or one whose converted copy is, fails the operation. History sends the original each turn, so the operation runs again on every request that carries the image, and the instance cache described above is not used: whether an operation is scheduled depends only on the messages, so a replay on another worker makes the same calls.
 
 Outside a durable engine, the conversion runs in a worker thread, so it does not block the event loop.
-
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/convert_files/).

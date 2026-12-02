@@ -39,9 +39,9 @@ if TYPE_CHECKING:
     )
     from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
+    from .convert_files import ConvertFiles
 
     # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
-    from .convert_files import ConvertFiles
     from .current_time import CurrentTime as CurrentTime  # pyright: ignore[reportDeprecated]
     from .day_ai import DayAI
     from .daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
