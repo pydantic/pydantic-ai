@@ -571,8 +571,9 @@ class DurableUnsupportedRunWorkflow:
             with simple_durable_agent.override(
                 capabilities=[*simple_durable_agent.root_capability.capabilities, DurableUnsupportedCapability()]
             ):
-                return (await simple_durable_agent.run('Hello')).output  # pragma: no cover
-        result = await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+                result = await simple_durable_agent.run('Hello')
+        else:
+            result = await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
         return result.output  # pragma: no cover
 
 
