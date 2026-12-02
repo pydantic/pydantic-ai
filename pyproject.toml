@@ -208,7 +208,9 @@ genai-prices = false
 pydantic-ai-harness = false
 logfire = false
 logfire-api = false
-# hatchet-sdk 2.0.0 was released on 2026-12-01; delete this once it is outside the 7-day window above.
+# hatchet-sdk 2.0.0, the `hatchet` extra's floor, was released on 2026-12-01, inside the 7-day window above.
+# TODO(DouweM): Remove after 2026-12-08 UTC, then run `uv lock` and
+# `uv lock --script .github/scripts/pydantic-ai-runner`.
 hatchet-sdk = "2026-12-02T00:00:00Z"
 logfire-sdk = false
 # k8s-agent-sandbox 1.0.11 is the `kubernetes` extra's floor: the release the backend is verified against.
