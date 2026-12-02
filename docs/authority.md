@@ -11,13 +11,12 @@ Everything the model reads was written by someone: your application, the user, a
 
 ## Where model-visible text comes from
 
-Every piece of text the model reads has a provenance record:
+Every piece of text the model reads records who wrote it, its *source*:
 
-- **Who wrote it**: the part's *source*. A source is one of [`OperatorSource`][pydantic_ai.messages.OperatorSource] (your code or configuration), [`UserSource`][pydantic_ai.messages.UserSource], [`ModelSource`][pydantic_ai.messages.ModelSource] (a judge, a sub-agent or a summarizer), [`ToolResultSource`][pydantic_ai.messages.ToolResultSource], [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] (a file read from a [workspace](workspace.md)) or [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] (text lowered to a capability's ceiling).
-- **What it was built from**: a judge that read the conversation, or a summary that read tool results, is only as trustworthy as what it read.
-- **Where its producer was configured**: a workspace path.
+- A message part's type says who wrote it: a [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] is the user's, a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] a tool's, a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] your application's.
+- A [capability part](capabilities/custom.md#capability-parts) carries its source explicitly: one of [`OperatorSource`][pydantic_ai.messages.OperatorSource] (your code or configuration), [`UserSource`][pydantic_ai.messages.UserSource], [`ModelSource`][pydantic_ai.messages.ModelSource] (a judge, a sub-agent or a summarizer), [`ToolResultSource`][pydantic_ai.messages.ToolResultSource], [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] (a file read from a [workspace](workspace.md)) or [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] (text lowered to a capability's ceiling). [Where the content came from](capabilities/custom.md#where-the-content-came-from) describes each.
 
-"Source" means a part's author, and only that. [Capability parts](capabilities/custom.md#capability-parts) carry their source explicitly, as [Where the content came from](capabilities/custom.md#where-the-content-came-from) describes.
+"Source" means a part's author, and only that. What the text was built from counts too, through its authority: a judge that read the conversation, or a summary that read tool results, is only as trustworthy as what it read.
 
 ## Authority levels
 
@@ -29,7 +28,7 @@ A piece of text has an *authority*, an [`Authority`][pydantic_ai.messages.Author
 | `'user'` | The user: their prompts and answers | In the user's turn, labelled as attached on the user's behalf when a capability sent it |
 | `'none'` | A model, a tool, a server, or a file nobody on your side wrote | As framed data in a tag on the user channel, with a note naming who wrote it and saying it isn't the user's or the application's |
 
-How each level is sent is fixed by the framework. Only an explicit argument in your own code raises an authority, such as `LocalWorkspace(authority=...)`; nothing the model or a server says can.
+How each level is sent is fixed by the framework. Only your own code raises an authority, such as a workspace's `path_authority=` naming a folder you wrote, or an [`OperatorSource`][pydantic_ai.messages.OperatorSource] you construct; nothing the model or a server says can.
 
 Four words describe the same thing from different sides, so the documentation keeps them apart:
 
@@ -56,7 +55,7 @@ The ceiling doesn't cover a capability's tool names and descriptions or its tool
 An instruction that becomes true partway through a conversation stays where it was added, rather than joining the instructions at the front, so the cached prefix stays valid. How it reaches the model depends on the model's API:
 
 - Where the API accepts a system message inside the conversation, it's sent as one, in the application's voice.
-- Everywhere else it's a `<system>`-tagged user message at the same position, and the instructions get a short announcement of what the tag means, so the model can tell the application's blocks from text that merely looks like one.
+- Everywhere else it's a `<system>`-tagged user message at the same position. Once the conversation has such a block or a note to explain, the system prompt starts with a short announcement of what the tag means, so the model can tell the application's blocks from text that merely looks like one ([When the announcement is sent](message-history.md#when-the-announcement-is-sent)).
 
 Pydantic AI renders text below `'operator'` authority in neither form, unless you build a `SystemPromptPart` out of untrusted content yourself: that renders in the application's voice whoever wrote it (see [Not a place for untrusted content](message-history.md#mid-conversation-system-prompts)). [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) has the details, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the trade-offs between them.
 
