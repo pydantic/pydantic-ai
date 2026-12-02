@@ -325,3 +325,24 @@ async def test_stream_response_after_abandonment_is_closed(allow_model_requests:
     endpoint.release.set()
     assert await anyio.to_thread.run_sync(endpoint.success.closed.wait, READINESS_WAIT_TIMEOUT)
     assert endpoint.attempts == 1
+
+
+async def test_abandonment_does_not_stop_another_clients_call(allow_model_requests: None, no_backoff: None):
+    """A call on another client, made from the thread of a request that was given up on, is not stopped."""
+    other = _StubEndpoint(failures=0)
+    other.release.set()
+    await model_request(other.model, [ModelRequest.user_text_prompt('hi')])
+
+    def call_other_client(**_: object) -> None:
+        other.client.converse(
+            modelId='us.amazon.nova-micro-v1:0', messages=[{'role': 'user', 'content': [{'text': 'hi'}]}]
+        )
+
+    endpoint = _StubEndpoint(failures=1)
+    endpoint.client.meta.events.register('before-send.bedrock-runtime', call_other_client)
+    with anyio.CancelScope() as scope:
+        endpoint.on_sent = scope.cancel
+        await _request(endpoint.model, 'converse')
+    endpoint.release.set()
+    assert await anyio.to_thread.run_sync(endpoint.finished.wait, READINESS_WAIT_TIMEOUT)
+    assert other.attempts == 2

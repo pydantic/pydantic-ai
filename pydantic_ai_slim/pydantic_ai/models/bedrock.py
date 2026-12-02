@@ -358,11 +358,11 @@ def _inject_extra_headers(params: _BotocoreRequestParams, context: dict[str, Any
         headers[key] = value
 
 
-def _stop_abandoned_request(**_: object) -> None:
+def _stop_abandoned_request(client_id: int, **_: object) -> None:
     # botocore creates each attempt's request right before sending it, retries included, so raising here sends no
     # attempt once the request was given up on. A `needs-retry` handler would check too early: botocore decides on a
     # retry, then sleeps before sending it, and the request can be given up on during that sleep.
-    if (active := _bedrock_call_var.get()) and active.abandoned.is_set():
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and active.abandoned.is_set():
         raise _RequestAbandoned
 
 
@@ -374,7 +374,7 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
         for operation in _BEDROCK_CALL_OPERATIONS:
             client.meta.events.register_first(
                 f'request-created.bedrock-runtime.{operation}',
-                _stop_abandoned_request,
+                functools.partial(_stop_abandoned_request, id(client)),
                 unique_id=f'pydantic-ai-stop-abandoned-request-{operation}',
             )
             client.meta.events.register_first(
