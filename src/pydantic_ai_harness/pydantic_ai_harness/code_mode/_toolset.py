@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import keyword
 import re
 import warnings
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
-from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
@@ -40,6 +40,7 @@ try:
     from pydantic_monty import (
         AbstractOS,
         AsyncMontyRemote,
+        ExternalModule,
         MontyComplete,
         MountDir,
         OsFunction,
@@ -65,6 +66,7 @@ from pydantic_ai_harness._code_tools import (
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
     MontyRunState,
+    MontySandbox,
     MontyStoresNoSessions,
     MontyTurnFailed,
     MontyTurnUnavailable,
@@ -72,10 +74,21 @@ from pydantic_ai_harness._monty_exec import (
     Snapshot,
     TurnComplete,
     TurnFeed,
+    WorkerFailure,
+    check_monty_sandbox,
     in_temporal_workflow,
+    module_attrs,
+    module_functions,
+    resolve_limits,
+    worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, renamed_duration_limit, warn_argument_renamed
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    renamed_duration_limit,
+    stacklevel_past_positional_shim,
+    warn_argument_renamed,
+)
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -103,10 +116,6 @@ CodeModeMount = MountDir | list[MountDir]
 _RETRY_VALUE_PREVIEW_CHARS = 120
 _RETRY_PREVIEW_ITEMS = 5
 _RETRY_SUMMARY_MAX_CHARS = 2000
-_TIME_LIMIT_MESSAGE = (
-    'The code ran longer than its time limit and was stopped, so the session was reset. '
-    'Re-run any imports, recreate any state you need, and make the code do less work per call.'
-)
 
 
 # One entry per limit `CodeModeResourceLimits` exposes, mapped to the wording Monty reports when
@@ -122,31 +131,12 @@ _SANDBOX_LIMIT_MARKERS = {
 }
 
 
-def _check_monty_sandbox_url(url: str) -> None:
-    """Reject URLs Monty's remote client cannot dial, before the first `run_code` call fails on them.
-
-    The error leaves the URL out, because it may carry credentials.
-    """
-    parts = urlsplit(url)
-    # Monty reads `ws://` and `wss://`, its schemes before 1.5, as `http://` and `https://`.
-    if parts.scheme not in ('http', 'https', 'ws', 'wss'):
-        raise UserError('`monty_sandbox` must be an `http://`, `https://`, `ws://`, or `wss://` URL.')
-    # The client calls one fixed gRPC method at the server root, so it rejects anything after the host.
-    if parts.path not in ('', '/') or '?' in url or '#' in url:
-        raise UserError(
-            '`monty_sandbox` must be the server root, such as `https://sandbox.example.com`, '
-            'without a path, query, or fragment.'
-        )
-
-
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 
 
 def monty_sandbox_from_url(
-    monty_sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None,
-    monty_sandbox_url: str | None,
-    owner: str,
-) -> str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None:
+    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str
+) -> MontySandbox | None:
     """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it."""
     if monty_sandbox_url is None:
         return monty_sandbox
@@ -195,7 +185,8 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
         'The positional form will be removed in the next breaking release.',
         category=HarnessDeprecationWarning,
-        stacklevel=4,  # this function, `__post_init__`, the dataclass `__init__`, then the caller
+        # this function, `__post_init__`, the dataclass `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
     )
     callback: Callable[..., object] = os_access
 
@@ -205,11 +196,47 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
     return handler
 
 
+def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
+    """The run's durability capabilities whose durable container is executing this code."""
+    return [
+        capability
+        for capability in ctx.capabilities.values()
+        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
+    ]
+
+
 def in_durable_execution(ctx: RunContext[object]) -> bool:
     """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return any(
-        isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-        for capability in ctx.capabilities.values()
+    return bool(_active_durability(ctx))
+
+
+def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
+    """`configured` without the elapsed-time limit when `run_code` executes in code a durable engine replays.
+
+    An elapsed timer may make the original run and replay take different branches, so they call tools in
+    another order. Inside a Temporal workflow `replayed` also covers the deprecated `TemporalAgent`, which
+    has no durability capability.
+    """
+    return configured | {'max_feed_duration_secs': None} if replayed else configured
+
+
+def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
+    """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
+
+    The errors the run's durable engine fails a diverged replay with, and `UserError`: a configuration
+    error the model can't fix, such as an engine refusing to wait for an external event, fails the run as
+    it does for a direct tool call, rather than reaching the model as a retry a `try/except` can hide.
+    """
+    capabilities = _active_durability(ctx)
+    if not capabilities:
+        return ()
+    return (
+        UserError,
+        *(
+            error_type
+            for capability in capabilities
+            for error_type in capability.engine_spec.nondeterminism_error_types
+        ),
     )
 
 
@@ -359,41 +386,16 @@ class CodeModeResourceLimits(TypedDict, total=False):
 
 # Without the deprecated key, which `__post_init__` renames.
 _RESOURCE_LIMIT_KEYS = frozenset(CodeModeResourceLimits.__annotations__) - {'max_duration_secs'}
+_DEFAULT_RESOURCE_LIMITS: CodeModeResourceLimits = {
+    'max_duration_seconds': 30,
+    'max_memory': 256 * 1024 * 1024,
+    'max_suspensions': 1000,
+}
 
 
 def _resolve_resource_limits(limits: CodeModeResourceLimits | Literal['unlimited'] | None) -> ResourceLimits:
     """Merge caller overrides onto the `run_code` backstop."""
-    if limits == 'unlimited':
-        return {}
-    overrides: CodeModeResourceLimits = {} if limits is None else limits
-    unknown = set(overrides) - _RESOURCE_LIMIT_KEYS
-    if unknown:
-        raise UserError(
-            f'Unknown `resource_limits` key(s): {sorted(unknown)}. Valid keys are {sorted(_RESOURCE_LIMIT_KEYS)}.'
-        )
-    # Read as `object` so values from untyped code are checked rather than trusted.
-    max_duration_seconds: object = overrides.get('max_duration_seconds', 30)
-    max_memory: object = overrides.get('max_memory', 256 * 1024 * 1024)
-    max_suspensions: object = overrides.get('max_suspensions', 1000)
-    # Monty stores each limit as an unsigned 64-bit integer, or seconds for the duration; anything else fails
-    # every snippet. An explicit `None` for memory or duration keeps reaching Monty, which reads it as no limit.
-    if not (type(max_suspensions) is int and 1 <= max_suspensions < 2**64):
-        raise UserError('`max_suspensions` must be an integer of at least 1 and below 2**64')
-    if not (
-        max_duration_seconds is None
-        or (
-            (type(max_duration_seconds) is int or isinstance(max_duration_seconds, float))
-            and 0 < max_duration_seconds < 2.0**64
-        )
-    ):
-        raise UserError('`max_duration_seconds` must be a positive number of seconds below 2**64')
-    if not (max_memory is None or (type(max_memory) is int and 0 < max_memory < 2**64)):
-        raise UserError('`max_memory` must be a positive integer number of bytes below 2**64')
-    return {
-        'max_feed_duration_secs': max_duration_seconds,
-        'max_memory': max_memory,
-        'max_suspensions': max_suspensions,
-    }
+    return resolve_limits(limits, keys=_RESOURCE_LIMIT_KEYS, defaults=_DEFAULT_RESOURCE_LIMITS)
 
 
 class _RunCodeArgs(RunCodeArgs):
@@ -510,12 +512,49 @@ def _jsonable_for_sandbox(value: Any) -> Any:
     return to_jsonable_python(value)
 
 
-_RUN_CODE_DESCRIPTION_HEAD = """\
+# Every module the sandbox imports, as `test_advertised_modules_cover_every_importable_module` checks against
+# Monty. The `run_code` description lists them, and `check_external_modules` refuses their top-level names, since
+# `import math` reaches Monty's module, never an external one of that name.
+_SANDBOX_MODULES = (
+    'sys',
+    'typing',
+    'asyncio',
+    'math',
+    'json',
+    're',
+    'unicodedata',
+    'datetime',
+    'time',
+    'random',
+    'os',
+    'pathlib',
+    'collections',
+    'itertools',
+    'functools',
+    'dataclasses',
+    'copy',
+    'base64',
+    'binascii',
+    'bisect',
+    'csv',
+    'decimal',
+    'fnmatch',
+    'hashlib',
+    'os.path',
+    'tomllib',
+    'annotationlib',
+    'colorsys',
+    'keyword',
+    'stat',
+    'statistics',
+)
+
+_RUN_CODE_DESCRIPTION_HEAD = f"""\
 Write and run Python code in a sandboxed environment.
 
 The sandbox uses Monty, a subset of Python. Key restrictions:
 - **No third-party libraries**: only the standard library modules listed below can be used
-- **Importable standard library modules**: `sys`, `typing`, `asyncio`, `math`, `json`, `re`, `unicodedata`, `datetime`, `time`, `random`, `os`, `pathlib`, `collections`, `itertools`, `functools`, `dataclasses`, `copy`, `base64`, `binascii`, `bisect`, `csv`, `decimal`, `fnmatch`, `hashlib`, `os.path`, `tomllib`, `annotationlib`, `colorsys`, `keyword`, `stat`, `statistics`. These must be imported before use, just like in regular Python."""
+- **Importable standard library modules**: {', '.join(f'`{name}`' for name in _SANDBOX_MODULES)}. These must be imported before use, just like in regular Python."""
 
 # Timing/OS restriction line, swapped depending on what host access the agent
 # configured. Three states, because `mount` and `os` enable different things:
@@ -590,7 +629,43 @@ def _policy_has_clock(os_policy: CodeModeOSPolicy | None) -> bool:
     return os_policy is not None and os_policy.get('datetime', 'call_host') != 'call_host'
 
 
-def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool) -> str:
+def _module_stubs(modules: Mapping[str, ExternalModule]) -> dict[str, str | None]:
+    """Each module in `modules` and each of its submodules, by dotted name, with its `.pyi` stubs."""
+    return {name: module.stubs for name, module, _ in module_attrs(modules)}
+
+
+def check_external_modules(modules: Mapping[str, ExternalModule]) -> None:
+    """Reject module names the sandbox can't import, and modules without the stubs the model and type checker read."""
+    for name in modules:
+        if not name.isidentifier() or keyword.iskeyword(name):
+            raise UserError(
+                f'`external_modules` key {name!r} is not a module name. '
+                'Use a top-level name and nest submodules as `ExternalModule` attributes.'
+            )
+        if name in _SANDBOX_MODULES:
+            raise UserError(
+                f'`external_modules` key {name!r} names a module Monty already provides, '
+                'so the sandbox would import that one. Pick another name.'
+            )
+    if missing := [name for name, stubs in _module_stubs(modules).items() if not stubs]:
+        raise UserError(
+            '`external_modules` entries need `.pyi` stubs, which the model and the type checker read. '
+            f'Missing for: {", ".join(map(repr, missing))}. Pass them as `ExternalModule(..., stubs=...)`.'
+        )
+
+
+def _host_modules_note(modules: Mapping[str, ExternalModule]) -> str:
+    """The `run_code` description line that tells the model which host modules it can import, with their stubs."""
+    if not modules:
+        return ''
+    blocks = '\n\n'.join(f'# {name}\n{stubs}' for name, stubs in _module_stubs(modules).items())
+    return (
+        '- **Host modules**: these modules can also be imported, and their functions run on the host, '
+        f'outside the sandbox:\n\n```python\n{blocks}\n```'
+    )
+
+
+def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool, host_modules: str) -> str:
     """Assemble the `run_code` base description with the right OS-access restriction line.
 
     `os` routes environment, clock, and filesystem calls; a `mount` alone only
@@ -598,6 +673,7 @@ def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool) -> str:
     clock access (the model would generate calls that fail and burn retries).
     `has_clock` says `os_policy` gives the sandbox a clock of its own, which the
     note then advertises instead of calling it unavailable or routed to `os`.
+    `host_modules` is the `external_modules` line, empty without any.
     """
     if has_os:
         restriction = _OS_ENABLED_WITH_CLOCK_NOTE if has_clock else _OS_ENABLED_NOTE
@@ -607,6 +683,8 @@ def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool) -> str:
         restriction = _NO_OS_WITH_CLOCK_NOTE if has_clock else _NO_OS_RESTRICTION
     if has_mount:
         restriction = f'{restriction}\n{_MOUNT_LIFETIME_NOTE}'
+    if host_modules:
+        restriction = f'{restriction}\n{host_modules}'
     return f'{_RUN_CODE_DESCRIPTION_HEAD}\n{restriction}\n{_RUN_CODE_DESCRIPTION_TAIL}'
 
 
@@ -821,6 +899,40 @@ def _started_calls_note(execution: RunCodeExecution) -> str:
     return f'\n\n{_describe_started_calls(execution.nested_calls, execution.nested_returns)}'
 
 
+_TIME_LIMIT_MESSAGE = (
+    'The code ran longer than its time limit and was stopped, so the session was reset. '
+    'Re-run any imports, recreate any state you need, and make the code do less work per call.'
+)
+# The REPL keeps state between snippets, so each retry says what the reset lost.
+_WORKER_FAILURE_ADVICE: dict[WorkerFailure, str] = {
+    'time_limit': _TIME_LIMIT_MESSAGE,
+    'crashed': 'The code crashed the sandbox worker and the session was reset. Revise the code and try again.',
+    'session_ended': (
+        'The sandbox session ended; state is lost. Re-run any imports, recreate any state '
+        'you need, and continue in a fresh session.'
+    ),
+    'connection_lost': (
+        'The sandbox connection was lost and the session was reset. Re-run any imports, '
+        'recreate any state you need, and try again.'
+    ),
+    'other': 'Code execution failed and the session was reset. Re-run any imports, recreate any state you need, and try again.',
+    'aborted': 'The code aborted inside the sandbox and the session was reset. Revise the code and try again.',
+}
+
+
+def _refuse_after_output(execution: RunCodeExecution) -> None:
+    """Refuse a sandbox call once the code submitted the final output, or had a submission blocked.
+
+    Code that caught the stop doesn't get to run more functions, including after a submission an output
+    guardrail blocked, which only `_submit_output` records.
+    """
+    if execution.output_submission is not None or isinstance(execution.run_ending_error, OutputBlocked):
+        raise RuntimeError(
+            'This code already submitted the final output, or had a submission blocked, so it cannot call more '
+            'functions.'
+        )
+
+
 def _raise_run_ending_error(execution: RunCodeExecution) -> None:
     """Re-raise the error that ends the run, which the snippet may have caught at its call site."""
     if execution.run_ending_error is not None:
@@ -961,6 +1073,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     See [`CodeMode.os_policy`][pydantic_ai_harness.CodeMode.os_policy].
     """
 
+    external_modules: Mapping[str, ExternalModule] | None = field(default=None, kw_only=True)
+    """Host modules sandboxed code can import, keyed by module name.
+
+    See [`CodeMode.external_modules`][pydantic_ai_harness.CodeMode.external_modules].
+    """
+
     monty_sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None = field(
         default=None, kw_only=True, repr=False
     )
@@ -1027,12 +1145,20 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     # step. Reset on `for_run` because each run gets a fresh instance.
     _warned_missing_return_schema: set[str] = field(default_factory=set[str], init=False, repr=False)
 
+    # Derived from `external_modules` in `__post_init__`.
+    _module_functions: dict[str, Callable[..., object]] = field(init=False, repr=False, compare=False)
+    _host_modules_note: str = field(init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         # Converted once here, so the copies `for_run` and `for_run_step` make do not warn again.
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')
         self.monty_sandbox_url = None
         self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeModeToolset')
+        modules = self.external_modules or {}
+        check_external_modules(modules)
+        self._module_functions = module_functions(modules)
+        self._host_modules_note = _host_modules_note(modules)
 
     @property
     def id(self) -> str | None:
@@ -1063,16 +1189,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         _resolve_resource_limits(self.resource_limits)
         if self.max_tool_calls < 1:
             raise UserError('`max_tool_calls` must be at least 1')
-        sandbox = self.monty_sandbox
-        if isinstance(sandbox, str):
-            _check_monty_sandbox_url(sandbox)
-            run_state = MontyRunState(monty_sandbox_url=sandbox, os_policy=self.os_policy)
-        elif sandbox is None or callable(sandbox):
-            run_state = MontyRunState(pool_factory=sandbox, os_policy=self.os_policy)
-        else:
-            raise UserError('`monty_sandbox` takes a URL or a function that returns the pool, not the pool itself.')
+        check_monty_sandbox(self.monty_sandbox)
         await self.wrapped.__aenter__()
-        self._run_state = run_state
+        self._run_state = MontyRunState(
+            sandbox=self.monty_sandbox, os_policy=self.os_policy, external_modules=self.external_modules
+        )
         self._repl = (
             None
             if self.repl_store is None
@@ -1198,11 +1319,17 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         has_mount = self.mount is not None
         has_clock = _policy_has_clock(self.os_policy)
         if self.dynamic_catalog:
-            description = _base_description(has_os=has_os, has_mount=has_mount, has_clock=has_clock)
+            description = _base_description(
+                has_os=has_os, has_mount=has_mount, has_clock=has_clock, host_modules=self._host_modules_note
+            )
             self._last_catalog = self._render_catalog(callable_defs)
         else:
             description = self._build_description(
-                callable_defs, has_os=has_os, has_mount=has_mount, has_clock=has_clock
+                callable_defs,
+                has_os=has_os,
+                has_mount=has_mount,
+                has_clock=has_clock,
+                host_modules=self._host_modules_note,
             )
             self._last_catalog = ''
 
@@ -1370,7 +1497,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         from pydantic_ai_harness.code_mode._capability import CodeMode  # imports this module
 
         capability = self.capability
-        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability.id, 'monty_turn') is None:
+        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability, 'monty_turn') is None:
             return None
         if self.monty_sandbox is None or self.os_access is not None:
             return None
@@ -1428,6 +1555,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         try:
             completed = await executor.run(start)
         except MontyStoresNoSessions:
+            raise
+        except executor.reraise:
+            # The durable engine fails the run with it, as it does for a direct tool call.
+            await run_state.reset()
             raise
         except BaseException as exc:
             retry = await self._feed_failure_retry(exc, run_state, execution, fresh_repl=fresh_repl)
@@ -1518,7 +1649,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         # Type-check only the first executed snippet. Monty's checker can reject valid later
         # snippets that reuse imports or pass a runtime-validated dict to a TypedDict parameter.
-        type_check = fresh_repl and bool(callable_defs)
+        type_check = fresh_repl and bool(callable_defs or self.external_modules)
         type_check_stubs = self._build_type_check_stubs(callable_defs) if type_check else None
 
         # One collector is reused across eager feeds. This keeps the same output cap and error
@@ -1527,9 +1658,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         in_workflow = in_temporal_workflow()
         configured = _resolve_resource_limits(self.resource_limits)
-        # `run_code` executes in workflow code and Temporal replays it. An elapsed timer may make the
-        # original run and replay take different branches, which Temporal cannot record.
-        limits = configured | {'max_feed_duration_secs': None} if in_workflow else configured
+        limits = _replay_safe_limits(configured, replayed=in_workflow or in_durable_execution(ctx))
+        reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, in_temporal_workflow=in_workflow):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
@@ -1539,11 +1669,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             valid_names=callable_defs,
             sequential_names=sequential_tools,
             global_sequential=global_sequential,
-            # The configured limit, kept inside a Temporal workflow too: Monty's elapsed-time
+            # The configured limit, kept under durable execution too: Monty's elapsed-time
             # check is dropped there for replay, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
             # Already converted in `__post_init__`; this narrows the field's type.
             os_handler=as_os_handler(self.os_access),
+            module_functions=self._module_functions,
+            module_call_guard=partial(self._module_call_guard, ctx, execution),
+            reraise=reraise,
         )
 
         async def run_feed() -> MontyComplete | TurnComplete:
@@ -1596,26 +1729,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         await run_state.reset()
         return f'\n\n{advice}'
 
-    @staticmethod
-    def _worker_failure_message(error: MontyFailure) -> str:
-        if error.kind == 'crashed':
-            return (
-                _TIME_LIMIT_MESSAGE
-                if error.timed_out
-                else 'The code crashed the sandbox worker and the session was reset. Revise the code and try again.'
-            )
-        if error.cause == 'turn_timeout':
-            return _TIME_LIMIT_MESSAGE
-        if error.cause in ('session_timeout', 'idle_timeout'):
-            return (
-                'The sandbox session ended; state is lost. Re-run any imports, recreate any state '
-                'you need, and continue in a fresh session.'
-            )
-        return (
-            'The sandbox connection was lost and the session was reset. Re-run any imports, '
-            'recreate any state you need, and try again.'
-        )
-
     async def _feed_failure_retry(
         self, error: BaseException, run_state: MontyRunState, execution: RunCodeExecution, *, fresh_repl: bool
     ) -> ModelRetry | None:
@@ -1649,40 +1762,23 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 reset_advice = await self._reset_for_runtime_error(failure, run_state)
                 _raise_escaped_tool_failed(failure, execution, reset_advice=reset_advice)
                 return _runtime_failure_retry(failure, execution, reset_advice=reset_advice)
-            case 'crashed' | 'disconnected':
-                # The worker died mid-feed (e.g. the code exhausted its memory or hit the
-                # request timeout) and the REPL state died with it; the pool replaces the
-                # worker transparently. Reset so the retry starts from a fresh,
-                # type-checked session.
-                await run_state.reset()
-                _raise_run_ending_error(execution)
-                return ModelRetry(f'{self._worker_failure_message(failure)}{_started_calls_note(execution)}')
             case 'not_stored':
                 # Retrying soon would meet the same refusal, so the run fails with the reason.
                 await run_state.reset()
                 raise UserError(failure.display)
-            case 'other':
-                # The session may have been invalidated by a host-side binding or protocol failure.
-                # Make the reset visible so the model can rebuild state on its next attempt.
+            case 'crashed' | 'disconnected' | 'other' | 'panic':  # pragma: no branch
+                # The worker, its connection, or the host failed rather than the code, so the REPL state
+                # can't be trusted: reset, and the retry starts from a fresh, type-checked session.
                 await run_state.reset()
                 _raise_run_ending_error(execution)
-                error_text = (
-                    failure.type_name if self.monty_sandbox is not None else f'{failure.type_name}: {failure.display}'
-                )
-                return ModelRetry(
-                    'Code execution failed and the session was reset. Re-run any imports, recreate '
-                    f'any state you need, and try again.\n{capture.prepend_to(error_text)}{_started_calls_note(execution)}'
-                )
-            case 'panic':  # pragma: no branch
-                # Convert a sandbox panic to a retry rather than end the run.
-                # A panic aborts the VM mid-execution, so the REPL's accumulated state cannot
-                # be trusted; drop it so the retry starts from a fresh, type-checked session.
-                await run_state.reset()
-                _raise_run_ending_error(execution)
-                return ModelRetry(
-                    'The code aborted inside the sandbox and the session was reset. Revise the code and try again.'
-                    f'{_started_calls_note(execution)}'
-                )
+                kind = worker_failure(failure)
+                message = _WORKER_FAILURE_ADVICE[kind]
+                if kind == 'other':
+                    # A remote pool's error text can carry its URL or credentials, so only the type is shown.
+                    remote = self.monty_sandbox is not None
+                    shown = failure.type_name if remote else f'{failure.type_name}: {failure.display}'
+                    message += f'\n{capture.prepend_to(shown)}'
+                return ModelRetry(f'{message}{_started_calls_note(execution)}')
 
     def _dispatch_tool_call(
         self,
@@ -1702,13 +1798,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         Refusing here means no task is created; the executor hands the error to the sandbox at
         the call site, so calls that already completed keep their recorded results.
         """
-        if execution.output_submission is not None or isinstance(execution.run_ending_error, OutputBlocked):
-            # Code that caught the stop doesn't get to run more tools after submitting, including a submission an
-            # output guardrail blocked, which only `_submit_output` records.
-            raise RuntimeError(
-                'This code already submitted the final output, or had a submission blocked, so it cannot call more '
-                'functions.'
-            )
+        _refuse_after_output(execution)
         original_name = tool.sanitized_to_original.get(sandbox_name, sandbox_name)
         tool_call_id = execution.next_tool_call_id(max_tool_calls=self.max_tool_calls)
         args = schema_arg_names(tool.callable_defs[sandbox_name], kwargs)
@@ -1723,6 +1813,22 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             if claimed is not None:
                 return speculation.adopt(ctx, execution, claimed, call_part)
         return self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
+
+    @asynccontextmanager
+    async def _module_call_guard(
+        self, ctx: RunContext[AgentDepsT], execution: RunCodeExecution, name: str
+    ) -> AsyncGenerator[None]:
+        """Refuse a host module call a tool call would be refused for, and bracket it for speculation.
+
+        Eager statements run while the model streams, so a module function waits for a parallel input
+        guard's verdict as a tool call does. It may write state a speculative read already saw, so it is
+        an unsafe call.
+        """
+        _refuse_after_output(execution)
+        if not await input_guardrails_allow(ctx):
+            raise RuntimeError(f'{name!r} did not run: an input guardrail did not allow the prompt.')
+        with self.speculation.unsafe_call() if self.speculation is not None else nullcontext():
+            yield
 
     async def _run_tool_call(
         self,
@@ -1802,10 +1908,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     @staticmethod
     def _build_description(
-        callable_defs: dict[str, ToolDefinition], *, has_os: bool, has_mount: bool, has_clock: bool
+        callable_defs: dict[str, ToolDefinition], *, has_os: bool, has_mount: bool, has_clock: bool, host_modules: str
     ) -> str:
         """Render the `run_code` description: base prose + TypedDicts + function signatures."""
-        base = _base_description(has_os=has_os, has_mount=has_mount, has_clock=has_clock)
+        base = _base_description(has_os=has_os, has_mount=has_mount, has_clock=has_clock, host_modules=host_modules)
         catalog = CodeModeToolset._render_catalog(callable_defs)
         if not catalog:
             return base

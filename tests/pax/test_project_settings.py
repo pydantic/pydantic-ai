@@ -395,9 +395,10 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'run.speculative_code_mode': True,
     'run.permissions': 'full',
     'run.instructions': 'Project rule.',
-    'accounts.pool': False,
+    'accounts.pool': True,
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
+    'run.decision_model': 'system-one:nimble',
 }
 """A non-default value for each key that waits for approval, by `/set` key."""
 
@@ -873,6 +874,16 @@ def test_the_banner_prints_a_project_path_as_written(tmp_path: Path) -> None:
     assert f'Project settings: {path}\n' in output.getvalue()
 
 
+def test_the_welcome_ends_with_a_blank_line(tmp_path: Path) -> None:
+    """The first prompt is set off from the welcome, the project report included.
+
+    Not a VCR test: the welcome is local console output, printed before any model request.
+    """
+    output = io.StringIO()
+    print_welcome(ProjectSettings(path=tmp_path / PROJECT_FILE), Console(file=output, width=300))
+    assert output.getvalue().endswith(f'Project settings: {tmp_path / PROJECT_FILE}\n\n')
+
+
 @pytest.mark.parametrize('flag', [True, False], ids=['with-launch-flags', 'without'])
 def test_project_command_keeps_the_launch_flags(tmp_path: Path, flag: bool) -> None:
     """A flag outranks the project file at startup, so approving or revoking does not replace its value."""
@@ -1053,3 +1064,12 @@ def test_the_banner_prints_unknown_keys_as_written_and_inert(tmp_path: Path) -> 
     text = output.getvalue()
     assert 'Ignoring unknown settings: [red]key[/red], esc\\x1b]0;title, line\\x0abreak\n' in text
     assert '\x1b' not in text
+
+
+def test_the_launch_banner_names_input_setup_in_its_static_hints() -> None:
+    output = io.StringIO()
+    print_welcome(ProjectSettings(), Console(file=output, width=300))
+    assert (
+        '/new starts a session; /resume restores one; /input sets up keys; /exit quits. Esc or Ctrl+C interrupts a turn.\n'
+        in output.getvalue()
+    )
