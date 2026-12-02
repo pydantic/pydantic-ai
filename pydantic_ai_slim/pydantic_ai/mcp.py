@@ -946,9 +946,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # The run a kept-alive stdio session was opened in, while that session is open. Its connection task runs
     # without it (see `_enter_client`), so the sampling handler reads it from here instead.
     _session_run_context: RunContext[object] | None = None
-    # The runs of the tool calls in flight, one entry per call. A kept-alive stdio session's sampling handler
-    # serves a request in the run that's calling a tool when there's only one such run (see `_sampling_run_context`).
-    _calling_run_contexts: list[RunContext[object]] | None = None
+    # While a kept-alive stdio session is open, the runs of the requests in flight on it, one entry per request and
+    # `None` for one made outside any run. Its sampling handler serves a request in the run making requests when
+    # that run is the only caller (see `_sampling_run_context`).
+    _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
@@ -1351,14 +1352,26 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     @asynccontextmanager
     async def _connected(self) -> AsyncGenerator[None]:
-        """Enter the toolset around a direct request to the server, refusing one that only resolves per run."""
+        """Enter the toolset around a direct request to the server, refusing one that only resolves per run.
+
+        On a kept-alive stdio session, the request's run is recorded while it's in flight (see `_sampling_run_context`).
+        """
         if self._resolves_per_run:
             raise exceptions.UserError(
                 f'{self.label} gets its `auth` or `headers` from the run context, so it can only connect to '
                 'the server as part of an agent run, or through the copy `await toolset.for_run(ctx)` returns.'
             )
         async with self:
-            yield
+            if (calling := self._calling_run_contexts) is None:
+                yield
+                return
+            run_context = get_current_run_context()
+            calling.append(run_context)
+            try:
+                yield
+            finally:
+                # By identity: `RunContext` equality compares `deps`, which needn't be comparable.
+                del calling[next(i for i, recorded in enumerate(calling) if recorded is run_context)]
 
     @property
     def _initialized(self) -> bool:
@@ -1407,8 +1420,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         server_info = mcp_field(init_result, 'server_info', mcp_types.Implementation)
         return server_info, init_result.capabilities, init_result.instructions
 
-    async def _enter_client(self, exit_stack: AsyncExitStack) -> RunContext[object] | None:
-        """Enter the client on `exit_stack`, and return the run a kept-alive stdio session was opened in."""
+    async def _enter_client(self, exit_stack: AsyncExitStack) -> tuple[bool, RunContext[object] | None]:
+        """Enter the client on `exit_stack`, and return whether it keeps the connection and the run it was opened in.
+
+        Only a kept-alive stdio session keeps its connection, and returns a run.
+        """
         transport = self.client.transport
         if isinstance(transport, MCPConfigTransport) and len(transport.config.mcpServers) == 1:
             transport = transport.transport
@@ -1420,7 +1436,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         session_run_context = get_current_run_context() if keeps_connection else None
         with set_current_run_context(None) if keeps_connection else nullcontext():
             await exit_stack.enter_async_context(self.client)
-        return session_run_context
+        return keeps_connection, session_run_context
 
     async def __aenter__(self) -> Self:
         if self._resolves_per_run:
@@ -1435,7 +1451,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 # once initialization fully succeeds, so `_initialized` can't see stale data from a
                 # session that got torn down mid-setup.
                 async with AsyncExitStack() as exit_stack:
-                    session_run_context = await self._enter_client(exit_stack)
+                    keeps_connection, session_run_context = await self._enter_client(exit_stack)
                     # A modern (sessionless) session has no `initialize` handshake, so server
                     # metadata comes from era-neutral client properties; older clients only populate
                     # `initialize_result`.
@@ -1467,6 +1483,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._server_capabilities = server_capabilities
                     self._instructions = instructions
                     self._session_run_context = session_run_context
+                    self._calling_run_contexts = [] if keeps_connection else None
             self._running_count += 1
         return self
 
@@ -1486,6 +1503,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._server_capabilities = None
                     self._instructions = None
                     self._session_run_context = None
+                    self._calling_run_contexts = None
                     self._cached_tools = None
                     self._cached_resources = None
                     self._cached_prompts = None
@@ -1644,7 +1662,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self, name: str, args: dict[str, Any], *, metadata: dict[str, Any] | None, use_task: bool
     ) -> CallToolResult:
         """Call a tool and return its successful result, raising per `tool_error_behavior` otherwise."""
-        async with self._connected(), self._calling_run():
+        async with self._connected():
             try:
                 if use_task:
                     result = await self._call_tool_as_task(name, args, metadata)
@@ -1688,42 +1706,27 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         return result
 
-    @asynccontextmanager
-    async def _calling_run(self) -> AsyncGenerator[None]:
-        """Record the current run as calling a tool for the duration of the call."""
-        if (run_context := get_current_run_context()) is None:
-            yield
-            return
-        if self._calling_run_contexts is None:
-            self._calling_run_contexts = []
-        self._calling_run_contexts.append(run_context)
-        try:
-            yield
-        finally:
-            # By identity: `RunContext` equality compares `deps`, which needn't be comparable.
-            calling = self._calling_run_contexts
-            del calling[next(i for i, recorded in enumerate(calling) if recorded is run_context)]
-
     def _sampling_run_context(self) -> RunContext[object] | None:
         """The run a sampling request on a kept-alive stdio session is served in.
 
-        stdio doesn't link a server's sampling request to the tool call it was sent during, so this is the run
-        calling a tool when exactly one run is, and otherwise the run that opened the session. When several runs
-        are calling tools, that may not be the run whose call sent the request, so the first time it happens the
-        toolset warns.
+        stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
+        requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
+        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
+        first time it happens the toolset warns.
         """
         calling = self._calling_run_contexts or []
-        # A run's tool calls each get their own `RunContext`, all with the run's `run_id`.
-        calling_runs = {run_context.run_id for run_context in calling}
-        if len(calling_runs) == 1:
+        # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
+        calling_runs = {run_context.run_id for run_context in calling if run_context is not None}
+        callers = len(calling_runs) + any(run_context is None for run_context in calling)
+        if callers == 1 and calling_runs:
             return calling[-1]
-        if len(calling_runs) > 1 and not self._warned_ambiguous_sampling_run:
+        if callers > 1 and not self._warned_ambiguous_sampling_run:
             self._warned_ambiguous_sampling_run = True
             warnings.warn(
-                f'{self.label} got a sampling request while several agent runs were calling its tools over one '
-                "kept-alive stdio connection, which doesn't say which tool call sent it, so it was served in the "
-                'run that opened the connection. Give each concurrent run its own stdio `MCPToolset`, or connect '
-                'over Streamable HTTP.',
+                f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
+                "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
+                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
+                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
                 UserWarning,
                 stacklevel=2,
             )
@@ -2212,7 +2215,7 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
             model_settings['stop_sequences'] = stop_sequences
 
         # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
-        # calling a tool on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
+        # making requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
         # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
         # own limiter, whose slot that run holds.
         run_context = get_current_run_context()

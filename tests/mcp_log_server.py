@@ -48,5 +48,37 @@ async def sample_text_in_pairs(ctx: Context) -> str:
     return 'sampled'
 
 
+_hold_in_flight: asyncio.Event | None = None
+_resource_sampled: asyncio.Event | None = None
+
+
+def _hold_events() -> tuple[asyncio.Event, asyncio.Event]:
+    global _hold_in_flight, _resource_sampled
+    if _hold_in_flight is None or _resource_sampled is None:
+        _hold_in_flight, _resource_sampled = asyncio.Event(), asyncio.Event()
+    return _hold_in_flight, _resource_sampled
+
+
+@mcp.tool()
+async def hold_until_sampled() -> str:
+    """Stay in flight until a read of `sampled://text` has sampled."""
+    in_flight, sampled = _hold_events()
+    in_flight.set()
+    # The test bounds the whole run with `READINESS_WAIT_TIMEOUT`.
+    await sampled.wait()
+    return 'held'
+
+
+@mcp.resource('sampled://text')
+async def sampled_text(ctx: Context) -> str:
+    """Ask the client's sampling model for a reply once a `hold_until_sampled` call is in flight."""
+    in_flight, sampled = _hold_events()
+    await in_flight.wait()
+    message = SamplingMessage(role='user', content=TextContent(type='text', text='Say hi'))
+    await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+    sampled.set()
+    return 'sampled'
+
+
 if __name__ == '__main__':
     mcp.run()
