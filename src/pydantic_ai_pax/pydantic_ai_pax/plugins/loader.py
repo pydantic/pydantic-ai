@@ -873,6 +873,13 @@ class SessionPlugins(Generic[DepsT]):
         entry = self._entry(name)
         _check_not_included(entry)
         _requested('enable', name)
+        self._process.allow(name)
+        # A project's declaration is never loaded this way: only the approval below lets it run, as `-x` refuses it.
+        if name not in self._project and not entry.declaration.enabled and self._entry(name).declaration.enabled:
+            # Only a launch limited to `only` held it off, so its own declaration loads and nothing is saved:
+            # a saved copy would outrank a built-in or drop-in declaration from then on.
+            await self._load_enabled(entry)
+            return
         declaration = entry.declaration.model_copy(update={'enabled': True})
         self._process.approve(name, declaration)
         self._process.store.save_plugin(declaration, requires=self._requirements(entry))
@@ -931,11 +938,14 @@ class SessionPlugins(Generic[DepsT]):
                 return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
         self._process.store.delete_plugin(name)
         shipped = self._project.get(name) or self._process.builtin.get(name)
-        if shipped is not None and shipped.enabled and self._entry(name).included_in is None:
+        # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
+        if shipped is not None and (restored := self._entry(name)).declaration.enabled and restored.included_in is None:
             await self.load(name)
         else:
             await self._load_released(entry)
         if shipped is None:
+            # Gone for good: an `only` limit handed to the next build must not name it.
+            self._process.disallow(name)
             return f'Removed {name}.{checkout_notice}'
         origin = 'declared by the project' if name in self._project else 'built in'
         return (
@@ -1079,6 +1089,7 @@ class SessionPlugins(Generic[DepsT]):
             raise
         requires = self._requirements(self._entry(name))
         store.save_plugin(staged.pop(name), requires=requires)
+        self._process.allow(name)
         _requested('add', name)
         await self._process.follow(name, origin=self, again=True)
         if existing is None:
@@ -1144,6 +1155,7 @@ class SessionPlugins(Generic[DepsT]):
             if any(entry.name == declaration.id for entry in self.entries()):
                 raise ValueError(f'Plugin {declaration.id} already exists; it has not been changed.')
             self._process.store.save_plugin(declaration, overwrite=False)
+        self._process.allow(declaration.id)
         _requested('add', declaration.id)
         await self._load_enabled(self._entry(declaration.id))
         await self._process.follow(declaration.id, origin=self, again=False)
