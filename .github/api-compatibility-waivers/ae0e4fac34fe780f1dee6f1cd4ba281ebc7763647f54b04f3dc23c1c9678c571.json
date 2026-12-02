@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Harness 0.x, additive: `PGTaskDurability.engine_spec` sets the new `DurabilityEngineSpec.replays_orchestrator_code` field to `True`, declaring the engine's existing replay semantics; nothing in this pull request reads the field, and every other field keeps its value.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14975"
+}

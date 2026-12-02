@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "Harness 0.x: `PGTaskDurability.engine_spec` sets the new `DurabilityEngineSpec.replays_orchestrator_code=True`, declaring the engine's existing replay semantics; nothing reads the field in this PR. It also carries `control_flow_error_types=(TaskSuspended,)` from #13274, which keeps its value; every other field keeps its value.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14975"
-}
