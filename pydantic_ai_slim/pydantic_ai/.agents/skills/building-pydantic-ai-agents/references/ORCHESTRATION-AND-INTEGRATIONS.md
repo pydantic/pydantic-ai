@@ -53,9 +53,16 @@ reply_agent = Agent(
 
 async def handle(message: str) -> str:
     triage = (await triage_agent.run(message)).output
-    approved = triage.category == 'refund' and (triage.amount or 0) <= 50  # the decision is code, not a model call
+    # the decision is code, not a model call; a missing amount or order goes to a person
+    approved = (
+        triage.category == 'refund'
+        and triage.order_id is not None
+        and triage.amount is not None
+        and triage.amount <= 50
+    )
     decision = 'approved' if approved else 'sent to a person for review'
-    prompt = f'Decision: the {triage.category} request for order {triage.order_id} was {decision}.\n\nCustomer message:\n{message}'
+    order = f' for order {triage.order_id}' if triage.order_id else ''
+    prompt = f'Decision: the {triage.category} request{order} was {decision}.\n\nCustomer message:\n{message}'
     return (await reply_agent.run(prompt)).output
 ```
 
