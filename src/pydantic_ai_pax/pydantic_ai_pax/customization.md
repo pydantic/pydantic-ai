@@ -149,7 +149,7 @@ The coding tools are themselves the built-in plugin named coder, shown by
 second Coder under another name. To change its options, declare coder again
 with the same name and different JSON; that replaces the built-in. Keep
 "repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.md or CLAUDE.md from the
+(pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.override.md, AGENTS.md, CLAUDE.md, or .claude/CLAUDE.md from the
 launch directory, and Coder's bundled RepoContext would load it again. Pax
 enables task delegation in the stock Coder plugin. When the active plugin
 capabilities change, Pax rebuilds its stock agent before the next prompt with
