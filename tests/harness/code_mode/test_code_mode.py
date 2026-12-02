@@ -3451,14 +3451,19 @@ class TestCodeMode:
         @agent.tool_plain
         def gen_image() -> ToolReturnMsg:
             """Generate an image."""
-            app: dict[str, Any] = {
-                'resource_uri': 'ui://charts/view',
-                'tool_input': {},
-                'result': {'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}], 'isError': False},
-                'toolset_id': 'charts',
-            }
             return ToolReturnMsg(
-                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'), metadata={'mcp_app': app}
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'),
+                metadata={
+                    'mcp_app': {
+                        'resource_uri': 'ui://charts/view',
+                        'tool_input': {},
+                        'result': {
+                            'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                            'isError': False,
+                        },
+                        'toolset_id': 'charts',
+                    }
+                },
             )
 
         await agent.run('test')
