@@ -137,7 +137,7 @@ def _installed(distribution: metadata.Distribution, prefix: Path) -> Installed:
         version=distribution.version,
         commit=archive[1] if archive else None if vcs is None else vcs['commit_id'],
         tool=(prefix / RECEIPT).is_file(),
-        extras=tool_extras(),
+        extras=tool_extras(prefix),
     )
 
 
@@ -208,7 +208,7 @@ class Update:
         Each package keeps the extras the install's own extras require of it, as `pydantic-ai-pax[groq]` does
         `pydantic-ai-slim[groq]`, read from the running build's metadata.
         """
-        extras = required_extras({tool_distribution(): set(self.extras)})
+        extras = required_extras({DISTRIBUTION: set(self.extras)})
         return ''.join(
             f'{self.requirement(with_extras(name, tuple(sorted(found))))}\n' for name, found in extras.items()
         )
@@ -632,7 +632,11 @@ class Updates:
     async def _moved_already(self, uv: str, update: Update) -> bool:
         """Whether another `clai2` session already installed the `pax` that `update` moves to."""
         moved = await self.tool(uv)
-        return moved is not None and _runs(moved, update.channel, update.target)
+        return (
+            moved is not None
+            and _runs(moved, update.channel, update.target)
+            and set(update.extras) <= set(moved.extras)
+        )
 
     async def _restart_into_moved(self, uv: str, update: Update) -> str:
         """Restart into the `pax` another `clai2` session moved to, as the move would after installing it.

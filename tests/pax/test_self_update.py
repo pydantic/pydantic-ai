@@ -787,14 +787,19 @@ async def test_a_pydantic_clai2_environment_installs_pax_as_its_own_tool(
     That is the install a `pydantic-ai-pax` environment runs, byte for byte. It replaces nothing the `clai2`
     processes running from the old environment use, so only processes running from the Pax environment hold it up.
     """
-    stable, main = Update(channel='stable', target='0.53.0'), Update(channel='main', target=NEWER)
+    stable, main = (
+        Update(channel='stable', target='0.53.0', extras=('groq',)),
+        Update(channel='main', target=NEWER, extras=('groq',)),
+    )
     commands = [stable.command(uv='uv', overrides=None), main.command(uv='uv', overrides=tmp_path)]
+    overrides = await anyio.to_thread.run_sync(main.overrides)
     assert self_update.moved_notice('abc') is None, 'only a `pydantic-clai2` environment has moved'
     tools, bin_dir = tmp_path / 'tools', tmp_path / 'bin'
     bin_dir.mkdir()
     _in_environment(monkeypatch, tools, 'pydantic-clai2')
     assert [stable.command(uv='uv', overrides=None), main.command(uv='uv', overrides=tmp_path)] == commands
-    assert commands[0][-1] == 'pydantic-ai-pax==0.53.0'
+    assert await anyio.to_thread.run_sync(main.overrides) == overrides
+    assert commands[0][-1] == 'pydantic-ai-pax[groq]==0.53.0'
     assert 'Start pax again.' in after_exit_script(['uv'], pid=42, overrides=None)
     uv = tmp_path / 'uv'
     uv.write_text(f'#!/bin/sh\ncase "$*" in "tool dir") echo {tools};; "tool dir --bin") echo {bin_dir};; esac\n')
@@ -967,6 +972,14 @@ async def test_a_pydantic_clai2_session_restarts_into_the_pax_another_one_moved_
         ('main', TOOL, SHA, SHA[:9], TOOL),
         # An older `clai2`, to which the `pax` another session moved to is an update too.
         ('stable', Installed(version='0.52.0', tool=True), '0.53.0', '0.53.0', stable),
+        # Extras already present on `pax` (or a superset of them) still restart without reinstalling.
+        (
+            'stable',
+            Installed(version='0.53.0', tool=True, extras=('groq',)),
+            '0.53.0',
+            '0.53.0',
+            Installed(version='0.53.0', tool=True, extras=('e2b', 'groq')),
+        ),
     ]
     for channel, current, target, label, there in cases:
         moved, ran = _updates([channel], current=current, fetch=lambda _, target=target: target)
@@ -994,16 +1007,30 @@ async def test_a_pydantic_clai2_session_restarts_into_the_pax_another_one_moved_
     windows.hand_off = lambda _: None
     assert (await windows.command([])).startswith('Installing Pax 0.53.0 (stable) in a new window once Pax exits.')
     assert (ran, windows.relaunch) == ([], None)
-    # A `pax` from another build, or from Git on `stable`, is not the one this session would move to.
+    # A `pax` from another build, from Git on `stable`, or missing an extra is not the one this session would move to.
     for other in (Installed(version='0.52.0', tool=True), Installed(version='0.53.0', commit=SHA, tool=True)):
         replaced, ran = _updates(['stable'], current=stable, fetch=lambda _: '0.53.0')
         replaced.tool = AsyncMock(return_value=other)
         assert await replaced.command([]) == 'Moved clai2 to pax 0.53.0 (stable). Restarting...'
         assert [command[-1] for command in ran] == ['pydantic-ai-pax==0.53.0']
+    missing_extra, ran = _updates(
+        ['stable'], current=Installed(version='0.53.0', tool=True, extras=('groq',)), fetch=lambda _: '0.53.0'
+    )
+    missing_extra.tool = AsyncMock(return_value=stable)
+    assert await missing_extra.command([]) == 'Moved clai2 to pax 0.53.0 (stable). Restarting...'
+    assert [command[-1] for command in ran] == ['pydantic-ai-pax[groq]==0.53.0']
 
 
-async def test_tool_build_reads_the_pax_environment_without_running_it(tmp_path: Path) -> None:
+async def test_tool_build_reads_the_pax_environment_without_running_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tools = tmp_path / 'tools'
+    legacy = tools / 'pydantic-clai2'
+    legacy.mkdir(parents=True)
+    (legacy / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-clai2", extras = ["modal"] }]\n'
+    )
+    _in_environment(monkeypatch, tools, 'pydantic-clai2')
     uv = tmp_path / 'uv'
     uv.write_text(f'#!/bin/sh\n[ "$*" = "tool dir" ] && echo {tools}\n')
     uv.chmod(0o755)
@@ -1013,8 +1040,10 @@ async def test_tool_build_reads_the_pax_environment_without_running_it(tmp_path:
     info.mkdir(parents=True)
     (info / 'METADATA').write_text('Metadata-Version: 2.1\nName: pydantic-ai-pax\nVersion: 0.53.0.dev1\n')
     (info / 'direct_url.json').write_text(json.dumps({'url': f'{BLEEDING_URL}/pydantic_ai_pax-{SHA}.tar.gz'}))
-    (environment / 'uv-receipt.toml').write_text('[tool]\n')
-    assert await tool_build(str(uv)) == Installed(version='0.53.0.dev1', commit=SHA, tool=True)
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n'
+    )
+    assert await tool_build(str(uv)) == Installed(version='0.53.0.dev1', commit=SHA, tool=True, extras=('groq',))
     uv.write_text('#!/bin/sh\nexit 2\n')
     assert await tool_build(str(uv)) is None
 

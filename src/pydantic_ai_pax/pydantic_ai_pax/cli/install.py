@@ -38,9 +38,10 @@ class _Receipt(TypedDict, total=False):
 _RECEIPT = TypeAdapter(_Receipt)
 
 
-def tool_distribution() -> str:
-    """The package this `uv tool` environment was installed from, which uv names the environment after."""
-    return LEGACY_DISTRIBUTION if Path(sys.prefix).name == LEGACY_DISTRIBUTION else DISTRIBUTION
+def tool_distribution(prefix: Path | None = None) -> str:
+    """The package the `uv tool` environment at `prefix` (defaulting to the running one) was installed from."""
+    root = Path(sys.prefix) if prefix is None else prefix
+    return LEGACY_DISTRIBUTION if root.name == LEGACY_DISTRIBUTION else DISTRIBUTION
 
 
 def command_name() -> str:
@@ -56,16 +57,17 @@ def agent_name() -> str:
     return 'pax'
 
 
-def tool_extras() -> tuple[str, ...]:
-    """The extras this `uv tool` environment installed Pax with, such as `groq` from `pydantic-ai-pax[groq]`.
+def tool_extras(prefix: Path | None = None) -> tuple[str, ...]:
+    """The extras the `uv tool` environment at `prefix` (defaulting to the running one) installed Pax with.
 
     Read from uv's receipt; none outside a `uv tool` environment or when the receipt cannot be read.
     """
+    root = Path(sys.prefix) if prefix is None else prefix
     try:
-        receipt = _RECEIPT.validate_python(tomllib.loads(Path(sys.prefix, RECEIPT).read_text(encoding='utf-8')))
+        receipt = _RECEIPT.validate_python(tomllib.loads((root / RECEIPT).read_text(encoding='utf-8')))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError):
         return ()
-    distribution = tool_distribution()
+    distribution = tool_distribution(root)
     requirements = receipt.get('tool', {}).get('requirements', [])
     found = {
         extra
