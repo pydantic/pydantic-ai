@@ -108,7 +108,7 @@ The span carries no prompt text. The final request itself shows as an ordinary m
 
 ## Composition
 
-- [`Coder`](coder.md) already bundles `WrapUpAtLimits()`. Pass `Coder(wrap_up_at_limits=...)` to configure it or `Coder(wrap_up_at_limits=False)` if you bind your own, so the final request doesn't receive two wrap-up prompts.
+- [`Coder`](coder.md) already bundles `WrapUpAtLimits()`. Pass `Coder(wrap_up_at_limits=...)` to configure it or `Coder(wrap_up_at_limits=False)` if you bind your own, so the final request doesn't receive two wrap-up prompts. When you bind a capability after `Coder` that spends from the run's usage before a request (such as `SummarizingCompaction`), pass `Coder(wrap_up_at_limits=False)` and list `WrapUpAtLimits()` after it so it sees what that capability spent.
 - [`WarnNearLimits`](compaction.md#warnnearlimits-warn-instead-of-rewrite) warns the model as limits approach. `WrapUpAtLimits` acts on the last request. Use both to have the model wind down first.
 - It decides on the usage when its hook runs. List it after capabilities that spend from the run's usage before a request, such as `SummarizingCompaction`, so it sees what they spent.
 - [Compaction](compaction.md) still runs on the final request. A strategy that makes a model request of its own, such as `SummarizingCompaction`, has no request left there and raises `UsageLimitExceeded`; wrap it in `FallbackCompaction(fallback_on=(UnexpectedModelBehavior, UsageLimitExceeded))` with a strategy that makes no model requests. Skipping compaction on the final request needs a core ordering hook ([#11454](https://github.com/pydantic/pydantic-ai/pull/11454)).

@@ -165,8 +165,11 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `cac
   (`detect_loops=DetectLoops(action='error')`) to configure it rather than binding a second copy next to
   `Coder`. `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. List your `ToolOutputLimits` **after** `Coder` so it sees raw returns;
-  listed before, it sees Coder's 64,000-char result. For `shell`, bands must sit under ~16,000 chars.
+  clash), each at its own trigger. When binding a compaction that makes model requests before a turn (such
+  as `SummarizingCompaction`) after `Coder`, pass `Coder(wrap_up_at_limits=False)` and list
+  `WrapUpAtLimits()` after it so it decides after the summary request is counted. List your
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
+  result. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:

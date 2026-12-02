@@ -184,8 +184,9 @@ Then capabilities that shape the run without adding tools:
 11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
    instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
    `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
-   the parent to raise. Pass `wrap_up_at_limits=False` to leave it out, or your own `WrapUpAtLimits` to use it in its
-   place.
+   the parent to raise. Pass `wrap_up_at_limits=False` to leave it out (including when you bind a capability that
+   makes model requests before a turn, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it), or
+   your own `WrapUpAtLimits` to use it in its place.
 12. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
 13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
@@ -383,7 +384,10 @@ trigger them sends the same requests it would send without them.
   ended a run early. Because `Coder`'s `delegate_task` child shares the parent's usage budget, reaching a limit
   inside a delegation still raises `UsageLimitExceeded` on the parent once the child spends the last request.
 
-Pass your own instance to configure either, or `False` to leave it out, for example when the agent binds its own:
+Pass your own instance to configure either, or `False` to leave it out, for example when the agent binds its own.
+When you bind a capability after `Coder` that spends from the run's usage before a request (such as
+`SummarizingCompaction`), pass `wrap_up_at_limits=False` and list your own `WrapUpAtLimits()` after it so it
+decides after that request is counted:
 
 ```python
 from pydantic_ai import Agent
