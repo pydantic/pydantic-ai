@@ -106,6 +106,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     _tool_search_addendum,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
+from tests.conftest import try_import
 
 _entered_toolsets: list[CodeModeToolset[Never]] = []
 
@@ -327,6 +328,13 @@ try:
     logfire_installed = True
 except ImportError:  # pragma: no cover
     logfire_installed = False
+
+with try_import() as fastmcp_installed:
+    from fastmcp import FastMCP
+    from fastmcp.tools import ToolResult as FastMCPToolResult
+    from mcp.types import ImageContent
+
+    from pydantic_ai.mcp import MCPToolset
 
 
 class TestCodeMode:
@@ -3423,15 +3431,10 @@ class TestCodeMode:
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
     async def test_run_code_span_redacts_nested_tool_return_binary_content(self, capfire: CaptureLogfire) -> None:
-        """`include_binary_content=False` redacts the image a nested tool return part carries in metadata."""
-
-        image_bytes = b'\x89PNG nested'
-        call_count = 0
+        """`include_binary_content=False` redacts a nested call's image in the return part `CodeMode` keeps for it."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
+            if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await gen_image()'})])
             return ModelResponse(parts=[TextPart('done')])
 
@@ -3447,25 +3450,60 @@ class TestCodeMode:
         def gen_image() -> ToolReturnMsg:
             """Generate an image."""
             return ToolReturnMsg(
-                return_value=BinaryContent(data=image_bytes, media_type='image/png'), metadata={'src': 'test'}
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'), metadata={'src': 'test'}
             )
 
-        result = await agent.run('test')
-        assert result.output == 'done'
+        await agent.run('test')
 
         spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
-        run_code_span = next(s for s in spans if s['attributes'].get('gen_ai.tool.name') == 'run_code')
-        result_attr = run_code_span['attributes']['gen_ai.tool.call.result']
-        # The wrapper's own return value is redacted to its media metadata.
-        assert result_attr['return_value']['mime_type'] == 'image/png'
-        assert 'data' not in result_attr['return_value']
-        # The nested part recorded in `metadata['tool_returns']` is redacted too, keeping its metadata.
-        tool_returns = result_attr['metadata']['tool_returns']
-        assert len(tool_returns) == 1
-        part = next(iter(tool_returns.values()))
-        assert part['metadata'] == {'src': 'test'}
-        assert part['content']['mime_type'] == 'image/png'
-        assert 'data' not in part['content']
+        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
+        [nested] = result['metadata']['tool_returns'].values()
+        assert (result['return_value'], nested['content'], nested['metadata']) == snapshot(
+            (
+                {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                {'src': 'test'},
+            )
+        )
+
+    @pytest.mark.skipif(not (logfire_installed and fastmcp_installed()), reason='logfire or fastmcp not installed')
+    @pytest.mark.parametrize('include_binary_content', [False, True])
+    async def test_run_code_span_omits_nested_mcp_app_binary_without_binary_content(
+        self, include_binary_content: bool, capfire: CaptureLogfire
+    ) -> None:
+        """A nested call's MCP Apps record drops the base64 it keeps in wire form, and only without binary content."""
+        server: FastMCP[None] = FastMCP('charts')
+
+        @server.tool(meta={'ui': {'resourceUri': 'ui://charts/view'}})
+        def chart() -> FastMCPToolResult:
+            return FastMCPToolResult(
+                content=[ImageContent.model_validate({'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'})]
+            )
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await chart()\n"ok"'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        settings = InstrumentationSettings(include_binary_content=include_binary_content)
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            toolsets=[MCPToolset(server, id='charts')],
+            capabilities=[CodeMode[object](), Instrumentation(settings=settings)],
+        )
+        # The MCP tool declares no output schema, which is all this test needs of it.
+        with _warnings.catch_warnings():
+            _warnings.filterwarnings('ignore', category=CodeModeReturnSchemaWarning)
+            await agent.run('Chart?')
+
+        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
+        [nested] = result['metadata']['tool_returns'].values()
+        assert nested['metadata']['mcp_app']['result']['content'] == (
+            snapshot([{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}])
+            if include_binary_content
+            else snapshot([{'type': 'image', 'mimeType': 'image/png'}])
+        )
 
     # ---------------------------------------------------------------------------
     # Error handling improvements

@@ -129,7 +129,7 @@ def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
 
 
 def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str]:
-    """An agent whose tool reports the image inside a `ToolReturnPart` nested in `ToolReturn.metadata`."""
+    """An agent whose tool keeps a nested tool's return part in its `ToolReturn.metadata`, as `CodeMode` does."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -140,8 +140,8 @@ def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str
 
     @agent.tool_plain
     def gen_image() -> ToolReturn:
-        part = ToolReturnPart(content=IMAGE, tool_call_id='nested', tool_name='gen_image')
-        return ToolReturn(return_value='stored', content=None, metadata={'part': part})
+        part = ToolReturnPart('draw', IMAGE, tool_call_id='nested', metadata={'thumbnail': IMAGE})
+        return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
 
     return agent
 
@@ -311,6 +311,37 @@ CASES = [
                 'return_value': REDACTED_IMAGE_PART,
                 'content': ['here it is', REDACTED_IMAGE_PART],
                 'metadata': {'img': REDACTED_IMAGE_PART},
+                'tools': None,
+                'kind': 'tool-return',
+            }
+        ),
+    ),
+    Case(
+        id='tool_return_part_in_tool_return_metadata',
+        build=tool_return_part_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=snapshot(
+            {
+                'return_value': 'stored',
+                'content': None,
+                'metadata': {
+                    'tool_returns': {
+                        'nested': {
+                            'tool_name': 'draw',
+                            'content': REDACTED_IMAGE_PART,
+                            'tool_call_id': 'nested',
+                            'tool_kind': None,
+                            'ui_visibility': None,
+                            'metadata': {'thumbnail': REDACTED_IMAGE_PART},
+                            'timestamp': IsStr(),
+                            'outcome': 'success',
+                            'retry': None,
+                            'part_kind': 'tool-return',
+                            'content_file_digests': [],
+                        }
+                    }
+                },
                 'tools': None,
                 'kind': 'tool-return',
             }
@@ -500,29 +531,6 @@ async def test_binary_content_omitted_from_span_attribute(case: Case, capfire: C
     assert IMAGE.base64 in json.dumps(included)
 
     assert await run_and_read_attribute(case, capfire, include_binary_content=False) == case.redacted
-
-
-async def test_include_binary_content_false_redacts_tool_return_part_nested_in_tool_return_metadata(
-    capfire: CaptureLogfire,
-) -> None:
-    """A `ToolReturnPart` stored inside `ToolReturn.metadata`, as CodeMode does, is redacted too."""
-    case = Case(
-        id='tool_return_part_in_tool_return_metadata',
-        build=tool_return_part_agent,
-        span_name='execute_tool gen_image',
-        attribute='gen_ai.tool.call.result',
-        redacted=None,
-    )
-    included = await run_and_read_attribute(case, capfire, include_binary_content=True)
-    assert IMAGE.base64 in json.dumps(included)
-
-    redacted = await run_and_read_attribute(case, capfire, include_binary_content=False)
-    assert IMAGE.base64 not in json.dumps(redacted)
-    # The walk reaches the nested part, redacting its media while keeping its metadata.
-    part = redacted['metadata']['part']
-    assert part['content'] == REDACTED_IMAGE_PART
-    assert part['tool_call_id'] == 'nested'
-    assert part['tool_name'] == 'gen_image'
 
 
 def output_agent(output: Callable[[], Any]) -> Agent[None, Any]:

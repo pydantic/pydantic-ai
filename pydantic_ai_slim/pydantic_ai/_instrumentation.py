@@ -344,7 +344,7 @@ def redact_binary_content(value: Any, settings: InstrumentationSettings) -> obje
     than the `mime_type` `_convert_binary_to_otel_part` keeps, because this replaces a value the
     type itself serialized rather than building a spec-shaped message part.
 
-    Containers and `ToolReturn` are walked, matching the depth at which binary content is honored
+    Containers, `ToolReturn` and tool return parts are walked, matching the depth at which binary content is honored
     elsewhere (the sequence in a `UserPromptPart`'s content). A `BinaryContent` nested inside a
     user's own model is left alone: rebuilding that model to redact one field would change how
     everything else in the attribute is serialized.
@@ -364,7 +364,8 @@ def tool_result_otel_value(value: Any, settings: InstrumentationSettings) -> obj
     messages renders it here too. The part honors `include_binary_content` itself, so the result needs no
     separate redaction.
 
-    Walked to the depth `redact_binary_content` walks: containers and `ToolReturn`, not a user's own model.
+    Walked to the depth `redact_binary_content` walks: containers, `ToolReturn` and tool return parts, not a user's
+    own model.
     """
     from pydantic_ai.messages import multi_modal_otel_part
 
@@ -380,7 +381,8 @@ def _walk_binary_content(
 ) -> object:
     """Walk `value` replacing its media: with `media_part`'s message part, or, without one, `BinaryContent` redacted.
 
-    `redact` also drops the base64 data an MCP Apps record in a `ToolReturn`'s metadata keeps in wire form.
+    `redact` also drops the base64 data an MCP Apps record in a `ToolReturn`'s or tool return part's metadata keeps in
+    wire form.
     """
     try:
         return _replace_binary_content(value, set(), media_part, redact)
@@ -438,10 +440,12 @@ def _replace_binary_content(
                     'kind': value.kind,
                 }
             case BaseToolReturnPart():
+                # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
+                # `ToolReturn.metadata`, MCP Apps records included.
                 return replace(  # pyright: ignore[reportUnknownVariableType]
                     value,  # pyright: ignore[reportUnknownArgumentType]
                     content=walk(value.content),
-                    metadata=walk(value.metadata),
+                    metadata=walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
                 )
             case DeferredToolRequests():
                 # Carries the metadata a deferring tool attached, so the run's own output has to drop
@@ -457,8 +461,8 @@ def _replace_binary_content(
                 }
             case Mapping():
                 return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
-            case _:
-                # Nothing else survives the guard above.
+            case _:  # pyright: ignore[reportUnknownVariableType]
+                # Only a list or tuple survives the guard above.
                 return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
     finally:
         active.discard(identity)
