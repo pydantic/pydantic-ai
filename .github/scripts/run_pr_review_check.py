@@ -50,6 +50,8 @@ CORRECTION = (
     '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
     'Write no other text.'
 )
+IncompleteReason = Literal['time_budget', 'step_budget', 'step_budget_invalid_answer', 'model']
+"""Why a review ended `INCOMPLETE`: a budget stopped it, with or without a valid answer, or the model said so."""
 
 
 class ModelResult(BaseModel):
@@ -218,6 +220,19 @@ def run_opencode(
     return usage
 
 
+def parse_answer(stream: Path) -> ModelResult:
+    """Read the model's result from its answer; raise `AnswerInvalid` for an answer that fails the schema."""
+    text: str | None = None
+    try:
+        text = final_text(stream)
+        return ModelResult.model_validate_json(unfenced(text))
+    except (ValueError, ValidationError) as error:
+        # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+        rejected = AnswerRejected if text is None else AnswerInvalid
+        # The error would repeat the answer, private report included, into the public job log.
+        raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
+
+
 def check_result(
     check: ReviewCheck,
     files: list[str],
@@ -225,26 +240,26 @@ def check_result(
     usage: Usage,
     *,
     changed: Mapping[str, frozenset[tuple[str, int]]],
-) -> tuple[CheckResult, str]:
-    """Validate the model's result; a spent budget is an incomplete review, never a crash."""
-    outcome: Literal['COMPLETE', 'INCOMPLETE'] = 'INCOMPLETE'
+) -> tuple[CheckResult, str, IncompleteReason | None]:
+    """Validate the model's result; a spent budget is an incomplete review, never a crash.
+
+    Also returns the private report, and why the review is `INCOMPLETE`, or `None` for a complete one.
+    """
+    reason: IncompleteReason | None
     findings: list[ReviewFinding] = []
     dropped: Counter[Severity] = Counter()
     private_report = ''
     at_step_budget = usage.steps >= check.max_steps
     if usage.stopped:
+        reason = 'time_budget'
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
-        text: str | None = None
         try:
-            text = final_text(stream)
-            result = ModelResult.model_validate_json(unfenced(text))
-        except (ValueError, ValidationError) as error:
+            result = parse_answer(stream)
+        except AnswerRejected:
             if not at_step_budget:
-                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
-                rejected = AnswerRejected if text is None else AnswerInvalid
-                # The error would repeat the answer, private report included, into the public job log.
-                raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
+                raise
+            reason = 'step_budget_invalid_answer'
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
@@ -258,20 +273,25 @@ def check_result(
             coverage, private_report = result.coverage, result.private_report
             # OpenCode withdraws the tools at the step budget, so a review that reached it may have stopped short.
             if at_step_budget:
+                reason = 'step_budget'
                 coverage = f'Review reached its step budget of {check.max_steps}. {coverage}'
             else:
-                outcome = result.outcome
-    return CheckResult(
-        check=check.name,
-        files=files,
-        outcome=outcome,
-        findings=findings,
-        dropped=dict(dropped),
-        coverage=coverage,
-        steps=usage.steps,
-        tokens=usage.tokens,
-        seconds=usage.seconds,
-    ), private_report
+                reason = None if result.outcome == 'COMPLETE' else 'model'
+    return (
+        CheckResult(
+            check=check.name,
+            files=files,
+            outcome='COMPLETE' if reason is None else 'INCOMPLETE',
+            findings=findings,
+            dropped=dict(dropped),
+            coverage=coverage,
+            steps=usage.steps,
+            tokens=usage.tokens,
+            seconds=usage.seconds,
+        ),
+        private_report,
+        reason,
+    )
 
 
 def report_privately(webhook: str, check: str, pr_number: int, repository: str, report: str) -> None:
@@ -361,7 +381,10 @@ def main() -> None:
             ),
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
-            # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
+            # At the step budget, OpenCode 2.2.5 asks for a prose summary in place of the JSON object. An answer that fails
+            # the schema there gets one turn without tools on every link; under the budget, one correction turn on its
+            # own link in the rest of the budget. Both turns send the correction below.
+            validate_at_step_budget=lambda served: parse_answer(stream),
             correct=lambda command, opencode_env, log, served, rejection: (
                 served
                 + run_opencode(
@@ -382,11 +405,12 @@ def main() -> None:
             'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
             'pr_review_checks.seconds': usage.seconds,
         }
-        result, private_report = check_result(check, files, stream, usage, changed=changed)
+        result, private_report, reason = check_result(check, files, stream, usage, changed=changed)
         values |= {
             'pr_review_checks.outcome': result.outcome,
             'pr_review_checks.findings': len(result.findings),
             'pr_review_checks.dropped_findings': sum(result.dropped.values()),
+            **({} if reason is None else {'pr_review_checks.incomplete_reason': reason}),
         }
     # A failed, rejected or interrupted review is exported too, under the exception's class name: its message can
     # repeat model or provider text.
