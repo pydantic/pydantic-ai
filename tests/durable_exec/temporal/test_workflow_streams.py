@@ -33,6 +33,7 @@ from pydantic_ai import (
     RunContext,
     RunUsage,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -1513,6 +1514,7 @@ async def test_continue_as_new_without_a_topic_dispatches_buffered_events_once(
     assert _topicless_listened == [['Follow-up']]
     assert _topicless_heard == ['continue_as_new_follow_up_heard']  # once, not again at the stream position
     assert _topicless_handled == ['EnqueuedMessagesEvent', '_FollowUpHeard']
+    assert 'pydantic_ai:deliver_buffered_events_before_continue_as_new' in _patch_ids(history)
     replay = await Replayer(
         workflows=[TopiclessContinueAsNewWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
@@ -1521,35 +1523,122 @@ async def test_continue_as_new_without_a_topic_dispatches_buffered_events_once(
     assert replay.replay_failure is None
 
 
-async def test_continue_as_new_stops_delivering_to_a_listener_that_keeps_emitting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _patch_ids(history: WorkflowHistory) -> set[str]:
+    """The IDs of the `workflow.patched()` markers recorded in `history`."""
+    return {
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.marker_recorded_event_attributes.marker_name == 'core_patch'
+    }
+
+
+_endless_heard: list[str] = []
+_endless_hooks = Hooks[object]()
+
+
+@_endless_hooks.on.event(EnqueuedMessagesEvent)
+async def _start_answering(ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+    await ctx.emit(_FollowUpHeard())
+
+
+@_endless_hooks.on.event(_FollowUpHeard)
+async def _answer_every_follow_up(ctx: RunContext[object], event: _FollowUpHeard) -> None:
+    _endless_heard.append(event.name)
+    await ctx.emit(_FollowUpHeard())
+
+
+_endless_agent = Agent(
+    _model,
+    name='endless_listener_continue_as_new_agent',
+    tools=[get_answer],
+    capabilities=[
+        _endless_hooks,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, continue_as_new=_continue_as_new_without_stream),
+    ],
+)
+
+
+def _calling_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """`_tool_calling_stream` without streaming: with nothing listening to the events, the run doesn't stream."""
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('get_answer', {})])
+    return ModelResponse(parts=[TextPart('Answered')])
+
+
+_unlistened_agent = Agent(
+    FunctionModel(_calling_model),
+    name='unlistened_continue_as_new_agent',
+    tools=[get_answer],
+    capabilities=[
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, continue_as_new=_continue_as_new_without_stream)
+    ],
+)
+
+
+@workflow.defn
+class ListenerBoundContinueAsNewWorkflow:
+    """Like `TopiclessContinueAsNewWorkflow`, with either a listener that never stops emitting or no listener at all."""
+
+    @workflow.init
+    def __init__(self, listens: bool, history: list[ModelMessage] | None = None) -> None:
+        self.continues_as_new = history is None
+
+    @workflow.run
+    async def run(self, listens: bool, history: list[ModelMessage] | None = None) -> list[ModelMessage]:
+        agent = _endless_agent if listens else _unlistened_agent
+        async with agent.iter(None if history else 'Hello', message_history=history) as run:
+            async for node in run:
+                if history is None and Agent.is_call_tools_node(node) and node.model_response.tool_calls:
+                    run.enqueue('Follow-up')
+        assert run.result is not None
+        return run.result.all_messages()
+
+
+async def _start_listener_bound_workflow(client: Client, *, listens: bool) -> WorkflowHandle[Any, list[ModelMessage]]:
+    return await client.start_workflow(
+        ListenerBoundContinueAsNewWorkflow.run,
+        args=[listens, None],
+        id=f'{ListenerBoundContinueAsNewWorkflow.__name__}-{uuid.uuid4()}',
+        task_queue=TASK_QUEUE,
+    )
+
+
+async def test_continue_as_new_stops_delivering_to_a_listener_that_keeps_emitting(client: Client) -> None:
     """Delivery ahead of `continue_as_new` gives up on a listener that answers every event with another one."""
-    heard: list[str] = []
-    hooks = Hooks[None]()
+    _endless_heard.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ListenerBoundContinueAsNewWorkflow],
+        plugins=[AgentPlugin(_endless_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await _start_listener_bound_workflow(client, listens=True)
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await handle.result()
 
-    @hooks.on.event(_FollowUpHeard)
-    async def _emit_another(ctx: RunContext[None], event: _FollowUpHeard) -> None:
-        heard.append(event.name)
-        await ctx.emit(_FollowUpHeard())
+    assert 'still emitting events after 100 rounds' in str(exc_info.value.__cause__)
+    # The first of the 100 rounds delivers the `EnqueuedMessagesEvent`, each of the others one `_FollowUpHeard`.
+    assert len(_endless_heard) == 99
 
-    def always_patched(patch_id: str) -> bool:
-        return True
 
-    monkeypatch.setattr(workflow, 'patched', always_patched)
-    durability = TemporalDurability[None]()
-    ctx = RunContext[None](
-        deps=None, model=TestModel(), usage=RunUsage(), root_capability=hooks, _event_stream_buffer=[_FollowUpHeard()]
-    )
-    with pytest.raises(UserError, match='still emitting events after 100 rounds'):
-        await durability._deliver_buffered_events(ctx)  # pyright: ignore[reportPrivateUsage]
-    assert len(heard) == 100
+async def test_continue_as_new_without_a_listener_or_handler_delivers_nothing(client: Client) -> None:
+    """With nothing to deliver the buffered events to, the run continues as new without recording the patch marker."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ListenerBoundContinueAsNewWorkflow],
+        plugins=[AgentPlugin(_unlistened_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await _start_listener_bound_workflow(client, listens=False)
+        messages = await handle.result()
+    latest = await client.get_workflow_handle(handle.id).describe()
+    history = await client.get_workflow_handle(handle.id, run_id=handle.first_execution_run_id).fetch_history()
 
-    # Without a listener or a handler there is nothing to deliver.
-    unlistened = RunContext[None](
-        deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=[_FollowUpHeard()]
-    )
-    await durability._deliver_buffered_events(unlistened)  # pyright: ignore[reportPrivateUsage]
+    assert latest.run_id != handle.first_execution_run_id
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert 'pydantic_ai:deliver_buffered_events_before_continue_as_new' not in _patch_ids(history)
 
 
 # --- Guards and validation ------------------------------------------------------------------------
