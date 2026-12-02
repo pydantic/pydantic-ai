@@ -797,8 +797,7 @@ class _SystemNote(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if len(request_context.messages) == 1:
-            ctx.enqueue(SystemPromptPart('Follow the house style.'))
+        ctx.enqueue(SystemPromptPart('Follow the house style.'))
         return request_context
 
 
