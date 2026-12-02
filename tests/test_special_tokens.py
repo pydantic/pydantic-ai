@@ -629,6 +629,8 @@ ROUTE_CASES: list[tuple[str, str, str, bool]] = [
     ('ollama', 'OllamaProvider', 'command-r', True),
     ('vllm', 'VLLMProvider', 'CohereLabs/command-a', True),
     ('cerebras', 'CerebrasProvider', 'gpt-oss-120b', True),
+    ('cloudflare', 'CloudflareProvider', '@cf/meta/llama-4-scout-17b-16e-instruct', True),
+    ('cloudflare', 'CloudflareProvider', '@cf/openai/gpt-oss-20b', True),
     ('together', 'TogetherProvider', 'meta-llama/llama-3.3-70b', True),
     ('nebius', 'NebiusProvider', 'qwen/qwen3.8-27b', True),
     ('nebius', 'NebiusProvider', 'bare-model', True),
