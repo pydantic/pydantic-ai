@@ -39,12 +39,14 @@ def _report_pending(project: ProjectSettings) -> None:
 
 
 def _resume_warning(notice: str) -> str | None:
-    """The resume notice when it carries a warning (an interrupted restore or an automatic fork), else `None`.
+    """The notice line that carries a warning (an interrupted restore or an automatic fork), else `None`.
 
-    Match the notice's ending, never its middle: the session title sits there, and any text can appear in it.
+    `--fork-session` appends the fork notice on its own line, so check each line.
+    Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
     """
-    if notice.endswith(('No tools were replayed.', 'may still change files.')):
-        return notice
+    for line in notice.splitlines():
+        if line.endswith(('No tools were replayed.', 'may still change files.')):
+            return line
     return None
 
 

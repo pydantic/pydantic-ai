@@ -319,6 +319,32 @@ async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_s
     assert 'success' in captured.out
 
 
+async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_on_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    saved = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'))
+    await saved.prompt('earlier work')
+    store = saved.conversations
+    assert store is not None
+    await store.save(summary=replace(saved.summary, outcome='failed'), messages=saved.messages)
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
+    # `--fork-session` appends the fork notice on a line after the restore notice that carries the warning.
+    result = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        resume=saved.conversation_id,
+        session_id=NEW_ID,
+        fork_session=True,
+    )
+    assert result == 0
+    captured = capsys.readouterr()
+    assert 'Interrupted session' in captured.err
+    assert 'success' in captured.out
+
+
 async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
