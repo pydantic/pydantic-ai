@@ -3,8 +3,8 @@
 `SUBSCHEMA_KEYWORDS` in `pydantic_ai._json_schema_keywords` lists where a schema keeps its subschemas. `CORPUS` puts a
 `$ref`, a recursive `$ref`, a JSON pointer `$ref`, boolean schemas and plain schemas at each of those positions, and:
 
-- every `JsonSchemaTransformer` subclass the package defines walks each corpus schema, and every `$ref` left in its
-  output resolves;
+- every `JsonSchemaTransformer` subclass the package defines walks each corpus schema, with `strict` unset and, where
+  it takes one, with `strict=True`, and every `$ref` left in its output resolves;
 - `InlineDefsJsonSchemaTransformer`'s output of each corpus schema accepts what the schema accepts, among a few values;
 - `merge_json_schema_defs` points every `$ref` at the definition it pointed at before the merge;
 - the lossless walkers, `InlineDefsJsonSchemaTransformer` and `merge_json_schema_defs`, keep the verdict of every test
@@ -234,16 +234,23 @@ def _pointer_target(schema: JsonSchema, ref: str) -> object:
     return node
 
 
-def _dangling_refs(cls: type[JsonSchemaTransformer]) -> dict[str, list[str]]:
-    """The `$ref`s `cls` leaves pointing at nothing in its output, by corpus case.
+def _dangling_refs(cls: type[JsonSchemaTransformer], *, strict: bool | None = None) -> dict[str, list[str]]:
+    """The `$ref`s `cls` leaves pointing at nothing in its output, by corpus case, walking with `strict` when it's set.
 
-    A schema a transformer rejects with `UserError` is left out: rejecting it is loud, unlike a dangling `$ref`.
+    A schema a transformer rejects with `UserError` is left out: rejecting it is loud, unlike a dangling `$ref`. So is a
+    schema Anthropic's SDK rejects in strict mode with a `ValueError` or `TypeError`, like a boolean, untyped or
+    list-form subschema: https://github.com/pydantic/pydantic-ai/pull/8379 and
+    https://github.com/pydantic/pydantic-ai/pull/9560 left those as they are.
     """
+    anthropic = TRANSFORMERS.get('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer')
+    sdk_rejects = strict is True and anthropic is not None and issubclass(cls, anthropic)
+    loud: tuple[type[Exception], ...] = (UserError, ValueError, TypeError) if sdk_rejects else (UserError,)
     dangling: dict[str, list[str]] = {}
     for case, schema in CORPUS.items():
         try:
-            output = cls(deepcopy(schema)).walk()
-        except UserError:
+            transformer = cls(deepcopy(schema)) if strict is None else cls(deepcopy(schema), strict=strict)
+            output = transformer.walk()
+        except loud:
             continue
         if refs := [ref for _, ref in _refs(output) if _pointer_target(output, ref) is _MISSING]:
             dangling[case] = refs
@@ -270,11 +277,44 @@ def test_transformer_modules_lists_every_defining_module():
     assert defining - {'pydantic_ai._json_schema'} == set(_TRANSFORMER_MODULES)
 
 
-@pytest.mark.parametrize('name', sorted(TRANSFORMERS))
-def test_walk_resolves_every_ref(name: str):
-    """Every `$ref` a transformer leaves in its output points at something in that output."""
-    dangling = _dangling_refs(TRANSFORMERS[name])
-    assert not dangling, f'`{name}` leaves `$ref`s pointing at nothing: {dangling}'
+_WALKS = [
+    (name, strict)
+    for name, cls in sorted(TRANSFORMERS.items())
+    # `strict=True` only where the transformer takes it: `_ElevenLabsSchemaTransformer` doesn't.
+    for strict in ([None, True] if 'strict' in inspect.signature(cls).parameters else [None])
+]
+
+
+@pytest.mark.parametrize(('name', 'strict'), _WALKS)
+@pytest.mark.filterwarnings('ignore:`dict` fields are not supported by Anthropic in strict mode:UserWarning')
+def test_walk_resolves_every_ref(name: str, strict: bool | None):
+    """Every `$ref` a transformer leaves in its output points at something in that output, with `strict=True` too.
+
+    The exceptions are the corpus cases in `known_dangling`, by transformer and `strict`.
+    """
+    known_dangling: dict[tuple[str, bool | None], set[str]] = {
+        # Strict mode folds a root `definitions` into the description, and only a plain `AsyncAnthropic` client gets
+        # the transformer that moves it under `$defs` first.
+        ('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer', True): {
+            'definitions-false',
+            'definitions-plain',
+            'definitions-pointer_ref',
+            'definitions-recursive_ref',
+            'definitions-ref',
+            'definitions-single_member_union',
+            'definitions-true',
+        },
+        # Anthropic's SDK rejects a boolean definition under `$defs`, so strict mode transforms these schemas as
+        # written, folding `definitions` into the description. https://github.com/pydantic/pydantic-ai/pull/8379 and
+        # https://github.com/pydantic/pydantic-ai/pull/9560 left boolean strict subschemas as they are.
+        ('pydantic_ai.providers.anthropic._ClaudeAPIJsonSchemaTransformer', True): {
+            'definitions-true',
+            'definitions-false',
+        },
+    }
+    dangling = _dangling_refs(TRANSFORMERS[name], strict=strict)
+    expected = known_dangling.get((name, strict), set())
+    assert set(dangling) == expected, f'`{name}` with `strict={strict}` leaves `$ref`s pointing at nothing: {dangling}'
 
 
 def test_gate_finds_dangling_refs():
