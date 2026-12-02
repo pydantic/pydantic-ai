@@ -1414,16 +1414,15 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     def lookup(ctx: RunContext[None]) -> str:
         return _record_with_a_context(ctx)
 
+    capabilities: list[AbstractCapability[None]] = [Lookup(), Instrumentation(settings=settings)]
     if mode == 'run':
-        agent = Agent(TestModel(call_tools=['lookup']), capabilities=[Lookup(), Instrumentation(settings=settings)])
+        agent = Agent(TestModel(call_tools=['lookup']), capabilities=capabilities)
         await agent.run('go')
     else:
         connection = FakeRealtimeConnection(
             [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
         )
-        realtime = Agent(capabilities=[Lookup(), Instrumentation(settings=settings)]).realtime(
-            FakeRealtimeModel(connection)
-        )
+        realtime = Agent(capabilities=capabilities).realtime(FakeRealtimeModel(connection))
         async with realtime.session() as session:
             _ = [event async for event in session]
 

@@ -312,7 +312,7 @@ async def test_a_sub_agents_for_run_does_not_write_to_its_parents_span():
 
 def test_an_uninstrumented_run_records_nothing():
     """A run without `Instrumentation` has a `NoOpTracer`, so the helpers open no span and record no decision."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
         TraceBeforeRun()
     )
 
@@ -481,7 +481,7 @@ async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
 def traced_context(tracer: Tracer, include_content: bool) -> RunContext[None]:
     return RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer, trace_include_content=include_content
-    )._attributed_to(TraceBeforeRun())
+    )._attributed_to(TraceBeforeRun())  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -780,7 +780,7 @@ def _context_of(capability: AbstractCapability[object], provider: TracerProvider
         usage=RunUsage(),
         tracer=provider.get_tracer('test'),
         trace_include_content=include_content,
-    )._attributed_to(capability)
+    )._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass
@@ -864,7 +864,7 @@ def test_own_and_standard_prefixes_are_accepted(method: str):
 def test_a_key_outside_the_namespace_raises(method: str, where: str):
     provider, exporter = _provider()
     ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
-    bad = {'example.kind': 'x', 'acme.no_deletes_extra': 'y'}
+    bad: dict[str, AttributeValue] = {'example.kind': 'x', 'acme.no_deletes_extra': 'y'}
 
     with pytest.raises(UserError) as error:
         _record(ctx, method, bad if where == 'attributes' else {}, bad if where == 'content' else {})

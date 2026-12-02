@@ -234,7 +234,7 @@ class RunInstrumentation:
         stamped: dict[str, AttributeValue] = {}
         if capability_id is not None:
             stamped[_CAPABILITY_ID_ATTR] = capability_id
-        if (namespace := type(capability).capability_namespace) is not None:
+        if (namespace := capability.capability_namespace) is not None:
             stamped[_CAPABILITY_NAMESPACE_ATTR] = namespace
         return stamped
 
