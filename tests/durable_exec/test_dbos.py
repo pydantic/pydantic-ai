@@ -132,6 +132,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ..conftest import IsDatetime, IsNow, IsStr
@@ -422,6 +423,36 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         UserError, match='Workspaces are not supported inside a DBOS workflow through the deprecated wrapper agent'
     ):
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
+
+
+async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+    dbos_agent = DBOSAgent(Agent(TestModel(), name='dbos_agent_run_capability'))  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+
+async def test_dbos_agent_rejects_a_durable_unsupported_override_capability_in_its_workflow(dbos: DBOS) -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+    agent = Agent(TestModel(), name='dbos_agent_override_capability')
+    dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with dbos_agent.override(capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]):
+            await dbos_agent.run('Hello')
 
 
 class Deps(BaseModel):
