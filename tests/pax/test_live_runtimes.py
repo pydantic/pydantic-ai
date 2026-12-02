@@ -868,13 +868,15 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
         await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(web_module, '_serve_web', recorded)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')  # These folders are untrusted, so `read-only` holds unless you chose a mode.
     output = _Output()
     with anyio.fail_after(30):
         async with anyio.create_task_group() as group:
             group.start_soon(
                 lambda: run_web(
                     settings_for=lambda project: Settings(model='test'),
-                    store=SettingsStore(tmp_path / 'config.db'),
+                    store=store,
                     project=ProjectSettings(),
                     console=Console(file=output, force_terminal=False, width=500),
                     token='secret',

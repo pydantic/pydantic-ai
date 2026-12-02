@@ -19,14 +19,19 @@ from pydantic_ai_pax.cli import agent_import, cli, headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.permissions import floor_notice
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 
 def untrusted_notice(store: SettingsStore) -> str:
-    """What a headless run in the current directory prints on stderr while you never decided whether to trust it."""
-    notice = undecided_notice(WorkspaceTrust.saved(store, Path.cwd()))
+    """What a headless run in the current directory prints on stderr while you never decided whether to trust it.
+
+    That is the trust notice, then the one saying the folder made the run `read-only` (unless you chose a mode).
+    """
+    trust = WorkspaceTrust.saved(store, Path.cwd())
+    notice = undecided_notice(trust)
     assert notice is not None
-    return notice + '\n'
+    return ''.join(f'{line}\n' for line in (notice, floor_notice(store, trust)) if line is not None)
 
 
 @pytest.mark.parametrize('supplied', [False, True])

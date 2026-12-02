@@ -22,6 +22,7 @@ from pydantic_ai_pax.commands import config_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.permissions import floor_notice
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import Session, folder_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -442,6 +443,7 @@ async def test_headless_run_uses_the_saved_decision_without_asking(
     assert capsys.readouterr().err == (
         f'{tmp_path.resolve()} is untrusted, as you have not decided whether to trust it. '
         'Start Pax there and answer its question, or enter /trust yes, to trust it.\n'
+        f'{floor_notice(store, WorkspaceTrust.saved(store, tmp_path))}\n'
     )
     await anyio.to_thread.run_sync(lambda: store.set_workspace_trust(tmp_path.resolve(), trusted=True))
     assert await run() == 0
