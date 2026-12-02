@@ -840,23 +840,17 @@ FORWARDS_USAGE = Contract('forwards_usage', applies=lambda _, case: case.calls i
 """Every request a capability's calls send, nested runs included, counts toward the run's usage and stays within
 its `request_limit`, which a nested run that leaves out the run's usage or limits breaks."""
 
-WORKSPACE_FROM_FUNCTION = Contract(
-    'workspace_from_function',
-    applies=_buildable,
-    exempt={
-        'Skills': Exempt(
-            'it reads its catalog in `for_run`, before the run selects a workspace a capability function supplies: '
-            'https://github.com/pydantic/pydantic-ai/pull/10403'
-        ),
-    },
-)
+WORKSPACE_FROM_FUNCTION = Contract('workspace_from_function', applies=_buildable)
 """A capability that uses the run's workspace works the same when a capability function supplies it, which the run
-selects only after every `for_run`."""
+selects before any `for_run`."""
 
 PENDING_CALLS = 'pending: C0 backfill'
 """How an exemption from `declares_calls` starts when the case can have `calls`, but nobody has written them yet."""
 
-_ROUTE = f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+_ROUTE = (
+    "a route other tools' calls take, which `tests/harness/test_capability_routes.py` (C1) runs every case's calls "
+    'through'
+)
 
 DECLARES_CALLS = Contract(
     'declares_calls',
@@ -875,7 +869,9 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('ToolSearch',), Exempt(_ROUTE)),
+        'ToolSearch': Exempt(
+            f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+        ),
         **dict.fromkeys(
             (
                 'AskUser',
@@ -898,7 +894,19 @@ vacuously. An exemption says why the tools can't run offline; one whose reason s
 case still to be backfilled, which `test_pending_calls_backfill` counts.
 """
 
-Engine = Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render']
+SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
+"""C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
+system message in the history, and every `ModelResponse` in the history is one the model returned.
+
+The first part is the check `Model.prepare_messages` runs on every request, which `tests/conftest.py` turns on; this
+contract runs each case's calls below `'operator'`, where there is lowered text for it to find. That check takes every
+system message in the history it's handed for the application's, so the second part catches one a capability writes
+into the history itself: the contract's agent has no system prompt, so the application wrote none.
+"""
+
+Engine = Literal[
+    'dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'
+]
 """A durable execution engine, core or Harness."""
 
 ENGINES: tuple[Engine, ...] = get_args(Engine)
@@ -912,6 +920,7 @@ ENGINE_CAPABILITIES: Mapping[Engine, str] = {
     'pgtask': 'PGTaskDurability',
     'azure_durable_task': 'AzureDurableTaskDurability',
     'render': 'RenderWorkflows',
+    'hatchet': 'HatchetDurability',
 }
 """The durability capability of each engine: every public `BaseDurabilityCapability` must be one of them."""
 
@@ -924,6 +933,7 @@ ENGINE_SUPPORT_MODULES: Mapping[Engine, str] = {
     'pgtask': 'pydantic_ai_harness.pgtask._conformance',
     'azure_durable_task': 'pydantic_ai_harness.azure_durable_task._conformance',
     'render': 'pydantic_ai_harness.render._conformance',
+    'hatchet': 'pydantic_ai.durable_exec.hatchet._conformance',
 }
 """The support table of each engine: a module with its `SUPPORT` and `RECOVERY`.
 
@@ -932,7 +942,15 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render')
+PENDING_ENGINES: tuple[Engine, ...] = (
+    'prefect',
+    'aws_lambda',
+    'absurd',
+    'pgtask',
+    'azure_durable_task',
+    'render',
+    'hatchet',
+)
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1061,6 +1079,7 @@ CONTRACTS = (
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
     DECLARES_CALLS,
+    SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
     DEFAULT_ID_MATCHES_COMBINE,

@@ -112,7 +112,9 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render'))
+    assert PENDING_ENGINES == snapshot(
+        ('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
+    )
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -138,6 +140,7 @@ def test_measured_cells_only_go_up() -> None:
             'pgtask': 0,
             'azure_durable_task': 0,
             'render': 0,
+            'hatchet': 0,
         }
     )
 
