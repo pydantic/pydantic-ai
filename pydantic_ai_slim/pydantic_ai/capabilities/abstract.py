@@ -747,11 +747,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpec], never from `spec.engine_name`,
         so a third-party engine gets the same answer as a bundled one with the same features.
 
-        An agent built with a durability capability asks every capability in its tree, deferred ones included,
-        before any of them binds, and asks the capabilities a run adds when the run starts inside the durable
-        container. A reason refuses the capability with a [`UserError`][pydantic_ai.exceptions.UserError] that
-        names it and the engine. Return a short clause that completes "does not support durable execution with Temporal: ...",
-        such as `'a live Chrome cannot survive activity replay or worker restart'`, without a trailing period.
+        An agent built with a durability capability, or given one by a run or `override(capabilities=...)`, asks
+        every capability in its tree, deferred ones included, before any of them binds, and asks the capabilities a
+        run adds when the run starts inside the durable container. A reason refuses the capability with a
+        [`UserError`][pydantic_ai.exceptions.UserError] that names it and the engine. Return a short clause that
+        completes "does not support durable execution with Temporal: ...", such as
+        `'a live Chrome cannot survive activity replay or worker restart'`, without a trailing period.
 
         Default: `None`, so the capability is allowed.
         """
