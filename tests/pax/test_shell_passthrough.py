@@ -591,7 +591,18 @@ async def test_forced_terminal_command_saves_only_its_status(
     """`!!` hands over the terminal; Ctrl+C reaches the command, not Pax, and output stays unsaved."""
     requests: list[ModelRequestContext] = []
     handler = signal.getsignal(signal.SIGINT)
-    command = "kill -INT $PPID; printf 'hid''den'; : > marker"
+    spawn = asyncio.create_subprocess_shell
+
+    async def spawn_then_ctrl_c(command: str, *, stderr: int | None, cwd: Path) -> asyncio.subprocess.Process:
+        process = await spawn(command, stderr=stderr, cwd=cwd)
+        # Raised on Pax's main thread, the SIGINT is handled before this returns. One the command sent
+        # could be handled after the command exits and Pax restores its handler: the kernel may give it
+        # to another thread, and Python runs the handler on the main thread only when it next checks.
+        signal.raise_signal(signal.SIGINT)
+        return process
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_shell', spawn_then_ctrl_c)
+    command = "printf 'hid''den'; : > marker"
     text = await shell_session(
         tmp_path, monkeypatch, [f'!!{command}', 'after', '/exit'], agent_turns=1, requests=requests
     )
