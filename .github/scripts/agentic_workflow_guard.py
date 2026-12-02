@@ -177,8 +177,8 @@ PULL_REQUEST_CHECKOUT = re.compile(
 ACTIONS_ON_PULL_REQUEST_CHECKOUT = frozenset(
     {'actions/checkout', 'actions/download-artifact', 'actions/github-script', 'actions/upload-artifact'}
 )
-# A package manager, a version manager, Python with the working directory on `sys.path`, an install
-# script, or a script from the workspace.
+# A package manager, a version manager, an install script, a script from the workspace, or Python other
+# than with `-I` or `-P` followed by `-c`, `-m` or a script under `$RUNNER_TEMP` or `/tmp`.
 SETUP_COMMAND = re.compile(
     r'(?<![\w.-])(?:'
     r'npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx|deno|node-gyp|'
