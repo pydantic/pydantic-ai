@@ -334,8 +334,11 @@ def main() -> None:
             # in the stream either outlasted those retries or was one OpenCode does not retry, and the next link's
             # provider can still serve. See `isRetryable` in
             # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, and its callers in
-            # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts.
-            go_restart_errors=frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output'}),
+            # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts. A quota spent mid-review,
+            # such as Mistral's Vibe budget, is not the next link's quota, so the next link can still serve.
+            restart_errors=frozenset(
+                {'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'}
+            ),
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
         )
