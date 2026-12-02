@@ -20,7 +20,8 @@ from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivate
 from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
-from ...exceptions import UserError
+from ...computer_use import COMPUTER_KIND
+from ...exceptions import ModelEmptyResponseError, UserError
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -60,6 +61,7 @@ from ...native_tools import (
     AbstractNativeTool,
     AdvisorTool,
     CodeExecutionTool,
+    ComputerTool,
     MCPServerTool,
     MemoryTool,
     WebFetchTool,
@@ -74,7 +76,9 @@ from ...profiles.anthropic import (
     AnthropicCodeExecutionToolVersion,
     AnthropicEffort,
     AnthropicModelProfile,
+    AnthropicThinkingDisplay,
     resolve_anthropic_effort,
+    resolve_anthropic_thinking_display,
 )
 from ...providers import Provider, infer_provider
 from ...providers._bedrock_model_names import (
@@ -83,7 +87,11 @@ from ...providers._bedrock_model_names import (
     bedrock_claude_supports_mid_conversation_effort,
     bedrock_lacks_claude_structured_output,
 )
-from ...providers.anthropic import AsyncAnthropicClient
+from ...providers.anthropic import (
+    AnthropicJsonSchemaTransformer,
+    AsyncAnthropicClient,
+    _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+)
 from ...providers.gateway import is_gateway_provider
 from ...settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from ...tools import AgentDepsT, ToolDefinition
@@ -108,6 +116,7 @@ from .. import (
     download_item,
 )
 from .._anthropic_max_tokens import cap_max_tokens
+from .._anthropic_sampling import drop_conflicting_sampling_settings
 from .._anthropic_schema_limits import default_output_mode_within_limits, limit_exceeded_error, model_exceeded_limit
 from .._decode_errors import check_json_response, map_decode_errors
 from .._history_digest import history_hasher
@@ -126,6 +135,7 @@ try:
         NOT_GIVEN,
         APIConnectionError,
         APIStatusError,
+        AsyncAnthropic,
         AsyncAnthropicAWS,
         AsyncAnthropicBedrock,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
@@ -212,7 +222,7 @@ try:
         Content as WebFetchToolResultBlockParamContent,
     )
 
-    from . import _batch
+    from . import _batch, _computer
     from ._bedrock_count_tokens import count_tokens_via_bedrock
     from ._betas import extends_max_output
     from ._cache_control import (
@@ -384,6 +394,14 @@ _BATCH_UNSUPPORTED_CLIENTS = (
     AsyncAnthropicFoundry,
     AsyncAnthropicVertex,
 )
+# Anthropic's deprecation dates apply to the platforms it operates, including Microsoft Foundry, Claude Platform on AWS
+# and Claude Models on Google Cloud (Anthropic managed, `AsyncAnthropicGoogleCloud`). Amazon Bedrock and Claude Models
+# on Google Cloud (Google managed, Vertex AI's `AsyncAnthropicVertex`) set their own:
+# https://platform.claude.com/docs/en/about-claude/model-deprecations#overview
+_OWN_DEPRECATION_SCHEDULE_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
+_SAMPLING_REJECTED_API_VERSION = '2026-10-21'
+"""The first Messages API version that rejects `temperature`, `top_p` and `top_k` on every model:
+https://platform.claude.com/docs/en/api/migration-2026-10-21"""
 # `_THINKING_BINDING_UNSUPPORTED_CLIENTS` is a client-class boundary, not a base-URL one: a plain
 # `AsyncAnthropic` carrying a proxy or Pydantic AI Gateway base URL keeps the flag. Anthropic documents
 # the binding beta for Amazon Bedrock and Google Cloud, and the SDK carries it through the legacy
@@ -440,13 +458,9 @@ _ADVISOR_UNSUPPORTED_CLIENTS = (
 # is not supported for this model"). Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass) is a
 # separate transport and keeps the tool. https://github.com/pydantic/pydantic-ai/issues/11513
 _CODE_EXECUTION_UNSUPPORTED_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle)
-# Mid-conversation `{'role': 'system'}` messages are published as available on the Anthropic API,
-# Amazon Bedrock and Google Cloud, which leaves Microsoft Foundry as the only transport that has to
-# fall back to the `<system>`-tagged user rendering. Verified on Bedrock rather than assumed: with
-# `us.anthropic.claude-opus-4-8` the entry is served and acted on. An earlier version of this tuple
-# excluded Bedrock and Vertex on the strength of a Bedrock test that used `claude-sonnet-5`, a model
-# that ignores the entry on *every* transport — which measured the model, not the transport.
-_INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS = (AsyncAnthropicFoundry,)
+# The computer use tool has recorded runs only on the Claude API and both Bedrock APIs
+# (`tests/harness/computer_use/test_anthropic_live.py`), so these clients get the function tool.
+_COMPUTER_UNSUPPORTED_CLIENTS = (AsyncAnthropicVertex, AsyncAnthropicFoundry, AsyncAnthropicAWS)
 # Per-message effort (`mid-conversation-output-config-2026-07-01`) is documented for the Claude API, Google Cloud
 # and Amazon Bedrock. Foundry isn't listed, so it sends effort changes as the request-level setting. Both Bedrock
 # APIs serve a narrower model list, which `AnthropicModel.profile` applies. The Bedrock Messages API
@@ -582,6 +596,19 @@ class AnthropicModelSettings(ModelSettings, total=False):
     """Determine whether the model should generate a thinking block.
 
     See [the Anthropic docs](https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking) for more information.
+    """
+
+    anthropic_thinking_display: AnthropicThinkingDisplay
+    """Whether to receive a summary of the model's thinking or only thinking signatures.
+
+    Takes precedence over the unified [`thinking_summary`][pydantic_ai.settings.ModelSettings.thinking_summary]
+    setting, which covers the same choice portably and is what most code should set. Applied to the thinking
+    block built from the unified `thinking` setting (or, on models that think without one, to an explicit
+    adaptive block); ignored when `anthropic_thinking` is set explicitly (the raw dict wins).
+
+    The model still thinks (and is billed for) the same number of tokens either way.
+
+    See [the Anthropic docs](https://platform.claude.com/docs/en/build-with-claude/extended-thinking#summarized-thinking) for more information.
     """
 
     anthropic_cache_tool_definitions: bool | Literal['5m', '1h']
@@ -762,7 +789,7 @@ class AnthropicModelSettings(ModelSettings, total=False):
     asks for citations, with [`Citations`][pydantic_ai.capabilities.Citations] and text output or, for
     web fetch, [`enable_citations`][pydantic_ai.native_tools.AnthropicWebFetchToolSettings.enable_citations],
     Pydantic AI sends `['direct']` on those versions of the cited tools on the Anthropic API, unless the
-    request needs code execution. See [Web Tool Callers](../models/anthropic.md#web-tool-callers).
+    request needs code execution. See [Web Tool Callers](../../models/anthropic.md#web-tool-callers).
 
     Set `['direct']` to have the model always call the web tools itself with no sandbox, which turns off
     dynamic filtering and makes the tools eligible for Zero Data Retention. A value set here is sent
@@ -834,6 +861,28 @@ class AnthropicModelSettings(ModelSettings, total=False):
 
 
 _ResponseT = TypeVar('_ResponseT')
+
+
+def _thinking_off_config(
+    profile: AnthropicModelProfile, display: AnthropicThinkingDisplay | None, *, thinks_by_default: bool
+) -> BetaThinkingConfigParam | Omit:
+    """The `thinking` parameter for unified `thinking=False`."""
+    if profile.get('thinking_always_enabled', False):
+        # A model that can't turn thinking off thinks as little as it can: adaptively at the lowest effort,
+        # which `_build_output_config` adds. A model without an effort setting is left at its default.
+        # Summaries are only asked for here when requested, since `thinking=False` asked for no thinking.
+        if display is not None:
+            return {'type': 'adaptive', 'display': display}
+        if profile.get('anthropic_supports_effort', False):
+            return {'type': 'adaptive'}
+        return OMIT
+    # `display` is rejected on the `between_tools` and `disabled` blocks.
+    if profile.get('anthropic_disables_thinking_with_between_tools', False):
+        return {'type': 'between_tools'}
+    if thinks_by_default:
+        # Omitting `thinking` leaves it on for these models.
+        return {'type': 'disabled'}
+    return OMIT
 
 
 @dataclass(init=False)
@@ -997,11 +1046,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         Anthropic web-tool availability depends on both model support and the client/platform, so the
         profile's `supported_native_tools` and `anthropic_supports_dynamic_filtering` are narrowed here
-        for clients that don't support them (e.g. Bedrock, Vertex). `supports_inline_system_prompts` is
-        narrowed the same way, and for the same reason: serving a `{'role': 'system'}` entry is a fact
-        about the transport as much as about the model. Thinking-block binding is likewise narrowed, but
+        for clients that don't support them (e.g. Bedrock, Vertex). Thinking-block binding is likewise narrowed, but
         by client class rather than by base URL: its beta and drop-block retry are verified against
         Anthropic's Messages API, which a proxied or gateway `AsyncAnthropic` still reaches.
+
+        A `json_schema_transformer` from `_instance_profile_defaults` that moves a strict schema's draft-07
+        `definitions` is dropped when the resolved `supports_json_schema_output` is off, since tools then go out
+        without `strict`.
         """
         _profile = super().profile
         client = self._provider.client
@@ -1017,12 +1068,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         supports_dynamic_filtering = _profile.get('anthropic_supports_dynamic_filtering', False) and not isinstance(
             client, _WEB_TOOLS_20260209_UNSUPPORTED_CLIENTS
         )
-        # Narrowed rather than handled in `_map_system_prompt_part` so `Model.prepare_messages` stays the only place
-        # that knows the `<system>`-tagged fallback: where this is `False`, the mid-conversation parts are
-        # rewritten before the adapter ever sees them.
-        supports_inline_system_prompts = _profile.get('supports_inline_system_prompts', False) and not isinstance(
-            client, _INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS
-        )
         supports_mid_conversation_effort = (
             _profile.get('supports_mid_conversation_effort', False)
             and not isinstance(client, _MID_CONVERSATION_EFFORT_UNSUPPORTED_CLIENTS)
@@ -1036,12 +1081,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             AnthropicModelProfile(
                 supported_native_tools=supported_native_tools,
                 anthropic_supports_dynamic_filtering=supports_dynamic_filtering,
-                supports_inline_system_prompts=supports_inline_system_prompts,
                 supports_mid_conversation_effort=supports_mid_conversation_effort,
-                # A request-scoped entry is a `{'role': 'system'}` entry, so it needs a transport that serves the
-                # role, but not a model whose other system messages use it: a sealed model's are `<system>` blocks.
-                supports_request_scoped_system_prompts=_profile.get('supports_request_scoped_system_prompts', False)
-                and not isinstance(client, _INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS),
                 anthropic_binds_thinking_blocks=_profile.get('anthropic_binds_thinking_blocks', False)
                 and not isinstance(client, _THINKING_BINDING_UNSUPPORTED_CLIENTS),
                 anthropic_accepts_file_and_container_ids=_profile.get('anthropic_accepts_file_and_container_ids', True)
@@ -1058,6 +1098,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     supports_json_schema_output=_profile.get('supports_json_schema_output', False)
                     and not bedrock_lacks_claude_structured_output(self._model_name),
                 ),
+            )
+        if _profile.get('json_schema_transformer') is _ClaudeAPIJsonSchemaTransformer and not _profile.get(
+            'supports_json_schema_output', False
+        ):
+            # `_map_tool_definition` then sends a strict tool without `strict`, where the `$ref`s may dangle, and a
+            # moved `dict` entry would be closed to `{}`.
+            _profile = merge_profile(
+                _profile, AnthropicModelProfile(json_schema_transformer=AnthropicJsonSchemaTransformer)
             )
         return cast(AnthropicModelProfile, _profile)
 
@@ -1086,6 +1134,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Anthropic's strict-schema limits are only checked on the clients they were verified on, and a user whose
         Vertex or Foundry deployment is known to enforce them can opt in with `anthropic_enforces_strict_schema_limits`.
 
+        `ComputerTool` is left out of `supported_native_tools` on the Vertex AI, Foundry and Claude Platform on AWS
+        clients, where it is unverified. A user who has checked it there can add it to `supported_native_tools`.
+
         `anthropic_calls_cited_web_tools_directly` is on for `AsyncAnthropic` clients and off for every client in
         `_CITED_WEB_TOOLS_DIRECT_UNVERIFIED_CLIENTS`, Claude Platform on AWS included, unless the provider's profile
         already sets it.
@@ -1093,8 +1144,19 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         `rejects_unpaired_tool_calls` is on for `AsyncAnthropic` clients and off for the Bedrock, Bedrock Mantle,
         Vertex AI and Foundry clients, which aren't verified to reject an unpaired tool call, unless the provider's
         profile already sets it.
+
+        `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
+        models on their own schedules.
+
+        `json_schema_transformer` moves a strict schema's draft-07 `definitions` under `$defs` on plain `AsyncAnthropic`
+        clients, proxies and the Pydantic AI Gateway included. The move is verified on the Claude API only, so every
+        other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
+        does a provider whose profile sets another transformer. `profile` drops it again when the resolved
+        `supports_json_schema_output` is off.
         """
         client = self._provider.client
+        if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
+            profile = merge_profile(profile, AnthropicModelProfile(deprecation=None))
         profile = merge_profile(
             profile,
             AnthropicModelProfile(
@@ -1131,6 +1193,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             )
         if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
             profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        if isinstance(client, _COMPUTER_UNSUPPORTED_CLIENTS):
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    supported_native_tools=profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS)
+                    - {ComputerTool}
+                ),
+            )
         if 'anthropic_calls_cited_web_tools_directly' not in profile:
             profile = merge_profile(
                 profile,
@@ -1147,22 +1217,29 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     rejects_unpaired_tool_calls=not isinstance(client, _UNPAIRED_TOOL_CALLS_UNVERIFIED_CLIENTS)
                 ),
             )
+        if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
+            profile = merge_profile(
+                profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
+            )
         return profile
 
-    @property
-    def tool_addition_mode(self) -> Literal['by_reference'] | None:
-        """The effective addition mode, narrowed for transports without inline system messages."""
-        mode = super().tool_addition_mode
-        provider = self.provider
-        if provider is not None and isinstance(provider.client, _INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS):
-            return None
-        return mode if mode == 'by_reference' else None
+    def _classifies_schema_too_complex(self) -> bool:
+        return True
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
         """The set of builtin tool types this model can handle."""
         return frozenset(
-            {WebSearchTool, CodeExecutionTool, WebFetchTool, MemoryTool, MCPServerTool, ToolSearchTool, AdvisorTool}
+            {
+                WebSearchTool,
+                CodeExecutionTool,
+                WebFetchTool,
+                MemoryTool,
+                MCPServerTool,
+                ToolSearchTool,
+                AdvisorTool,
+                ComputerTool,
+            }
         )
 
     def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
@@ -1266,12 +1343,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         Raises:
             UserError: If the model doesn't support on-demand compaction, according to its
-                [`anthropic_supports_on_demand_compaction`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_supports_on_demand_compaction]
+                [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand]
                 profile flag.
             UnexpectedModelBehavior: If Anthropic returns no summary, for example when `max_tokens` cuts it off.
         """
         check_allow_model_requests()
-        if not self.profile.get('anthropic_supports_on_demand_compaction', False):
+        if not self.profile.get('supports_compaction_on_demand', False):
             raise UserError(
                 f'{self.model_name!r} does not support on-demand compaction. '
                 'See https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand for the supported models.'
@@ -1374,6 +1451,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             overriding.append('anthropic_effort')
         return tuple(overriding)
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_translate_thinking` sends an explicit thinking config as is, and an explicit `display` wins over the
+        # unified one.
+        overriding = [key for key in ('anthropic_thinking', 'anthropic_thinking_display') if model_settings.get(key)]
+        return tuple(overriding)
+
     def _default_structured_output_mode(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
     ) -> StructuredOutputMode:
@@ -1444,14 +1527,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             )
 
         prepared_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
+        anthropic_settings = cast(AnthropicModelSettings, prepared_settings or {})
+        model_request_parameters = self._drop_native_tools_beside_forced_computer(
+            anthropic_settings, model_request_parameters
+        )
         if exceeded := self._strict_schema_limit_exceeded(prepared_settings, model_request_parameters):
             raise limit_exceeded_error(exceeded, self.model_name)
-        if not extends_max_output(self._request_betas(cast(AnthropicModelSettings, prepared_settings or {}))):
+        if not extends_max_output(self._request_betas(anthropic_settings)):
             prepared_settings = cap_max_tokens(prepared_settings, profile.get('anthropic_max_output_tokens'))
-        if profile.get('anthropic_disallows_sampling_settings', False) and prepared_settings:
-            filtered: ModelSettings = {**prepared_settings}
-            self._drop_unsupported_sampling_settings(filtered)
-            prepared_settings = filtered or None
+        if prepared_settings:
+            prepared_settings = self._drop_rejected_sampling_settings(prepared_settings, model_request_parameters)
         # Explicit `anthropic_cache*` settings take precedence over the unified `cache` setting.
         if (cache := model_request_parameters.cache) and not any(
             key in (prepared_settings or {}) for key in _CACHE_SETTINGS_KEYS
@@ -1459,7 +1544,49 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             prepared_settings = self._translate_cache(cast(AnthropicModelSettings, prepared_settings or {}), cache)
         return prepared_settings, model_request_parameters
 
-    def _drop_unsupported_sampling_settings(self, model_settings: ModelSettings) -> None:
+    def _drop_rejected_sampling_settings(
+        self, model_settings: ModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> ModelSettings | None:
+        """Drop the sampling settings the model rejects alone or with the rest of the request."""
+        profile = self.profile
+        model_rejects = profile.get('anthropic_disallows_sampling_settings', False)
+        api_version = None if model_rejects else self._sampling_rejecting_api_version(model_settings)
+        if model_rejects or api_version:
+            filtered: ModelSettings = {**model_settings}
+            self._drop_unsupported_sampling_settings(filtered, api_version=api_version)
+            return filtered or None
+        thinking = request_thinking_type(profile, model_settings, model_request_parameters) is not None
+        return drop_conflicting_sampling_settings(model_settings, profile, thinking=thinking) or None
+
+    def _sampling_rejecting_api_version(self, model_settings: ModelSettings) -> str | None:
+        """The request's API version, if it rejects `temperature`, `top_p` and `top_k` on every model.
+
+        `anthropic>=2` sends `anthropic-version: 2026-10-21` by default, which rejects them even at their defaults.
+        The version is the client's `default_headers` entry, unless the request's `extra_headers` sets its own.
+        The legacy Bedrock client pins its own version in the request body instead.
+        """
+        if isinstance(self.client, AsyncAnthropicBedrock):
+            return None
+        version = ''
+        headers = [*self.client.default_headers.items(), *(model_settings.get('extra_headers') or {}).items()]
+        for name, value in headers:
+            # The SDK folds header names case-insensitively, the last one winning, and drops one set to `omit`.
+            if name.lower() == 'anthropic-version':
+                version = value if isinstance(value, str) else ''
+        return version if version >= _SAMPLING_REJECTED_API_VERSION else None
+
+    def _sampling_rejection_reason(self, api_version: str | None) -> str:
+        if api_version is None:
+            return f'are not supported by {self.model_name!r}'
+        return (
+            f'are rejected by Anthropic API version {api_version!r}; send `anthropic-version: 2023-06-01` '
+            "via the client's `default_headers` or the `extra_headers` model setting to keep them"
+        )
+
+    def _drop_unsupported_sampling_settings(
+        self, model_settings: ModelSettings, *, api_version: str | None = None
+    ) -> None:
+        """Drop the sampling settings, warning that the model, or the API version if given, rejects them."""
         dropped = {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in model_settings}
         extra_body = model_settings.get('extra_body')
         if is_str_dict(extra_body):
@@ -1474,7 +1601,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if dropped:
             ordered = [setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in dropped]
             warnings.warn(
-                f'Sampling parameters {ordered} are not supported by {self.model_name!r}. These settings will be ignored.',
+                f'Sampling parameters {ordered} {self._sampling_rejection_reason(api_version)}. '
+                'These settings will be ignored.',
                 UserWarning,
                 stacklevel=2,
             )
@@ -1488,24 +1616,27 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if anthropic_thinking := model_settings.get('anthropic_thinking'):
             return anthropic_thinking
         thinking = model_request_parameters.thinking
+        thinks_by_default = self.profile.get('thinking_enabled_by_default', False)
+        display = resolve_anthropic_thinking_display(
+            model_settings.get('anthropic_thinking_display'), model_settings.get('thinking_summary')
+        )
         if thinking is False:
-            if self.profile.get('thinking_always_enabled', False):
-                # A model that can't turn thinking off thinks as little as it can: adaptively at the lowest effort,
-                # which `_build_output_config` adds. A model without an effort setting is left at its default.
-                if self.profile.get('anthropic_supports_effort', False):
-                    return {'type': 'adaptive'}
-                return OMIT
-            if self.profile.get('anthropic_disables_thinking_with_between_tools', False):
-                return {'type': 'between_tools'}
-            if self.profile.get('thinking_enabled_by_default', False):
-                # Omitting `thinking` leaves it on for these models.
-                return {'type': 'disabled'}
-            return OMIT
+            return _thinking_off_config(self.profile, display, thinks_by_default=thinks_by_default)
         if thinking is None:
+            if display is not None and thinks_by_default:
+                # These models think without a `thinking` parameter, so choosing what they return takes the
+                # adaptive block they'd use anyway.
+                return {'type': 'adaptive', 'display': display}
             return OMIT
+        result: BetaThinkingConfigParam
         if self.profile.get('anthropic_supports_adaptive_thinking', False):
-            return {'type': 'adaptive'}
-        return {'type': 'enabled', 'budget_tokens': ANTHROPIC_THINKING_BUDGET_MAP[thinking]}
+            result = {'type': 'adaptive'}
+        else:
+            result = {'type': 'enabled', 'budget_tokens': ANTHROPIC_THINKING_BUDGET_MAP[thinking]}
+        # Unified `thinking` asks for summaries unless told otherwise: newer models default to `'omitted'`, which
+        # returns the thinking blocks empty.
+        result['display'] = display or 'summarized'
+        return result
 
     @overload
     async def _messages_create(
@@ -1764,6 +1895,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 model_settings,
                 model_request_parameters,
                 continues_thread=True,
+                thread_history=messages[: len(messages) - len(new_messages)],
                 record_cache_breakpoints_on_send=True,
             )
         except UserError:
@@ -1888,6 +2020,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         *,
         compaction: BetaCompactionConfigParam | None = None,
         continues_thread: bool = False,
+        thread_history: Sequence[ModelMessage] = (),
         record_cache_breakpoints_on_send: bool = False,
         count_tokens: bool = False,
     ) -> PreparedMessagesCreate:
@@ -1933,10 +2066,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             # schemas too.
             # Where the count drops advisor, dropping it here too makes `advisor_active` False so its call/result
             # history blocks are stripped during replay: replaying them without the tool definition would 400.
+            # A `CodeExecutionTool`'s files are cleared here, so the count carries none of the `container_upload`
+            # blocks that upload them: verified 2026-11-18 on `claude-fable-5-2`, the endpoint rejects one with a
+            # 400, "File sources are not supported in the token counting endpoint." (`req_011ChBEaMpfgxJrL826uzmt2`).
+            # They're dropped on every client: the others that send them serve the Claude API's endpoints, or, like
+            # Bedrock Mantle, aren't verified to accept them. The count leaves out the uploaded files' tokens.
             map_parameters = replace(
                 model_request_parameters,
                 native_tools=[
-                    tool
+                    replace(tool, files=None) if isinstance(tool, CodeExecutionTool) else tool
                     for tool in model_request_parameters.native_tools
                     if not isinstance(tool, AdvisorTool) or isinstance(tool, counted_native_tools)
                 ],
@@ -1966,7 +2104,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         auto_cache_control, resolved_cache_ttl = self._build_automatic_cache_control(model_settings)
         system_prompt, anthropic_messages = await self._map_message(
-            messages, map_parameters, model_settings, continues_thread=continues_thread
+            messages,
+            map_parameters,
+            model_settings,
+            continues_thread=continues_thread,
+            thread_history=thread_history,
         )
         request_scoped_texts = _request_scoped_tail_texts(messages)
         self._apply_per_block_caching_fallback(resolved_cache_ttl, anthropic_messages, request_scoped_texts)
@@ -2185,6 +2327,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         betas: set[str] = set()
         if self._messages_use_anthropic_uploaded_file(messages):
             betas.add(_ANTHROPIC_FILES_API_BETA)
+        if (native_computer := self._sent_native_computer(model_settings, model_request_parameters)) and (
+            beta := _computer.COMPUTER_TOOL_BETAS.get(native_computer.version)
+        ):
+            betas.add(beta)
         # `prepare_messages` converts local search returns into availability deltas before this
         # scan. Native search returns replay under the tool-search beta, so delta parts are the
         # complete trigger set for the mid-conversation-tool-changes beta.
@@ -2474,6 +2620,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 if isinstance(item, BetaWebFetchToolResultBlock) and (page := fetched_page(item))
             ),
         ]
+        sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         for item in response.content:
             match item:
                 # The SDK builds a block type it doesn't know as a `BetaTextBlock` carrying that type.
@@ -2530,6 +2677,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     )
                 case _:
                     assert isinstance(item, BetaToolUseBlock), f'unexpected item type {type(item)}'
+                    if sent_native_computer and sent_native_computer.is_computer_call(item):
+                        block = _computer.ComputerBlock(id=item.id, name=item.name, input=item.input)
+                        items.append(sent_native_computer.map_computer_call(block, self.system))
+                        continue
                     items.append(
                         ToolCallPart(
                             tool_name=item.name,
@@ -2606,7 +2757,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     ) -> AnthropicStreamedResponse:
         first_chunk = await response.peek()
         if isinstance(first_chunk, _utils.Unset):
-            raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         assert isinstance(first_chunk, BetaRawMessageStartEvent)
 
@@ -2628,6 +2779,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 model_request_parameters, model_settings, code_execution_in_open_turn
             ),
             _history_fetched_pages=history_fetched_pages,
+            _native_computer=self._sent_native_computer(model_settings, model_request_parameters),
             _report_inference_geo=self._sends_inference_geo(model_settings, self.profile),
             _thread_record=thread_record,
         )
@@ -2806,6 +2958,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 case MCPServerTool() if tool.url:
                     mcp_servers.append(map_mcp_server_tool(tool))
                     beta_features.add('mcp-client-2025-04-04')
+                case ComputerTool():
+                    pass  # sent with the function tools, in place of the `computer` tool
                 case _:  # pragma: no cover
                     raise UserError(
                         f'`{tool.__class__.__name__}` is not supported by `AnthropicModel`. If it should be, please file an issue.'
@@ -2869,7 +3023,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """The tool definitions to declare, after any `tool_choice` restriction, and the API `tool_choice` value."""
         tool_defs = model_request_parameters.declared_tool_defs
         resolved_tool_choice = resolve_tool_choice(model_settings, model_request_parameters)
-
+        native_computer = self._requested_native_computer(model_request_parameters)
         tool_choice: BetaToolChoiceParam
         match resolved_tool_choice:
             case 'auto':
@@ -2885,12 +3039,18 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 supports = request_allows_tool_forcing(
                     self.model_name, self.profile, model_settings, model_request_parameters
                 )
-                if tool_choice_mode == 'required' and len(tool_names) == 1 and supports:
-                    tool_choice = {'type': 'tool', 'name': next(iter(tool_names))}
+                if (
+                    tool_choice_mode == 'required'
+                    and len(tool_names) == 1
+                    and supports
+                    and (forced_name := _forced_tool_name(next(iter(tool_names)), native_computer))
+                ):
+                    tool_choice = {'type': 'tool', 'name': forced_name}
                 else:
                     # Breaks caching, but Anthropic doesn't support limiting tools via API arg. A single required
                     # tool lands here when forcing isn't supported (extended thinking, or a model that rejects it
-                    # outright): the filter is what keeps the model to that tool, since `auto` alone wouldn't.
+                    # outright) or when it is the computer toolset, which has no name to force: the filter is what
+                    # keeps the model to that tool, since `auto` alone wouldn't.
                     tool_defs = {k: v for k, v in tool_defs.items() if k in tool_names}
                     tool_choice = {'type': 'auto'} if tool_choice_mode == 'auto' or not supports else {'type': 'any'}
             case _:
@@ -2935,10 +3095,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         # the wire as it stands, with no second opinion from here. Anthropic unhides through a
         # `tool_reference` block, from a `tool_addition` or a tool-search result, and the tool keeps
         # the flag afterwards so an advertised entry never graduates into the cache-keyed segment.
+        native_computer = self._requested_native_computer(model_request_parameters)
+        # Anthropic's computer use tool replaces the `computer` tool and goes last, so the cache breakpoint below is
+        # set on it.
         tools: list[BetaToolUnionParam] = [
             self._map_tool_definition(t, model_settings, visibility=model_request_parameters.visibility_of(t.name))
             for t in tool_defs.values()
+            if native_computer is None or t.name != native_computer.name
         ]
+        tools.extend(_computer_tool_params(native_computer, tool_defs))
 
         # Add cache_control to the last non-deferred tool if enabled. Anthropic rejects
         # `cache_control` on tools with `defer_loading=True` (`Tools with defer_loading
@@ -2963,14 +3128,18 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         model_settings: AnthropicModelSettings,
         *,
         continues_thread: bool = False,
+        thread_history: Sequence[ModelMessage] = (),
     ) -> tuple[str | list[BetaTextBlockParam], list[BetaMessageParam]]:
         """Map `messages` to the request's `system` and `messages` parameters.
 
         With `continues_thread`, `messages` are the new messages of a thread continue request, which follow the
         thread's history, so their first request doesn't open the conversation and its system prompts aren't
-        hoisted into the top-level `system`.
+        hoisted into the top-level `system`. The computer toolset calls in `thread_history` are read so that their
+        results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
+        declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
+        sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
             model_request_parameters=model_request_parameters,
             include_citations=citations_included(model_settings, model_request_parameters),
@@ -3014,9 +3183,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             # wire regardless, rather than silently dropping a block whenever the two sets diverge.
             # Read after the `tool_choice` restriction, which leaves tools out of the request: a reveal naming
             # one of those would be just as unknown as one naming a tool that's gone.
-            declared_tool_names=set(self._tool_choice_declarations(model_settings, model_request_parameters)[0]),
+            # The API refuses a `tool_addition` that names a toolset entry, which a loaded deferred `ComputerUse`
+            # leaves in the history, so the computer use tool is left out.
+            declared_tool_names=set(declared_tools) - ({sent_native_computer.name} if sent_native_computer else set()),
             tool_defs_by_name={tool.name: tool for tool in model_request_parameters.function_tools},
+            sent_native_computer=sent_native_computer,
         )
+        self._register_thread_computer_calls(thread_history, map_context)
         leading_request = None if continues_thread else next((m for m in messages if isinstance(m, ModelRequest)), None)
         for m in messages:
             if isinstance(m, ModelRequest):
@@ -3144,7 +3317,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     request_part, request_context.tool_availability_blocks, map_context
                 )
             elif isinstance(request_part, ToolReturnPart):
-                request_context.user_content_params.append(await self._map_tool_return_part(request_part, map_context))
+                request_context.user_content_params.append(await self._map_tool_result(request_part, map_context))
             elif isinstance(request_part, SpeechPart):
                 # Unconverted realtime speech; `prepare_messages` turns these into `UserPromptPart`s.
                 raise _unconverted_speech_part_error()
@@ -3154,6 +3327,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 assert_never(request_part)
         self._append_model_request_turns(request_context, map_context.anthropic_messages)
 
+    async def _map_tool_result(
+        self, part: ToolReturnPart, map_context: _MapMessagesContext
+    ) -> beta_tool_result_block_param.BetaToolResultBlockParam:
+        """Map a tool result. A result for a computer toolset call names the toolset."""
+        result = await self._map_tool_return_part(part, map_context)
+        if _guard_tool_call_id(t=part) in map_context.toolset_computer_call_ids:
+            return _computer.map_computer_result(part, result)
+        return result
+
     def _map_system_prompt_part(
         self,
         part: SystemPromptPart,
@@ -3161,8 +3343,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         request_context: _MapModelRequestContext,
         map_context: _MapMessagesContext,
     ) -> None:
-        # Narrowed to transports that serve the role, like `supports_inline_system_prompts` below. Where
-        # this is `False`, `prepare_messages` has already left out every request-scoped part whose
+        # Where this is `False`, `prepare_messages` has already left out every request-scoped part whose
         # request has been answered.
         if part.scope == 'request' and self.profile.get('supports_request_scoped_system_prompts', False):
             # Its own entry, so `clear_at` covers it alone. It needs no cache-point
@@ -3271,8 +3452,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         tool_availability_blocks: list[dict[str, Any]],
         map_context: _MapMessagesContext,
     ) -> None:
-        # `tool_addition_mode` is already narrowed for transports that can't serve the `system` role, so
-        # this covers both halves of the gate — and it's the same flag the beta header is added under.
+        # The same flag the beta header is added under.
         if self.tool_addition_mode != 'by_reference':
             # `prepare_messages` projects the delta onto the local tool-search exchange
             # for every model and transport that can't render it natively, so arriving
@@ -3362,14 +3542,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 case TextPart():
                     self._map_text_part(message, response_part, assistant_content_params)
                 case ToolCallPart():
-                    assistant_content_params.append(
-                        BetaToolUseBlockParam(
-                            id=_guard_tool_call_id(t=response_part),
-                            type='tool_use',
-                            name=response_part.tool_name,
-                            input=response_part.args_as_dict(),
-                        )
-                    )
+                    self._map_tool_call_part(response_part, assistant_content_params, map_context)
                 case ThinkingPart():
                     self._map_thinking_part(message, response_part, assistant_content_params, carried_thinking_params)
                 case NativeToolCallPart():
@@ -3411,6 +3584,43 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
         if len(assistant_content_params) > 0:
             anthropic_messages.append({'role': 'assistant', 'content': assistant_content_params})
+
+    def _register_thread_computer_calls(
+        self, thread_history: Sequence[ModelMessage], map_context: _MapMessagesContext
+    ) -> None:
+        """Note the thread's computer toolset calls, so a result in the new messages names the toolset."""
+        sent = map_context.sent_native_computer
+        for message in thread_history:
+            if isinstance(message, ModelResponse):
+                for part in message.parts:
+                    if isinstance(part, ToolCallPart) and self._is_toolset_computer_call(part, sent):
+                        map_context.toolset_computer_call_ids.add(_guard_tool_call_id(t=part))
+
+    def _is_toolset_computer_call(self, part: ToolCallPart, sent: _computer.NativeComputer | None) -> bool:
+        """Whether `part` goes back as Claude's call to the computer toolset, so its result names the toolset."""
+        return (
+            sent is not None and sent.is_toolset and _computer.stored_computer_call(part, self.system, sent) is not None
+        )
+
+    def _map_tool_call_part(
+        self,
+        part: ToolCallPart,
+        assistant_content_params: list[_AssistantContentBlockParam],
+        map_context: _MapMessagesContext,
+    ) -> None:
+        part_id = _guard_tool_call_id(t=part)
+        sent = map_context.sent_native_computer
+        if sent is None or (block := _computer.stored_computer_call(part, self.system, sent)) is None:
+            assistant_content_params.append(
+                BetaToolUseBlockParam(id=part_id, type='tool_use', name=part.tool_name, input=part.args_as_dict())
+            )
+            return
+        # The call goes back under the part's ID as adjusted for this request, as its result does.
+        call = BetaToolUseBlockParam(id=part_id, type='tool_use', name=block['name'], input=block['input'])
+        if sent.is_toolset:
+            call['toolset_name'] = 'computer'
+            map_context.toolset_computer_call_ids.add(part_id)
+        assistant_content_params.append(call)
 
     def _map_text_part(
         self,
@@ -4060,6 +4270,47 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             'Only image and document (text/application) types are supported.'
         )
 
+    def _requested_native_computer(
+        self, model_request_parameters: ModelRequestParameters
+    ) -> _computer.NativeComputer | None:
+        """For a `ComputerTool`, the `computer` tool's name and the Anthropic computer use tool sent in its place."""
+        computer = next((t for t in model_request_parameters.native_tools if isinstance(t, ComputerTool)), None)
+        if computer is None:
+            return None
+        version = self.profile.get('anthropic_computer_tool_version', 'computer_20250124')
+        name = next(iter(model_request_parameters.available_tool_names_for_kind(COMPUTER_KIND)), None)
+        return _computer.NativeComputer(name, version, computer.display_size) if name is not None else None
+
+    def _sent_native_computer(
+        self, model_settings: AnthropicModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> _computer.NativeComputer | None:
+        """The Anthropic computer use tool, if this request sends it.
+
+        It isn't sent when `tool_choice` leaves out the `computer` tool.
+        """
+        native_computer = self._requested_native_computer(model_request_parameters)
+        if native_computer is None:
+            return None
+        declared = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
+        return native_computer if native_computer.name in declared else None
+
+    def _drop_native_tools_beside_forced_computer(
+        self, model_settings: AnthropicModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> ModelRequestParameters:
+        """Drop the other native tools when the request requires a tool call and offers only the computer use tool.
+
+        Otherwise Claude could meet the requirement with another native tool, such as web search. They are dropped
+        while the request is prepared, so history replay and token counting see the tools actually sent.
+        """
+        native_computer = self._requested_native_computer(model_request_parameters)
+        if native_computer is None:
+            return model_request_parameters
+        tool_defs, tool_choice = self._tool_choice_declarations(model_settings, model_request_parameters)
+        if tool_choice['type'] != 'any' or tool_defs.keys() != {native_computer.name}:
+            return model_request_parameters
+        native_tools = [tool for tool in model_request_parameters.native_tools if isinstance(tool, ComputerTool)]
+        return replace(model_request_parameters, native_tools=native_tools)
+
     def _map_tool_definition(
         self,
         f: ToolDefinition,
@@ -4299,9 +4550,13 @@ class _MapMessagesContext:
     bm25_requested: bool
     declared_tool_names: set[str]
     tool_defs_by_name: dict[str, ToolDefinition]
+    # If this request doesn't send the same computer use tool, its past calls are sent back as plain `computer` calls.
+    sent_native_computer: _computer.NativeComputer | None
     system_prompt_parts: list[str] = field(default_factory=list[str])
     anthropic_messages: list[BetaMessageParam] = field(default_factory=list[BetaMessageParam])
     rendered_tool_additions: set[str] = field(default_factory=set[str])
+    # The IDs of calls sent back as toolset calls, whose results name the toolset.
+    toolset_computer_call_ids: set[str] = field(default_factory=set[str])
 
 
 @dataclass
@@ -4322,6 +4577,22 @@ class _MapModelRequestContext:
     deferred_cache_points: list[tuple[int, Literal['5m', '1h']]] = field(
         default_factory=list[tuple[int, Literal['5m', '1h']]]
     )
+
+
+def _forced_tool_name(name: str, native_computer: _computer.NativeComputer | None) -> str | None:
+    """The name `tool_choice` uses to force a tool, or `None` for the computer toolset, which has no such name."""
+    if native_computer is None or name != native_computer.name:
+        return name
+    return None if native_computer.is_toolset else 'computer'
+
+
+def _computer_tool_params(
+    native_computer: _computer.NativeComputer | None, tool_defs: Mapping[str, ToolDefinition]
+) -> list[BetaToolUnionParam]:
+    """Anthropic's computer use tool, sent in place of the `computer` tool when that tool is declared."""
+    if native_computer is None or native_computer.name not in tool_defs:
+        return []
+    return [native_computer.tool_param()]
 
 
 def __getattr__(name: str) -> object:

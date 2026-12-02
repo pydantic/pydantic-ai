@@ -13,7 +13,8 @@ Agentic Workflow.
 |---|---|
 | Let another model choose the main agent's model from a named menu | `ModelRouter` |
 | Resume, continue, or fork a run from saved history; audit tool side effects after a crash | `StepPersistence` |
-| Survive worker crashes with automatic replay (Temporal, DBOS, Prefect) | core durability capability; most harness capabilities work inside it |
+| Store a whole `Conversation` between runs, each message once, in SQLite, Postgres, or MongoDB | `pydantic_ai_harness.conversation_store`: `SqliteConversationStore`, `PostgresConversationStore`, `MongoConversationStore` (see [Conversation stores](#conversation-stores)) |
+| Survive worker crashes with automatic replay (Temporal, DBOS, Prefect) | `TemporalDurability`, `DBOSDurability`, `PrefectDurability`; most harness capabilities work inside them |
 | Checkpoint every model/tool step on AWS Lambda durable functions | `AWSLambdaDurability` |
 | Checkpoint every model/tool step in Postgres with Absurd | `AbsurdDurability` |
 | Checkpoint every model/tool step in Postgres with pgtask | `PGTaskDurability` |
@@ -31,6 +32,12 @@ within the model `RetryPolicy`, on Absurd and pgtask as a recorded failed attemp
 the task, at most as many times per model request as the task has attempts left. Render Workflows can't, so its
 task `Retry` applies. Set `model_settings={'max_retries': 0}` so the provider SDK doesn't also retry inside the
 durable unit.
+
+Every harness engine refuses a realtime session, and `answer_webrtc_offer()`, `create_client_secret()` and
+`hang_up()`, with a `UserError` in its handler, task, orchestration or workflow code: a live provider connection
+can't be replayed. Inside a step, activity or task that Pydantic AI runs, such as a tool call's, they run as
+usual (a retry re-runs the whole call); one you create yourself in that code is still refused. Outside that code
+the session runs but isn't durable; open it in the call-handling process and start durable work from its tools. See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution.
 
 ## ModelRouter
 
@@ -101,7 +108,7 @@ You continue a run by passing a snapshot's messages to `Agent.run(message_histor
 
 It is not the recommended session store: to store conversations, use core's `ConversationStore`
 (`pydantic_ai.conversation_store`), which also keeps usage and deferred tool requests. To move sessions
-already stored with `StepPersistence`, save each `SqliteConversationStore` head, or else each session
+already stored with `StepPersistence`, save each `SqliteSessionStore` head, or else each session
 ID's newest `complete` snapshot, as a `Conversation`, skipping conversations the store already has.
 Settle a session whose newest run ends on unanswered tool calls (a pending approval or deferred result)
 first: its last `complete` snapshot leaves that turn out (see "Moving sessions to a `ConversationStore`"
@@ -215,17 +222,56 @@ Gotchas:
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
   ..., 'max_snapshots_per_run': ...}}`. Any other `backend` raises `ValueError`. Mongo is Python-only.
 
+## Conversation stores
+
+`pydantic_ai_harness.conversation_store` stores whole conversations between runs, not run checkpoints. Each
+store takes the same connection arguments as the matching step store and can share its database.
+
+| Store | Connection |
+| --- | --- |
+| `SqliteConversationStore` | `database=` path or `connection=` |
+| `PostgresConversationStore` | asyncpg-compatible `pool`, or `connection=` |
+| `MongoConversationStore` | `client=` or `db_url=`, plus `database=`; needs `[mongodb]` |
+
+- They implement core's `pydantic_ai.conversation_store.ConversationStore`. Use them to keep a conversation between runs:
+  `conversation = await store.load(id) or Conversation(conversation_id=id)`, run with
+  `conversation=conversation`, then `await store.save(result.conversation)`.
+- `save` raises `ConversationConflict` when the conversation was saved by someone else since it was loaded
+  (it checks `Conversation.revision`, which `load` sets and a run carries through). Load it again, and run the
+  turn again only if repeating its tool calls is safe.
+  `save` advances that revision on the conversation it's given, so keep that object to save again.
+- With `connection=` (a caller-owned `sqlite3.Connection` or asyncpg-compatible connection), every call joins the
+  transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a
+  savepoint: a `ConversationConflict` leaves the transaction usable. Postgres holds a history's lock until that
+  transaction ends, so keep it short, and after a rollback load the conversation again before saving it.
+- `list_conversations(scope=..., limit=...)` lists the most recently saved first.
+- `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
+  the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.
+- The browser-oriented store Pax uses is `step_persistence.conversations.SqliteSessionStore`, formerly
+  `SqliteConversationStore` there.
+
+## TemporalDurability, DBOSDurability and PrefectDurability
+
+Import them from `pydantic_ai_harness.temporal`, `pydantic_ai_harness.dbos` and `pydantic_ai_harness.prefect`
+(extras `[temporal]`, `[dbos]` and `[prefect]`). These modules re-export `pydantic_ai.durable_exec.<engine>`,
+where the code lives until Pydantic AI v3. Both paths give the same objects and the same recorded workflow,
+activity, step and task names, so existing `pydantic_ai.durable_exec.*` imports keep working until v3. The
+deprecated `TemporalAgent`, `DBOSAgent`, `PrefectAgent`, `PrefectFunctionToolset` and `PrefectMCPToolset` are
+only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/),
+[DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/) and
+[Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/) docs.
+
 ## Harness capabilities under core durable execution
 
-Most harness capabilities run under core `TemporalDurability`, `DBOSDurability`, and
-`PrefectDurability` (`pydantic_ai.durable_exec.*`), but support is per capability:
+Most harness capabilities run under `TemporalDurability`, `DBOSDurability`, and `PrefectDurability`,
+whose code is in core until v3, but support is per capability:
 
 - `Agent(...)` with `TemporalDurability` raises `UserError` ("Toolsets that are 'leaves' ... need to
   have a unique id") for `AskUser`, `ExaSearch`, `ExaAgent`, `YouSearch`,
   `YouResearch`, `Researcher`, `PydanticAIDocs`, `LocalStack`, `Macroscope`, and `BrowserUse` (either
   `session_scope`): their toolsets carry
   no stable id, and passing `id=` to the capability does not reach the toolset.
-- `PlaywrightBrowser` raises `UserError` at `Agent(...)` with any durability capability (a live
+- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability (a live
   browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
   workflow.
 - `CodeMode` runs but skips its `speculate=` early tool launches. `BackgroundTools`, guardrails,
@@ -238,9 +284,9 @@ give the agent a `name`:
 ```python {test="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.temporal import TemporalDurability
 
 agent = Agent(
     'anthropic:claude-opus-5-5',
@@ -584,8 +630,9 @@ agent = Agent.from_spec(spec, custom_capability_types=[Planning, StepPersistence
 or `{Name: {kwargs}}`, and each class's `from_spec` builds the instance. Opted out (they hold callables
 or live agents, and raise `ValueError` if listed): `AWSLambdaDurability`, `AbsurdDurability`,
 `PGTaskDurability`, `CapabilityCreation`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
-`SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. `AskUser` has a spec name but needs an
-`answerer` callable, so in practice it is passed in code too. `CompactOnRequest`, `DeduplicateFileReads`,
+`SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. A spec can set `AskUser`'s
+`answerer`, and with it `timeout`, only to `null`, which pauses the run for the host's answer; an
+`AskUser` with an answerer callable is passed in code. `CompactOnRequest`, `DeduplicateFileReads`,
 `FallbackCompaction` and `TieredCompaction` have spec names too, but each requires strategies or a
 `file_key` callable that JSON cannot express, so the spec schema leaves them out and they are
 Python-only. Pass those instances with the
@@ -651,6 +698,10 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 `prompt_capabilities`. `models=[...]` exposes a model picker. Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
+
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
+agent through this adapter, each session rooted at the folder the client opens and every file write and
+command sent to the client for approval.
 
 ## GitHub Agentic Workflows
 

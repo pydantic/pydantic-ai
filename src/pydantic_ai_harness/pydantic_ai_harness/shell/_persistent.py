@@ -11,7 +11,8 @@ itself.
 from __future__ import annotations
 
 import codecs
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Generic, Literal
 
 import anyio
@@ -21,7 +22,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
 
 MAX_FOREGROUND_WAIT: float = 270.0
 """Longest a foreground `shell` call waits before returning handles to the still-running command.
@@ -63,10 +64,33 @@ async def _output_tail(job: Job, secrets: Sequence[bytes]) -> str:
     return f'[... output truncated, {start} earlier bytes omitted]\n' + data.decode('utf-8', errors='replace')
 
 
+def _handles_start(pid: int) -> str:
+    return f'PID: {pid} ('
+
+
+def command_output(result: str, *, pid: int) -> str:
+    """The command output in a `shell` tool result for job `pid`, without the handles that follow it."""
+    output, handles, _ = result.rpartition(_handles_start(pid))
+    return output if handles else result
+
+
+def _started(text: str, secret: str) -> int:
+    """The length of the longest end of `text` that `secret` starts with, short of the whole secret."""
+    return next((n for n in range(min(len(secret) - 1, len(text)), 0, -1) if text.endswith(secret[:n])), 0)
+
+
 class _CommandOutput(Generic[AgentDepsT]):
     """Emit at most `_OUTPUT_TAIL_BYTES` of the log as events, decoded incrementally."""
 
-    def __init__(self, job: Job, ctx: RunContext[AgentDepsT] | None, *, log_limited: bool) -> None:
+    def __init__(
+        self,
+        job: Job,
+        ctx: RunContext[AgentDepsT] | None,
+        *,
+        log_limited: bool,
+        secrets: Sequence[bytes] = (),
+        redact: Callable[[str], str] = str,
+    ) -> None:
         self.job = job
         # `None` where events cannot reach the run's event stream: then nothing is read or emitted.
         self.ctx = ctx
@@ -78,6 +102,22 @@ class _CommandOutput(Generic[AgentDepsT]):
         self.clears = 0
         """The `log_clears` count the last emitted chunk was read under: two per clear."""
         self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.secrets = [secret.decode() for secret in secrets]
+        self.redact = redact
+        self.held = ''
+        """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
+
+    def _masked(self, text: str, *, final: bool) -> str:
+        """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
+        text = self.held + text
+        # Hold back only the longest end of the text that a secret starts with.
+        cut = len(text) if final else len(text) - max(map(partial(_started, text), self.secrets), default=0)
+        # Back to the start of any secret the cut would split, never past its end: a secret still arriving can
+        # overlap the end of a complete one, and its seen part is in the held text only if the cut stays before it.
+        while (span := next(secret_spans(text, self.secrets, cut), None)) and span[0] < cut:
+            cut = span[0]
+        self.held = text[cut:]
+        return self.redact(text[:cut])
 
     async def _clears(self) -> int:
         return await self.job.size(self.job.clears_path) if self.log_limited else 0
@@ -102,14 +142,15 @@ class _CommandOutput(Generic[AgentDepsT]):
             self.clears = clears
             self.offset = 0
             self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            self.held = ''
             chunk = await self._read()
             if await self._clears() != clears:
                 # Another clear began during that read too: start again at the next poll.
                 return False
         self.offset += len(chunk)
         self.emitted += len(chunk)
-        if chunk:
-            await self.ctx.emit(CommandOutputEvent(text=self.decoder.decode(chunk)))
+        if chunk and (text := self._masked(self.decoder.decode(chunk), final=False)):
+            await self.ctx.emit(CommandOutputEvent(text=text))
         return bool(chunk)
 
     async def drain(self) -> None:
@@ -119,21 +160,26 @@ class _CommandOutput(Generic[AgentDepsT]):
     async def finish(self) -> None:
         if self.ctx is None:
             return
-        tail = self.decoder.decode(b'', final=True)
-        if tail:
-            await self.ctx.emit(CommandOutputEvent(text=tail))
+        # Status before size: once the job has exited, a size read after it is final.
+        running, exit_code = await self.job.status()
         clears = await self._clears()
         size = await self.job.size(self.job.output_path)
         line_count = None if clears else await _count_lines(self.job)
         # Counted again afterwards: a clear that began meanwhile leaves a size and count from two different logs.
         cleared = clears > 0 or await self._clears() != clears
+        truncated = cleared or size > self.offset
+        # The held text is flushed only when the whole log was read: otherwise it may be the start of a secret
+        # whose rest is unread, so it is dropped, which `truncated` tells consumers.
+        tail = self._masked(self.decoder.decode(b'', final=True), final=not running and not truncated)
+        if tail:
+            await self.ctx.emit(CommandOutputEvent(text=tail))
         await self.ctx.emit(
             CommandFinishedEvent(
                 pid=self.job.pid,
                 output_path=self.job.output_path,
                 status_path=self.job.status_path,
-                exit_code=(await self.job.status())[1],
-                truncated=cleared or size > self.offset,
+                exit_code=exit_code,
+                truncated=truncated,
                 # An emptied log no longer holds the earlier lines, so their count is unknown.
                 line_count=None if cleared else line_count,
             )
@@ -152,6 +198,7 @@ async def run_persistent_command(
     timeout: float,
     log_limit: int | None = None,
     secrets: Sequence[bytes] = (),
+    redact: Callable[[str], str] = str,
 ) -> str:
     """Start `command` as a detached job and return its PID, output log, and status file.
 
@@ -169,7 +216,7 @@ async def run_persistent_command(
     job = await Job.launch(
         ctx.workspace, command, base=base, cwd=cwd, env=env, combined=True, log_limit=log_limit, job_id=job_id
     )
-    output = _CommandOutput(job, events, log_limited=log_limit is not None)
+    output = _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
 
     try:
         if output.ctx is not None:
@@ -194,7 +241,7 @@ async def run_persistent_command(
             if result and not result.endswith('\n'):
                 result += '\n'
         result += (
-            f'PID: {job.pid} (supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
             f'Output: {job.output_path}\nStatus: {job.status_path}'
         )
         if (status := await job.status_text()) is not None:

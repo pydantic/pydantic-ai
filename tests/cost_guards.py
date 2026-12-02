@@ -487,7 +487,15 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 # these are imported before collection, and the budget judges each module on its own imports.
 
 _SLOWEST_MODULES_SHOWN = 10
-SHARED_DEPENDENCIES = ('anthropic', 'openai', 'hypothesis')
+SHARED_DEPENDENCIES = {
+    'anthropic': 'anthropic',
+    'openai': 'openai',
+    'hypothesis': 'hypothesis',
+    # Several `tests/harness` modules import it, and it parses the source of every capability package.
+    # `tests/conftest.py` ignores `tests/harness` without `pydantic_ai_harness`.
+    'tests.harness._contracts': 'pydantic_ai_harness',
+}
+"""Each module imported before collection, with the module whose absence means it is not imported."""
 
 
 @pytest.hookimpl(wrapper=True)
@@ -514,8 +522,8 @@ def pytest_collection(session: pytest.Session) -> Generator[None, object, object
     config = session.config
     # The `pytest-xdist` controller collects nothing; its workers each run this hook themselves.
     if config.stash[_COLLECT_BUDGET_KEY] and not config.pluginmanager.has_plugin('dsession'):
-        for name in SHARED_DEPENDENCIES:
-            if importlib.util.find_spec(name) is not None:
+        for name, requires in SHARED_DEPENDENCIES.items():
+            if importlib.util.find_spec(requires) is not None:
                 importlib.import_module(name)
     try:
         return (yield)

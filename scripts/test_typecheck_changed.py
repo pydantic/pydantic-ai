@@ -82,6 +82,18 @@ class _Recorder:
         return command[3:]
 
 
+class _Clock:
+    """A monotonic clock that advances by the same number of seconds every time it is read."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        self.now += self.seconds
+        return self.now
+
+
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name, source in _TRACKED.items():
@@ -534,3 +546,91 @@ def test_pyright_reports_an_error_in_the_nested_project(project: Path, capfd: py
 
     assert typecheck_changed.main() == 1
     assert '.github/scripts/tool.py:1:13 - error' in capfd.readouterr().out
+
+
+def _check_in_parts(setting: str, *, fails: bool = False) -> _Recorder:
+    recorder = _Recorder(1 if fails else 0)
+    recorder.exit_code = typecheck_changed.check_in_parts(setting, _PYRIGHT, recorder, _Clock(0.0))
+    return recorder
+
+
+def test_parts_slice_the_files_in_the_order_pyright_lists_them(project: Path, capsys: pytest.CaptureFixture[str]):
+    # `include` order comes first, and a directory's files come before its subdirectories, so
+    # neither `tests` nor `pkg_src/zebra.py` is where sorting whole paths would put it.
+    _write(project, 'pyproject.toml', _PYPROJECT.replace('["pkg_src", "tests"]', '["tests", "pkg_src"]'))
+    _write(project, 'pkg_src/zebra.py', '')
+    _stage(project)
+
+    recorder = _check_in_parts('2')
+
+    listed = [*sorted(_TESTS), 'pkg_src/zebra.py', *sorted(_MODULES)]
+    assert recorder.commands == [[*_PYRIGHT, *listed[:6]], [*_PYRIGHT, *listed[6:]]]
+    assert recorder.exit_code == 0
+    assert capsys.readouterr().out == (
+        'Part 1 of 2: 6 files from `tests/__init__.py`, 0s.\nPart 2 of 2: 6 files from `pkg_src/pkg/middle.py`, 0s.\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ('parts', 'sizes'),
+    [(1, [11]), (2, [6, 5]), (3, [4, 4, 3]), (4, [3, 3, 3, 2]), (20, [1] * 11)],
+)
+def test_parts_cover_every_file_once(project: Path, parts: int, sizes: list[int]):
+    recorder = _check_in_parts(str(parts))
+
+    slices = [command[len(_PYRIGHT) :] for command in recorder.commands]
+    assert [len(files) for files in slices] == sizes
+    assert [path for files in slices for path in files] == sorted(_TRACKED)
+
+
+def test_parts_include_the_untracked_files_pyright_finds_on_disk(project: Path):
+    _write(project, '.gitignore', 'pkg_src/pkg/ignored.py\n')
+    _write(project, 'pkg_src/pkg/ignored.py', '')
+    _write(project, 'pkg_src/pkg/untracked.py', '')
+
+    recorder = _check_in_parts('1')
+
+    assert recorder.checked == sorted([*_MODULES, 'pkg_src/pkg/ignored.py', 'pkg_src/pkg/untracked.py']) + sorted(
+        _TESTS
+    )
+
+
+def test_a_failing_part_does_not_stop_the_next_one(project: Path):
+    recorder = _check_in_parts('2', fails=True)
+
+    assert len(recorder.commands) == 2
+    assert recorder.exit_code == 1
+
+
+def test_a_failing_first_part_fails_the_run_when_the_last_one_passes(project: Path):
+    codes = iter([1, 0])
+
+    assert typecheck_changed.check_in_parts('2', _PYRIGHT, lambda command: next(codes), _Clock(0.0)) == 1
+
+
+def test_parts_of_a_file_list_this_script_cannot_reproduce_are_one_whole_run(project: Path):
+    _write(project, 'pyrightconfig.json', '{"include": ["pkg_src"]}\n')
+    _stage(project)
+
+    assert _check_in_parts('2').commands == [_PYRIGHT]
+
+
+@pytest.mark.parametrize('setting', ['two', '', '1.5', '0', '-1'])
+def test_parts_that_are_not_a_positive_number_run_nothing(
+    project: Path, capsys: pytest.CaptureFixture[str], setting: str
+):
+    recorder = _check_in_parts(setting)
+
+    assert recorder.exit_code == 2
+    assert recorder.commands == []
+    assert f'`--parts` is `{setting}`, which is not a positive number of runs.' in capsys.readouterr().out
+
+
+def test_pyright_reports_an_error_in_the_last_part(project: Path, capfd: pytest.CaptureFixture[str]):
+    _write(project, 'pyproject.toml', _PYPROJECT + _EXECUTION_ENVIRONMENT)
+    _write(project, 'tests/test_leaf.py', "CHECKED: int = 'one'\n")
+
+    assert typecheck_changed.check_in_parts('2', _PYRIGHT) == 1
+    out = capfd.readouterr().out
+    assert 'test_leaf.py:1:16 - error' in out
+    assert '0 errors' in out

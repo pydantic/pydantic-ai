@@ -31,6 +31,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import logfire as logfire_plugin
 from pydantic_ai_pax.builtin_plugins.logfire import CREDENTIALS_FILE, PROJECT, LogfirePlugin, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_destination import logfire_dir
+from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.api_keys import save_key
@@ -68,6 +69,7 @@ class Recorder:
         local: bool,
         send_to_logfire: Literal[False, 'if-token-present'],
         service_name: str,
+        service_version: str,
         console: Literal[False],
         inspect_arguments: bool,
         config_dir: Path,
@@ -96,6 +98,7 @@ class Recorder:
             local=local,
             send_to_logfire=False,
             service_name=service_name,
+            service_version=service_version,
             console=console,
             inspect_arguments=inspect_arguments,
             config_dir=config_dir,
@@ -208,11 +211,11 @@ async def test_included_content_images_tools_and_usage_are_traced(recorder: Reco
         {
             'local': True,
             'send_to_logfire': 'if-token-present',
-            'service_name': 'pydantic-clai2',
+            'service_name': 'pydantic-ai-pax',
             'console': False,
             'inspect_arguments': False,
-            'config_dir': tmp_path / 'config/pydantic-clai2/logfire',
-            'data_dir': tmp_path / 'config/pydantic-clai2/logfire',
+            'config_dir': tmp_path / 'config/pydantic-ai-pax/logfire',
+            'data_dir': tmp_path / 'config/pydantic-ai-pax/logfire',
             'base_url': None,
         }
     ]
@@ -221,6 +224,14 @@ async def test_included_content_images_tools_and_usage_are_traced(recorder: Reco
     assert metrics.get_meter_provider() is meter
     assert propagate.get_global_textmap() is propagator
     assert agent.instrument is None
+
+
+@pytest.mark.parametrize('saved', [{}, {'service_name': 'my-clai'}])
+async def test_service_name_defaults_to_the_package_name(recorder: Recorder, saved: dict[str, JsonValue]) -> None:
+    """A saved `pydantic-clai2`, the old default, is migrated in the settings store; see `test_settings_compatibility`."""
+    plugin = load_logfire(make_host(**saved))
+    await close(plugin)
+    assert [options['service_name'] for options in recorder.options] == [saved.get('service_name', 'pydantic-ai-pax')]
 
 
 async def test_agents_built_elsewhere_are_traced_while_loaded(recorder: Recorder) -> None:
@@ -298,6 +309,8 @@ async def test_content_settings(recorder: Recorder, content: bool) -> None:
     assert ('plain answer' in serialized) == content
     assert base64.b64encode(b'image bytes').decode() not in serialized
     assert spans[0].resource.attributes['service.name'] == 'custom-clai'
+    # Pax's own version, not the commit of the repository it was launched in.
+    assert spans[0].resource.attributes['service.version'] == installed().label
     assert recorder.options[0]['send_to_logfire'] is False
 
 
@@ -656,7 +669,7 @@ async def test_turn_failures_outside_the_run_are_recorded_with_their_traceback(
     finally:
         await close(plugin)
     spans = recorder.spans()
-    root = next(span for span in spans if span.name == 'CLAI session')
+    root = next(span for span in spans if span.name == 'Pax session')
     run = next(span for span in spans if operation(span) == 'invoke_agent')
     # The run's own span already holds the error that left it, so only turns that failed outside a run are logged.
     assert [(event.attributes or {}).get('exception.type') for event in run.events] == ['RuntimeError']
@@ -703,7 +716,7 @@ async def test_relative_config_home_does_not_read_the_checkout(
     host = make_host()
     plugin = load_logfire(host)
     await close(plugin)
-    assert recorder.options[0]['config_dir'] == tmp_path / 'home/.config/pydantic-clai2/logfire'
+    assert recorder.options[0]['config_dir'] == tmp_path / 'home/.config/pydantic-ai-pax/logfire'
     assert recorder.options[0]['data_dir'] == recorder.options[0]['config_dir']
 
 
@@ -724,7 +737,7 @@ async def test_repository_cannot_select_telemetry_destination(
     host = make_host()
     plugin = load_logfire(host)
     await close(plugin)
-    assert recorder.options[0]['config_dir'] == tmp_path / 'config/pydantic-clai2/logfire'
+    assert recorder.options[0]['config_dir'] == tmp_path / 'config/pydantic-ai-pax/logfire'
     assert recorder.options[0]['data_dir'] == recorder.options[0]['config_dir']
     assert recorder.instances[0].config.token is None
 
@@ -778,7 +791,7 @@ async def test_ui_events_can_be_explicitly_disabled(recorder: Recorder) -> None:
     finally:
         await close(plugin)
     # The root's announcement is not a UI event: it is sent either way.
-    assert messages(recorder) == ['CLAI session opened', 'CLAI session']
+    assert messages(recorder) == ['Pax session opened', 'Pax session']
 
 
 @pytest.mark.parametrize('model', [Settings().model, None])
@@ -799,12 +812,12 @@ async def test_ui_events_follow_the_plugin_and_keep_setting_names(
         await close(plugin)
     telemetry.record('after the plugin unloaded')
     assert messages(recorder) == [
-        'CLAI session opened',
+        'Pax session opened',
         'session started',
         'turn cancelled',
         'setting sessions.naming changed',
         'not a UI event',
-        'CLAI session',
+        'Pax session',
     ]
     _, started, _, changed, other, _ = recorder.spans()
     # The exemption covers only UI records: another span's `setting` is scrubbed as usual.
@@ -979,7 +992,7 @@ async def test_menu_saves_every_option_and_reloads_with_them(
             'httpx': ['logfire-httpx'],
             'variables_key': ['logfire-variables-key'],
         }
-        assert [options['service_name'] for options in recorder.options] == ['pydantic-clai2', 'my-clai']
+        assert [options['service_name'] for options in recorder.options] == ['pydantic-ai-pax', 'my-clai']
         assert recorder.api_keys == [None, 'lf-read-variables-key']
         assert recorder.options[-1]['send_to_logfire'] is False
         assert recorder.exporters[0].closed
@@ -1023,7 +1036,7 @@ def test_menu_validates_resets_and_notes_credentials(monkeypatch: pytest.MonkeyP
     assert source.problem(rows['send_to_logfire'], 'always') is not None
     assert source.problem(rows['service_name'], 'true') is None
     assert source.reset(rows['service_name']) == 'Reset Service name.'
-    assert source.current(rows['service_name']) == 'pydantic-clai2'
+    assert source.current(rows['service_name']) == 'pydantic-ai-pax'
     assert source.current(rows['include_content']) == 'false'
     variables_key = rows['variables_key']
     assert source.current(variables_key) == 'LOGFIRE_API_KEY, if set'
@@ -1093,7 +1106,7 @@ async def test_one_configuration_serves_every_live_session_with_a_root_each(tmp_
     roots = {
         root.context.span_id: (root.attributes or {})['agent_session_id']
         for root in recorder.spans()
-        if root.name == 'CLAI session' and root.context is not None
+        if root.name == 'Pax session' and root.context is not None
     }
     assert set(roots.values()) == {'conversation-a', 'conversation-b'}
     turns = [span for span in recorder.spans() if span.name == 'turn {outcome}']

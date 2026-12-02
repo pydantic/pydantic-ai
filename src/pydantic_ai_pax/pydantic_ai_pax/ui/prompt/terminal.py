@@ -1,4 +1,4 @@
-"""The terminal CLAI runs in: its console, editor, and transcript, showing one live session at a time."""
+"""The terminal Pax runs in: its console, editor, and transcript, showing one live session at a time."""
 
 import io
 from collections.abc import AsyncGenerator
@@ -12,12 +12,14 @@ from prompt_toolkit.history import History
 from rich.console import Console
 
 from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.ui.prompt.completion_adapter import COMPLETION_STYLE, PromptCompleter
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.terminal_background import drain_late_reply
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.cli.self_update import WebHandoff
@@ -25,6 +27,10 @@ if TYPE_CHECKING:
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+
+# The composer shows its hint row once the shown session's `input.*` settings differ from these. It runs on every
+# paint, so it compares fields rather than serializing them.
+_DEFAULTS = Settings.model_construct()
 
 
 class _Nowhere(io.StringIO):
@@ -38,10 +44,10 @@ NOWHERE = _Nowhere()
 
 
 class Terminal(Generic[DepsT, OutputT]):
-    """The terminal CLAI runs in, showing one live session of its process at a time.
+    """The terminal Pax runs in, showing one live session of its process at a time.
 
     The session shown prints to the console, reads the editor (or the line prompt when the console is
-    not a terminal), and takes Ctrl-C. Every other one prints nowhere and reads only what `send_input`
+    not a terminal), and takes Ctrl+C. Every other one prints nowhere and reads only what `send_input`
     gives it, as one the browser opened does. `/resume` of a session live in another shows that one.
     """
 
@@ -64,7 +70,7 @@ class Terminal(Generic[DepsT, OutputT]):
         """The line prompt, when the console is not a terminal."""
         self.shown: SessionRuntime[DepsT, OutputT] | None = None
         self.home: SessionRuntime[DepsT, OutputT] | None = None
-        """The session CLAI started with, while `drive` runs it."""
+        """The session Pax started with, while `drive` runs it."""
         self.ended_in: SessionRuntime[DepsT, OutputT] | None = None
         """The session whose end ended `drive`: the one shown then."""
         self.home_closed = False
@@ -99,11 +105,12 @@ class Terminal(Generic[DepsT, OutputT]):
 
     async def show(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
         """Show `runtime`, live in this process, as `/resume` would: on a clear screen, with its history."""
-        self.attach(runtime)
-        await runtime.sessions.show_resumed()
-        runtime.console.print(
-            f'Showing session {runtime.session.conversation_id}, which is live in this CLAI.', markup=False
-        )
+        with runtime.redrawn():
+            self.attach(runtime)
+            await runtime.sessions.show_resumed()
+            runtime.console.print(
+                f'Showing session {runtime.session.conversation_id}, which is live in this Pax.', markup=False
+            )
 
     def ended(self, runtime: 'SessionRuntime[DepsT, OutputT]', reason: SessionEndReason) -> None:
         """Note that the session shown, `runtime`, ended for `reason`, which ends `drive`.
@@ -114,7 +121,7 @@ class Terminal(Generic[DepsT, OutputT]):
         self._ended.set()
 
     async def drive(self, home: 'SessionRuntime[DepsT, OutputT]') -> SessionEndReason:
-        """Run `home`, the session CLAI started with, until the session shown ends; returns that one's reason.
+        """Run `home`, the session Pax started with, until the session shown ends; returns that one's reason.
 
         `home` stays live while another session is shown: it ends with its input, or by idle closing.
         The terminal shows it again before `drive` returns.
@@ -152,13 +159,14 @@ class Terminal(Generic[DepsT, OutputT]):
         if self.lines:
             yield
             return
+        drain_late_reply()  # Just before the editor reads keys, the last moment a late reply can be told apart.
         self.editor = LivePrompt(
             console=self.console,
             commands=self._shown().commands,
             history=self.history,
             images=self.images,
             interrupts=self._shown().interrupts,
-            toolbar=lambda: self._shown().status.toolbar(),
+            toolbar=lambda: self._shown().status.toolbar(width=self.console.width),
             steer=lambda text: self._shown().steer(text),
             run_now=lambda text: self._shown().run_now(text),
             transcript=self.transcript,
@@ -170,7 +178,19 @@ class Terminal(Generic[DepsT, OutputT]):
             spinner=lambda: self._shown().spinners.active(),
             panel=lambda glyph: (*self._shown().tasks.rows(glyph), *self._shown().forks.rows(glyph)),
             queue_changed=lambda: self._shown().live_session.changed(),
+            bindings=lambda: self._shown().context.settings.input_bindings,
+            keyboard_labels=lambda: self._shown().context.settings.keyboard_labels,
+            busy_delivery=lambda: self._shown().context.settings.busy_delivery,
+            remember_busy_delivery=lambda mode: self._shown().context.set_setting(['input.busy_delivery', mode]),
+            input_changed=lambda: (
+                (settings := self._shown().context.settings).input_bindings != _DEFAULTS.input_bindings
+                or settings.keyboard_labels != _DEFAULTS.keyboard_labels
+                or settings.question_submit != _DEFAULTS.question_submit
+                or settings.question_placement != _DEFAULTS.question_placement
+                or settings.busy_delivery != _DEFAULTS.busy_delivery
+            ),
             queue_in_toolbar=lambda: 'queued' in self._shown().context.settings.footer_fields,
+            full_screen=self._shown().context.settings.full_screen,
         )
         try:
             async with self.editor.opened():
@@ -195,7 +215,9 @@ class Terminal(Generic[DepsT, OutputT]):
                 [
                     (theme.color(style), text)
                     for style, text in (
-                        [(theme.MUTED, self.images.notice)] if self.images.notice else self._shown().status.toolbar()
+                        [(theme.MUTED, self.images.notice)]
+                        if self.images.notice
+                        else self._shown().status.toolbar(width=self.console.width)
                     )
                 ]
             ),

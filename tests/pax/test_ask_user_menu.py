@@ -42,7 +42,7 @@ from pydantic_ai_pax.plugins import PluginHost, load_plugin
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
-from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, LEAVE, MODES_OFF, PromptSurface
+from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, INLINE_OFF, LEAVE, MODES_OFF, PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
@@ -117,7 +117,10 @@ def test_shift_tab_cycles_back_through_the_choices(question: Question) -> None:
 async def test_shift_tab_through_the_terminal(question_pipe: PipeInput) -> None:
     # Shift+Tab wraps from `Refactor` to `Other`, then moves up to `Patch`.
     question_pipe.send_text('\x1b[Z\x1b[Z\r')
-    response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
+    console = Console(file=io.StringIO())
+    # A host with no composer, as outside the shell, leaves the question to the picker.
+    host = PluginHost(name='ask_user', console=console, settings={})
+    response = await TerminalAnswerer(full_screen=ScreenLog(), console=console, composer=host.ask_in_composer)(
         AskUserRequest(questions=(APPROACH,))
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
@@ -198,10 +201,10 @@ def test_inline_terminal_preserves_transcript(keys: list[str], expected: tuple[s
     rendered = output.getvalue()
     assert rendered.startswith('Previous conversation stays here')
     assert 'Rewrite the module' in rendered
-    # Without an editor, the picker opens a live panel for the question, then leaves the
+    # Without an editor, the picker opens an inline panel for the question, then leaves the
     # question in the terminal's own scrollback.
-    assert rendered.rindex(LEAVE) > rendered.rindex(ENTER)
-    assert 'How should we do it?' in rendered.rsplit(LEAVE, 1)[1]
+    assert ENTER not in rendered
+    assert 'How should we do it?' in rendered.rsplit(INLINE_OFF, 1)[1]
     assert '\x1b[3J' not in rendered
     assert '\x1b[?25h' in rendered
 
@@ -291,7 +294,7 @@ async def test_call_header_names_the_questions_without_raw_json(sandboxed: bool)
     if sandboxed:
         call = ToolCallPart('ask_user_question', questions, tool_call_id='code__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='code__1', call=call))
-        assert output.getvalue() == '● run_code\n\n● ask_user_question Approach, Targets\n\n'
+        assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
     else:
         await renderer.on_stream_event(FunctionToolCallEvent(ToolCallPart('ask_user_question', questions)))
         assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
@@ -431,7 +434,6 @@ async def test_default_runner_reuses_editor_surface(question_pipe: PipeInput) ->
     assert 'Earlier conversation' in output.getvalue()
     assert 'How should we do it?' in '\n'.join(surface.transcript.frame(width=80, height=24).rows)
     assert LEAVE not in output.getvalue(), "the editor's panel stays on screen"
-    assert output.getvalue().count(ENTER) == 1
 
 
 def test_terminal_cleanup_on_input_failure() -> None:
@@ -444,7 +446,7 @@ def test_terminal_cleanup_on_input_failure() -> None:
     with pytest.raises(OSError, match='input closed'):
         QuestionMenu(question=APPROACH, position=1, total=1).run(console=console, key_source=fail)
     assert '\x1b[?25h' in output.getvalue()
-    assert 'How should we do it?' in output.getvalue().rsplit(LEAVE, 1)[1]
+    assert 'How should we do it?' in output.getvalue().rsplit(INLINE_OFF, 1)[1]
 
 
 async def test_cancellation_joins_question_reader_before_releasing_screen(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -677,6 +679,21 @@ async def test_custom_answer_reaches_model_through_inline_picker(question_pipe: 
     assert rendered.get_style_at_offset(Console(), answer - 2).color == Style.parse(theme.color(theme.ACCENT)).color
 
 
+def test_a_typed_answer_has_the_prompt_background_and_its_header_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'github_light'):
+        rendered = render_answer(
+            AskUserAnsweredEvent(
+                request_id='custom',
+                response=AskUserResponse(answers=(AskUserAnswer(header='Approach', custom_answer='mine'),)),
+            )
+        )
+    assert isinstance(rendered, Text)
+    answer = rendered.get_style_at_offset(Console(), rendered.plain.index('mine')).bgcolor
+    assert answer is not None and answer.triplet is not None and answer.triplet.hex == '#f6f6f7'
+    assert rendered.get_style_at_offset(Console(), rendered.plain.index('Approach')).bgcolor is None
+
+
 async def test_bracketed_paste_is_atomic_and_does_not_answer_next_question(question_pipe: PipeInput) -> None:
     question_pipe.send_text('3\x1b[200~first\r\nsecond\t中文\x1b[201~\r2')
     response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
@@ -766,7 +783,9 @@ async def test_custom_decoder_cancellation_detaches_before_editor_resumes(
 )
 def test_dragging_question_text_highlights_and_copies_without_answering(question: Question, target: str) -> None:
     terminal = SurfaceTerminal(width=80, height=24)
+    # Selecting painted cells is the full-screen panel's; the inline one leaves the mouse to the terminal.
     surface = PromptSurface(output=terminal, size=lambda: (80, 24))
+    surface.full_screen = True
     surface.write('Transcript control\n')
     menu = QuestionMenu(question=question, position=1, total=1)
 
