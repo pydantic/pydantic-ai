@@ -115,7 +115,7 @@ ours runs anywhere else, which is usually the answer a platform team is looking 
 A task function that is plain `def` still has to start an event loop to run the agent. An HTTP client's connections belong to the loop that opened them, so how you start that loop decides whether clients leak or fail:
 
 - Where every task runs on the same thread (Celery's prefork pool, a single-threaded RQ or Dramatiq worker), call `agent.run_sync()`: repeated calls in one thread share a loop, and so share the client. In a thread pool, a call on a different thread from the last one replaces the client without closing it, so use one of the recipes below.
-- When each task gets its own loop and a worker process runs one task at a time (Celery's default prefork pool, RQ's fork-per-job worker), enter the agent inside the loop, so the client closes before its loop does:
+- When the task code starts its own loop (`asyncio.run()` or an async task wrapper) and a worker process runs one task at a time (Celery's default prefork pool, RQ's fork-per-job worker), enter the agent inside the loop, so the client closes before its loop does (under prefork, `run_sync()` above is the simpler choice):
 
 ```python
 import asyncio
@@ -135,7 +135,7 @@ def summarize_task(text: str) -> str:  # the Celery/RQ task body
     return asyncio.run(_summarize(text))
 ```
 
-- When tasks run at the same time in one process (Celery's `--pool threads`, `gevent` or `eventlet`), the `async with agent:` blocks overlap and the agent's one client is shared by loops that run at once. Give each task its own model, enter it with `async with` so it closes the client its provider created, and pass it as `model=` to the run:
+- When tasks run at the same time in one process on separate threads (Celery's `--pool threads`), the `async with agent:` blocks overlap and the agent's one client is shared by loops that run at once. Give each task its own model, enter it with `async with` so it closes the client its provider created, and pass it as `model=` to the run:
 
 ```python
 import asyncio
@@ -155,6 +155,8 @@ async def _summarize_concurrently(text: str) -> str:
 def summarize_task_concurrent(text: str) -> str:
     return asyncio.run(_summarize_concurrently(text))
 ```
+
+- Don't run the agent from Celery's `gevent` or `eventlet` pools: every task there is a greenlet on the same OS thread, and asyncio tracks the running loop per OS thread, so a second task's `asyncio.run()` fails while the first one's loop runs. Use the prefork or threads pool for tasks that run agents.
 
 - Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error, and it never closes one either. Let the model create its own client in the task's loop and close it there, as above.
 
