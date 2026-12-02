@@ -4,6 +4,7 @@ import traceback
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+from opentelemetry.trace import get_current_span
 from pydantic import (
     ConfigDict,
     TypeAdapter,
@@ -11,6 +12,7 @@ from pydantic import (
 )
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_exception, set_error_status
 from pydantic_evals._utils import logfire_span
 
 from .context import EvaluatorContext
@@ -53,6 +55,8 @@ async def run_evaluator(
     evaluator: Evaluator[InputsT, OutputT, MetadataT],
     ctx: EvaluatorContext[InputsT, OutputT, MetadataT],
     retry: RetryConfig | None = None,
+    *,
+    include_content: bool = True,
 ) -> list[EvaluationResult] | EvaluatorFailure:
     """Run an evaluator and return the results.
 
@@ -63,6 +67,8 @@ async def run_evaluator(
         evaluator: The evaluator to run.
         ctx: The context containing the inputs, outputs, and metadata for evaluation.
         retry: The retry configuration to use for running the evaluator.
+        include_content: When False, the evaluator's span records only the type of an exception it raises,
+            not its message and stack trace, which can quote the inputs and output being evaluated.
 
     Returns:
         A list of evaluation results, or an evaluator failure if an exception is raised during its execution.
@@ -81,6 +87,8 @@ async def run_evaluator(
     evaluator_name = evaluator.get_default_evaluation_name()
     source = evaluator.as_spec()
 
+    details: list[EvaluationResult] = []
+    error: Exception | None = None
     try:
         # Keep `_span_name='evaluator: {evaluator_name}'` stable: existing logfire
         # queries filter on the span name, so only the user-facing msg_template changes.
@@ -89,38 +97,50 @@ async def run_evaluator(
             evaluator_name=evaluator_name,
             _span_name='evaluator: {evaluator_name}',
         ):
-            raw_results = await evaluate(ctx)
-
             try:
-                results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(raw_results)
-            except ValidationError as e:
-                raise ValueError(f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.') from e
+                raw_results = await evaluate(ctx)
 
-            results = _convert_to_mapping(results, scalar_name=evaluator_name)
+                try:
+                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(raw_results)
+                except ValidationError as e:
+                    raise ValueError(
+                        f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.'
+                    ) from e
 
-            details: list[EvaluationResult] = []
-            for name, result in results.items():
-                if not isinstance(result, EvaluationReason):
-                    result = EvaluationReason(value=result)
-                details.append(
-                    EvaluationResult(
-                        name=name,
-                        value=result.value,
-                        reason=result.reason,
-                        source=source,
-                        evaluator_version=evaluator_version,
+                results = _convert_to_mapping(results, scalar_name=evaluator_name)
+
+                for name, result in results.items():
+                    if not isinstance(result, EvaluationReason):
+                        result = EvaluationReason(value=result)
+                    details.append(
+                        EvaluationResult(
+                            name=name,
+                            value=result.value,
+                            reason=result.reason,
+                            source=source,
+                            evaluator_version=evaluator_version,
+                        )
                     )
-                )
+            except Exception as e:
+                if include_content:
+                    raise
+                # An exception leaving the span is recorded with its message and stack trace, so record its type here.
+                span = get_current_span()
+                record_exception(span, e, include_content=False)
+                set_error_status(span, e, include_content=False)
+                error = e
     except Exception as e:
+        error = e
+
+    if error is not None:
         return EvaluatorFailure(
             name=evaluator_name,
-            error_message=f'{type(e).__name__}: {e}',
-            error_stacktrace=traceback.format_exc(),
+            error_message=f'{type(error).__name__}: {error}',
+            error_stacktrace=''.join(traceback.format_exception(error)),
             source=source,
-            error_type=type(e).__name__,
+            error_type=type(error).__name__,
             evaluator_version=evaluator_version,
         )
-
     return details
 
 

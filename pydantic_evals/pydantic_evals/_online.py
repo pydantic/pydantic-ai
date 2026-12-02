@@ -340,6 +340,7 @@ async def _run_and_collect(
     config: OnlineEvalConfig,
     group: _SinkGroup,
     scoring_run_id: str,
+    include_content: bool,
 ) -> None:
     """Run a single evaluator, emit its OTel events, and stash the outcome on the group.
 
@@ -367,7 +368,7 @@ async def _run_and_collect(
         # emitted events the same way without each emit having to attach independently.
         parent_ctx = build_parent_context(span_reference)
         parent_token = otel_context.attach(parent_ctx) if parent_ctx is not None else None
-        raw_result = await run_evaluator(evaluator, context)
+        raw_result = await run_evaluator(evaluator, context, include_content=include_content)
 
         if isinstance(raw_result, EvaluatorFailure):
             results: Sequence[EvaluationResult] = []
@@ -387,6 +388,7 @@ async def _run_and_collect(
                     target=target,
                     scoring_run_id=scoring_run_id,
                     include_baggage=config.include_baggage,
+                    include_content=include_content,
                 )
             except Exception as exc:  # pragma: no cover
                 # Defensive.
@@ -459,7 +461,14 @@ async def dispatch_evaluators(
     span_reference: SpanReference | None,
     target: str,
     config: OnlineEvalConfig,
+    *,
+    include_content: bool = True,
 ) -> None:
+    """Run the evaluators, emit their OTel events and submit their outcomes to their sinks.
+
+    `include_content=False` keeps what the evaluators said about the inputs and output out of their telemetry:
+    their events leave out explanations and failure messages, and their spans keep only an exception's type.
+    """
     groups = _group_by_sink(online_evaluators, config)
     if not groups:
         return
@@ -482,6 +491,7 @@ async def dispatch_evaluators(
                         config,
                         group,
                         scoring_run_id,
+                        include_content,
                     )
                 )
 

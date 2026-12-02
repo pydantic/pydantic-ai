@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Self
 
 import logfire_api
+from opentelemetry.trace import NoOpTracer
 from pydantic import BaseModel, PlainSerializer, TypeAdapter, model_validator
 from typing_extensions import TypedDict
 
@@ -82,6 +83,8 @@ class _StartedRun:
     metadata: dict[str, Any] | None
     target: str
     span_reference: SpanReference | None
+    include_content: bool | None
+    """The run's `include_content`, which the evaluators' telemetry follows; `None` when the run isn't instrumented."""
 
 
 @dataclass(kw_only=True)
@@ -244,6 +247,8 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
             metadata=metadata,
             target=agent_name or 'agent',
             span_reference=_parse_traceparent(logfire_api.get_context().get('traceparent')),
+            # `trace_include_content` is also `False` when the run isn't instrumented, which leaves nothing to follow.
+            include_content=None if isinstance(ctx.tracer, NoOpTracer) else ctx.trace_include_content,
         )
 
     def _dispatcher(self, ctx: RunContext[AgentDepsT], run: _StartedRun, output: Any, *, failed: bool) -> _Dispatch:
@@ -275,6 +280,7 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
                     metrics=eval_context_kwargs['metrics'],
                     span_reference=run.span_reference,
                     target=run.target,
+                    include_content=run.include_content,
                 ),
             )
             return
@@ -291,7 +297,12 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
         )
         _online_internal.dispatch_async(
             _online_internal.dispatch_evaluators(
-                evaluators, context, run.span_reference, run.target, self._resolved_config
+                evaluators,
+                context,
+                run.span_reference,
+                run.target,
+                self._resolved_config,
+                include_content=run.include_content is not False,
             )
         )
 
@@ -320,8 +331,21 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
             attributes=dispatch.attributes,
             metrics=dispatch.metrics,
         )
+        # The evaluators' telemetry goes to this worker, so content the run's instrumentation allows also needs this
+        # worker's to allow it. Here `trace_include_content` is the run's and the worker's together, and an
+        # uninstrumented run's `False` would withhold content the run left alone.
+        include_content = dispatch.include_content is None or (
+            dispatch.include_content and (ctx.trace_include_content or isinstance(ctx.tracer, NoOpTracer))
+        )
         _online_internal.dispatch_async(
-            _online_internal.dispatch_evaluators(sampled, context, dispatch.span_reference, dispatch.target, config)
+            _online_internal.dispatch_evaluators(
+                sampled,
+                context,
+                dispatch.span_reference,
+                dispatch.target,
+                config,
+                include_content=include_content,
+            )
         )
 
 
@@ -376,6 +400,8 @@ class _DurableDispatch(BaseModel):
     metrics: dict[str, int | float]
     span_reference: SpanReference | None
     target: str
+    include_content: bool | None = None
+    """The run's `include_content`; `None` when the run isn't instrumented or an earlier version recorded the dispatch."""
 
     @model_validator(mode='after')
     def _rebuild_exception(self) -> Self:
