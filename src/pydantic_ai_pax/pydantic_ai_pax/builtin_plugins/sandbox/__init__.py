@@ -308,6 +308,12 @@ class SandboxPlugin(Plugin):
         """The conversation whose next `/sandbox PROVIDER` gets a desktop, as `/computer-use` ran before it."""
         self._minting: dict[WorkspaceRef, asyncio.Task[None]] = {}
         """Each sandbox's background mint, so neither a resume nor a turn waits for its desktop to boot."""
+        self._computer_use_cmd = Command.subcommands(
+            'computer-use',
+            "Let the model see and control the sandbox's desktop",
+            {'on': lambda: self._computer_use(on=True), 'off': lambda: self._computer_use(on=False)},
+            default=self._toggle_computer_use,
+        )
 
     def get_capabilities(self) -> Sequence[AbstractCapability[None]]:
         return (
@@ -333,15 +339,7 @@ class SandboxPlugin(Plugin):
                 handler=self.command,
                 complete=self.complete,
             ),
-            self._computer_use_cmd(),
-        )
-
-    def _computer_use_cmd(self) -> Command:
-        return Command.subcommands(
-            'computer-use',
-            "Let the model see and control the sandbox's desktop",
-            {'on': lambda: self._computer_use(on=True), 'off': lambda: self._computer_use(on=False)},
-            default=self._toggle_computer_use,
+            self._computer_use_cmd,
         )
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
@@ -450,8 +448,9 @@ class SandboxPlugin(Plugin):
                 raise ValueError(f'Usage: /sandbox [{" | ".join(PROVIDERS)} | delete]')
 
     async def computer_use_command(self, args: list[str]) -> str:
-        result = self._computer_use_cmd().handler(args)
-        return result if isinstance(result, str) else await result
+        result = self._computer_use_cmd.handler(args)
+        assert not isinstance(result, str)
+        return await result
 
     async def _toggle_computer_use(self) -> str:
         on = self._armed() if self.current() is None else self._on()

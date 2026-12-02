@@ -28,6 +28,7 @@ __all__ = (
     'SignInMethod',
     'SignInRequiredError',
     'Signing',
+    'is_signed_in',
     'not_signed_in',
     'run_subcommand',
     'sign_in_command',
@@ -102,6 +103,11 @@ def _status(method: SignInMethod, signed_in: bool | None) -> str:
     if signed_in is None:
         return f'Could not tell whether {method.service} is signed in: the keyring could not be read.'
     return f'Signed in to {method.service}.' if signed_in else not_signed_in(method)
+
+
+async def is_signed_in(method: SignInMethod) -> bool:
+    """Whether `method` has a stored sign-in, checked off the event loop (`False` when unreadable)."""
+    return bool(await to_thread.run_sync(method.signed_in, abandon_on_cancel=True))
 
 
 async def warn_if_signed_out(method: SignInMethod, console: Console) -> bool:

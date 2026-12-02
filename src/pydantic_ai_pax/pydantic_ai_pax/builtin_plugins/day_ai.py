@@ -28,7 +28,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_command, sign_in_now, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
@@ -205,7 +205,7 @@ async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str
         return []
     if picked == 'oauth':
         saved = await to_thread.run_sync(source.apply, _AUTH, 'oauth')
-        if await SIGN_IN.is_signed_in():
+        if await is_signed_in(SIGN_IN):
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
     label = f'Day AI access token (saved in /keys as {KEY_NAME})'

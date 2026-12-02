@@ -3647,8 +3647,9 @@ saved `KeyReference | None`, `.resolve()` resolves its current value (failing
 closed with `UserError` if deleted from `/keys`), `.save(ref)` saves a reference
 under the `/keys` lock, `.clear()` forgets the reference without touching `/keys`,
 `await .choose(dialogs)` runs `choose_key` and saves the picked reference, and
-`.note()` returns a short status string for a settings menu `FieldRow` (empty when
-unset or present in `/keys`, or noting a missing, invalid, or unreadable key).
+`.note(unset=...)` returns a short status string for a settings menu `FieldRow`
+(`unset`, defaulting to `''`, when none is chosen, empty when present in `/keys`,
+or noting a missing, invalid, or unreadable key).
 
 ### Sign in only when the user asks: `plugins.sign_in`
 
@@ -3664,9 +3665,10 @@ menu or a command, and runs use only what is already stored.
   the one for an MCP server with OAuth (FastMCP's flow, with tokens in the keyring
   as `/mcp` keeps them). Its `client()` builds a run's connection, which uses and
   refreshes the stored tokens and raises `SignInRequiredError` instead of opening a
-  browser. `await method.is_signed_in()` checks `signed_in()` off the event loop,
-  and `method.for_run(build)` returns a per-run capability function that returns
+  browser. `method.for_run(build)` returns a per-run capability function that returns
   `None` while signed out and `build(method.client())` once signed in.
+- `await is_signed_in(method)` checks `method.signed_in()` off the event loop and
+  returns `bool` (`False` when unreadable).
 - `await sign_in_now(method, dialogs)` signs in behind a waiting screen that shows
   what `sign_in` passes to `show` (a link, a code). Esc cancels it. It returns the
   message to show: signed in, cancelled, or why it failed. Pass the `Dialogs` your

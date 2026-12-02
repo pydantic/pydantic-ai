@@ -18,7 +18,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
 from pydantic_ai_pax.mcp.settings import OAUTH_TIMEOUT
-from pydantic_ai_pax.plugins.sign_in import not_signed_in
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, not_signed_in
 
 if TYPE_CHECKING:
     from fastmcp import Client
@@ -203,10 +203,6 @@ class OAuthSignIn:
         """
         return TokenStore(self.name).signed_in(url=self.url)
 
-    async def is_signed_in(self) -> bool:
-        """Whether tokens are stored for this URL, checked off the event loop (`False` when unreadable)."""
-        return bool(await to_thread.run_sync(self.signed_in, abandon_on_cancel=True))
-
     def for_run(
         self,
         build: Callable[['Client[StreamableHttpTransport | SSETransport]'], _CapT | None],
@@ -219,7 +215,7 @@ class OAuthSignIn:
         """
 
         async def _for_run(_ctx: object) -> _CapT | None:
-            if not await self.is_signed_in():
+            if not await is_signed_in(self):
                 return None
             return build(self.client())
 

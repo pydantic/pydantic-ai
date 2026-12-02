@@ -99,14 +99,14 @@ class KeySlot:
         await finish_write(asyncio.to_thread(self.save, reference))
         return reference
 
-    def note(self) -> str:
-        """Short status note for a settings menu `FieldRow`: empty when unset or present in `/keys`. Blocking."""
+    def note(self, *, unset: str = '') -> str:
+        """Short status note for a settings menu `FieldRow`: `unset` when none chosen, empty when present in `/keys`. Blocking."""
         try:
             reference = self.load()
         except UserError:
             return 'invalid; choose again'
         if reference is None:
-            return ''
+            return unset
         try:
             keys = load_keys()
         except UserError:

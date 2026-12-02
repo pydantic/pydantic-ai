@@ -176,6 +176,9 @@ async def test_sign_out_and_the_session_start_notice() -> None:
     service.state = None
     assert not await warn_if_signed_out(service, console)
     assert output.getvalue().endswith('Could not tell whether Example is signed in: the keyring could not be read.\n')
+    assert await sign_in.is_signed_in(service) is False
+    service.state = True
+    assert await sign_in.is_signed_in(service) is True
 
 
 async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:

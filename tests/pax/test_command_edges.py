@@ -257,8 +257,7 @@ async def test_command_subcommands_dispatch_completion_and_validation() -> None:
         await registry.execute_async('/svc start extra')
     assert list(required.complete([])) == ['start', 'stop']
     assert list(required.complete([''])) == ['start', 'stop']
-    assert list(required.complete(['st'])) == ['start', 'stop']
-    assert list(required.complete(['sta'])) == ['start']
+    assert list(required.complete(['top'])) == ['start', 'stop']
     assert list(required.complete(['start', ''])) == []
 
     with_named_default = Command.subcommands(

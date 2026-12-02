@@ -197,6 +197,7 @@ async def test_key_slot_lifecycle_and_notes() -> None:
     assert await to_thread.run_sync(slot.load) is None
     assert await to_thread.run_sync(slot.resolve) is None
     assert await to_thread.run_sync(slot.note) == ''
+    assert await to_thread.run_sync(lambda: slot.note(unset='choose a key')) == 'choose a key'
 
     # Cancelled choose saves nothing.
     assert await slot.choose(ScriptedDialogs([Back()])) is None

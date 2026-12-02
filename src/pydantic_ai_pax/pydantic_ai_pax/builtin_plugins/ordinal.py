@@ -40,6 +40,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     SUBCOMMANDS,
+    is_signed_in,
     run_subcommand,
     sign_in_now,
     status as sign_in_status,
@@ -134,7 +135,7 @@ class OrdinalAuth(Generic[DepsT]):
                 return Ordinal[DepsT](defer_loading=True, include_instructions=instructions)
             case 'browser':
                 # Each run builds its own client from the stored tokens, so a sign-out reaches the next run.
-                if not await SIGN_IN.is_signed_in():
+                if not await is_signed_in(SIGN_IN):
                     return None
                 return Ordinal[DepsT](defer_loading=True, client=SIGN_IN.client(), include_instructions=instructions)
             case 'none':  # pragma: no branch -- the cases cover every `source` result.
@@ -299,7 +300,7 @@ class OrdinalSource(Generic[DepsT]):
         if picked is None:
             return []
         saved = await to_thread.run_sync(self.apply, METHOD, picked)
-        if picked != 'browser' or await SIGN_IN.is_signed_in():
+        if picked != 'browser' or await is_signed_in(SIGN_IN):
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
 

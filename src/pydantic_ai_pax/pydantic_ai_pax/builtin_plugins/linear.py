@@ -30,7 +30,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_command, sign_in_now, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
 from pydantic_ai_pax.ui.menus.field_menu import shown
 
 KEY_NAME = 'LINEAR_API_KEY'
@@ -228,7 +228,7 @@ class _Settings(Generic[DepsT]):
         settings = await to_thread.run_sync(self._saved)
         if settings.auth == 'oauth':
             method = sign_in(settings.read_only)
-            if not await method.is_signed_in():
+            if not await is_signed_in(method):
                 messages.append(await sign_in_now(method, dialogs))
         return messages
 

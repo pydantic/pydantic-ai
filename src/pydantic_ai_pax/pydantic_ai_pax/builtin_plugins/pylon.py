@@ -34,7 +34,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_now, sign_out_now, status, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, sign_out_now, status, warn_if_signed_out
 from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
@@ -219,7 +219,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         settings = self.config.settings
         if settings.auth == 'browser':
             # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.
-            if not await SIGN_IN.is_signed_in():
+            if not await is_signed_in(SIGN_IN):
                 return None
             client, token = SIGN_IN.client(), None
         else:
@@ -245,7 +245,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         if picked is None:
             return []
         messages = [await anyio.to_thread.run_sync(self.config.apply, _AUTH, picked)]
-        if picked == 'browser' and not await SIGN_IN.is_signed_in():
+        if picked == 'browser' and not await is_signed_in(SIGN_IN):
             messages.append(await sign_in_now(SIGN_IN, dialogs))
         return messages
 

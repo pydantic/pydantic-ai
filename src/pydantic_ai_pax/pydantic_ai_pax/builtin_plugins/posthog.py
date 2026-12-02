@@ -40,6 +40,7 @@ from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
+    is_signed_in,
     sign_in_now,
     sign_out_now,
     status as sign_in_status,
@@ -455,7 +456,7 @@ class PostHogSource:
             return []
         saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
         method = browser(self.settings)
-        if picked != 'browser' or await method.is_signed_in():
+        if picked != 'browser' or await is_signed_in(method):
             return [saved]
         return [saved, await sign_in_now(method, dialogs)]
 

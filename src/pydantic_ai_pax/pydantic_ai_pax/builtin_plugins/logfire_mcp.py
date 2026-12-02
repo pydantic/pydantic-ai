@@ -41,7 +41,7 @@ from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_now, status as sign_in_status, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, status as sign_in_status, warn_if_signed_out
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 KEY_NAME = 'LOGFIRE_API_KEY'
@@ -139,8 +139,7 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
         capability = self.capability
         if capability is not None and capability.client is not None:
             # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
-            signed_in = await anyio.to_thread.run_sync(_sign_in(self.settings).signed_in, abandon_on_cancel=True)
-            return capability if signed_in else None
+            return capability if await is_signed_in(_sign_in(self.settings)) else None
         if capability is None or not isinstance(capability.auth, SavedKey):
             return capability
         # Resolved here, not by `LogfireMCP`: a run would not set up its per-run toolset nested in this factory's.

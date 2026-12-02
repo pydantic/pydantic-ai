@@ -26,7 +26,13 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_now, sign_out_now, status as sign_in_status, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import (
+    is_signed_in,
+    sign_in_now,
+    sign_out_now,
+    status as sign_in_status,
+    warn_if_signed_out,
+)
 from pydantic_ai_pax.ui.menus import dialogs as terminal
 
 GRAIN_MCP_URL = 'https://api.grain.com/_/mcp'
@@ -117,7 +123,7 @@ class GrainConnection:
         source = self.source
         read_only, instructions = self.settings.read_only, self.settings.include_instructions
         if isinstance(source, OAuthSignIn):
-            if not await source.is_signed_in():
+            if not await is_signed_in(source):
                 return None
             return Grain[None](
                 defer_loading=True, client=source.client(), read_only=read_only, include_instructions=instructions
@@ -143,26 +149,25 @@ class GrainPlugin(Plugin[GrainSettings]):
     def __init__(self, host: PluginHost[None], settings: GrainSettings) -> None:
         super().__init__(host, settings)
         self.connection = GrainConnection(host)
+        self._command = Command.subcommands(
+            'grain',
+            'Configure Grain (/grain), or /grain status | key | login | logout.',
+            {
+                'key': partial(_grain_key, plugin=self),
+                'login': lambda: sign_in_now(SIGN_IN),
+                'logout': partial(_grain_logout, plugin=self),
+                'status': partial(_grain_status, plugin=self),
+            },
+            default=self.configure,
+            usage='Usage: /grain [status | key | login | logout]',
+            during_turn=True,
+        )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (self.connection.capability,)
 
     def get_commands(self) -> Sequence[Command]:
-        return (
-            Command.subcommands(
-                'grain',
-                'Configure Grain (/grain), or /grain status | key | login | logout.',
-                {
-                    'key': partial(_grain_key, plugin=self),
-                    'login': lambda: sign_in_now(SIGN_IN),
-                    'logout': partial(_grain_logout, plugin=self),
-                    'status': partial(_grain_status, plugin=self),
-                },
-                default=self.configure,
-                usage='Usage: /grain [status | key | login | logout]',
-                during_turn=True,
-            ),
-        )
+        return (self._command,)
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(
@@ -196,8 +201,7 @@ def _resolve(reference: KeyReference, _ctx: RunContext[None]) -> str:
 
 async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
     """Open the settings menu, report the token source, choose a `/keys` token, sign in, or sign out."""
-    [command] = plugin.get_commands()
-    result = command.handler(args)
+    result = plugin._command.handler(args)  # pyright: ignore[reportPrivateUsage]
     assert not isinstance(result, str)
     return await result
 
@@ -265,7 +269,7 @@ async def _use_sign_in(dialogs: Dialogs, *, connection: GrainConnection) -> list
     connection.key = None
     await to_thread.run_sync(connection.mark_configured)
     chosen = 'Grain uses no /keys entry, so it uses the browser sign-in.'
-    if await SIGN_IN.is_signed_in():
+    if await is_signed_in(SIGN_IN):
         return [chosen]
     return [chosen, await sign_in_now(SIGN_IN, dialogs)]
 

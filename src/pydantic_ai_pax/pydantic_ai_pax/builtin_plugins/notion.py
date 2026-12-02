@@ -29,6 +29,7 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
+    is_signed_in,
     sign_in_now,
     sign_out_now,
     status as sign_in_status,
@@ -84,7 +85,19 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (self._connect,)
+        settings = self.settings
+        if settings.auth == 'oauth':
+            return (
+                SIGN_IN.for_run(
+                    lambda client: Notion[DepsT](
+                        defer_loading=True,
+                        client=client,
+                        read_only=settings.read_only,
+                        include_instructions=settings.include_instructions,
+                    )
+                ),
+            )
+        return (self._connect_key,)
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -113,24 +126,14 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
         if reference is None:
             self.host.warn(f'Notion has no key selected, so runs fail. {SETUP}')
 
-    async def _connect(self, _: RunContext[DepsT]) -> Notion[DepsT] | None:
+    async def _connect_key(self, _: RunContext[DepsT]) -> Notion[DepsT]:
         settings = self.settings
-        if settings.auth == 'key':
-            token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve, abandon_on_cancel=True)
-            if token is None:
-                raise UserError(f'No Notion key is selected. {SETUP}')
-            return Notion[DepsT](
-                defer_loading=True,
-                auth=token,
-                read_only=settings.read_only,
-                include_instructions=settings.include_instructions,
-            )
-        # Checked per run, so signing in from the menu or `/notion login` applies to the next prompt.
-        if not await SIGN_IN.is_signed_in():
-            return None
+        token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve, abandon_on_cancel=True)
+        if token is None:
+            raise UserError(f'No Notion key is selected. {SETUP}')
         return Notion[DepsT](
             defer_loading=True,
-            client=SIGN_IN.client(),
+            auth=token,
             read_only=settings.read_only,
             include_instructions=settings.include_instructions,
         )
@@ -270,7 +273,7 @@ class NotionSource(Generic[DepsT]):
         if picked is None:
             return []
         saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
-        if picked != 'oauth' or await SIGN_IN.is_signed_in():
+        if picked != 'oauth' or await is_signed_in(SIGN_IN):
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
 

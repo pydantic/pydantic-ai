@@ -340,7 +340,4 @@ class SlackSource(Generic[DepsT]):
         return '' if session is not None and session.signed_in() else 'sign in: Enter on Browser sign-in'
 
     def _token_note(self) -> str:
-        note = _KEY_SLOT.note()
-        if note:
-            return note
-        return 'choose a key' if _KEY_SLOT.load() is None else ''
+        return _KEY_SLOT.note(unset='choose a key')

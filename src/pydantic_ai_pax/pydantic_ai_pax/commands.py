@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, TypedDict, Unpack
 
 from pydantic import JsonValue, TypeAdapter
 from termflow.tui.completion import (
@@ -90,12 +90,20 @@ def _dispatch_subcommand(
     raise ValueError(usage)
 
 
+class CommandOptions(TypedDict, total=False):
+    """Optional `Command` flags forwarded by `Command.subcommands`."""
+
+    available: Callable[[], bool]
+    during_turn: bool
+    args_during_turn: bool
+    during_turn_subcommands: tuple[str, ...]
+    live: bool
+    overridable: bool
+    menu: 'Callable[[], SettingsMenu] | None'
+
+
 def _complete_subcommand(args: list[str], *, names: tuple[str, ...]) -> tuple[str, ...]:
-    if not args:
-        return names
-    if len(args) == 1:
-        return tuple(sub for sub in names if sub.startswith(args[0]))
-    return ()
+    return names if len(args) <= 1 else ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -156,13 +164,7 @@ class Command:
         *,
         default: str | SubcommandHandler | None = None,
         usage: str | None = None,
-        available: Callable[[], bool] = lambda: True,
-        during_turn: bool = False,
-        args_during_turn: bool = False,
-        during_turn_subcommands: tuple[str, ...] = (),
-        live: bool = False,
-        overridable: bool = False,
-        menu: 'Callable[[], SettingsMenu] | None' = None,
+        **options: Unpack[CommandOptions],
     ) -> Self:
         """Build a command that dispatches single-word subcommands with completion and a usage error.
 
@@ -185,13 +187,7 @@ class Command:
             description=description,
             handler=partial(_dispatch_subcommand, table=table, default=default_handler, usage=usage_text),
             complete=partial(_complete_subcommand, names=names),
-            available=available,
-            during_turn=during_turn,
-            args_during_turn=args_during_turn,
-            during_turn_subcommands=during_turn_subcommands,
-            live=live,
-            overridable=overridable,
-            menu=menu,
+            **options,
         )
 
 

@@ -257,23 +257,20 @@ class _DummyCapability(AbstractCapability[None]):
         self.client = client
 
 
-async def test_oauth_sign_in_is_signed_in_and_for_run(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_oauth_sign_in_for_run(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     sign_in = OAuthSignIn(name='plugin_demo', service='Demo', setup='/demo login', url=URL)
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     per_run = sign_in.for_run(_DummyCapability)
 
-    assert await sign_in.is_signed_in() is False
     assert await per_run(ctx) is None
 
     await TokenStorageAdapter(TokenStore('plugin_demo'), server_url=URL).set_tokens(token())
-    assert await sign_in.is_signed_in() is True
     built = await per_run(ctx)
     assert isinstance(built, _DummyCapability)
 
-    # Unreadable keyring (`signed_in() -> None`) reports `False` and yields `None`.
+    # Unreadable keyring (`signed_in() -> None`) yields `None`.
     def unreadable(_self: OAuthSignIn) -> None:
         return None
 
     monkeypatch.setattr(OAuthSignIn, 'signed_in', unreadable)
-    assert await sign_in.is_signed_in() is False
     assert await per_run(ctx) is None

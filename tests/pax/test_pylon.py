@@ -459,8 +459,8 @@ class TestShellIntegration:
             await command(loaded, 'nope')
         [registered] = loaded.commands
         assert list(registered.complete([])) == ['key', 'login', 'logout', 'status']
-        assert list(registered.complete(['s'])) == ['status'] and list(registered.complete(['key', ''])) == []
-        assert list(registered.complete(['lo'])) == ['login', 'logout']
+        assert list(registered.complete(['s'])) == ['key', 'login', 'logout', 'status']
+        assert list(registered.complete(['key', ''])) == []
 
     async def test_login_and_logout_apply_to_the_next_run_without_a_reload(
         self, monkeypatch: pytest.MonkeyPatch
