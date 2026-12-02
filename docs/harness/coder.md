@@ -181,8 +181,10 @@ Then capabilities that shape the run without adding tools:
    text without progress (see [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in
    `Coder().capabilities`. Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
 11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
-   instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). Pass
-   `wrap_up_at_limits=False` to leave it out, or your own `WrapUpAtLimits` to use it in its place.
+   instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
+   `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
+   the parent to raise. Pass `wrap_up_at_limits=False` to leave it out, or your own `WrapUpAtLimits` to use it in its
+   place.
 12. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
 13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
@@ -376,7 +378,8 @@ trigger them sends the same requests it would send without them.
   or the run's `timeout=`, is about to stop the run. That request keeps the tool definitions but lets the model
   call none of them, and asks it to answer with what it has and say what is left unfinished. Without it, the run
   raises `UsageLimitExceeded` and its work is lost. `wrapped_up_by(result.new_messages())` names the limit that
-  ended a run early.
+  ended a run early. Because `Coder`'s `delegate_task` child shares the parent's usage budget, reaching a limit
+  inside a delegation still raises `UsageLimitExceeded` on the parent once the child spends the last request.
 
 Pass your own instance to configure either, or `False` to leave it out, for example when the agent binds its own:
 
@@ -414,9 +417,9 @@ Recent releases changed these `Coder` defaults. Removed arguments still emit a `
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which creates the sandbox before the model's first request.
 - **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
-- **Loops and usage limits.** `Coder` bundles `DetectLoops` and `WrapUpAtLimits`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded`. Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)).
+- **Loops and usage limits.** `Coder` bundles `DetectLoops` and `WrapUpAtLimits`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)).
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
-- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Let them finish or version the deployment first; see the workspace guide's [Durable execution](../workspace.md#durable-execution) section.
+- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](../workspace.md#durable-execution) section.
 
 ## Benchmarking
 

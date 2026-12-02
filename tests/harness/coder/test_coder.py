@@ -445,3 +445,27 @@ async def test_coder_without_wrap_up_at_limits_raises_at_the_request_limit(tmp_p
 
     with pytest.raises(UsageLimitExceeded):
         await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+
+
+async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_path: Path) -> None:
+    child_wrapped_up = False
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal child_wrapped_up
+        first_prompt = messages[0].parts[0]
+        if isinstance(first_prompt, UserPromptPart) and first_prompt.content == 'go':
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'Do work'})])
+        if (info.model_settings or {}).get('tool_choice') == 'none':
+            child_wrapped_up = True
+            return ModelResponse(parts=[TextPart('child wrapped up')])
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        return ModelResponse(parts=[ToolCallPart('write_file', {'path': f'{step}.txt', 'content': 'x'})])
+
+    agent = Agent[object](
+        FunctionModel(respond),
+        capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)],
+    )
+
+    with pytest.raises(UsageLimitExceeded):
+        await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+    assert child_wrapped_up

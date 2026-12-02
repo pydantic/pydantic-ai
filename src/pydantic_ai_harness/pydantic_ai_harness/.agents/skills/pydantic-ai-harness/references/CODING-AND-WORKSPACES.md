@@ -156,10 +156,12 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `cac
   <https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode>.
 - **`DetectLoops` and `WrapUpAtLimits` are on by default**: a repeated call, result, or response gets
   a nudge to change approach (`action='nudge'`), and the last request a usage limit or `timeout=` allows
-  gives a final answer instead of raising `UsageLimitExceeded`. Neither adds anything to a request until
-  it acts. `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)` leave one out; pass an instance
-  (`detect_loops=DetectLoops(action='error')`) to configure it rather than binding a second copy next to
-  `Coder`. `ReportRemainingBudget` is not bundled, since it adds a status to every request.
+  gives a final answer instead of raising `UsageLimitExceeded` (a `delegate_task` child shares the
+  parent's budget, so reaching a limit inside a delegation still raises on the parent). Neither adds
+  anything to a request until it acts. `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)`
+  leave one out; pass an instance (`detect_loops=DetectLoops(action='error')`) to configure it rather
+  than binding a second copy next to `Coder`. `ReportRemainingBudget` is not bundled, since it adds a
+  status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
   clash), each at its own trigger. List your `ToolOutputLimits` **after** `Coder` so it sees raw returns;
   listed before, it sees Coder's 64,000-char result. For `shell`, bands must sit under ~16,000 chars.

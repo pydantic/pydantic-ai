@@ -279,8 +279,10 @@ class Coder(CombinedCapability[AgentDepsT]):
             `DetectLoops(action='error')`, or `False` to leave it out, such as when the agent binds its own.
         wrap_up_at_limits: Include `WrapUpAtLimits()`, which makes the run's last allowed request give a
             final answer instead of raising `UsageLimitExceeded`. It adds nothing to a request until a
-            usage limit or the run's `timeout=` is about to stop the run. Pass a `WrapUpAtLimits` to use
-            it in place of the bundled one, or `False` to leave it out, such as when the agent binds its own.
+            usage limit or the run's `timeout=` is about to stop the run. A `delegate_task` child shares
+            the parent's budget and can still spend the last request on its own answer, causing the
+            parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
+            to leave it out, such as when the agent binds its own.
     """
 
     def __init__(
