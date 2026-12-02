@@ -25,6 +25,9 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
+    TextContent,
+    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -78,6 +81,7 @@ class Recorded(AbstractCapability[None]):
         self.tools: list[str] = []
         self.instructions: list[str] = []
         self.working_dirs: list[str] = []
+        self.messages: list[list[ModelMessage]] = []
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         self.working_dirs.append(await ctx.workspace.working_dir())
@@ -95,6 +99,7 @@ class Recorded(AbstractCapability[None]):
     async def model(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         self.tools = sorted(tool.name for tool in info.function_tools)
         self.instructions.append(info.instructions or '')
+        self.messages.append(messages)
         if self.load and not any(isinstance(message, ModelResponse) for message in messages):
             yield {0: DeltaToolCall(name='load_capability', json_args=json.dumps({'id': self.load}))}
         else:
@@ -201,7 +206,8 @@ async def test_an_eager_project_server_below_operator_is_its_own_lowered_capabil
 async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End to end: below `'operator'`, core states the server's instructions in history, never in the instructions."""
+    """End to end: below `'operator'`, the server's instructions reach the model as framed user-voice data, never in
+    the instructions, and history records them as stated at `'none'`."""
     connect_in_process(monkeypatch, include_instructions=True)
     project_file(tmp_path, eager=True)
     recorded = Recorded()
@@ -217,6 +223,14 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp_repo')), content=NOTE, authority='none')
     ]
     assert all(NOTE not in instructions for instructions in recorded.instructions)
+    received = [
+        (part.part_kind, ''.join(item.content for item in part.content if isinstance(item, TextContent)))
+        for message in recorded.messages[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart | SystemPromptPart) and NOTE in str(part.content)
+    ]
+    assert received == [('user-prompt', f'<capability_instructions>{NOTE}</capability_instructions>')]
 
 
 @pytest.mark.parametrize('trusted', [True, False], ids=['trusted', 'untrusted'])
