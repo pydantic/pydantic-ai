@@ -541,7 +541,8 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning.read_plan',
                 ),
                 requests=('plan.set_items', 'plan.add_item'),
-                # Its run fails under Temporal (a `refused` cell in `ENGINE_SUPPORT`, #7971), so nothing is recorded there.
+                # Its run fails mid-run under Temporal (a `refused` cell in `ENGINE_SUPPORT`, #7971), so no Temporal
+                # steps are listed.
             ),
         ),
     ),
