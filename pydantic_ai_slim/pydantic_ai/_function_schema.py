@@ -476,8 +476,8 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str])
     reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
-        secret: Secret[Any] | SecretStr | SecretBytes = kept
-        return secret.get_secret_value()
+        # `isinstance` leaves `Secret`'s type parameter unknown.
+        return cast(Secret[Any] | SecretStr | SecretBytes, kept).get_secret_value()
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
         return {
             key: _with_revealed_secrets(value, kept_value, f'{path}.{key}', masked)

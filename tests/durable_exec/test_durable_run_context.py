@@ -6,7 +6,7 @@ import copy
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -500,8 +500,8 @@ def login(
 def _revealed(value: Any) -> Any:
     """`value` with each secret replaced by its value, and each model, dataclass or `TypedDict` by its fields."""
     if isinstance(value, Secret | SecretStr | SecretBytes):
-        secret: Secret[Any] | SecretStr | SecretBytes = value
-        return secret.get_secret_value()
+        # `isinstance` leaves `Secret`'s type parameter unknown.
+        return cast(Secret[Any] | SecretStr | SecretBytes, value).get_secret_value()
     if isinstance(value, BaseModel):
         return _revealed(dict(value))
     if isinstance(value, Vault):
