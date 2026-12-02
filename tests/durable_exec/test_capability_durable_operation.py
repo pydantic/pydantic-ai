@@ -772,14 +772,28 @@ async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them(
                         TextPart(content='Let me look that up.'),
                         ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
                     ],
-                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
                 ],
                 stream_responses=[
                     [
                         TextPart(content='Let me look that up.'),
                         ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
                     ],
-                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
                 ],
             ),
             RunAndStreamResult(
@@ -789,13 +803,23 @@ async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them(
                 run_responses=[
                     [
                         TextPart(content='Preamble text.'),
-                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
                     ]
                 ],
                 stream_responses=[
                     [
                         TextPart(content='Preamble text.'),
-                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
                     ]
                 ],
             ),
@@ -1999,6 +2023,37 @@ async def test_decorated_process_history_runs_as_one_durable_operation_per_step(
     assert isinstance(first, ModelRequest)
     assert isinstance(first.parts[0], UserPromptPart)
     assert first.parts[0].content == 'latest'
+
+
+class EnqueueInBeforeModelRequest(AbstractCapability[Any]):
+    id = 'enqueue_before_model'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue('later')
+        return request_context  # pragma: no cover
+
+
+async def test_decorated_model_request_hook_rejects_enqueue() -> None:
+    """A durable model request hook gets the guarded run context, like every other durable unit.
+
+    The unit's recorded result is replayed without re-running the hook, so an enqueued message would
+    reach the model on the first run and be dropped on replay.
+    """
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='enqueue_before_model',
+        capabilities=[EnqueueInBeforeModelRequest(), RecordingDurability()],
+    )
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('test')
+
+    assert str(exc_info.value) == snapshot(
+        "`ctx.enqueue()` is not supported inside a durable unit: the durable runtime replays the unit's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from journal-level code instead."
+    )
 
 
 class RecordModelInBeforeModelRequest(AbstractCapability[Any]):
