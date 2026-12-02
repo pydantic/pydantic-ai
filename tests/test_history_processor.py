@@ -2600,7 +2600,7 @@ async def test_resumed_tool_loop_keeps_out_a_request_a_prepare_hook_inserts_ahea
     assert result.new_messages() == result.all_messages()[2:]
 
 
-async def test_resumed_tool_loop_keeps_new_a_copy_of_the_resumed_request_with_empty_metadata():
+async def test_resumed_tool_loop_counts_an_inserted_copy_of_the_resumed_request_with_empty_metadata_as_new():
     """
     On the step after a tool call, a history processor restores the resumed request as a deep copy, and inserts after
     it a copy that differs only in having empty `metadata` where the resumed request has none. Value matching has to
