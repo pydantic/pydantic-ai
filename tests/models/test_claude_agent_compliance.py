@@ -200,7 +200,7 @@ def opened_paths() -> Iterator[list[str]]:
     active = True
 
     # Coverage doesn't trace audit hooks.
-    def hook(event: str, args: tuple[Any, ...]) -> None:  # pragma: no cover
+    def hook(event: str, args: tuple[object, ...]) -> None:  # pragma: no cover
         if active and event == 'open' and isinstance(args[0], (str, bytes, Path)):
             opened.append(str(args[0]))
 
