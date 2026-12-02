@@ -10,10 +10,11 @@ replacing the client, the same reason `tests/models/mock_xai.py` gives for not u
 
 from __future__ import annotations as _annotations
 
+import gc
 import re
 import weakref
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 from typing_extensions import TypedDict, Unpack
@@ -91,9 +92,12 @@ class Clients:
 
     created: list[ClientKwargs]
     sent: list[Metadata]
+    built: list[weakref.ref[AsyncClient]] = field(default_factory=lambda: [])
 
     def build(self, **kwargs: Unpack[ClientKwargs]) -> AsyncClient:
-        return recording_client(self.sent, self.created, **kwargs)
+        client = recording_client(self.sent, self.created, **kwargs)
+        self.built.append(weakref.ref(client))
+        return client
 
     def keys(self) -> list[str | None]:
         """The `x-grok-conv-id` each request sent, or `None` when it sent none."""
@@ -317,22 +321,24 @@ async def test_other_provider_sends_no_key(allow_model_requests: None):
     assert sent == [(), ()]
 
 
-async def test_keyed_clients_are_reused_and_evicted(clients: Clients, monkeypatch: pytest.MonkeyPatch):
-    """The provider keeps clients for the most recently used keys; an evicted one is released, closing its channel."""
+async def test_keyed_clients_are_reused_and_evicted(
+    allow_model_requests: None, clients: Clients, monkeypatch: pytest.MonkeyPatch
+):
+    """The provider keeps clients for the most recently used keys; an evicted one is released, not closed.
+
+    Not a VCR test, for the reason `clients` gives.
+    """
     monkeypatch.setattr(xai_provider_module, '_MAX_CACHE_KEY_CLIENTS', 2)
-    provider = XaiProvider(api_key='test-key')
+    agent = Agent(model(), instructions='You are a travel agent.')
 
-    def client_for(key: str) -> AsyncClient:
-        client = provider._client_for_cache_key(key, derived=False)  # pyright: ignore[reportPrivateUsage]
-        assert client is not None
-        return client
+    for key in ['a', 'b', 'a', 'c']:
+        await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key=key))
 
-    a = client_for('a')
-    evicted = weakref.ref(client_for('b'))
-    assert client_for('a') is a  # `a` is now the most recently used key
-    c = client_for('c')
-
-    assert evicted() is None
-    assert client_for('a') is a
-    assert client_for('c') is c
+    # `a` was reused, so `b` was the least recently used key when `c` needed a client.
     assert [kwargs.get('metadata') for kwargs in clients.created] == [((CONV_ID, key),) for key in 'abc']
+    assert clients.keys() == ['a', 'b', 'a', 'c']
+    gc.collect()
+    a, b, c = (ref() for ref in clients.built)
+    assert b is None
+    assert a is not None and a.chat._stub.client_metadata == ((CONV_ID, 'a'),)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    assert c is not None
