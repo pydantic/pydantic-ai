@@ -134,12 +134,16 @@ A read-only workspace gets no `computer` tool, since actions on the screen can c
 - [`ActionsPerformedEvent`][pydantic_ai_harness.computer_use.ActionsPerformedEvent]: a call finished with a screenshot.
   Its `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
 - [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted, so the
-  windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call that restarted it, or of the
-  next call that succeeds, whose result has `display_restarted` set. The model isn't told: it sees the new screen in
-  the screenshot.
+  windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call whose result has
+  `display_restarted` set: the call that restarted the display, or the next call on the same backend object that
+  succeeds. The model isn't told: it sees the new screen in the screenshot.
 
-Every sandbox above but boxd reports restarts. Daytona reports one only when the same backend object saw the desktop
-running before, so in a durable run only a restart during a `computer` call. Your own display doesn't report them.
+Every sandbox above but boxd reports restarts; your own display doesn't. Because the pending restart lives on the
+backend object, in a durable run (where each step builds a fresh backend) only a restart started during a succeeding
+`computer` call is reported, not one started by a shell command or a failed attempt. Daytona additionally needs the
+same backend object to have seen the desktop running before, so in a durable run it reports only a restart during a
+`computer` call. An image built from a snapshot of an X11 sandbox whose display already ran reports a restart on its
+first call.
 
 ## Durable execution
 

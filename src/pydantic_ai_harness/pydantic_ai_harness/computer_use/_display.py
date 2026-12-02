@@ -5,7 +5,7 @@ from __future__ import annotations as _annotations
 import base64
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 import anyio
 
@@ -57,6 +57,13 @@ def png_from_base64(encoded: str | None, source: str) -> bytes:
 
 class DisplayDriver(Display, SupportsZoom, SupportsCursorPosition, Protocol):
     """Controls one running display, such as an X server through commands, or a provider's API."""
+
+
+@runtime_checkable
+class SupportsRestartReporting(Protocol):
+    """Internal protocol for displays that report restarts via `take_restart`, including wrappers around `LazyDisplay`."""
+
+    def take_restart(self) -> bool: ...
 
 
 class LazyDisplay:

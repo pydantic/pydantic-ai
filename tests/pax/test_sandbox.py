@@ -63,6 +63,7 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.computer_use._display import LazyDisplay, SupportsRestartReporting
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
@@ -2862,17 +2863,28 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     assert 'needs smolmachines' in (smol_p.missing(desktop=True) or '')
 
     fake_display = FakeDisplay()
+    restarts = iter([False, True])
+
+    async def start_display() -> bool:
+        return next(restarts)
+
+    lazy_display = LazyDisplay(fake_display, start_display)
     inner_backend = FakeSandboxBackend(
-        WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=fake_display
+        WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=lazy_display
     )
     reached = local_provider._Reached(inner_backend)  # pyright: ignore[reportPrivateUsage]
     display = reached.display
     assert display is not None and display is reached.display
     assert isinstance(display, SupportsZoom) and isinstance(display, SupportsCursorPosition)
+    assert isinstance(display, SupportsRestartReporting)
     assert reached.reached is False
     assert await display.display_size() == (1280, 800)
     assert reached.reached is True
+    assert display.take_restart() is False
+    lazy_display.mark_stopped()
     assert await display.screenshot() == PNG_A
+    assert display.take_restart() is True
+    assert display.take_restart() is False
     await display.act(Click(x=1, y=2))
     assert await display.zoom(Region(left=0, top=0, right=10, bottom=10)) == PNG_A
     assert await display.cursor_position() == Point(x=100, y=200)
@@ -2894,6 +2906,8 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     min_display = min_reached.display
     assert min_display is not None
     assert isinstance(min_display, SupportsZoom) and isinstance(min_display, SupportsCursorPosition)
+    assert isinstance(min_display, SupportsRestartReporting)
+    assert min_display.take_restart() is False
     with pytest.raises(WorkspaceUnavailableError):
         await min_display.display_size()
     assert min_reached.reached is False

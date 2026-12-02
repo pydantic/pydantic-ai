@@ -295,12 +295,11 @@ class _StoppableScreen:
 
 
 class _StoppableScreenProvider(InMemoryProvider):
-    """Environments that share one `_StoppableScreen`, so every backend built for a durable step reaches it."""
+    """Environments that share one `_StoppableScreen`, each backend with its own `LazyDisplay` as real sandboxes have."""
 
     def __init__(self, failing_screenshots: dict[int, bool]) -> None:
         super().__init__()
         self.screen = _StoppableScreen(failing_screenshots)
-        self.display = LazyDisplay(self.screen, self.screen.start)
 
     def backend(self, ref: WorkspaceRef | None) -> _StoppableScreenBackend:
         return _StoppableScreenBackend(self, ref)
@@ -309,7 +308,7 @@ class _StoppableScreenProvider(InMemoryProvider):
 class _StoppableScreenBackend(ProviderBackend, SupportsDisplay):
     def __init__(self, provider: _StoppableScreenProvider, ref: WorkspaceRef | None) -> None:
         super().__init__(provider, ref)
-        self._display = provider.display
+        self._display = LazyDisplay(provider.screen, provider.screen.start)
 
     @property
     def display(self) -> LazyDisplay:
