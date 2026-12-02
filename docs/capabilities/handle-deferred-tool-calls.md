@@ -318,12 +318,13 @@ async def main():
                 approvals = event.requests.approvals
                 decision = {'approvals': {call.tool_call_id: True for call in approvals}}
                 resolve_external_event(tokens[approvals[0].tool_call_id], decision)
-    print(*kinds, sep='\n')
-    #> deferred_tool_requests
-    #> deferred_tool_calls_wait_start
-    #> deferred_tool_calls_wait_end
-    #> deferred_tool_results
-    #> function_tool_result
+    for kind in kinds:
+        print(kind)
+        #> deferred_tool_requests
+        #> deferred_tool_calls_wait_start
+        #> deferred_tool_calls_wait_end
+        #> deferred_tool_results
+        #> function_tool_result
 ```
 
 1. Hands the token on without answering, and keeps it on the server, keyed by tool call ID. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does.
