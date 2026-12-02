@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache, partial
 from importlib import metadata
@@ -388,11 +388,14 @@ class Relaunch(SystemExit):
         new_session_id: str | None = None,
         web: WebHandoff | None = None,
         launch_plugins: Sequence[str] = (),
+        only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
         `launch_plugins` are the `-x` plugins still loaded for the launch, which the new build loads too.
+        `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
+        the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
         """
         super().__init__(0)
@@ -401,6 +404,7 @@ class Relaunch(SystemExit):
         self.new_session_id = new_session_id
         self.web = web
         self.launch_plugins = tuple(launch_plugins)
+        self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
 
 

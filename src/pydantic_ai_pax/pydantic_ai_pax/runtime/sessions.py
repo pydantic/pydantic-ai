@@ -385,12 +385,19 @@ class Sessions(Generic[DepsT, OutputT]):
             return await self.resume(conversation_id, unarchive=unarchive)
         return await self.browse(source, unarchive=unarchive)
 
+    def _import_sources(self, source: ImportSource | None) -> tuple[ImportSource, ...]:
+        """The agents the browser reads; with `sessions.import_external` off, only a named `source`."""
+        if self.context.settings.session_import_external:
+            return IMPORT_SOURCES
+        return (source,) if source else ()
+
     async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str:
         """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`."""
         entries = await self.store.listing(archived=None)
         self.namer.backfill([entry for entry in entries if entry.archived_at is None], client=self.naming)
         entries = await self._with_own_copies(entries, query='', limit=200, source=source)
-        imports = await run_sync(ImportCatalog, IMPORT_SOURCES)
+        sources = self._import_sources(source)
+        imports = await run_sync(ImportCatalog, sources)
         loop = asyncio.get_running_loop()
 
         def apply(action: Coroutine[object, object, ResultT]) -> ResultT:
@@ -435,6 +442,8 @@ class Sessions(Generic[DepsT, OutputT]):
                 # Saved sessions have a revision; one that is not yet imported has none.
                 importing=lambda entry: not entry.revision,
                 changed_since_import=imports.changed_since_import,
+                # With `sessions.import_external` off, `f` skips the views the catalog has nothing for.
+                sources=sources,
             )
             # Naming an agent lists its sessions first; `f` reaches the others.
             browser.select_source(source)

@@ -51,6 +51,9 @@ module unless Pax ships them as curated built-ins.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
 
+MINIMAL_PLUGINS: frozenset[str] = frozenset({'coder', 'ask_user', 'persistence'})
+"""What `pax --minimal` loads: the coding tools, questions to the user, and saved sessions. Nothing else, saved or not."""
+
 STOCK_PLUGINS: tuple[PluginSettings, ...] = tuple(
     plugin.model_copy(update={'settings': {**plugin.settings, 'sub_agents': True}}) if plugin.id == 'coder' else plugin
     for plugin in DEFAULT_PLUGINS
