@@ -3430,8 +3430,14 @@ class TestCodeMode:
         assert 'gen_ai.tool.call.id' in add_span['attributes']
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-    async def test_run_code_span_redacts_nested_tool_return_binary_content(self, capfire: CaptureLogfire) -> None:
-        """`include_binary_content=False` redacts a nested call's image in the return part `CodeMode` keeps for it."""
+    @pytest.mark.parametrize('include_binary_content', [False, True])
+    async def test_run_code_span_records_nested_tool_return_binary_content(
+        self, include_binary_content: bool, capfire: CaptureLogfire
+    ) -> None:
+        """Without binary content, the image a nested call returned is redacted in the return part `CodeMode` keeps.
+
+        With it, that part keeps its own serialization.
+        """
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
@@ -3442,7 +3448,7 @@ class TestCodeMode:
             FunctionModel(model_fn),
             capabilities=[
                 CodeMode[object](),
-                Instrumentation(settings=InstrumentationSettings(include_binary_content=False)),
+                Instrumentation(settings=InstrumentationSettings(include_binary_content=include_binary_content)),
             ],
         )
 
@@ -3458,11 +3464,27 @@ class TestCodeMode:
         spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
         result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
         [nested] = result['metadata']['tool_returns'].values()
-        assert (result['return_value'], nested['content'], nested['metadata']) == snapshot(
-            (
-                {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
-                {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
-                {'src': 'test'},
+        assert (result['return_value'], nested['content'], nested['metadata']) == (
+            snapshot(
+                (
+                    {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
+                    {
+                        'data': 'iVBORyBuZXN0ZWQ=',
+                        'media_type': 'image/png',
+                        'vendor_metadata': None,
+                        'kind': 'binary',
+                        'identifier': 'b9e1dd',
+                    },
+                    {'src': 'test'},
+                )
+            )
+            if include_binary_content
+            else snapshot(
+                (
+                    {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                    {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                    {'src': 'test'},
+                )
             )
         )
 
