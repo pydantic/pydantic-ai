@@ -543,7 +543,7 @@ class Updates:
             f'and would break (PID {", ".join(others)}). Quit them, then update again.'
         )
 
-    def _refusal(self, args: list[str]) -> str | None:
+    async def _refusal(self, args: list[str]) -> str | None:
         """Why this process cannot update at all: another one replaced its `uv tool` install since it started.
 
         The new files are not the code it runs, so `/update` would import modules it does not match.
@@ -554,7 +554,7 @@ class Updates:
                 'Usage: /update opens the update menu; /update now installs the newest Pax. '
                 'Pick the channel with /set updates.channel stable|main.'
             )
-        if not self.current.tool or (now := self.on_disk()) == self.current:
+        if not self.current.tool or (now := await to_thread.run_sync(self.on_disk)) == self.current:
             return None
         self.failed = True
         again = f'{command_name()} --resume {session}' if (session := self.resume()) else command_name()
@@ -611,7 +611,7 @@ class Updates:
 
         `/update now` in a session, where bare `/update` opens the menu; `pax --update` passes no arguments.
         """
-        if (refusal := self._refusal(args)) is not None:
+        if (refusal := await self._refusal(args)) is not None:
             return refusal
         channel = self.channel()
         update = find_update(channel, self.current, await to_thread.run_sync(self.fetch, channel))
