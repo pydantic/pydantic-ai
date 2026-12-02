@@ -57,30 +57,16 @@ interactions:
     body:
       type: json
       content:
-        id: chatcmpl-22c1de89-5003-4db9-a514-4d625ff6b3a1
+        id: chatcmpl-b1cd080d-791e-43c1-9ec7-a0ca269cb086
         object: chat.completion
-        created: 1796070306
+        created: 1796228051
         model: qwen/qwen3.8-27b
         choices:
         - index: 0
           message:
             role: assistant
-            content: |+
-              I'd rather use the `get_file` tool, but as it stands, I'm unable to call it meaningfully. Here's why:
-
-              - The `get_file` tool's parameter list is empty -- it doesn't accept any argument like a file path, URL, or ID that I could provide.
-              - The user's request didn't actually specify **which** document to retrieve (no filename, URL, or identifier was given).
-
-              Without a valid target to pass in, and with no parameters the tool is designed to accept, there is no legitimate invocation I can make.
-
-              **What I'd need to proceed:**
-              1. The specific file you want me to retrieve (a filename, path, URL, or document ID), and/or
-              2. Confirmation of what parameter(s) `get_file` expects, since its schema shows no inputs.
-
-              Here's how I would call it once those are known -- for example, if the tool did accept a `path` and you gave me a target:
-
             tool_calls:
-            - id: pbtycszp4
+            - id: 4m1whpfqp
               type: function
               function:
                 name: get_file
@@ -88,17 +74,17 @@ interactions:
           logprobs: null
           finish_reason: tool_calls
         usage:
-          queue_time: 0.040794325
+          queue_time: 0.476016658
           prompt_tokens: 272
-          prompt_time: 0.025434812
-          completion_tokens: 222
-          completion_time: 1.173444519
-          total_tokens: 494
-          total_time: 1.198879331
+          prompt_time: 0.027353197
+          completion_tokens: 14
+          completion_time: 0.066425671
+          total_tokens: 286
+          total_time: 0.093778868
         usage_breakdown: null
         system_fingerprint: fp_aca61d1eac
         x_groq:
-          id: req_01m8q23vkse118xd3j8w4wgf49
-          seed: 841087275
+          id: req_01m8vrhvj3ec2tqp120jzgvpzq
+          seed: 1379354060
         service_tier: on_demand
-  recorded_at: 2026-11-30T20:25:06.673997+00:00
+  recorded_at: 2026-12-02T16:14:11.091370+00:00
