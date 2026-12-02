@@ -638,7 +638,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['CompactOnRequest'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         # Temporal breaks on its per-run toolset (a `broken` cell in its support table, #14403), so it records nothing there.
-        durable_steps=DurableSteps(dbos=('capability__compact_on_request.compact',)),
+        durable_steps=DurableSteps(
+            dbos=('capability__compact_on_request.compact',),
+            prefect=('Call Tool: compact_context', 'Capability: compact_on_request.compact'),
+        ),
     ),
     'PruneToolResults': CapabilityCase(
         Combines(

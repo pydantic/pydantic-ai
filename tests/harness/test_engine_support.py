@@ -202,7 +202,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
     assert DURABLE_TEMPORAL.exempt['Planning'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
-    assert DURABLE_PREFECT.exempt['Toolset'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/13345')
+    assert DURABLE_PREFECT.exempt['FileSystem'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/15909')
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731
