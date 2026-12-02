@@ -176,7 +176,7 @@ def _is_authorized_extra_file_target(
 async def resolve_extra_sources(
     workspace: Workspace,
     working_dir: Path,
-    extra_sources: Sequence[ContextSource],
+    extra_sources: Sequence[str | Path | ContextSource],
     filenames: Sequence[str],
     *,
     autoload_symlink_roots: Sequence[Path] = (),
@@ -186,7 +186,8 @@ async def resolve_extra_sources(
         return []
     real_working_dir: Path | None = None
     resolved_sources: list[ResolvedExtraSource] = []
-    for source in extra_sources:
+    for raw_source in extra_sources:
+        source = coerce_context_source(raw_source)
         resolved = Path(await workspace.resolve(workspace_path(Path(source.path))))
         entry = await stat_or_none(workspace, str(resolved))
         if entry is None:
@@ -272,7 +273,6 @@ async def _collect_resolved_extras(
     seen_hashes: set[tuple[Authority, str]],
     found: list[LoadedContextFile],
     loaded_extra_dirs: set[str],
-    accepted_sources: list[tuple[ContextSource, Authority]],
 ) -> None:
     for extra in resolved_extras:
         if extra.position != position:
@@ -280,7 +280,6 @@ async def _collect_resolved_extras(
         level: Authority = 'operator' if authority_of is None else await authority_of(extra.label)
         if extra.requires_operator_authority and level != 'operator':
             continue
-        accepted_sources.append((ContextSource(extra.source_path.as_posix(), position=extra.position), level))
         if extra.is_dir_source:
             loaded_extra_dirs.add(str(extra.directory))
         await _record_candidate(
@@ -303,21 +302,18 @@ async def discover_autoload_files(
     filenames: Sequence[str],
     *,
     resolved_extras: Sequence[ResolvedExtraSource] = (),
-    include_walk_up: bool = True,
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
-) -> tuple[list[LoadedContextFile], set[str], list[tuple[ContextSource, Authority]]]:
+) -> tuple[list[LoadedContextFile], set[str]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
-    Returns the deduped files with their resolved authorities, the stringified directories of directory extra
-    sources that contributed a file (so Strategy 3 does not repeat them), and the accepted resolved extra sources
-    paired with their resolved authorities.
+    Returns the deduped files with their resolved authorities and the stringified directories of directory extra
+    sources that contributed a file (so Strategy 3 does not repeat them).
     """
     seen_paths: set[tuple[Authority, Path]] = set()
     seen_hashes: set[tuple[Authority, str]] = set()
     found: list[LoadedContextFile] = []
     loaded_extra_dirs: set[str] = set()
-    accepted_sources: list[tuple[ContextSource, Authority]] = []
     await _collect_resolved_extras(
         workspace,
         resolved_extras,
@@ -327,26 +323,24 @@ async def discover_autoload_files(
         seen_hashes=seen_hashes,
         found=found,
         loaded_extra_dirs=loaded_extra_dirs,
-        accepted_sources=accepted_sources,
     )
-    if include_walk_up:
-        for directory in directories_up_to(working_dir, home_dir):
-            candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots)
-            if candidate is None:
-                continue
-            target, label = candidate
-            level: Authority = 'operator' if authority_of is None else await authority_of(label)
-            await _record_candidate(
-                workspace,
-                target,
-                label,
-                directory,
-                from_walk_up=True,
-                level=level,
-                seen_paths=seen_paths,
-                seen_hashes=seen_hashes,
-                found=found,
-            )
+    for directory in directories_up_to(working_dir, home_dir):
+        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots)
+        if candidate is None:
+            continue
+        target, label = candidate
+        level: Authority = 'operator' if authority_of is None else await authority_of(label)
+        await _record_candidate(
+            workspace,
+            target,
+            label,
+            directory,
+            from_walk_up=True,
+            level=level,
+            seen_paths=seen_paths,
+            seen_hashes=seen_hashes,
+            found=found,
+        )
     await _collect_resolved_extras(
         workspace,
         resolved_extras,
@@ -356,9 +350,8 @@ async def discover_autoload_files(
         seen_hashes=seen_hashes,
         found=found,
         loaded_extra_dirs=loaded_extra_dirs,
-        accepted_sources=accepted_sources,
     )
-    return found, loaded_extra_dirs, accepted_sources
+    return found, loaded_extra_dirs
 
 
 async def _dir_context_file(

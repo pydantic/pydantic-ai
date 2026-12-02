@@ -721,9 +721,8 @@ file tools, and an ancestor's or extra source's lowered file is sent once as a w
 (again when it changes).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after')`
 (from `pydantic_ai_harness.repo_context`) to load user-global instruction files before the walk-up (default
-`position='before'`) or sub-repository directories after it (`position='after'`, not repeated by nested traversal).
-`SubAgents` forwards `extra_sources` to child runs that don't already load them, and `AgentContextInventory.loaded_files`
-reports the autoloaded display paths.
+`position='before'`) or sub-repository directories after it (`position='after'`, not repeated by nested traversal);
+`AgentContextInventory.loaded_files` reports the autoloaded display paths.
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the

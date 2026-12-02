@@ -1735,6 +1735,7 @@ async def test_repo_context_authorizes_workspace_links_independently_of_walk_up(
     assert model.last_model_request_parameters is not None
     text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
     assert 'Authorized workspace link sentinel.' in text
+    assert 'AGENTS.md' in text
 
 
 async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt_out(
@@ -1818,7 +1819,6 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     )
     assert 'Global claude rule.' not in text_plugin_off
     assert 'Repo rule.' in text_plugin_off
-    assert 'AGENTS.md' in text
 
     # A host without `repo_context.global_file_paths` falls back to `DEFAULT_GLOBAL_INSTRUCTION_FILES`.
     empty_settings: dict[str, str] = {}

@@ -635,14 +635,14 @@ it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
-Missing files are skipped, identical targets or contents load once, and delegated
-sub-agents receive the same global instructions. While the `repo_context` plugin is
-loaded with `global_files` on, these files receive `'operator'` authority on Pax's
-local workspace even in untrusted folders (skipping any entry that resolves to the
-workspace or one of its ancestors). Set `repo_context.global_file_paths` to `[]` or
-set `{"global_files": false}` on the `repo_context` plugin to turn them off;
-`pax acp` checks `repo_context.global_file_paths` on startup and turns them off when
-it is `[]` (otherwise loading the three stock defaults like `open_stock_agent`).
+Missing files are skipped, identical targets or contents load once, and `self`
+delegates carry the same global instructions with `repo_context`. While the
+`repo_context` plugin is loaded with `global_files` on, these files receive
+`'operator'` authority on Pax's local workspace even in untrusted folders
+(skipping any entry that resolves to the workspace or one of its ancestors). Set
+`repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
+`repo_context` plugin to turn them off; `pax acp` reads
+`repo_context.global_file_paths` on startup and honors both custom lists and `[]`.
 
 These settings are user-only, not plugin JSON options; `.clai/settings.json`
 rejects their fields. Use absolute paths, `~`, or `~/...`, not relative paths,

@@ -602,47 +602,49 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
 
 
 async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
-    """An untrusted ACP folder still receives `~/.claude/CLAUDE.md` as operator instructions, not repo `AGENTS.md`."""
+    """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
     claude = Path.home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text('Global ACP rule.\n')
+    custom = Path.home() / 'dotfiles' / 'AGENTS.md'
+    custom.parent.mkdir(parents=True, exist_ok=True)
+    custom.write_text('Custom ACP rule.\n')
     opened = tmp_path / 'untrusted-repo'
     opened.mkdir()
     (opened / 'AGENTS.md').write_text('Untrusted repo rule.\n')
 
-    seen: list[str] = []
+    async def prompt_acp(store: SettingsStore) -> str:
+        seen: list[str] = []
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen.append(info.instructions or '')
-        yield 'done'
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen.append(info.instructions or '')
+            yield 'done'
+
+        async with open_acp_agent(
+            workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+        return seen[0]
 
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(
-        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
-            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+    default_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' in default_instructions
+    assert 'Custom ACP rule.' not in default_instructions
+    assert 'Untrusted repo rule.' not in default_instructions
 
-    assert 'Global ACP rule.' in seen[0]
-    assert 'Untrusted repo rule.' not in seen[0]
+    # A custom `repo_context.global_file_paths` list loads and authorizes those exact files instead of the stock ones.
+    store.set('repo_context.global_file_paths', ['~/dotfiles/AGENTS.md'])
+    custom_instructions = await prompt_acp(store)
+    assert 'Custom ACP rule.' in custom_instructions
+    assert 'Global ACP rule.' not in custom_instructions
+    assert 'Untrusted repo rule.' not in custom_instructions
 
     # Saving `repo_context.global_file_paths = []` disables global files and their `path_authority` in ACP too.
     store.set('repo_context.global_file_paths', [])
-    seen_off: list[str] = []
-
-    async def stream_off(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen_off.append(info.instructions or '')
-        yield 'done'
-
-    async with open_acp_agent(
-        workspace=tmp_path, model=FunctionModel(stream_function=stream_off), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
-            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
-
-    assert 'Global ACP rule.' not in seen_off[0]
-    assert 'Untrusted repo rule.' not in seen_off[0]
+    off_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in off_instructions
+    assert 'Custom ACP rule.' not in off_instructions
+    assert 'Untrusted repo rule.' not in off_instructions

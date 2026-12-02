@@ -89,32 +89,14 @@ def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str
 
 
 @asynccontextmanager
-async def open_stock_agent(
+async def _open_stock_agent(
     *,
     workspace: str | Path,
     model: Model | str | None = None,
     capabilities: Sequence[AgentCapability[None]] = (),
     plugin_settings: Mapping[str, Mapping[str, JsonValue]] | None = None,
+    setting: Callable[[str], JsonValue] | None = None,
 ) -> AsyncGenerator[Agent[None, str]]:
-    """Open Pax's stock coding agent for runs from code, without the terminal.
-
-    The agent has the `coder`, `repo_context`, and `compaction` built-ins as the CLI configures them,
-    then `capabilities`, all bound at construction so delegated tasks carry them too. It works in
-    `workspace` on this machine unless one of `capabilities` supplies a workspace, such as a sandbox.
-    Commands get this process's environment minus LLM provider API keys. Model names, the agent's own
-    and any a run passes, resolve as in the CLI and get Pax's per-model defaults. Without `model`,
-    each run must pass one.
-
-    `plugin_settings` maps a built-in's id to settings merged over its stock ones, such as
-    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` is off: pass
-    `{'coder': {'task_control': True}}` to give the model the task tools and background delegation.
-    Nothing saved for the `pax` CLI applies: no saved or drop-in
-    plugins, no project `.clai/settings.json`, no saved model settings or `chain:` fallback chains.
-    Raises `UserError` when `plugin_settings` names another plugin, and `PluginSettingsError` when a
-    built-in rejects its merged settings.
-
-    The agent and its plugins close when the context exits.
-    """
     from pydantic_ai_pax.models.model_settings import default_model_settings
 
     stock = {plugin.id: plugin for plugin in STOCK_PLUGINS if plugin.id in ('coder', 'repo_context', 'compaction')}
@@ -152,6 +134,7 @@ async def open_stock_agent(
                     agent=template, settings=Settings(model=model if isinstance(model, str) else None)
                 ),
                 builtin=declarations,
+                setting=setting,
                 workspace=lambda: root,
                 resolve_model=models.resolve,
                 model_settings=model_defaults.defaults,
@@ -180,6 +163,39 @@ async def open_stock_agent(
             finally:
                 with CancelScope(shield=True):
                     await loader.close(reason)
+
+
+@asynccontextmanager
+async def open_stock_agent(
+    *,
+    workspace: str | Path,
+    model: Model | str | None = None,
+    capabilities: Sequence[AgentCapability[None]] = (),
+    plugin_settings: Mapping[str, Mapping[str, JsonValue]] | None = None,
+) -> AsyncGenerator[Agent[None, str]]:
+    """Open Pax's stock coding agent for runs from code, without the terminal.
+
+    The agent has the `coder`, `repo_context`, and `compaction` built-ins as the CLI configures them,
+    then `capabilities`, all bound at construction so delegated tasks carry them too. It works in
+    `workspace` on this machine unless one of `capabilities` supplies a workspace, such as a sandbox.
+    Commands get this process's environment minus LLM provider API keys. Model names, the agent's own
+    and any a run passes, resolve as in the CLI and get Pax's per-model defaults. Without `model`,
+    each run must pass one.
+
+    `plugin_settings` maps a built-in's id to settings merged over its stock ones, such as
+    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` is off: pass
+    `{'coder': {'task_control': True}}` to give the model the task tools and background delegation.
+    Nothing saved for the `pax` CLI applies: no saved or drop-in
+    plugins, no project `.clai/settings.json`, no saved model settings or `chain:` fallback chains.
+    Raises `UserError` when `plugin_settings` names another plugin, and `PluginSettingsError` when a
+    built-in rejects its merged settings.
+
+    The agent and its plugins close when the context exits.
+    """
+    async with _open_stock_agent(
+        workspace=workspace, model=model, capabilities=capabilities, plugin_settings=plugin_settings
+    ) as agent:
+        yield agent
 
 
 async def chat(

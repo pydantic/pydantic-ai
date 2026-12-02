@@ -135,7 +135,6 @@ Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, p
 - A directory path loads the first of `filenames` in that directory (with no walk-up), using the same symlink rules as the walk-up, and Strategy 3 does not repeat that directory.
 - Missing paths are skipped, and files are deduped by resolved target and content hash across extra sources and the walk-up (at the same authority level).
 - Plain paths default to `position='before'` so repository instructions appear after them and take precedence where they conflict; `position='after'` loads after the walk-up so sub-repositories override a parent workspace root's file.
-- When `SubAgents` delegates from a run whose `RepoContext` has `extra_sources`, child runs inherit those extra sources unless they already load them through their own `RepoContext`.
 
 ### 2. Asset inventory (off by default)
 

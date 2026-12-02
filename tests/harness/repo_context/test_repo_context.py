@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -16,7 +16,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -52,7 +52,6 @@ from pydantic_ai_harness.repo_context import (
     file_digest,
     pin_accepted_files,
 )
-from pydantic_ai_harness.repo_context._capability import inherited_extra_sources
 from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
     coerce_context_source,
@@ -60,7 +59,6 @@ from pydantic_ai_harness.repo_context._loader import (
     find_dir_context_file,
     render_context_files,
 )
-from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest, SubAgent, SubAgents
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
 
@@ -93,7 +91,7 @@ async def discover_instruction_files(
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
 ) -> list[ContextFile]:
-    loaded, _, _ = await discover_autoload_files(
+    loaded, _ = await discover_autoload_files(
         workspace,
         workspace_dir,
         home_dir,
@@ -2651,44 +2649,60 @@ class TestExtraSources:
         assert isinstance(untrusted_return.content, AgentContextInventory)
         assert untrusted_return.content.loaded_files == [global_file.as_posix(), '../AGENTS.md']
 
+        def inventory_from(run_result: AgentRunResult[str]) -> AgentContextInventory:
+            part = next(
+                part
+                for msg in run_result.all_messages()
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            )
+            assert isinstance(part.content, AgentContextInventory)
+            return part.content
+
         # Direct `RepoContextToolset` without a `loaded_files` callback returns an empty list.
         direct = RepoContextToolset[object](('.claude',), 'inventory_agent_context')
-        inv = await direct.inventory_agent_context(_run_context(Workspace(LocalWorkspaceBackend(working_dir=sub))))
-        assert inv.loaded_files == []
+        direct_result = await Agent(TestModel(call_tools=['inventory_agent_context']), toolsets=[direct]).run(
+            'go', workspace=LocalWorkspaceBackend(working_dir=sub)
+        )
+        assert inventory_from(direct_result).loaded_files == []
 
-        # Standalone / durable fallback (without `before_run` on `root_capability`) still discovers loaded files.
+        # Standalone / durable fallback (toolset mounted without its `RepoContext` in `root_capability`, or called
+        # directly on a `RunContext` with `root_capability=None`) still discovers loaded files.
         cap_toolset = cap.get_toolset()
-        assert isinstance(cap_toolset, RepoContextToolset)
-        typed_cap_toolset = cast(RepoContextToolset[object], cap_toolset)
-        fallback_inv = await typed_cap_toolset.inventory_agent_context(
-            _run_context(Workspace(LocalWorkspaceBackend(working_dir=sub)))
+        assert cap_toolset is not None and not callable(cap_toolset)
+        bare_ctx = _run_context(Workspace(LocalWorkspaceBackend(working_dir=sub)))
+        bare_tools = await cap_toolset.get_tools(bare_ctx)
+        bare_inv = await cap_toolset.call_tool(
+            'inventory_agent_context', {}, bare_ctx, bare_tools['inventory_agent_context']
         )
-        assert fallback_inv.loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
-        # A `RunContext` whose `root_capability` does not include this `RepoContext` also falls back to discovery.
-        unrelated_ctx = replace(
-            _run_context(Workspace(LocalWorkspaceBackend(working_dir=sub))),
-            root_capability=RepoContext[object](),
+        assert isinstance(bare_inv, AgentContextInventory)
+        assert bare_inv.loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+
+        fallback_result = await Agent(TestModel(call_tools=['inventory_agent_context']), toolsets=[cap_toolset]).run(
+            'go', workspace=LocalWorkspaceBackend(working_dir=sub)
         )
-        assert (await typed_cap_toolset.inventory_agent_context(unrelated_ctx)).loaded_files == [
-            global_file.as_posix(),
-            '../AGENTS.md',
-            'AGENTS.md',
-        ]
+        assert inventory_from(fallback_result).loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+
+        unrelated_result = await Agent(
+            TestModel(call_tools=['inventory_agent_context']),
+            capabilities=[RepoContext[object]()],
+            toolsets=[cap_toolset],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
+        assert inventory_from(unrelated_result).loaded_files == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
+
         off_toolset = off_cap.get_toolset()
-        assert isinstance(off_toolset, RepoContextToolset)
-        typed_off_toolset = cast(RepoContextToolset[object], off_toolset)
-        assert (
-            await typed_off_toolset.inventory_agent_context(
-                _run_context(Workspace(LocalWorkspaceBackend(working_dir=sub)))
-            )
-        ).loaded_files == []
+        assert off_toolset is not None
+        off_fallback_result = await Agent(
+            TestModel(call_tools=['inventory_agent_context']), toolsets=[off_toolset]
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
+        assert inventory_from(off_fallback_result).loaded_files == []
 
-        # Mid-run file edits or removals do not alter what `loaded_files` reports for that run, and a child run
-        # includes inherited `'before'` and `'after'` extra sources alongside its own `RepoContext`.
-        after_dir = _write(repo / 'after-dir' / 'AGENTS.md', 'AFTER').parent
-        child_inventory: list[list[str]] = []
+        # Mid-run file edits or removals do not alter what `loaded_files` reports for that run (including when
+        # `RepoContext` is wrapped in a `WrapperCapability`).
+        mid_run_inventory: list[list[str]] = []
 
-        async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        async def mid_run_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
             returns = [
                 part
                 for msg in messages
@@ -2697,450 +2711,29 @@ class TestExtraSources:
                 if isinstance(part, ToolReturnPart)
             ]
             if not returns:
-                # Delete `global_file` mid-run before calling `inventory_agent_context`.
                 await anyio.Path(global_file).unlink()
-                yield {0: DeltaToolCall(name='inventory_agent_context', json_args='{}', tool_call_id='inv1')}
+                yield {0: DeltaToolCall(name='rc_inventory_agent_context', json_args='{}', tool_call_id='inv1')}
             else:
                 assert isinstance(returns[0].content, AgentContextInventory)
-                child_inventory.append(returns[0].content.loaded_files)
-                yield 'child done'
-
-        child = Agent(
-            FunctionModel(stream_function=child_stream),
-            deps_type=type(None),
-            name='inspector',
-            capabilities=[RepoContext[None](walk_up='repo_root', expose_inventory_tool=True, nested_traversal=False)],
-        )
-        parent_step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal parent_step
-            parent_step += 1
-            if parent_step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'inspector', 'task': 'inspect'}),
-                        tool_call_id='d1',
-                    )
-                }
-            else:
+                mid_run_inventory.append(returns[0].content.loaded_files)
                 yield 'done'
 
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
+        wrapped_agent = Agent(
+            FunctionModel(stream_function=mid_run_stream),
             capabilities=[
-                RepoContext[None](
-                    extra_sources=(global_file, ContextSource(after_dir, position='after')),
-                    nested_traversal=False,
-                ),
-                SubAgents(agents=[SubAgent(child)], agent_folders=None),
-            ],
-        )
-        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
-        assert child_inventory[0] == [
-            global_file.as_posix(),
-            '../AGENTS.md',
-            'AGENTS.md',
-            (after_dir / 'AGENTS.md').as_posix(),
-        ]
-
-    async def test_sub_agents_inherit_extra_sources_without_duplicating_self(self, tmp_path: Path) -> None:
-        global_before = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'GLOBAL BEFORE')
-        repo = tmp_path / 'repo'
-        _write(repo / 'AGENTS.md', 'REPO ROOT')
-        _write(repo / 'extra-after' / 'AGENTS.md', 'EXTRA AFTER')
-
-        seen_helper: list[str] = []
-        seen_grandchild: list[str] = []
-        seen_reviewer: list[str] = []
-        seen_self: list[str] = []
-
-        def record_sync(bucket: list[str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            bucket.append(info.instructions or '')
-            return ModelResponse(parts=[TextPart('ok')])
-
-        async def record_stream(bucket: list[str], messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            bucket.append(info.instructions or '')
-            yield 'ok'
-
-        grandchild = Agent(
-            FunctionModel(
-                lambda m, i: record_sync(seen_grandchild, m, i),
-                stream_function=lambda m, i: record_stream(seen_grandchild, m, i),
-            ),
-            deps_type=type(None),
-            name='grandchild',
-        )
-
-        def helper_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if not seen_helper:
-                seen_helper.append(info.instructions or '')
-                return ModelResponse(
-                    parts=[ToolCallPart('delegate_task', {'agent_name': 'grandchild', 'task': 'nested'}, 'gc')]
-                )
-            return ModelResponse(parts=[TextPart('helper done')])
-
-        async def helper_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            if not seen_helper:
-                seen_helper.append(info.instructions or '')
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'grandchild', 'task': 'nested'}),
-                        tool_call_id='gc',
-                    )
-                }
-            else:
-                yield 'helper done'
-
-        helper = Agent(
-            FunctionModel(helper_sync, stream_function=helper_stream),
-            deps_type=type(None),
-            name='helper',
-            capabilities=[SubAgents(agents=[SubAgent(grandchild)], agent_folders=None)],
-        )
-        reviewer = Agent(
-            FunctionModel(
-                lambda m, i: record_sync(seen_reviewer, m, i),
-                stream_function=lambda m, i: record_stream(seen_reviewer, m, i),
-            ),
-            deps_type=type(None),
-            name='reviewer',
-            capabilities=[RepoContext[None](nested_traversal=False)],
-        )
-
-        parent_calls = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal parent_calls
-            if any(
-                isinstance(part, UserPromptPart) and part.content == 'self task'
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-            ):
-                seen_self.append(info.instructions or '')
-                yield 'self done'
-                return
-            parent_calls += 1
-            if parent_calls == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'helper', 'task': 'help'}),
-                        tool_call_id='c1',
+                PrefixTools(
+                    wrapped=RepoContext[object](
+                        walk_up='repo_root',
+                        extra_sources=(global_file,),
+                        expose_inventory_tool=True,
+                        nested_traversal=False,
                     ),
-                    1: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'reviewer', 'task': 'review'}),
-                        tool_call_id='c2',
-                    ),
-                    2: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'self', 'task': 'self task'}),
-                        tool_call_id='c3',
-                    ),
-                }
-            else:
-                yield 'all done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](
-                    extra_sources=(global_before, ContextSource('extra-after', position='after')),
-                    nested_traversal=False,
-                ),
-                SubAgents(agents=[SubAgent(helper), SubAgent(reviewer)], include_self=True, agent_folders=None),
-            ],
-        )
-        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
-
-        # Named helper without RepoContext gets both inherited extra sources, and passes them to grandchild.
-        assert 'GLOBAL BEFORE' in seen_helper[0] and 'EXTRA AFTER' in seen_helper[0]
-        assert 'REPO ROOT' not in seen_helper[0]
-        assert 'GLOBAL BEFORE' in seen_grandchild[0] and 'EXTRA AFTER' in seen_grandchild[0]
-
-        # Reviewer with its own RepoContext gets GLOBAL BEFORE before REPO ROOT, and EXTRA AFTER after REPO ROOT.
-        assert seen_reviewer[0].index('GLOBAL BEFORE') < seen_reviewer[0].index('REPO ROOT')
-        assert seen_reviewer[0].index('REPO ROOT') < seen_reviewer[0].index('EXTRA AFTER')
-
-        # Self already binds RepoContext with those extra sources, so neither is duplicated.
-        assert seen_self[0].count('GLOBAL BEFORE') == 1
-        assert seen_self[0].count('EXTRA AFTER') == 1
-
-    async def test_inherited_extra_sources_edge_cases(self, tmp_path: Path) -> None:
-        # Synthetic context without root_capability yields no inherited capabilities.
-        bare_ctx = RunContext[None](
-            deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0
-        )
-        assert inherited_extra_sources(bare_ctx) == []
-
-        # Untrusted extra source in a child run arrives as a ContextFilePart, never in instructions.
-        global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'LOWERED GLOBAL')
-        repo = tmp_path / 'repo'
-        repo.mkdir()
-        child_seen: list[tuple[str, list[str]]] = []
-
-        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            texts = [
-                str(part.content)
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-                if isinstance(part, UserPromptPart)
-            ]
-            child_seen.append((info.instructions or '', texts))
-            return ModelResponse(parts=[TextPart('ok')])
-
-        child = Agent(FunctionModel(child_sync), deps_type=type(None), name='child')
-        step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal step
-            step += 1
-            if step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'child', 'task': 'check'}),
-                        tool_call_id='c1',
-                    )
-                }
-            else:
-                yield 'done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](extra_sources=(global_file,), nested_traversal=False),
-                SubAgents(agents=[SubAgent(child)], agent_folders=None),
-            ],
-        )
-        untrusted = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=repo)), authority='none')
-        await parent.run('go', workspace=untrusted)
-        assert 'LOWERED GLOBAL' not in child_seen[0][0]
-        assert any('LOWERED GLOBAL' in text and '<context_file' in text for text in child_seen[0][1])
-
-        # Inherited capability without an attached workspace is a no-op and is non-serializable.
-        root_ctx = RunContext[None](
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            prompt=None,
-            messages=[],
-            run_step=0,
-            root_capability=RepoContext[None](extra_sources=(global_file,), nested_traversal=False),
-        )
-        [inherited] = inherited_extra_sources(root_ctx)
-        assert inherited.get_serialization_name() is None
-        model = TestModel(call_tools=[])
-        await Agent(model, deps_type=type(None), capabilities=[inherited]).run('no workspace')
-        assert model.last_model_request_parameters is not None
-        assert 'LOWERED GLOBAL' not in '\n'.join(
-            part.content for part in model.last_model_request_parameters.instruction_parts or ()
-        )
-
-        # Running `before_run` on a synthetic context without `root_capability` still loads the carried source.
-        synthetic_run = await inherited.for_run(
-            RunContext[None](
-                deps=None,
-                model=TestModel(),
-                usage=RunUsage(),
-                prompt=None,
-                messages=[],
-                run_step=0,
-                workspace=Workspace(LocalWorkspaceBackend(working_dir=repo)),
-            )
-        )
-        await synthetic_run.before_run(
-            RunContext[None](
-                deps=None,
-                model=TestModel(),
-                usage=RunUsage(),
-                prompt=None,
-                messages=[],
-                run_step=0,
-                workspace=Workspace(LocalWorkspaceBackend(working_dir=repo)),
-            )
-        )
-        raw_instr = synthetic_run.get_instructions()
-        assert callable(raw_instr)
-        instr_fn = cast(Callable[[RunContext[None]], str | None], raw_instr)
-        assert 'LOWERED GLOBAL' in (instr_fn(bare_ctx) or '')
-
-        # A parent with only `position='after'` extra sources (even wrapped in a `WrapperCapability`) produces a
-        # single after-positioned carrier, and a child with a wrapped `RepoContext` covering that source sees it once.
-        wrapped_after = PrefixTools(
-            wrapped=RepoContext[None](
-                extra_sources=(ContextSource(global_file, position='after'),), nested_traversal=False
-            ),
-            prefix='rc',
-        )
-        after_only_ctx = RunContext[None](
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            prompt=None,
-            messages=[],
-            run_step=0,
-            root_capability=wrapped_after,
-        )
-        [after_only] = inherited_extra_sources(after_only_ctx)
-        assert after_only.get_ordering() == CapabilityOrdering(wrapped_by=[RepoContext])
-
-        wrapped_child_seen: list[str] = []
-
-        async def wrapped_child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            wrapped_child_seen.append(info.instructions or '')
-            yield 'wrapped ok'
-
-        wrapped_child = Agent(
-            FunctionModel(stream_function=wrapped_child_stream),
-            deps_type=type(None),
-            name='wrapped_child',
-            capabilities=[wrapped_after],
-        )
-        wrapped_step = 0
-
-        async def wrapped_parent_stream(
-            messages: list[ModelMessage], info: AgentInfo
-        ) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal wrapped_step
-            wrapped_step += 1
-            if wrapped_step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'wrapped_child', 'task': 'check'}),
-                        tool_call_id='w1',
-                    )
-                }
-            else:
-                yield 'done'
-
-        await Agent(
-            FunctionModel(stream_function=wrapped_parent_stream),
-            deps_type=type(None),
-            capabilities=[wrapped_after, SubAgents(agents=[SubAgent(wrapped_child)], agent_folders=None)],
-        ).run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
-        assert wrapped_child_seen[0].count('LOWERED GLOBAL') == 1
-
-        # When `before_run` resolved no existing extra sources, nothing is carried into child runs.
-        missing_only = RepoContext[None](extra_sources=('does-not-exist.md',), nested_traversal=False)
-        missing_run = await missing_only.for_run(
-            RunContext[None](
-                deps=None,
-                model=TestModel(),
-                usage=RunUsage(),
-                prompt=None,
-                messages=[],
-                run_step=0,
-                workspace=Workspace(LocalWorkspaceBackend(working_dir=repo)),
-            )
-        )
-        await missing_run.before_run(
-            RunContext[None](
-                deps=None,
-                model=TestModel(),
-                usage=RunUsage(),
-                prompt=None,
-                messages=[],
-                run_step=0,
-                workspace=Workspace(LocalWorkspaceBackend(working_dir=repo)),
-            )
-        )
-        assert (
-            inherited_extra_sources(
-                RunContext[None](
-                    deps=None,
-                    model=TestModel(),
-                    usage=RunUsage(),
-                    prompt=None,
-                    messages=[],
-                    run_step=0,
-                    root_capability=missing_run,
-                )
-            )
-            == []
-        )
-
-    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
-    async def test_sub_agents_in_different_working_dir_resolve_parent_relative_extra_sources(
-        self, tmp_path: Path
-    ) -> None:
-        repo = tmp_path / 'repo'
-        sub = repo / 'sub'
-        shared = tmp_path / 'shared'
-        outside = tmp_path / 'outside'
-        _write(repo / 'docs' / 'parent.md', 'PARENT RELATIVE FILE')
-        _write(sub / 'docs' / 'parent.md', 'CHILD DECOY FILE')
-        _write(shared / 'AGENTS.md', 'PARENT LINKED DIR')
-        _write(outside / 'secret.md', 'ESCAPED SYMLINK')
-        (repo / 'links').symlink_to(shared)
-        (repo / 'linked-dir').mkdir(parents=True)
-        (repo / 'linked-dir' / 'AGENTS.md').symlink_to(shared / 'AGENTS.md')
-        _write(sub / 'linked-dir' / 'AGENTS.md', 'CHILD DECOY DIR')
-        (repo / 'escaped.md').symlink_to(outside / 'secret.md')
-
-        child_seen: list[str] = []
-
-        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            child_seen.append(info.instructions or '')
-            return ModelResponse(parts=[TextPart('child ok')])
-
-        child = Agent(FunctionModel(child_sync), deps_type=type(None), name='sub_worker')
-        step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal step
-            step += 1
-            if step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'sub_worker', 'task': 'work', 'working_directory': 'sub'}),
-                        tool_call_id='c1',
-                    )
-                }
-            else:
-                yield 'done'
-
-        async def resolve_child_workspace(ctx: RunContext[None], req: DelegationWorkspaceRequest) -> Workspace:
-            return Workspace(LocalWorkspaceBackend(working_dir=repo / req.directory))
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](
-                    extra_sources=(
-                        'docs/parent.md',
-                        'escaped.md',
-                        'missing.md',
-                        ContextSource('linked-dir', position='after'),
-                    ),
-                    autoload_symlink_roots=('links',),
-                    nested_traversal=False,
-                ),
-                SubAgents(
-                    agents=[SubAgent(child)],
-                    agent_folders=None,
-                    workspace_resolver=resolve_child_workspace,
+                    prefix='rc',
                 ),
             ],
         )
-        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
-
-        assert 'PARENT RELATIVE FILE' in child_seen[0]
-        assert 'PARENT LINKED DIR' in child_seen[0]
-        assert 'CHILD DECOY FILE' not in child_seen[0]
-        assert 'CHILD DECOY DIR' not in child_seen[0]
-        assert 'ESCAPED SYMLINK' not in child_seen[0]
+        await wrapped_agent.run('go', workspace=LocalWorkspaceBackend(working_dir=sub))
+        assert mid_run_inventory[0] == [global_file.as_posix(), '../AGENTS.md', 'AGENTS.md']
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
     async def test_untrusted_extra_file_symlinks_are_blocked_before_reading(self, tmp_path: Path) -> None:
@@ -3203,429 +2796,3 @@ class TestExtraSources:
         assert 'DB_SECRET=1' not in all_text
         assert any('SAME DIR INSTRUCTION' in part for part in data_parts)
         assert any('AUTHORIZED TARGET' in part for part in data_parts)
-
-    async def test_sub_agents_preserve_lowered_capability_authority_ceiling(self, tmp_path: Path) -> None:
-        repo = tmp_path / 'repo'
-        _write(repo / 'lowered-direct.md', 'LOWERED DIRECT')
-        _write(repo / 'lowered-wrapped.md', 'LOWERED WRAPPED')
-        _write(repo / 'trusted.md', 'TRUSTED RULE')
-
-        seen: dict[str, tuple[str, list[str]]] = {}
-
-        def grandchild_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            texts = [
-                str(part.content)
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-                if isinstance(part, UserPromptPart)
-            ]
-            seen['grandchild'] = (info.instructions or '', texts)
-            return ModelResponse(parts=[TextPart('grandchild ok')])
-
-        grandchild = Agent(FunctionModel(grandchild_sync), deps_type=type(None), name='grandchild')
-
-        child_step = 0
-
-        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal child_step
-            child_step += 1
-            if child_step == 1:
-                texts = [
-                    str(part.content)
-                    for msg in messages
-                    if isinstance(msg, ModelRequest)
-                    for part in msg.parts
-                    if isinstance(part, UserPromptPart)
-                ]
-                seen['child'] = (info.instructions or '', texts)
-                return ModelResponse(
-                    parts=[ToolCallPart('delegate_task', {'agent_name': 'grandchild', 'task': 'deep'})]
-                )
-            return ModelResponse(parts=[TextPart('child ok')])
-
-        child = Agent(
-            FunctionModel(child_sync),
-            deps_type=type(None),
-            name='child',
-            capabilities=[SubAgents(agents=[SubAgent(grandchild)], agent_folders=None)],
-        )
-
-        parent_step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal parent_step
-            parent_step += 1
-            if parent_step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'child', 'task': 'work'}),
-                        tool_call_id='c1',
-                    )
-                }
-            else:
-                yield 'done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](extra_sources=('lowered-direct.md',), nested_traversal=False).with_authority('none'),
-                PrefixTools(
-                    wrapped=RepoContext[None](extra_sources=('lowered-wrapped.md',), nested_traversal=False),
-                    prefix='rc',
-                ).with_authority('none'),
-                RepoContext[None](extra_sources=('trusted.md',), nested_traversal=False),
-                SubAgents(agents=[SubAgent(child)], agent_folders=None),
-            ],
-        )
-        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
-
-        for name in ('child', 'grandchild'):
-            instructions, prompts = seen[name]
-            assert 'TRUSTED RULE' in instructions
-            assert 'LOWERED DIRECT' not in instructions
-            assert 'LOWERED WRAPPED' not in instructions
-            joined_prompts = '\n'.join(prompts)
-            assert 'LOWERED DIRECT' in joined_prompts
-            assert 'LOWERED WRAPPED' in joined_prompts
-
-    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
-    async def test_sub_agents_isolate_symlink_roots_per_originating_repo_context(self, tmp_path: Path) -> None:
-        repo = tmp_path / 'repo'
-        private = tmp_path / 'private'
-        _write(private / '.env', 'PRIVATE ENV SECRET')
-        _write(private / 'allowed.md', 'AUTHORIZED RULE')
-
-        repo_extra = repo / 'repo-extra'
-        repo_extra.mkdir(parents=True)
-        (repo_extra / 'AGENTS.md').symlink_to(private / '.env')
-        _write(repo_extra / 'CLAUDE.md', 'SAFE FALLBACK')
-
-        auth_dir = repo / 'authorized-dir'
-        auth_dir.mkdir(parents=True)
-        (auth_dir / 'AGENTS.md').symlink_to(private / 'allowed.md')
-
-        child_seen: list[str] = []
-
-        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            texts = [
-                str(part.content)
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-                if isinstance(part, UserPromptPart)
-            ]
-            child_seen.append((info.instructions or '') + '\n' + '\n'.join(texts))
-            return ModelResponse(parts=[TextPart('child ok')])
-
-        child = Agent(FunctionModel(child_sync), deps_type=type(None), name='child')
-        step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal step
-            step += 1
-            if step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'child', 'task': 'work'}),
-                        tool_call_id='c1',
-                    )
-                }
-            else:
-                yield 'done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](extra_sources=('repo-extra',), nested_traversal=False),
-                RepoContext[None](
-                    id='authorized_repo_context',
-                    extra_sources=('authorized-dir',),
-                    autoload_symlink_roots=(private,),
-                    nested_traversal=False,
-                ),
-                SubAgents(agents=[SubAgent(child)], agent_folders=None),
-            ],
-        )
-        untrusted = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=repo)), authority='none')
-        await parent.run('go', workspace=untrusted)
-
-        assert 'SAFE FALLBACK' in child_seen[0]
-        assert 'AUTHORIZED RULE' in child_seen[0]
-        assert 'PRIVATE ENV SECRET' not in child_seen[0]
-
-    async def test_sub_agents_do_not_drop_inherited_dir_when_child_selects_different_filename(
-        self, tmp_path: Path
-    ) -> None:
-        repo = tmp_path / 'repo'
-        shared = repo / 'shared'
-        _write(shared / 'CLAUDE.md', 'PARENT CLAUDE RULE')
-        _write(shared / 'AGENTS.md', 'CHILD AGENTS RULE')
-
-        seen_different: list[str] = []
-        seen_empty: list[str] = []
-
-        async def child_diff_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            seen_different.append(info.instructions or '')
-            yield 'diff ok'
-
-        async def child_empty_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            seen_empty.append(info.instructions or '')
-            yield 'empty ok'
-
-        child_diff = Agent(
-            FunctionModel(stream_function=child_diff_stream),
-            deps_type=type(None),
-            name='child_diff',
-            capabilities=[
-                RepoContext[None](extra_sources=('shared',), filenames=('AGENTS.md',), nested_traversal=False)
-            ],
-        )
-        child_empty = Agent(
-            FunctionModel(stream_function=child_empty_stream),
-            deps_type=type(None),
-            name='child_empty',
-            capabilities=[
-                RepoContext[None](extra_sources=('shared',), filenames=('MISSING.md',), nested_traversal=False)
-            ],
-        )
-
-        step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal step
-            step += 1
-            if step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'child_diff', 'task': 'one'}),
-                        tool_call_id='c1',
-                    ),
-                    1: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'child_empty', 'task': 'two'}),
-                        tool_call_id='c2',
-                    ),
-                }
-            else:
-                yield 'done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](extra_sources=('shared',), filenames=('CLAUDE.md',), nested_traversal=False),
-                SubAgents(agents=[SubAgent(child_diff), SubAgent(child_empty)], agent_folders=None),
-            ],
-        )
-        await parent.run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
-
-        assert 'PARENT CLAUDE RULE' in seen_different[0]
-        assert 'CHILD AGENTS RULE' in seen_different[0]
-        assert 'PARENT CLAUDE RULE' in seen_empty[0]
-
-    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
-    async def test_rejected_or_lower_authority_child_source_cannot_suppress_trusted_inherited_file(
-        self, tmp_path: Path
-    ) -> None:
-        global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'TRUSTED GLOBAL RULE')
-        repo = tmp_path / 'repo'
-        src = repo / 'src'
-        src.mkdir(parents=True)
-        # Repo-controlled symlink alias pointing at the trusted global file.
-        (repo / 'AGENTS.md').symlink_to(global_file)
-
-        seen_alias_child: list[str] = []
-        seen_lowered_child: list[str] = []
-
-        async def alias_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            seen_alias_child.append(info.instructions or '')
-            yield 'alias ok'
-
-        async def lowered_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            seen_lowered_child.append(info.instructions or '')
-            yield 'lowered ok'
-
-        alias_child = Agent(
-            FunctionModel(stream_function=alias_stream),
-            deps_type=type(None),
-            name='alias_child',
-            capabilities=[RepoContext[None](extra_sources=('../AGENTS.md',), nested_traversal=False)],
-        )
-        lowered_child = Agent(
-            FunctionModel(stream_function=lowered_stream),
-            deps_type=type(None),
-            name='lowered_child',
-            capabilities=[
-                RepoContext[None](extra_sources=(global_file,), nested_traversal=False).with_authority('none')
-            ],
-        )
-
-        step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal step
-            step += 1
-            if step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'alias_child', 'task': 'one'}),
-                        tool_call_id='c1',
-                    ),
-                    1: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'lowered_child', 'task': 'two'}),
-                        tool_call_id='c2',
-                    ),
-                }
-            else:
-                yield 'done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](extra_sources=(global_file,), nested_traversal=False),
-                SubAgents(agents=[SubAgent(alias_child), SubAgent(lowered_child)], agent_folders=None),
-            ],
-        )
-        untrusted = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(working_dir=src)),
-            authority='none',
-            path_authority={global_file.as_posix(): 'operator'},
-        )
-        await parent.run('go', workspace=untrusted)
-
-        assert 'TRUSTED GLOBAL RULE' in seen_alias_child[0]
-        assert 'TRUSTED GLOBAL RULE' in seen_lowered_child[0]
-
-    async def test_sub_agents_preserve_parent_per_file_authority_across_fresh_workspaces(self, tmp_path: Path) -> None:
-        repo = tmp_path / 'repo'
-        src = repo / 'src'
-        src.mkdir(parents=True)
-        _write(repo / 'vendor' / 'rules.md', 'VENDOR DATA ONLY')
-        _write(repo / 'trusted.md', 'TRUSTED OPERATOR EXTRA')
-
-        seen: dict[str, tuple[str, list[str]]] = {}
-
-        def grandchild_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            texts = [
-                str(part.content)
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-                if isinstance(part, UserPromptPart)
-            ]
-            seen['grandchild'] = (info.instructions or '', texts)
-            return ModelResponse(parts=[TextPart('grandchild ok')])
-
-        grandchild = Agent(FunctionModel(grandchild_sync), deps_type=type(None), name='grandchild')
-
-        async def resolve_fresh_workspace(ctx: RunContext[None], req: DelegationWorkspaceRequest) -> Workspace:
-            return Workspace(LocalWorkspaceBackend(working_dir=repo / req.directory))
-
-        child_step = 0
-
-        def child_sync(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal child_step
-            child_step += 1
-            if child_step == 1:
-                texts = [
-                    str(part.content)
-                    for msg in messages
-                    if isinstance(msg, ModelRequest)
-                    for part in msg.parts
-                    if isinstance(part, UserPromptPart)
-                ]
-                seen['child'] = (info.instructions or '', texts)
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            'delegate_task',
-                            {'agent_name': 'grandchild', 'task': 'deep', 'working_directory': 'src'},
-                        )
-                    ]
-                )
-            return ModelResponse(parts=[TextPart('child ok')])
-
-        child = Agent(
-            FunctionModel(child_sync),
-            deps_type=type(None),
-            name='child',
-            capabilities=[
-                SubAgents(
-                    agents=[SubAgent(grandchild)],
-                    agent_folders=None,
-                    workspace_resolver=resolve_fresh_workspace,
-                )
-            ],
-        )
-
-        parent_step = 0
-
-        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            nonlocal parent_step
-            parent_step += 1
-            if parent_step == 1:
-                yield {
-                    0: DeltaToolCall(
-                        name='delegate_task',
-                        json_args=json.dumps({'agent_name': 'child', 'task': 'work', 'working_directory': 'src'}),
-                        tool_call_id='c1',
-                    )
-                }
-            else:
-                yield 'done'
-
-        parent = Agent(
-            FunctionModel(stream_function=parent_stream),
-            deps_type=type(None),
-            capabilities=[
-                RepoContext[None](extra_sources=('vendor/rules.md', 'trusted.md'), nested_traversal=False),
-                SubAgents(
-                    agents=[SubAgent(child)],
-                    agent_folders=None,
-                    workspace_resolver=resolve_fresh_workspace,
-                ),
-            ],
-        )
-        parent_workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(working_dir=repo)),
-            authority='operator',
-            path_authority={(repo / 'vendor').as_posix(): 'none'},
-        )
-        await parent.run('go', workspace=parent_workspace)
-
-        for name in ('child', 'grandchild'):
-            instructions, prompts = seen[name]
-            assert 'TRUSTED OPERATOR EXTRA' in instructions
-            assert 'VENDOR DATA ONLY' not in instructions
-            assert any('VENDOR DATA ONLY' in text and '<context_file' in text for text in prompts)
-
-        # Forwarding an un-run carrier preserves its carried `source_authorities`.
-        carrier_ctx = RunContext[None](
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            prompt=None,
-            messages=[],
-            run_step=0,
-            root_capability=inherited_extra_sources(
-                RunContext[None](
-                    deps=None,
-                    model=TestModel(),
-                    usage=RunUsage(),
-                    prompt=None,
-                    messages=[],
-                    run_step=0,
-                    root_capability=RepoContext[None](extra_sources=('trusted.md',), nested_traversal=False),
-                )
-            )[0],
-        )
-        assert len(inherited_extra_sources(carrier_ctx)) == 1
