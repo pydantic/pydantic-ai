@@ -389,15 +389,22 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
     from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
+    from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+    from pydantic_ai_pax.config.project_settings import load_project_settings
 
     if args.command == 'plugins':
-        return plugins_command(store, args.arguments)
+        project = load_project_settings(Path.cwd(), store=store)
+        return plugins_command(store, args.arguments, builtin=STOCK_PLUGINS, project=project.plugins)
     refuse_widening(store, args.arguments)
     return config_command(store, args.arguments)
 
 
 def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None') -> None:
     """Replace this process with the new build; the working directory, a worktree included, carries over."""
+    from pydantic_ai_pax.cli.self_update import moved_notice
+
+    if (notice := moved_notice(relaunch.session_id)) is not None:
+        print(notice)
     argv = relaunch_argv(
         args,
         executable=relaunch.executable,
