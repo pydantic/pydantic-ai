@@ -5,13 +5,14 @@ import re
 import sys
 import uuid
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import anyio
 import httpx2
 import pytest
 from pydantic import BaseModel, TypeAdapter
@@ -119,7 +120,7 @@ try:
     import temporalio.api.common.v1
     from temporalio import workflow
     from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowFailureError
     from temporalio.contrib.opentelemetry import TracingInterceptor
     from temporalio.contrib.pydantic import PydanticPayloadConverter, pydantic_data_converter
     from temporalio.converter import (
@@ -985,10 +986,11 @@ async def test_oversized_model_response_payload(client: Client):
         workflows=[OversizedModelResponseWorkflow],
         plugins=[AgentPlugin(oversized_model_response_agent)],
     ):
-        with workflow_raises(
-            UserError,
-            f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(2134347)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads",
-        ):
+        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads"
+        # The payload carries the response's measured `request_timestamp` and `duration`, whose encoded length varies
+        # by a few bytes between runs, so the size an older `temporalio` reports isn't pinned.
+        pattern = re.escape(message).replace(re.escape('Size: 0 bytes'), r'Size: \d+ bytes')
+        with pytest.raises(WorkflowFailureError) as exc_info:
             await client.execute_workflow(
                 OversizedModelResponseWorkflow.run,
                 args=['Draw me something.'],
@@ -996,6 +998,10 @@ async def test_oversized_model_response_payload(client: Client):
                 task_queue=TASK_QUEUE,
                 execution_timeout=timedelta(seconds=30),
             )
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, ApplicationError)
+        assert cause.type == UserError.__name__
+        assert re.fullmatch(pattern, cause.message)
 
 
 async def _answer_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4372,3 +4378,77 @@ def test_payload_converter_leaves_out_what_a_compaction_replaced():
     for loaded in (loaded_record, loaded_event.record):
         assert loaded == record
         assert loaded.replaced is None
+
+
+_response_timings: list[tuple[datetime | None, timedelta | None]] = []
+"""The request timestamp and duration of each run's response, appended in workflow code, so a replay appends what it
+rebuilt."""
+
+
+async def _respond_slowly(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await anyio.sleep(0.05)
+    return ModelResponse(parts=[TextPart('slow')])
+
+
+async def _stream_slowly(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await anyio.sleep(0.05)
+    yield 'slow'
+
+
+async def _drain_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+_slow_agent = Agent(
+    FunctionModel(_respond_slowly),
+    name='slow_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_slow_streaming_agent = Agent(
+    FunctionModel(stream_function=_stream_slowly),
+    name='slow_streaming_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_drain_events)],
+)
+
+
+@workflow.defn
+class SlowModelWorkflow:
+    @workflow.run
+    async def run(self, stream: bool) -> str:
+        result = await (_slow_streaming_agent if stream else _slow_agent).run('hi')
+        _response_timings.append((result.response.request_timestamp, result.response.duration))
+        return result.output
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_response_duration_is_measured_in_the_activity_and_replayed(client: Client, stream: bool):
+    """When the model was asked and how long it took are measured where the request runs, so a replay, which runs no
+    activity, keeps them."""
+    _response_timings.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SlowModelWorkflow],
+        plugins=[AgentPlugin(_slow_agent), AgentPlugin(_slow_streaming_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            SlowModelWorkflow.run,
+            args=[stream],
+            id=f'{SlowModelWorkflow.__name__}-{stream}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'slow'
+
+    replay = await Replayer(
+        workflows=[SlowModelWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(await handle.fetch_history())
+    assert replay.replay_failure is None
+
+    (recorded_sent, recorded_duration), replayed = _response_timings
+    assert recorded_sent is not None
+    assert recorded_duration is not None and recorded_duration >= timedelta(seconds=0.05)
+    assert replayed == (recorded_sent, recorded_duration)
