@@ -135,23 +135,19 @@ def summarize_task(text: str) -> str:  # the Celery/RQ task body
     return asyncio.run(_summarize(text))
 ```
 
-- When tasks run at the same time in one process (Celery's `--pool threads`, `gevent` or `eventlet`), the `async with agent:` blocks overlap and the agent's one client is shared by loops that run at once. Give each task its own model, close its client yourself, and pass the model as `model=` to the run:
+- When tasks run at the same time in one process (Celery's `--pool threads`, `gevent` or `eventlet`), the `async with agent:` blocks overlap and the agent's one client is shared by loops that run at once. Give each task its own model, enter it with `async with` so it closes the client its provider created, and pass it as `model=` to the run:
 
 ```python
 import asyncio
 
-import httpx
-
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
 
 agent = Agent(name='summarize_agent')
 
 
 async def _summarize_concurrently(text: str) -> str:
-    async with httpx.AsyncClient() as client:
-        model = OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(http_client=client))
+    async with OpenAIChatModel('gpt-5.2') as model:
         result = await agent.run(f'Summarize: {text}', model=model)
     return result.output
 
@@ -160,7 +156,7 @@ def summarize_task_concurrent(text: str) -> str:
     return asyncio.run(_summarize_concurrently(text))
 ```
 
-- Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error, and it never closes one either. Create it in the task's loop and close it there, as above.
+- Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error, and it never closes one either. Let the model create its own client in the task's loop and close it there, as above.
 - `run_sync()` from a pool of threads replaces the agent's client on every thread change without closing the old one, so enter the agent in each task (one task at a time per process) or give each thread its own model.
 
 See [Models overview](https://pydantic.dev/docs/ai/models/overview/#http-client-lifecycle) for the client lifecycle.
