@@ -124,6 +124,8 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
     assert key_profiles.key_variables('google-decisions') == ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
     assert key_profiles.key_variables('google-interactions') == ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
     assert key_profiles.key_variables('google-cloud') == key_profiles.key_variables('litellm') == ()
+    assert key_profiles.key_variables('cloudflare') == ('CLOUDFLARE_API_TOKEN',)
+    assert key_profiles.key_variables('cloudflare-decisions') == ('CLOUDFLARE_API_TOKEN',)
     assert key_profiles.takes_key('gateway/openai')
 
     def missing_extra(provider: str) -> type[Provider[object]]:

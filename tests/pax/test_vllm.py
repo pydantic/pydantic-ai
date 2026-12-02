@@ -12,7 +12,7 @@ from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.models import vllm
-from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
+from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -23,9 +23,11 @@ async def test_discovery(token: str) -> None:
         assert request.headers.get('authorization') == (f'Bearer {token}' if token else None)
         return httpx.Response(200, json={'data': [{'id': 'b'}, {'id': 'a'}, {'id': 'a'}]})
 
-    assert await vllm.discover(
+    served = await vllm.discover(
         vllm.Connection(url='http://localhost:8000', token=SecretStr(token)), transport=httpx.MockTransport(response)
-    ) == ['a', 'b']
+    )
+    assert served == {'a': None, 'b': None}
+    assert list(served) == ['a', 'b'], 'the picker lists them sorted'
 
 
 @pytest.mark.parametrize('status', [401, 302, 200])
@@ -64,8 +66,8 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
                 assert is_password
             return next(values)
 
-    async def discovery(connection: vllm.Connection) -> list[str]:
-        return ['my/model']
+    async def discovery(connection: vllm.Connection) -> dict[str, int | None]:
+        return {'my/model': None}
 
     monkeypatch.setattr(vllm, 'PromptSession', Prompt)
     monkeypatch.setattr(vllm, 'discover', discovery)
@@ -95,9 +97,9 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert action == 'configure'
         return connection
 
-    async def discovery(saved: vllm.Connection) -> list[str]:
+    async def discovery(saved: vllm.Connection) -> dict[str, int | None]:
         assert saved == connection
-        return ['my/model']
+        return {'my/model': None}
 
     def choose(names: list[str]) -> str:
         return names[0]
@@ -235,3 +237,48 @@ async def test_provider_owns_its_http_client() -> None:
     async with model:
         pass
     assert model.client.is_closed()
+
+
+async def test_discovery_keeps_the_served_context_length() -> None:
+    def response(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                'data': [{'id': 'base', 'max_model_len': 131072}, {'id': 'lora'}, {'id': 'odd', 'max_model_len': '32k'}]
+            },
+        )
+
+    assert await vllm.discover(
+        vllm.Connection(url='http://localhost:8000'), transport=httpx.MockTransport(response)
+    ) == {'base': 131072, 'lora': None, 'odd': None}
+
+
+@pytest.mark.parametrize(
+    ('served', 'saved', 'expected'),
+    [(131072, None, 131072), (None, None, None), (0, None, None), (131072, 32_000, 32_000)],
+)
+async def test_connect_defaults_the_context_window_from_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, served: int | None, saved: int | None, expected: int | None
+) -> None:
+    """The served length becomes the saved window unless one is saved; the settings row can still clear it."""
+    context, _ = make_context(tmp_path)
+    if saved is not None:
+        context.store.save_model_settings('vllm:my/model', {'context_window': saved})
+
+    async def prompt() -> vllm.Connection:
+        return vllm.Connection(url='http://localhost:8000')
+
+    async def discovery(connection: vllm.Connection) -> dict[str, int | None]:
+        return {'my/model': served}
+
+    def choose(names: list[str]) -> str:
+        return names[0]
+
+    monkeypatch.setattr(vllm, 'prompt_connection', prompt)
+    monkeypatch.setattr(vllm, 'discover', discovery)
+    monkeypatch.setattr(vllm, 'choose', choose)
+    assert await vllm.connect(context, []) == 'Saved model. Applied.'
+    assert context.store.model_settings('vllm:my/model').get('context_window') == expected
+    source = ModelSettingsSource(context.store, 'vllm:my/model')
+    source.reset(next(row for row in source.rows() if row.key == 'context_window'))
+    assert 'context_window' not in context.store.model_settings('vllm:my/model')

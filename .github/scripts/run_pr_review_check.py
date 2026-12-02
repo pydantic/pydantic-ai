@@ -21,7 +21,16 @@ from typing import Literal, TextIO
 from urllib.parse import quote
 
 from douwebot_opencode_result import final_text, rejection_reason, unfenced
-from douwebot_opencode_run import Attempt, check_symlinks, export_spans, otlp_span, run_with_fallback, step_tokens
+from douwebot_opencode_run import (
+    AnswerInvalid,
+    AnswerRejected,
+    Attempt,
+    check_symlinks,
+    export_spans,
+    otlp_span,
+    run_with_fallback,
+    step_tokens,
+)
 from publish_pr_review_checks import CheckResult, ReviewFinding, Severity
 from pydantic import BaseModel, Field, ValidationError
 from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
@@ -35,6 +44,12 @@ _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
+# The correction turn's message. The rejection names only validation error types and a parse position, never answer
+# text.
+CORRECTION = (
+    '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
+    'Write no other text.'
+)
 
 
 class ModelResult(BaseModel):
@@ -56,6 +71,15 @@ class Usage:
     """The tokens by kind, as `step_tokens` names them."""
     stopped: bool = False
     seconds: int = 0
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.steps + other.steps,
+            self.tokens + other.tokens,
+            self.tokens_by_kind + other.tokens_by_kind,
+            self.stopped or other.stopped,
+            self.seconds + other.seconds,
+        )
 
 
 def strip_instructions(head: Path) -> None:
@@ -211,12 +235,16 @@ def check_result(
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
+        text: str | None = None
         try:
-            result = ModelResult.model_validate_json(unfenced(final_text(stream)))
+            text = final_text(stream)
+            result = ModelResult.model_validate_json(unfenced(text))
         except (ValueError, ValidationError) as error:
             if not at_step_budget:
+                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+                rejected = AnswerRejected if text is None else AnswerInvalid
                 # The error would repeat the answer, private report included, into the public job log.
-                raise ValueError(f'The review answer was rejected: {rejection_reason(error)}') from None
+                raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
@@ -305,6 +333,7 @@ def main() -> None:
         context = write_context(check.name, files, workspace, base=env['BASE_SHA'], head=env['HEAD_SHA'])
         prompt = build_prompt(check, context, workspace, pr_number=pr_number, repository=repository)
         stream = runner_temp / f'pr-review-checks-{check.name}.ndjson'
+        changed = {change.path: change.positions for change in changes}
         # A run on the fallback provider gets only what is left of the time budget.
         deadline = time.monotonic() + check.max_minutes * 60
         usage, _ = run_with_fallback(
@@ -321,6 +350,29 @@ def main() -> None:
             trace_id=trace_id,
             parent_id=span_id,
             configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
+            # OpenCode 2.2.5 retries a failed step up to 10 times when `isRetryable` accepts its error, so such an error
+            # in the stream either outlasted those retries or was one OpenCode does not retry, and the next link's
+            # provider can still serve. See `isRetryable` in
+            # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, and its callers in
+            # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts. A quota spent mid-review,
+            # such as Mistral's Vibe budget, is not the next link's quota, so the next link can still serve.
+            restart_errors=frozenset(
+                {'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'}
+            ),
+            # A rejected answer hands the review to the next link; the last link's answer fails it below.
+            validate=lambda served: check_result(check, files, stream, served, changed=changed),
+            # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
+            correct=lambda command, opencode_env, log, served, rejection: (
+                served
+                + run_opencode(
+                    command,
+                    CORRECTION.format(rejection=rejection),
+                    cwd=workspace,
+                    env=opencode_env,
+                    log=log,
+                    seconds=deadline - time.monotonic(),
+                )
+            ),
         )
         values = {
             'pr_review_checks.steps': usage.steps,
@@ -330,7 +382,6 @@ def main() -> None:
             'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
             'pr_review_checks.seconds': usage.seconds,
         }
-        changed = {change.path: change.positions for change in changes}
         result, private_report = check_result(check, files, stream, usage, changed=changed)
         values |= {
             'pr_review_checks.outcome': result.outcome,
@@ -354,8 +405,12 @@ def main() -> None:
                 'pr_review_checks.attempts': len(attempts),
                 **{f'pr_review_checks.{key}': value for key, value in failure.items() if value is not None},
                 **({} if last.finished is None else {'pr_review_checks.step_finish': last.finished}),
-                # Only a restart moves the chain past a run that finished a step.
-                **({'pr_review_checks.restarted': True} if any(run.finished for run in attempts[:-1]) else {}),
+                # Only a restart moves the chain past a run that finished a step or served a rejected answer.
+                **(
+                    {'pr_review_checks.restarted': True}
+                    if any(run.finished or run.rejected for run in attempts[:-1])
+                    else {}
+                ),
             }
         if token := env.get('LOGFIRE_TOKEN', ''):
             # OpenCode's own spans carry no model, token or step counts.
