@@ -175,7 +175,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: '3.14'
-          enable-cache: true
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --frozen
@@ -184,6 +184,7 @@ jobs:
         uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         with:
           mode: simulation
+          cache-instruments: "false"
           # Simulation runs some benchmarks for minutes, past `faulthandler_timeout`. The stack dump it triggers reads
           # the running thread's frames without the GIL, and under Valgrind that read is slow enough to hit a freed
           # frame and segfault the process.
