@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from functools import partial
+from pathlib import Path
 from typing import Generic, TypeVar
 
 from anyio.to_thread import run_sync
@@ -37,6 +38,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
     import_source,
     merge,
     save_import,
+    source_of,
 )
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_history
@@ -89,6 +91,8 @@ class Sessions(Generic[DepsT, OutputT]):
         """Told the restored history after each resume, so the shell can show it."""
         self.relocate: Callable[[str], Awaitable[None]] | None = None
         """Moves the session into a directory, so `/resume ID` continues one where it was saved; `pax --web` only."""
+        self.follow_imports: Callable[[str], Awaitable[None]] | None = None
+        """Moves the session into a directory, so a Claude Code or Codex session continues where it was saved."""
         self.show_live: Callable[[str], Awaitable[str | None]] = _not_shown
         """Shows in the terminal another live session holding a conversation, with the notice; `None` when none does."""
 
@@ -111,6 +115,7 @@ class Sessions(Generic[DepsT, OutputT]):
 
         With `relocate`, the session first moves into the directory it was saved in, unless the
         `/resume` browser confirmed continuing it here; one that no longer exists raises `ValueError`.
+        With `follow_imports`, a Claude Code or Codex session moves there whenever that directory exists.
         `unarchive=False` leaves an archived session archived, for a restore that continues in a fork.
         One another live session of this Pax holds raises `ValueError`: a conversation is live in one session.
         In the terminal, that session is shown instead, and this one stays live as it is.
@@ -124,17 +129,44 @@ class Sessions(Generic[DepsT, OutputT]):
             return shown
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
-            if self.relocate is not None and not allow_other_workspace:
-                workspace = (await self.store.get(conversation_id=target)).summary.workspace
-                if workspace != self.session.workspace:
-                    await self.relocate(workspace)
+            moved = await self._move_to(target, allow_other_workspace=allow_other_workspace)
             notice = await self.session.resume(
                 conversation_id,
                 allow_other_workspace=allow_other_workspace,
                 unarchive=unarchive,
                 continuation=continuation,
             )
-        return notice
+        return notice + moved
+
+    async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
+        """Move into the directory `conversation_id` was saved in, when `resume` says to; what to add to its notice."""
+        if (self.relocate is None or allow_other_workspace) and self.follow_imports is None:
+            return ''
+        summary = (await self.store.get(conversation_id=conversation_id)).summary
+        if summary.workspace == self.session.workspace:
+            return ''
+        if self.relocate is not None and not allow_other_workspace:
+            await self.relocate(summary.workspace)
+            return ''
+        if source_of(summary) is None or (follow := await self._follower(summary.workspace)) is None:
+            return ''
+        try:
+            await follow(summary.workspace)
+        except (ValueError, RuntimeError) as exc:
+            if not allow_other_workspace:
+                raise
+            # The browser confirmed continuing it here; `move` changed nothing.
+            return f' Continuing here: {exc}'
+        untrusted = self.session.trust is not None and not self.session.trust.trusted
+        return f' Continuing in {self.session.workspace}' + (
+            ', an untrusted folder: /trust shows why.' if untrusted else '.'
+        )
+
+    async def _follower(self, workspace: str) -> Callable[[str], Awaitable[None]] | None:
+        """`follow_imports`, while `workspace`, where a Claude Code or Codex session ran, exists to move to."""
+        if self.follow_imports is None or not await run_sync(Path(workspace).is_dir):
+            return None
+        return self.follow_imports
 
     async def show_resumed(self) -> None:
         """Show the restored history; a startup restore calls this once plugin renderers have loaded."""
@@ -210,7 +242,8 @@ class Sessions(Generic[DepsT, OutputT]):
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
         if resume:
             if resume_from is not None:
-                resume = await self.import_session(resume_from, resume)
+                # The launch already started in its directory, if it could: a startup restore never moves.
+                resume = await self.import_session(resume_from, resume, follow=False)
             # A fork continues in the copy, so an archived original stays archived.
             notice = await self.session.resume(resume, record=False, unarchive=not fork)
         elif resume is not None:
@@ -231,13 +264,15 @@ class Sessions(Generic[DepsT, OutputT]):
         """Whether launch options picked the current conversation; see `SessionStart.conversation_chosen`."""
         return self.launched == self.session.conversation_id
 
-    async def import_session(self, source: ImportSource, native_id: str) -> str:
+    async def import_session(self, source: ImportSource, native_id: str, *, follow: bool = True) -> str:
         """Copy a Claude Code or Codex session into the store by its own ID, returning its Pax ID.
 
-        As with a saved session's ID, one from another directory is refused, before anything is saved.
+        As with a saved session's ID, one from another directory is refused, before anything is saved,
+        unless `follow` and `follow_imports` can move there to resume it.
         """
         imported = await run_sync(find_import, source, native_id)
-        self.session.check_workspace(imported.summary.workspace)
+        if not follow or await self._follower(imported.summary.workspace) is None:
+            self.session.check_workspace(imported.summary.workspace)
         return await save_import(self.store, imported, delegations=self.tasks)
 
     async def listing(
@@ -331,18 +366,31 @@ class Sessions(Generic[DepsT, OutputT]):
         return await self.browse(source, unarchive=unarchive)
 
     async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str:
-        """Pick from Pax's sessions and not-yet-imported ones, or from one agent's sessions only."""
-        entries: list[ConversationSummary] = [] if source else await self.store.listing(archived=None)
+        """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`."""
+        entries = await self.store.listing(archived=None)
         self.namer.backfill([entry for entry in entries if entry.archived_at is None], client=self.naming)
-        imports = await run_sync(ImportCatalog, (source,) if source else IMPORT_SOURCES)
+        entries = await self._with_own_copies(entries, query='', limit=200, source=source)
+        imports = await run_sync(ImportCatalog, IMPORT_SOURCES)
         loop = asyncio.get_running_loop()
 
         def apply(action: Coroutine[object, object, ResultT]) -> ResultT:
             return asyncio.run_coroutine_threadsafe(action, loop).result()
 
+        def on_disk(query: str, limit: int) -> list[ConversationSummary]:
+            found = imports.listing(query, limit)
+            if source is None:
+                return found
+            # The named agent's own newest are listed too, however many newer ones other sources have.
+            ids = {summary.id for summary in found}
+            return [
+                *found,
+                *(summary for summary in imports.listing(query, limit, sources=(source,)) if summary.id not in ids),
+            ]
+
         def listing(query: str, limit: int, archived: bool) -> list[ConversationSummary]:
-            saved: list[ConversationSummary] = [] if source else apply(self.store.listing(query=query, limit=limit))
-            return self._browser_entries(saved, imports.listing(query, limit), limit=limit, archived=archived)
+            page = apply(self.store.listing(query=query, limit=limit))
+            saved = apply(self._with_own_copies(page, query=query, limit=limit, source=source))
+            return self._browser_entries(saved, on_disk(query, limit), limit=limit, archived=archived, source=source)
 
         retitled: dict[str, str] = {}
 
@@ -355,8 +403,8 @@ class Sessions(Generic[DepsT, OutputT]):
 
         def browse() -> str:
             # Resolve Git identities on the menu worker, not the application loop.
-            return SessionBrowser(
-                entries=self._browser_entries(entries, imports.listing(), limit=200, archived=False),
+            browser = SessionBrowser(
+                entries=self._browser_entries(entries, on_disk('', 200), limit=200, archived=False, source=source),
                 workspace=self.session.workspace,
                 active_id=self.session.summary.id,
                 refresh=listing,
@@ -366,7 +414,11 @@ class Sessions(Generic[DepsT, OutputT]):
                 archive=lambda source, archived: apply(archive(source, archived)),
                 # Saved sessions have a revision; one that is not yet imported has none.
                 importing=lambda entry: not entry.revision,
-            ).run()
+                changed_since_import=imports.changed_since_import,
+            )
+            # Naming an agent lists its sessions first; `f` reaches the others.
+            browser.select_source(source)
+            return browser.run()
 
         selected = await run_worker(browse)
         # Plugins hear of a rename once the browser has closed, so none of them draws over it.
@@ -384,13 +436,51 @@ class Sessions(Generic[DepsT, OutputT]):
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
         return await self.resume(selected, allow_other_workspace=True, unarchive=unarchive)
 
+    async def _with_own_copies(
+        self, saved: list[ConversationSummary], *, query: str, limit: int, source: ImportSource | None
+    ) -> list[ConversationSummary]:
+        """`saved`, the store's newest `limit`, with `source`'s own newest `limit` copies from the pages after it.
+
+        Naming an agent lists its own newest originals past the overall cut, so their copies must be there
+        too, or an original Pax already imported would be offered to import again in its copy's place.
+        """
+        if source is None:
+            return saved
+        entries, page, offset = list(saved), saved, len(saved)
+        own = sum(source_of(entry) == source for entry in saved)
+        # With fewer than `limit` copies from `source`, this pages through the whole store and reruns `query` on
+        # each page, on every reload of the browser. It runs on a worker thread; if it gets slow for large stores,
+        # the store could filter on the source tag instead.
+        while own < limit and len(page) == limit:
+            page = await self.store.listing(query=query, limit=limit, offset=offset)
+            offset += len(page)
+            # Only the agent's own are kept from later pages; the rest stay past the cut.
+            mine = [entry for entry in page if source_of(entry) == source]
+            entries += mine
+            own += len(mine)
+        return entries
+
     @staticmethod
     def _browser_entries(
-        saved: list[ConversationSummary], imported: list[ConversationSummary], *, limit: int, archived: bool
+        saved: list[ConversationSummary],
+        imported: list[ConversationSummary],
+        *,
+        limit: int,
+        archived: bool,
+        source: ImportSource | None = None,
     ) -> list[ConversationSummary]:
-        """The browser's sessions: `saved` merged with `imported`, keeping archived ones only when `archived`."""
+        """The newest `limit` of `saved` merged with `imported`, keeping archived ones only when `archived`.
+
+        With `source`, that agent's own newest `limit` are kept too, so newer sessions elsewhere cannot crowd them out.
+        """
         # An archived copy still replaces its Claude Code or Codex original, so neither is listed.
-        entries = merge(saved, imported, limit=limit)
+        entries: list[ConversationSummary] = []
+        own = 0
+        for index, entry in enumerate(merge(saved, imported, limit=len(saved) + len(imported))):
+            mine = source is not None and source_of(entry) == source
+            own += mine
+            if index < limit or (mine and own <= limit):
+                entries.append(entry)
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:

@@ -37,6 +37,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     ModelSettings,
     OutputToolCallEvent,
     OutputToolResultEvent,
@@ -44,6 +45,7 @@ from pydantic_ai import (
     PartEndEvent,
     PartStartEvent,
     RequestUsage,
+    RetryFeedbackPart,
     RetryInfo,
     RunContext,
     RunUsage,
@@ -120,6 +122,7 @@ from ...workspace_fakes import (
     RecordingWorkspaceBackend,
 )
 from ...wrapped_retry_toolsets import call_probe_once, snapshot_probe_toolset
+from ..durable_unsupported_capability import DurableUnsupportedCapability
 from ..span_utils import drop_fastmcp_client_spans
 
 try:
@@ -202,6 +205,13 @@ with workflow.unsafe.imports_passed_through():
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsStr
+    from ...rejected_response_utils import (
+        ANNOUNCEMENT,
+        ANSWER,
+        RejectAnnouncements,
+        announce_then_answer,
+        reject_announcements,
+    )
     from ...workspace_fakes import FakeWorkspace
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
@@ -222,6 +232,7 @@ with workflow.unsafe.imports_passed_through():
         model,
         model_settings,
         parallel_test_graph,
+        scheduled_activity_types,
         simple_temporal_agent,
         workflow_activity_raises,
         workflow_raises,
@@ -1301,7 +1312,7 @@ async def test_complex_agent_run_in_workflow(
                                             children=[
                                                 BasicSpan(content='ctx.run_step=3'),
                                                 BasicSpan(
-                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
+                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"tool_name": "final_result", "tool_call_id": null, "event_kind": "final_result"}'
@@ -1427,7 +1438,7 @@ async def test_complex_agent_run_in_workflow(
                                                     content='{"index": 0, "delta": {"tool_name_delta": null, "args_delta": "]}", "tool_call_id": null, "provider_name": null, "provider_details": null, "part_delta_kind": "tool_call"}, "event_kind": "part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
                                                 ),
                                             ],
                                         )
@@ -1443,7 +1454,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
+                                            content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
                                         ),
                                     ],
                                 )
@@ -1457,7 +1468,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
+                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -1595,7 +1606,9 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
             ),
             PartStartEvent(
                 index=0,
-                part=ToolCallPart(tool_name='final_result', args='', tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn'),
+                part=ToolCallPart(
+                    tool_name='final_result', args='', tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn', tool_kind='output'
+                ),
             ),
             FinalResultEvent(tool_name='final_result', tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn'),
             PartDeltaEvent(
@@ -1763,6 +1776,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='final_result',
                     args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                    tool_kind='output',
                 ),
             ),
             OutputToolCallEvent(
@@ -1770,6 +1784,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='final_result',
                     args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                    tool_kind='output',
                 ),
                 args_valid=True,
             ),
@@ -1778,6 +1793,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                    tool_kind='output',
                     timestamp=IsDatetime(),
                 )
             ),
@@ -2196,7 +2212,7 @@ async def test_temporal_agent_realtime_session_in_workflow():
     # A realtime session opens a long-lived, non-deterministic connection, so it can't run inside a
     # workflow; the guard trips before the model is ever connected.
     with patch.object(workflow, 'in_workflow', return_value=True):
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             async with simple_temporal_agent.realtime(cast('Any', object())).session():
                 pass  # pragma: no cover
 
@@ -2206,11 +2222,11 @@ async def test_temporal_agent_realtime_signaling_in_workflow():
     # helpers reach the agent through `_resolve_realtime_session`, which the wrapper guards too.
     with patch.object(workflow, 'in_workflow', return_value=True):
         realtime = simple_temporal_agent.realtime(cast('Any', object()))
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             await realtime.answer_webrtc_offer('v=0')
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             await realtime.create_client_secret()
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
 
 
@@ -3167,6 +3183,36 @@ async def test_temporal_agent_rejects_a_workspace_inside_a_workflow(client: Clie
 async def test_temporal_agent_still_takes_a_workspace_outside_a_workflow() -> None:
     result = await temporal_agent_workspace_wrapper.run('Use the workspace probe.', workspace=FakeWorkspace('live'))
     assert result.output == '{"probe_workspace":"connected"}'
+
+
+@workflow.defn
+class TemporalAgentDurableUnsupportedCapabilityWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await simple_temporal_agent.run(prompt, capabilities=[DurableUnsupportedCapability()])
+        return result.output  # pragma: no cover
+
+
+async def test_temporal_agent_rejects_a_durable_unsupported_run_capability_inside_a_workflow(client: Client) -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalAgentDurableUnsupportedCapabilityWorkflow],
+        plugins=[AgentPlugin(simple_temporal_agent)],
+    ):
+        with workflow_raises(
+            UserError,
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `TemporalAgent` inside a Temporal workflow: it holds live state that a replay cannot '
+            'restore. Use it on an agent that runs outside the Temporal workflow.',
+        ):
+            await client.execute_workflow(
+                TemporalAgentDurableUnsupportedCapabilityWorkflow.run,
+                args=['Hello'],
+                id=f'{TemporalAgentDurableUnsupportedCapabilityWorkflow.__name__}-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )
 
 
 def test_temporal_run_context_context_window_used_is_none_without_messages():
@@ -4248,7 +4294,6 @@ def test_temporal_agent_retry_policy_non_retryable_errors():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -4289,7 +4334,6 @@ def test_temporal_agent_custom_retry_policy_keeps_non_retryable_errors():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -4331,6 +4375,48 @@ class HandlerDurableAgentWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         result = await _handler_durable_agent.run(prompt)
+        return result.output
+
+
+_rejection_durable_agent = Agent(
+    FunctionModel(stream_function=announce_then_answer),
+    name='durability_rejection_agent',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_durability_handler)],
+)
+_rejection_durable_agent.output_validator(reject_announcements)
+
+_yielded_rejections: list[ModelResponseRejectedEvent] = []
+"""The rejections `_rejection_durable_agent` yields workflow-side, visible to a test only in an unsandboxed worker."""
+
+
+@_rejection_durable_agent.on_event(ModelResponseRejectedEvent)
+async def _record_yielded_rejection(ctx: RunContext[None], event: ModelResponseRejectedEvent) -> None:
+    _yielded_rejections.append(event)
+
+
+_hooked_rejection_durable_agent = Agent(
+    FunctionModel(stream_function=announce_then_answer),
+    name='durability_hooked_rejection_agent',
+    capabilities=[
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_durability_handler),
+        RejectAnnouncements(),
+    ],
+)
+
+
+@workflow.defn
+class RejectionDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await _rejection_durable_agent.run(prompt)
+        return result.output
+
+
+@workflow.defn
+class HookedRejectionDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await _hooked_rejection_durable_agent.run(prompt)
         return result.output
 
 
@@ -4471,6 +4557,109 @@ async def test_temporal_durability_event_stream_handler(client: Client) -> None:
     assert sum(isinstance(event, FunctionToolResultEvent) for event in events) == 1
     assert any(isinstance(event, PartStartEvent) for event in events)
     assert any(isinstance(event, FinalResultEvent) for event in events)
+
+
+@pytest.mark.parametrize(
+    ('workflow_class', 'agent'),
+    [
+        (RejectionDurableAgentWorkflow, _rejection_durable_agent),
+        (HookedRejectionDurableAgentWorkflow, _hooked_rejection_durable_agent),
+    ],
+    ids=['output validator', 'after_model_request'],
+)
+async def test_temporal_rejected_streamed_response_is_reported_between_the_attempts(
+    client: Client,
+    workflow_class: type[RejectionDurableAgentWorkflow | HookedRejectionDurableAgentWorkflow],
+    agent: Agent[None, str],
+) -> None:
+    """Under Temporal, the rejected response's events, then `ModelResponseRejectedEvent`, then the retry's events.
+
+    The model stream is handled inside the request activity; the rejection is decided workflow-side and dispatched
+    to the handler activity before the next request's activity runs, so the order the design promises holds. An
+    `after_model_request` verdict is waited for in the step's stream, so it holds the same order.
+    """
+    _durability_handler_events.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[workflow_class],
+        plugins=[AgentPlugin(agent)],
+    ):
+        output = await client.execute_workflow(
+            workflow_class.run,
+            args=['When does the store open?'],
+            id=workflow_class.__name__,
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == ANSWER
+    assert all(in_activity for _, in_activity in _durability_handler_events)
+    assert [event.event_kind for event, _ in _durability_handler_events] == snapshot(
+        [
+            'part_start',
+            'final_result',
+            'part_end',
+            'model_response_rejected',
+            'part_start',
+            'final_result',
+            'part_end',
+        ]
+    )
+    rejected = next(event for event, _ in _durability_handler_events if isinstance(event, ModelResponseRejectedEvent))
+    assert rejected.response.text == ANNOUNCEMENT
+    assert isinstance(rejected.reason, RetryFeedbackPart)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_temporal_rejected_event_dispatch_is_gated_by_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker hands `ModelResponseRejectedEvent` to the `event_stream_handler`.
+
+    A history recorded before the patch schedules no handler activity for the rejection, so replaying it under
+    this code must not schedule one either. Faking `workflow.patched` off for this patch stands in for the code
+    before the upgrade, which never called it. The rejection is yielded workflow-side either way. Unsandboxed, so
+    the module-level lists see the workflow-side events.
+    """
+    _durability_handler_events.clear()
+    _yielded_rejections.clear()
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:rejected_event_dispatch' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RejectionDurableAgentWorkflow],
+        plugins=[AgentPlugin(_rejection_durable_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            RejectionDurableAgentWorkflow.run,
+            args=['When does the store open?'],
+            id=f'{RejectionDurableAgentWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ANSWER
+    monkeypatch.undo()
+
+    assert [event.response.text for event in _yielded_rejections] == [ANNOUNCEMENT]
+    handled = [event.event_kind for event, _ in _durability_handler_events]
+    assert ('model_response_rejected' in handled) is patched
+    history = await handle.fetch_history()
+    assert scheduled_activity_types(history).count('agent__durability_rejection_agent__event_stream_handler') == int(
+        patched
+    )
+
+    replay = await Replayer(
+        workflows=[RejectionDurableAgentWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 async def test_temporal_event_stream_handler_rejects_enqueue(client: Client) -> None:

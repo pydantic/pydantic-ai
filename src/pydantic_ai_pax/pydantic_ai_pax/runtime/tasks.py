@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
+from pydantic import ValidationError
 from rich.console import Console
 from rich.text import Text
 
@@ -29,7 +30,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import FunctionToolCallEvent, ModelMessage, ModelResponse, ToolReturnPart
+from pydantic_ai.messages import FunctionToolCallEvent, ModelMessage, ModelResponse
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -224,9 +225,10 @@ class TaskRouter:
         async with self._lock:
             if not self._users:
                 await self._stack.enter_async_context(self.owner.opened())
-                # Loading the saved tasks parsed each one's full history and then dropped it, and glibc keeps
-                # that freed memory for reuse instead of returning it: hundreds of megabytes for a large task
-                # directory. Other C libraries either return it themselves or have no `malloc_trim`.
+                # Loading the saved tasks parses the full history of each task the directory's index doesn't cover
+                # (all of them on the first open) and then drops it, and glibc keeps that freed memory for reuse
+                # instead of returning it: hundreds of megabytes for a large task directory. Other C libraries
+                # either return it themselves or have no `malloc_trim`.
                 if sys.platform == 'linux':
                     with suppress(AttributeError):
                         ctypes.CDLL(None).malloc_trim(0)
@@ -342,6 +344,8 @@ class Tasks:
         """How many times `stop_prompts` ran, so a prompt that was awaiting `allow_resume` meanwhile can tell."""
         self._settled_usage: dict[tuple[str, int], RunUsage] = {}
         """Each settled task's usage by ID and generation, counted once from the history its owner keeps on disk."""
+        self._usage_reads: dict[tuple[str, int], asyncio.Task[None]] = {}
+        """In-flight reads of a saved history for usage, so a task's is read once."""
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
 
@@ -585,20 +589,48 @@ class Tasks:
         )
 
     def _usage(self, record: DelegationTask) -> RunUsage:
-        """What `record`'s runs used, from the history it holds, or for a settled one, the history its owner saved.
+        """What `record`'s runs used, never parsing a saved history on the event loop.
 
-        A settled task's usage is kept from when it was told it settled, still holding its history, so it isn't read
-        back from the saved file; only a task saved by an earlier process is.
+        A task saved by this version carries its usage, and one still holding its history counts it inline.
+        Only a settled task saved by an earlier version, whose history is on disk only, reads empty until a
+        worker thread has parsed its saved file, once, and then the next call returns it.
         """
         key = (record.id, record.generation)
-        if record.messages or record.status == 'running':
-            usage = _usage(record.messages)
-            if record.status == 'finished':
-                self._settled_usage[key] = usage
+        if (usage := self._settled_usage.get(key)) is not None:
             return usage
-        if (usage := self._settled_usage.get(key)) is None:
-            usage = self._settled_usage[key] = _usage(self.owner.history(record.id))
+        stored = self.owner.records.get(record.id)
+        if record.status == 'running':
+            return self.owner.usage(record.id) if stored is not None and stored.messages else RunUsage()
+        if stored is not None and stored.messages:
+            usage = self.owner.usage(record.id)
+        elif record.usage is not None:
+            usage = copy.deepcopy(record.usage)
+        elif self.owner.directory is None or stored is None:
+            usage = RunUsage()
+        else:
+            if key not in self._usage_reads:
+                self._usage_reads[key] = asyncio.create_task(self._read_usage(key), name=f'pax-task-usage-{record.id}')
+            return RunUsage()
+        self._settled_usage[key] = usage
         return usage
+
+    async def _read_usage(self, key: tuple[str, int]) -> None:
+        try:
+            self._settled_usage[key] = await anyio.to_thread.run_sync(self.owner.usage, key[0])
+        except ValidationError as exc:
+            reasons = '; '.join(
+                dict.fromkeys(
+                    ': '.join((*map(str, error['loc'][:1]), error['type']))
+                    for error in exc.errors(include_url=False, include_context=False, include_input=False)
+                )
+            )
+            logging.getLogger(__name__).warning('Reading task %s usage failed: %s', key[0], reasons)
+            self._settled_usage[key] = RunUsage()
+        except Exception:
+            logging.getLogger(__name__).exception('Reading task %s usage failed', key[0])
+            self._settled_usage[key] = RunUsage()
+        finally:
+            self._usage_reads.pop(key, None)
 
     def listing(self) -> list[TaskInfo]:
         return [self.info(record) for _, record in task_tree(self.records())]
@@ -736,21 +768,6 @@ class Tasks:
         if len(matches) != 1:
             raise ValueError(f'Task ID {prefix!r} is unknown or ambiguous. Use /tasks.')
         return matches[0]
-
-
-def _usage(messages: Sequence[ModelMessage]) -> RunUsage:
-    """The usage `messages` record, counting tool calls as a run counts them."""
-    usage = RunUsage()
-    for message in messages:
-        if isinstance(message, ModelResponse):
-            usage.incr(message.usage)
-            usage.requests += 1
-        else:
-            # As a run counts them: the calls that returned, not those retried or still waiting.
-            usage.tool_calls += sum(
-                isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in message.parts
-            )
-    return usage
 
 
 def _display_name(agent_name: str) -> str:

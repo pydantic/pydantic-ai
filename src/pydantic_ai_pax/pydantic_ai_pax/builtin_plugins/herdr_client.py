@@ -10,8 +10,10 @@ from typing import Literal
 
 from pydantic import JsonValue, TypeAdapter
 
-SOURCE = 'clai2'
-"""Herdr reserves the `herdr:` prefix for its own integrations."""
+from pydantic_ai_pax.cli.install import agent_name
+
+SOURCE = 'pax'
+"""This integration, whichever name the agent reports. Herdr reserves the `herdr:` prefix for its own."""
 _REPLY = TypeAdapter(dict[str, JsonValue])
 _LOGGER = logging.getLogger(__name__)
 Lane = Literal['state', 'session', 'activity', 'metadata', 'title', 'release']
@@ -23,6 +25,8 @@ class HerdrClient:
     def __init__(self, *, socket_path: str, pane_id: str, tab_id: str | None = None) -> None:
         self.socket_path = socket_path
         self.pane_id = pane_id
+        self.agent = agent_name()
+        """The name herdr shows for the pane's agent."""
         self.tab_id = tab_id
         self._condition = threading.Condition()
         self._pending: dict[str, tuple[str, dict[str, JsonValue]]] = {}
@@ -74,7 +78,7 @@ class HerdrClient:
     def _request(self, method: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
         self._seq += 1
         if method.startswith('pane.'):
-            params = {'pane_id': self.pane_id, 'source': SOURCE, 'agent': 'clai2', 'seq': self._seq, **params}
+            params = {'pane_id': self.pane_id, 'source': SOURCE, 'agent': self.agent, 'seq': self._seq, **params}
         payload = (json.dumps({'id': f'{SOURCE}:{self._seq}', 'method': method, 'params': params}) + '\n').encode()
         deadline = monotonic() + 0.5
 
