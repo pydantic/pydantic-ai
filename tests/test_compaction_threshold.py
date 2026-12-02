@@ -156,15 +156,14 @@ async def test_tokens_or_a_given_window_need_no_known_window(threshold: Compacti
     assert [record.reason for record in result.compactions] == ['threshold']
 
 
-@pytest.mark.parametrize(('recorded_for', 'compacted'), [('primary', True), ('another', False)])
-async def test_a_recorded_window_wins_over_the_live_one(recorded_for: str, compacted: bool):
-    """A window a durable model request recorded for the serving model is used in place of the one it reports now."""
+async def test_a_run_without_durable_execution_measures_against_the_current_window():
+    """A window a durable run recorded doesn't apply outside durable execution, which has no replay to match."""
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('hi')]),
         ModelResponse(
             parts=[TextPart('hello')],
             usage=usage(900),
-            metadata={'__pydantic_ai__': {'context_window': {'model_name': recorded_for, 'tokens': WINDOW}}},
+            metadata={'__pydantic_ai__': {'context_window': {'model_name': 'primary', 'tokens': WINDOW}}},
         ),
     ]
     # 900 tokens is past 85% of the recorded window, and under that of the window the model reports now.
@@ -174,7 +173,26 @@ async def test_a_recorded_window_wins_over_the_live_one(recorded_for: str, compa
         warnings.simplefilter('error')
         result = await agent.run('next', message_history=history)
 
-    assert [record.reason for record in result.compactions] == (['threshold'] if compacted else [])
+    assert result.compactions == []
+
+
+def test_the_recorded_window_is_the_latest_one_for_the_serving_model():
+    """A durable replay reads the window recorded for the model serving it, skipping other models' and malformed ones."""
+    from pydantic_ai._context_size import recorded_context_window
+
+    def stamped(stamp: object) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], metadata={'__pydantic_ai__': {'context_window': stamp}})
+
+    history: list[ModelMessage] = [
+        stamped({'model_name': 'primary', 'tokens': WINDOW}),
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        stamped({'model_name': 'another', 'tokens': 5}),
+        stamped('malformed'),
+    ]
+
+    assert recorded_context_window(history, 'primary') == WINDOW
+    assert recorded_context_window(history, 'another') == 5
+    assert recorded_context_window(history, 'unknown') is None
 
 
 async def test_a_run_without_durable_execution_records_no_window():
