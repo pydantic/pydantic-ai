@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pax 0.x: adds two built-in plugins, both enabled by default: `system_one`, which contributes nothing until the new `run.decision_model` setting names a System One model, and `detect_loops`, which binds harness `DetectLoops(action='nudge', stream_channels=('thinking',))` and adds nothing to a request until it detects a loop. `/plugins disable system_one` and `/plugins disable detect_loops` opt out. Saved declarations are preserved, and every other declaration is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15043"
+}

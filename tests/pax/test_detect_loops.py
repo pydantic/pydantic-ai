@@ -33,7 +33,7 @@ CODER = next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
 DETECT_LOOPS = next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'detect_loops')
 DISABLED = DETECT_LOOPS.model_copy(update={'enabled': False})
 
-_VOLATILE = frozenset({'timestamp', 'run_id', 'conversation_id'})
+_VOLATILE = frozenset({'timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id'})
 
 
 def read(path: str, call_id: str) -> Reply:
@@ -93,7 +93,7 @@ def newest_request(messages: list[ModelMessage]) -> list[str]:
 
 
 def stable(seen: list[list[ModelMessage]]) -> list[object]:
-    """Each request's messages as JSON, without the timestamps and run ids that differ between runs."""
+    """Each request's messages as JSON, without the timestamps, durations, and run ids that differ between runs."""
 
     def drop_volatile(fields: dict[str, object]) -> dict[str, object]:
         return {key: value for key, value in fields.items() if key not in _VOLATILE}
