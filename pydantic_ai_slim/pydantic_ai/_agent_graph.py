@@ -4617,7 +4617,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """On the step that resumes from history, track the resumed request as the before-chain left it.
 
         A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
-        later steps could otherwise only find by its position, and a position only follows changes ahead of it.
+        later steps could otherwise only find by the parts it kept or its position, and a position only follows
+        changes ahead of it.
         """
         # On this step the pinned position is in the history the before-chain left, and only `'asap'` content is
         # added after that, so a non-zero index is always one past the request located by identity, value or position.
@@ -7483,13 +7484,21 @@ def _resumed_request_index(messages: Sequence[_messages.ModelMessage], request: 
     system prompt reinjection, which defeats identity and value matching. A rebuild keeps the request's parts,
     so the last request holding one of them is the rebuilt request.
     """
+    index = _last_request_holding(messages, request.parts)
+    return len(messages) - 1 if index is None else index
+
+
+def _last_request_holding(
+    messages: Sequence[_messages.ModelMessage], parts: Sequence[_messages.ModelRequestPart]
+) -> int | None:
+    """The position of the last `ModelRequest` in `messages` holding one of `parts` itself, not an equal part."""
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if isinstance(message, _messages.ModelRequest) and any(
-            part is resumed_part for part in message.parts for resumed_part in request.parts
+            part is held_part for part in message.parts for held_part in parts
         ):
             return index
-    return len(messages) - 1
+    return None
 
 
 def _first_run_id_index(messages: Sequence[_messages.ModelMessage], run_id: str) -> int:
@@ -7576,17 +7585,22 @@ def _first_new_message_index(
     1. Object identity (`is`) — survives reordering, insertion, and removal of *other* messages.
     2. Value match (`_is_same_request`) — survives loss of identity (e.g. a deep-copying
        processor) as long as the request's fields are unchanged.
-    3. Position (`resumed_request_index`, pinned while preparing the request) — survives an
-       in-place rebuild that changes the request's fields (e.g. system-prompt reinjection),
-       which defeats both matches above.
+    3. Part identity — the last request holding one of the request's part objects. Survives a
+       rebuild that keeps some of its parts, alongside any change to the messages around it: system-prompt
+       reinjection's `replace(request, parts=[*system_prompt, *parts])` keeps the parts after the prompt,
+       and a processor that replaces those keeps a system prompt that renders the same. A look-alike
+       request has parts of its own, so it never matches.
+    4. Position (`resumed_request_index`, pinned while preparing the request) — survives an
+       in-place rebuild that replaces all of the request's parts, which defeats the matches above,
+       as long as no messages are added or removed after the request.
 
     Falling back to the first message carrying the current `run_id` is the last resort. The resuming
     step then tracks the request it located, so a rebuild on that step leaves identity matching
     working on later steps, and pins the position at the rebuilt request even when a hook added messages
-    after it. Note the layers cover different *single* mutations: a rebuild on a later step that also
-    adds or removes messages after the request defeats all three, and the boundary lands off the request.
-    `ReinjectSystemPrompt(replace_existing=True)` only rebuilds the history's first request on a later
-    step when the prompt it renders has changed, like a dynamic system prompt that renders differently.
+    after it. Two kinds of change on a later step still put the boundary off the request: a rebuild that replaces
+    all of the request's parts, like a processor rewriting its prompt while the system prompt renders
+    differently, alongside adding or removing messages after it, which defeats every layer; and a copy
+    of the rebuilt request that shares its parts placed after it, which is taken for the request.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
@@ -7596,6 +7610,9 @@ def _first_new_message_index(
         for index in range(len(messages) - 1, -1, -1):
             if _is_same_request(messages[index], resumed_request):
                 return index + 1
+
+        if (index := _last_request_holding(messages, resumed_request.parts)) is not None:
+            return index + 1
 
     if resumed_request_index is not None and 0 <= resumed_request_index < len(messages):
         return resumed_request_index + 1
