@@ -4604,7 +4604,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if isinstance(record, _messages.CapabilityLoadDeltaPart)
             for capability_id in record.loaded
         } | registered_loaded_capability_ids(request_context.messages, ctx.deps.capabilities.keys())
-        newly_active = (loaded & ctx.deps.capabilities.keys()) - ctx.deps.tool_manager.resolved_capability_ids
+        newly_active = (loaded & ctx.deps.capabilities.keys()) - (
+            ctx.deps.tool_manager.resolved_capability_ids or frozenset()
+        )
         if not newly_active:
             return
         ctx.deps.loaded_capability_ids.update(newly_active)

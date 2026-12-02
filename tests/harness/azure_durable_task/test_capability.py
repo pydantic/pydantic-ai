@@ -247,12 +247,12 @@ class TestAzureDurableTaskDurability:
                 return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
             return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
 
-        quiet = Agent(
+        quiet: Agent[None, str] = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Nothing to bill.')])),
             name='quiet',
             capabilities=[billing, AzureDurableTaskDurability()],
         )
-        loading = Agent(
+        loading: Agent[None, str] = Agent(
             FunctionModel(loads_then_calls), name='loading', capabilities=[billing, AzureDurableTaskDurability()]
         )
         with registered_agent(durable_worker, quiet):

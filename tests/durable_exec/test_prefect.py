@@ -7129,6 +7129,7 @@ class _ActivationOperations(AbstractCapability[None]):
 
     def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
         self.id = capability_id
+        self.label = capability_id
         self.defer_loading = defer_loading
         if defer_loading:
             self.description = 'Loaded by the model.'
@@ -7136,12 +7137,12 @@ class _ActivationOperations(AbstractCapability[None]):
     @durable_operation('set_up')
     async def set_up(self, ctx: RunContext[None]) -> str:
         _activation_executions.append(f'{self.id}: set_up')
-        return self.id
+        return self.label
 
     @durable_operation('tear_down')
     async def tear_down(self, ctx: RunContext[None]) -> str:
         _activation_executions.append(f'{self.id}: tear_down')
-        return self.id
+        return self.label
 
     async def on_activate(self, ctx: RunContext[None]) -> None:
         _activation_hook_calls.append(f'{self.id}: activate')
@@ -7166,7 +7167,7 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     """
     _activation_hook_calls.clear()
     _activation_executions.clear()
-    agent = Agent(
+    agent: Agent[None, str] = Agent(
         FunctionModel(_activation_model_fn),
         name='prefect_activation_agent',
         capabilities=[
