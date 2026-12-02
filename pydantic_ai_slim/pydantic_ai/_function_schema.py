@@ -26,7 +26,7 @@ from pydantic.types import (
     _serialize_secret,  # pyright: ignore[reportPrivateUsage]
     _serialize_secret_field,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_core import SchemaSerializer, SchemaValidator, core_schema
+from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 
 from ._griffe import doc_descriptions
@@ -476,6 +476,10 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str])
     reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
+        # Only where Pydantic's mask is what was dumped: a serializer that writes the secret its own way, like as a
+        # reference to it, keeps that form.
+        if dumped != to_jsonable_python(kept):
+            return dumped
         # `isinstance` leaves `Secret`'s type parameter unknown.
         return cast(Secret[Any] | SecretStr | SecretBytes, kept).get_secret_value()
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:

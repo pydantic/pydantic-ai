@@ -23,6 +23,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     computed_field,
+    field_serializer,
     model_serializer,
 )
 from pydantic_core import to_jsonable_python
@@ -662,6 +663,34 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+
+
+class Referenced(BaseModel):
+    token: SecretStr
+
+    @field_serializer('token', when_used='json')
+    def reference(self, token: SecretStr) -> str:
+        return 'vault:provider-token'
+
+
+async def test_dump_json_function_args_keeps_a_secret_a_serializer_writes_its_own_way():
+    """A secret that a serializer writes other than as Pydantic's mask, like as a reference to it, keeps that form.
+
+    Only Pydantic's own masking is undone, so the value the tool gets is the one its serializer wrote, as before, and
+    no warning is needed. Not a VCR test: no model request is involved.
+    """
+
+    def fetch(referenced: Referenced, label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([fetch])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['fetch']
+    validated = tool.args_validator.validate_python({'referenced': {'token': 'hunter2'}, 'label': 'x'})
+
+    for round_trip in [False, True]:
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+        assert dumped == snapshot({'referenced': {'token': 'vault:provider-token'}, 'label': 'x'})
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
