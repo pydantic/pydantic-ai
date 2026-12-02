@@ -79,6 +79,7 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -154,6 +155,7 @@ with try_import() as imports_successful:
         RunAgentInput,
         RunErrorEvent,
         RunStartedEvent,
+        StateDeltaEvent,
         StateSnapshotEvent,
         SystemMessage,
         TextInputContent,
@@ -216,8 +218,8 @@ with try_import():
 
 with try_import() as interrupts_imports_successful:
     # `ResumeEntry` and the interrupt-aware run lifecycle were added in ag-ui-protocol 0.1.19
-    # (PR #1569). On older installs, the dedicated interrupt tests below are skipped.
-    from ag_ui.core import ActivitySnapshotEvent, ResumeEntry
+    # (PR #1569), as were the activity events. On older installs, the tests using them are skipped.
+    from ag_ui.core import ActivityDeltaEvent, ActivitySnapshotEvent, ResumeEntry
 
 with try_import():
     # Retired in 1.0 and kept importable for one release; every test using it is `skip_if_ag_ui_1_0`.
@@ -2240,6 +2242,226 @@ async def test_tool_local_parts() -> None:
             },
         ]
     )
+
+
+def _send_events_model() -> FunctionModel:
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='send_events', json_args='{}', tool_call_id='call_1')}
+        else:
+            yield 'Done'
+
+    return FunctionModel(stream_function=stream_function)
+
+
+@pytest.mark.parametrize('durable_round_trip', [False, True], ids=['in-memory', 'durable'])
+async def test_tool_metadata_events_survive_json_round_trip(durable_round_trip: bool) -> None:
+    """State and custom metadata events are sent both directly and after the `JSON_CODEC` round trip a durable engine journals them through."""
+    agent = Agent(model=_send_events_model())
+
+    @agent.tool_plain
+    async def send_events() -> ToolReturn:
+        result = ToolReturn(
+            return_value='Events sent',
+            metadata=[
+                StateSnapshotEvent(type=EventType.STATE_SNAPSHOT, snapshot={'rows': 3}),
+                StateDeltaEvent.model_validate(
+                    {'type': 'STATE_DELTA', 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]}
+                ),
+                CustomEvent(type=EventType.CUSTOM, name='progress', value={'done': 1}),
+            ],
+        )
+        if durable_round_trip:
+            result = JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+        return result
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg_1', content='Send events')))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': (thread_id := IsSameStr()),
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (parent_message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': parent_message_id},
+            {
+                'type': 'TOOL_CALL_START',
+                'timestamp': IsInt(),
+                'toolCallId': 'call_1',
+                'toolCallName': 'send_events',
+                'parentMessageId': parent_message_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'timestamp': IsInt(), 'toolCallId': 'call_1', 'delta': '{}'},
+            {'type': 'TOOL_CALL_END', 'timestamp': IsInt(), 'toolCallId': 'call_1'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'timestamp': IsInt(),
+                'messageId': IsStr(),
+                'toolCallId': 'call_1',
+                'content': 'Events sent',
+                'role': 'tool',
+            },
+            {'type': 'STATE_SNAPSHOT', 'timestamp': IsInt(), 'snapshot': {'rows': 3}},
+            {'type': 'STATE_DELTA', 'timestamp': IsInt(), 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]},
+            {'type': 'CUSTOM', 'timestamp': IsInt(), 'name': 'progress', 'value': {'done': 1}},
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {'type': 'TEXT_MESSAGE_CONTENT', 'timestamp': IsInt(), 'messageId': message_id, 'delta': 'Done'},
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': message_id},
+            {'type': 'RUN_FINISHED', 'timestamp': IsInt(), 'threadId': thread_id, 'runId': run_id},
+        ]
+    )
+
+
+@requires_ag_ui('0.1.19')
+async def test_tool_metadata_activity_events_survive_json_round_trip() -> None:
+    """Activity metadata events are sent after a `JSON_CODEC` round trip when the stream targets AG-UI 0.1.19 or later."""
+    agent = Agent(model=_send_events_model())
+
+    @agent.tool_plain
+    async def send_events() -> ToolReturn:
+        result = ToolReturn(
+            return_value='Events sent',
+            metadata=[
+                ActivitySnapshotEvent(message_id='activity_1', activity_type='progress', content={'done': 0}),
+                ActivityDeltaEvent.model_validate(
+                    {
+                        'type': 'ACTIVITY_DELTA',
+                        'messageId': 'activity_1',
+                        'activityType': 'progress',
+                        'patch': [{'op': 'replace', 'path': '/done', 'value': 1}],
+                    }
+                ),
+            ],
+        )
+        return JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Send events')))
+    events = [json.loads(event.removeprefix('data: ')) async for event in adapter.encode_stream(adapter.run_stream())]
+
+    assert [event for event in events if event['type'].startswith('ACTIVITY_')] == snapshot(
+        [
+            {
+                'type': 'ACTIVITY_SNAPSHOT',
+                'timestamp': IsInt(),
+                'messageId': 'activity_1',
+                'activityType': 'progress',
+                'content': {'done': 0},
+            },
+            {
+                'type': 'ACTIVITY_DELTA',
+                'timestamp': IsInt(),
+                'messageId': 'activity_1',
+                'activityType': 'progress',
+                'patch': [{'op': 'replace', 'path': '/done', 'value': 1}],
+            },
+        ]
+    )
+
+
+_STATE_SNAPSHOT_DICT: dict[str, Any] = {'type': 'STATE_SNAPSHOT', 'snapshot': {'rows': 3}}
+_ACTIVITY_SNAPSHOT_DICT: dict[str, Any] = {
+    'type': 'ACTIVITY_SNAPSHOT',
+    'messageId': 'a',
+    'activityType': 'progress',
+    'content': {},
+}
+
+
+@pytest.mark.parametrize(
+    'part,ag_ui_version,expected',
+    [
+        pytest.param(
+            ToolReturnPart(tool_name='send_events', content='ok', tool_call_id='call_1', metadata=_STATE_SNAPSHOT_DICT),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='event-shaped-dict',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[
+                    _STATE_SNAPSHOT_DICT,
+                    {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+                    {'type': 'TEXT_MESSAGE_START', 'messageId': 'msg_1', 'role': 'assistant'},
+                    {'type': 'TOOL_CALL_START', 'toolCallId': 'call_2', 'toolCallName': 'other'},
+                ],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='lifecycle-dicts',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[_STATE_SNAPSHOT_DICT, _ACTIVITY_SNAPSHOT_DICT],
+            ),
+            '0.1.18',
+            ['STATE_SNAPSHOT'],
+            id='activity-before-0.1.19',
+            marks=requires_ag_ui('0.1.18'),
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[_STATE_SNAPSHOT_DICT, {'type': 'CUSTOM'}, {'type': ['CUSTOM']}, {'snapshot': {}}],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='invalid-dicts',
+        ),
+        pytest.param(
+            ToolReturnPart(tool_name='send_events', content=_STATE_SNAPSHOT_DICT, tool_call_id='call_1'),
+            '0.1.10',
+            [],
+            id='event-shaped-content',
+        ),
+    ],
+)
+async def test_tool_metadata_dicts_rebuild_only_allowlisted_events(
+    part: ToolReturnPart, ag_ui_version: str, expected: list[str]
+) -> None:
+    """A metadata dict is sent only when it validates as a state, custom or (from AG-UI 0.1.19) activity event.
+
+    Lifecycle and message events, dicts that don't validate, and event-shaped tool content are never rebuilt.
+    Each case is decided by the event stream alone, with no model exchange involved, so the tool result is
+    fed to the stream directly; every metadata case carries a valid `STATE_SNAPSHOT` dict so it fails on a
+    stream that rebuilds nothing.
+    """
+
+    async def event_generator():
+        yield FunctionToolResultEvent(part=part)
+
+    run_input = create_input(UserMessage(id='msg_1', content='Send events'))
+    event_stream = AGUIEventStream(run_input=run_input, ag_ui_version=ag_ui_version)
+    events = [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+    ]
+
+    assert [
+        event['type'] for event in events if event['type'] not in {'RUN_STARTED', 'TOOL_CALL_RESULT', 'RUN_FINISHED'}
+    ] == expected
 
 
 async def test_output_tool() -> None:
