@@ -518,6 +518,16 @@ def connection_error(model_name: str, message: str, error: BaseException, *, tim
     return error_class(model_name=model_name, message=message, phase=transport_phase(error))
 
 
+def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnectionError:
+    """A `ModelConnectionError` for a botocore `error` retrieving AWS credentials, with a fixed message.
+
+    botocore refreshes temporary credentials while it signs a request. Its message can hold a credential command's
+    stderr or the metadata endpoint's response body, so it's only on `__cause__`.
+    """
+    message = f'Failed to retrieve AWS credentials (`{type(error).__name__}`)'
+    return connection_error(model_name, message, error, timeout=False)
+
+
 class HTTPStatusResponse(Protocol):
     """The parts of an `httpx` or `httpx2` response that `transport_status_error` reads."""
 
