@@ -25,7 +25,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelResponseEndEvent, ModelResponseStartEvent
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -143,10 +143,16 @@ async def _publishing(
     id_prefix: str,
     events: AsyncIterable[AgentStreamEvent],
 ) -> AsyncIterator[AgentStreamEvent]:
-    """Publish each selected event to the run's topic as it passes through."""
+    """Publish each selected event to the run's topic as it passes through.
+
+    The response start and end events are not published: a subscriber on an earlier version of Pydantic AI fails to
+    decode an event kind it doesn't know, which would end its stream. The task's own handler still gets them.
+    """
     index = 0
     async for event in events:
-        if config.events is None or config.events(event):
+        if not isinstance(event, ModelResponseStartEvent | ModelResponseEndEvent) and (
+            config.events is None or config.events(event)
+        ):
             await publish_event(hatchet, config, topic, message_id=f'{id_prefix}:{index}', event=event)
             index += 1
         yield event
