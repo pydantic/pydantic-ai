@@ -21,7 +21,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.step_persistence.conversations import ensure_private_file
+from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 
 UNKNOWN_MODEL = 'unknown'
 """Fallback label for a response with no `model_name` and no price data."""

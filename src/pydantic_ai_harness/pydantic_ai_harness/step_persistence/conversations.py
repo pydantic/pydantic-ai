@@ -30,6 +30,7 @@ from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 
 
 class SessionConflict(ValueError):
@@ -208,17 +209,6 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
             elif isinstance(part, UserPromptPart):
                 lines.extend(f'user: {text}' for text in user_prompt_texts(part))
     return '\n'.join(lines)
-
-
-def ensure_private_file(path: Path) -> None:
-    """Create `path` and its parent directories with owner-only `0o600` permissions when it does not yet exist."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        os.close(descriptor)
 
 
 class SqliteSessionStore:
