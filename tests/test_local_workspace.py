@@ -792,18 +792,61 @@ async def test_copy_onto_a_link_to_its_source_takes_one_lock(tmp_path: Path) -> 
     assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_move_falls_back_to_shutil_move_across_filesystems(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / 'a.txt').write_text('a')
+def _cross_device_for(monkeypatch: pytest.MonkeyPatch, *sources: Path) -> None:
+    """Make `os.replace` from any of `sources` fail as a move across filesystems does."""
+    replace = os.replace
 
-    def cross_device(src: str, dst: str) -> None:
-        raise OSError(errno.EXDEV, 'Invalid cross-device link')
+    def cross_device(src: str | Path, dst: str | Path) -> None:
+        if Path(src) in sources:
+            raise OSError(errno.EXDEV, 'Invalid cross-device link')
+        replace(src, dst)
 
     monkeypatch.setattr(os, 'replace', cross_device)
-    await Workspace(LocalWorkspaceBackend(tmp_path)).move('a.txt', 'b.txt')
 
-    assert _tree(tmp_path) == {'b.txt': 'a'}
+
+@pytest.mark.parametrize('source', ['a.txt', 'dir'])
+async def test_move_across_filesystems_copies_then_removes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    _cross_device_for(monkeypatch, tmp_path / source)
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move(source, 'moved')
+
+    assert not (tmp_path / source).exists()
+    assert (tmp_path / 'moved').exists()
+
+
+async def test_move_across_filesystems_replaces_a_symlink_at_the_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As within one filesystem, a link at `dst` is replaced, never written through to its target."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'other.txt').write_text('other')
+    (tmp_path / 'link').symlink_to('other.txt')
+    _cross_device_for(monkeypatch, tmp_path / 'a.txt')
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move('a.txt', 'link')
+
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path) == {'link': 'a', 'other.txt': 'other'}
+
+
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='needs FIFOs')
+@pytest.mark.parametrize('source', ['fifo', 'dir'])
+async def test_copy_refuses_a_file_that_is_not_regular(tmp_path: Path, source: str) -> None:
+    """Reading a device or FIFO may never end, so `copy` refuses one, as `read_bytes` does, inside a tree too."""
+    os.mkfifo(tmp_path / 'fifo')
+    (tmp_path / 'dir').mkdir()
+    os.mkfifo(tmp_path / 'dir' / 'fifo')
+    before = sorted(path.name for path in tmp_path.iterdir())
+
+    with pytest.raises(OSError, match='not a regular file'):
+        await Workspace(LocalWorkspaceBackend(tmp_path)).copy(source, 'copy')
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
 
 
 async def test_backend_move_raises_for_a_missing_source(tmp_path: Path) -> None:
