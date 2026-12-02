@@ -272,7 +272,7 @@ Evaluating each agent on its own misses failures that only appear end to end, su
 
 ### Turn human corrections into cases
 
-Cases that a person corrected, rejected or dismissed are the best labeled data: they are real inputs where the agent was wrong, and the correction is the expected output. Capture them from production as they happen (store the input, the agent's output and the correction), and add them with `dataset.add_case(name=..., inputs=..., expected_output=...)` or by writing `Case`s, then save with `dataset.to_file(...)` and keep the file under version control. A dismissal with no correction can still be a case: set the expectation in a case-specific evaluator. Re-run the dataset on every change so a fixed mistake stays fixed.
+Cases that a person corrected, rejected or dismissed are the best labeled data: they are real inputs where the agent was wrong, and the correction is the expected output. Capture them from production as they happen (store the input, the agent's output and the correction), and add them with `dataset.add_case(name=..., inputs=..., expected_output=...)` or by writing `Case`s, then save with `dataset.to_file(...)`. Production inputs often contain personal or confidential data: redact or anonymise them before saving, and only commit the file to version control once it's scrubbed (otherwise keep it in access-controlled storage). A dismissal with no correction can still be a case: set the expectation in a case-specific evaluator. Re-run the dataset on every change so a fixed mistake stays fixed.
 
 ## Build Custom Toolsets, Models, or Agents
 
