@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import os
 import posixpath
@@ -547,6 +548,26 @@ class TestRootDir:
         await call_tools([FileSystem[None]()], [read, read], workspace=workspace)
         # One ask for the boundary and one for the instructions naming the directory, however many requests follow.
         assert workspace.working_dir_calls == 2
+
+    async def test_direct_calls_resolve_the_boundary_once_per_backend(self, tmp_path: Path) -> None:
+        for name in ('first', 'second'):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / 'a.txt').write_text(f'{name}\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        first = CountingWorkspace(tmp_path / 'first')
+        assert 'first' in await toolset.read_file('a.txt', workspace=first)
+        assert 'first' in await toolset.read_file('a.txt', workspace=first)
+        # The second call reuses the bounds, resolving only the file it reads.
+        assert (first.working_dir_calls, first.realpath_calls) == (1, 3)
+        # A second backend, while the first is still alive, resolves its own bounds.
+        second = CountingWorkspace(tmp_path / 'second')
+        assert 'second' in await toolset.read_file('a.txt', workspace=second)
+        assert (second.working_dir_calls, first.working_dir_calls) == (1, 1)
+        # The toolset holds no bounds for a backend that is gone.
+        del first, second
+        gc.collect()
+        assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
 
     async def test_each_run_resolves_the_boundary_in_its_own_workspace(self, tmp_path: Path) -> None:
         # One toolset serves every run, so durable execution sees the toolset it registered.
