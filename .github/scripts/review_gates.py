@@ -367,9 +367,12 @@ def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list
     if not locked:
         return Verdict(summary=['No compliance-locked file changed.'])
     changes = f'Changes compliance-locked {", ".join(locked)}'
+    # GitHub lists every review, so a maintainer's later request for changes withdraws their earlier approval.
+    decisions = sorted((r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED')), key=review_order)
+    latest = {review.user.login: review for review in decisions}
     approvals = [
         review
-        for review in reviews
+        for review in latest.values()
         if review.state == 'APPROVED'
         and review.commit_id == pull.head.sha
         and review.submitted_at is not None

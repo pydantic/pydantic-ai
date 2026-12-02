@@ -1881,6 +1881,11 @@ def test_only_a_maintainers_approval_of_the_head_counts(approvals: list[review_g
     assert compliance(github).failures == [NEEDS_APPROVAL]
 
 
+def test_a_maintainers_later_request_for_changes_withdraws_their_approval():
+    github = locked_pr(approval(), approval(PUSHED + timedelta(minutes=10), state='CHANGES_REQUESTED'))
+    assert compliance(github).failures == [NEEDS_APPROVAL]
+
+
 @pytest.mark.parametrize(
     ('at', 'events'),
     [
