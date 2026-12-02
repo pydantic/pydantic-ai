@@ -918,6 +918,35 @@ async def test_on_cancel_run_error_ends_stream() -> None:
     )
 
 
+async def test_on_cancel_exception_ends_stream_with_run_error() -> None:
+    """An exception `on_cancel` raises ends the stream with `RUN_ERROR` in place of `RUN_FINISHED`, after the events it yielded."""
+
+    async def on_cancel(cancelled: RunCancelled) -> AsyncIterator[BaseEvent]:
+        yield CustomEvent(name='saving', value=len(cancelled.all_messages()))
+        raise ValueError('Could not save the conversation')
+
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    adapter = AGUIAdapter(agent=_cancelling_agent(), run_input=run_input, ag_ui_version='0.1.10')
+    events = [event async for event in adapter.run_stream(on_cancel=on_cancel)]
+
+    assert [event.type for event in events] == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TOOL_CALL_START,
+            EventType.TOOL_CALL_ARGS,
+            EventType.TOOL_CALL_END,
+            EventType.TOOL_CALL_RESULT,
+            EventType.CUSTOM,
+            EventType.RUN_ERROR,
+        ]
+    )
+    error = events[-1]
+    assert isinstance(error, RunErrorEvent)
+    assert error.message == 'Could not save the conversation'
+
+
 async def test_aclose_finalizes_native_stream_in_the_closing_task() -> None:
     """Closing the AG-UI stream early finalizes the native stream before `aclose()` returns, in the task that closes it."""
     finalized_in: list[asyncio.Task[Any] | None] = []
