@@ -1177,12 +1177,9 @@ class ScenarioCapabilityNote(CapabilityEvent, namespace='scenario'):
     text: str
 
 
-SCENARIO_TOOLSET_ID = 'scenario'
-
-
 def _scenario_tool(*, emit: bool = False, enqueue: bool = False) -> FunctionToolset[None]:
     """A toolset with one `work` tool, which emits or enqueues from where a function tool runs."""
-    toolset = FunctionToolset[None](id=SCENARIO_TOOLSET_ID)
+    toolset = FunctionToolset[None](id='scenario')
 
     @toolset.tool
     async def work(ctx: RunContext[None]) -> str:
