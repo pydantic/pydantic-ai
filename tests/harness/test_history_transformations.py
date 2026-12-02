@@ -80,6 +80,7 @@ with try_import():
 
 Transformation = Literal[
     'model_fallback_switch',  # run-level: fallback at request k, history compared with the native run
+    'model_fallback_capability_switch',  # run-level: the same fallback through the `ModelFallback` capability
     'summarizing',  # SummarizingCompaction (harness)
     'sliding_window',  # SlidingWindowCompaction (harness)
     'reset',  # ResetCompaction (harness)
@@ -625,12 +626,6 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     ),
     **dict.fromkeys(
         [
-            'pydantic_ai_harness.compaction._reset_compaction.without_reset_parts',
-        ],
-        'PENDING: `reset` never reaches it: it runs only when an earlier reset is in the history',
-    ),
-    **dict.fromkeys(
-        [
             'pydantic_ai._agent_graph._repair_interrupted_tail',
             'pydantic_ai._capability_loads.keep_capability_loads',
             'pydantic_ai._capability_loads.keep_tool_discoveries',
@@ -659,7 +654,6 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.compaction._shared.compact_with_span',
             'pydantic_ai_harness.compaction._shared.CompactionStrategy.compact',
             'pydantic_ai_harness.compaction._shared.split_legacy_memory',
-            'pydantic_ai_harness.compaction._shared.prepend_first_user_message',
             'pydantic_ai_harness.compaction._shared.rebuild_with_cleared',
             'pydantic_ai_harness.compaction._shared.replace_returns',
             'pydantic_ai_harness.compaction._tiered_compaction.TieredCompaction._escalate',

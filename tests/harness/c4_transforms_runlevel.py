@@ -1,9 +1,10 @@
-"""C4's run-level transformations: a `FallbackModel` switch, compaction and history processors.
+"""C4's run-level transformations: model fallback switches, compaction and history processors.
 
 `test_history_transformations.py` merges `RUN_LEVEL_TRANSFORMS` into its registry, so each one runs every case and
 probe through the same three checks as the cheap transforms there. Each one turns the case's native history into the
-history a real run would go on with. Two rerun the case: the fallback switch with the primary model failing from its
-second request, and the history processor through a `ProcessHistory` capability. The other four apply the real
+history a real run would go on with. Three rerun the case: the fallback switches, through `FallbackModel` and through
+the `ModelFallback` capability, with the primary model failing from its second request, and the history processor
+through a `ProcessHistory` capability. The other four apply the real
 compaction strategy or provider trim to the native history, with a `RunContext` of their own. Not VCR tests: every
 model here is a `FunctionModel`, and the provider trim runs offline.
 """
@@ -15,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import HistoryProcessor, ProcessHistory
+from pydantic_ai.capabilities import HistoryProcessor, ModelFallback, ProcessHistory
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -67,9 +68,8 @@ def is_receipt(part: ModelRequestPart) -> bool:
 # --- model_fallback_switch -----------------------------------------------------------------------------------------
 
 
-async def _model_fallback_switch(native: RouteRun, directory: Path) -> list[ModelMessage]:
-    """The case rerun with a `FallbackModel` whose primary fails from its second request, so the backup finishes it."""
-    assert isinstance(native, NativeRun)
+def _failing_primary(native: NativeRun) -> tuple[FunctionModel, FunctionModel]:
+    """The case's scripted model as a backup, and a primary that answers like it but fails from its second request."""
     backup = OneCallPerResponse(native.calls.made).model
     assert backup.function is not None and backup.stream_function is not None
     scripted_stream = backup.stream_function
@@ -87,9 +87,32 @@ async def _model_fallback_switch(native: RouteRun, directory: Path) -> list[Mode
         async for chunk in scripted_stream(messages, info):
             yield chunk
 
-    primary = FunctionModel(backup.function, stream_function=stream, model_name='primary')
+    return FunctionModel(backup.function, stream_function=stream, model_name='primary'), backup
+
+
+async def _model_fallback_switch(native: RouteRun, directory: Path) -> list[ModelMessage]:
+    """The case rerun with a `FallbackModel` whose primary fails from its second request, so the backup finishes it."""
+    assert isinstance(native, NativeRun)
+    primary, backup = _failing_primary(native)
     capabilities, observer = await _built(native.calls, directory)
     agent = Agent(FallbackModel(primary, backup), deps_type=type(None), capabilities=[*capabilities, observer])
+    result = await agent.run('go', event_stream_handler=drain_events)
+    return result.all_messages()
+
+
+# --- model_fallback_capability_switch ------------------------------------------------------------------------------
+
+
+async def _model_fallback_capability_switch(native: RouteRun, directory: Path) -> list[ModelMessage]:
+    """The same switch through the `ModelFallback` capability, which moves the request on in its hooks.
+
+    It's the path users are told to take inside an agent: the agent's primary fails from its second request, and
+    the capability retries the step on the backup, re-running `prepare_model_request` for it.
+    """
+    assert isinstance(native, NativeRun)
+    primary, backup = _failing_primary(native)
+    capabilities, observer = await _built(native.calls, directory)
+    agent = Agent(primary, deps_type=type(None), capabilities=[*capabilities, observer, ModelFallback[None](backup)])
     result = await agent.run('go', event_stream_handler=drain_events)
     return result.all_messages()
 
@@ -178,6 +201,11 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
         'model_fallback_switch',
         _model_fallback_switch,
     ),
+    # None of `ModelFallback`'s methods return a history, so it has no functions for the registry guard.
+    'model_fallback_capability_switch': Transform(
+        'model_fallback_capability_switch',
+        _model_fallback_capability_switch,
+    ),
     'summarizing': Transform(
         'summarizing',
         _summarizing,
@@ -210,7 +238,11 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
         drops=_not_standing_prompt,
         creates_part=is_reset_notice,
         notes=is_reset_notice,
-        functions=('pydantic_ai_harness.compaction._reset_compaction.ResetCompaction.compact',),
+        functions=(
+            'pydantic_ai_harness.compaction._reset_compaction.ResetCompaction.compact',
+            'pydantic_ai_harness.compaction._reset_compaction.without_reset_parts',
+            'pydantic_ai_harness.compaction._shared.prepend_first_user_message',
+        ),
     ),
     'compaction_part': Transform(
         'compaction_part',

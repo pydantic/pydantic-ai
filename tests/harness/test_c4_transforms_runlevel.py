@@ -42,6 +42,17 @@ async def test_the_fallback_switch_finishes_on_the_backup(tmp_path: Path) -> Non
     assert rest and 'primary' not in rest
 
 
+async def test_the_fallback_capability_switch_finishes_on_the_backup(tmp_path: Path) -> None:
+    """`ModelFallback` moves the failed step to the backup, which answers it and every step after."""
+    native, output = await _transformed('model_fallback_capability_switch', tmp_path)
+    responses = [message for message in output if isinstance(message, ModelResponse)]
+    assert len(responses) == sum(isinstance(message, ModelResponse) for message in native.messages)
+    first, *rest = responses
+    assert first.model_name == 'primary' and not first.failed_attempts
+    assert rest and all(response.model_name != 'primary' for response in rest)
+    assert rest[0].failed_attempts
+
+
 async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> None:
     native, output = await _transformed('summarizing', tmp_path)
     assert native.messages[2] not in output  # the tool call's result
