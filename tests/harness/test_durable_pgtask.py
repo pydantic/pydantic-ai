@@ -131,8 +131,9 @@ class PGTaskEngine:
         handle = await self.client.enqueue(definition.request(None, max_attempts=10))
         run = self.runs[handle.id] = _Run(handle.id, registry, agent, prompt)
         await self._attempt(run)
-        record = run.record = await self._checkpoints(run)
-        return await self._engine_run(run, retained=set(record))
+        run.record = await self._checkpoints(run)
+        # No step had a checkpoint when the first attempt began, so none of its steps ran again.
+        return await self._engine_run(run, retained=set())
 
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         """Let pgtask retry the task, which runs the handler again from the checkpoints stored in PostgreSQL.
