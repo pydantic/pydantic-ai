@@ -260,7 +260,7 @@ async def test_saved_model_picker_and_completion(tmp_path: Path) -> None:
     original = context.settings.model
     assert original is not None
     context.store.add_model(name='test')
-    assert model_completions(context, ['']) == ['add', 'settings', 'chains', *sorted([original, 'test'])]
+    assert model_completions(context, ['']) == ['add', 'decision', 'settings', 'chains', *sorted([original, 'test'])]
     assert model_completions(context, ['settings', '']) == sorted([original, 'test'])
     assert 'openai-codex:' in model_completions(context, ['add', ''])
     assert model_completions(context, ['test', 'extra']) == []
@@ -326,7 +326,7 @@ def test_empty_model_picker(tmp_path: Path) -> None:
         store=SettingsStore(tmp_path / 'empty.db'),
         apply_setting=lambda key, settings: None,
     )
-    assert model_completions(context, []) == ['add', 'settings', 'chains']
+    assert model_completions(context, []) == ['add', 'decision', 'settings', 'chains']
     widget = build_model_picker(context)
     assert widget.highlighted is not None
     assert not widget.highlighted.disabled
@@ -659,7 +659,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert '/add_model: Deprecated: use /model add' in help_text
     assert '/model_settings: Deprecated: use /model settings' in help_text
     assert '/chain: Alias of /model chains' in help_text
-    assert completions('/model ') == ['add', 'settings', 'chains', 'test']
+    assert completions('/model ') == ['add', 'decision', 'settings', 'chains', 'test']
     assert completions('/model settings ') == completions('/model_settings ') == ['test']
     assert 'openai-codex:' in completions('/model add ') and completions('/model add ') == completions('/add_model ')
     mid_turn = ('/model', '/model add', '/model settings', '/model chains', '/add_model', '/model_settings', '/chain')
@@ -703,3 +703,56 @@ def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
     priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
     context.store.save_model_settings(str(priced.value), {'context_window': 32768})
     assert 'context   32,768 tokens' in menu.details(priced)
+
+
+async def test_model_decision_command_and_submenu(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+
+    # Direct subcommand: set and clear
+    msg = await model_command(context, ['decision', 'typesafe:jev-latest'], console=QUIET)
+    assert 'run.decision_model' in msg
+    assert context.settings.decision_model == 'typesafe:jev-latest'
+
+    off_msg = await model_command(context, ['decision', 'off'], console=QUIET)
+    assert 'run.decision_model' in off_msg
+    assert context.settings.decision_model is None
+
+    # Interactive submenu via `/model add` -> Decision model -> pick preset
+    picked: list[str] = ['__decision_model__', 'typesafe:jev-latest']
+
+    def fake_list(menu: Menu) -> MenuResult:
+        target = picked.pop(0)
+        return MenuResult(item=MenuItem(target, value=target))
+
+    runners = Runners(run_list=fake_list)
+    out = await model_command(context, ['add'], console=QUIET, runners=runners)
+    assert 'run.decision_model' in out
+    assert context.settings.decision_model == 'typesafe:jev-latest'
+
+
+async def test_startup_offers_typesafe_decision_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic_ai_pax.app import _offer_decision_model  # pyright: ignore[reportPrivateUsage]
+
+    store = SettingsStore(tmp_path / 'config.db')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='test'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'sk-test')
+    console = Console(file=StringIO(), force_terminal=True)
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+
+    async def accept() -> bool:
+        return True
+
+    await _offer_decision_model(shell, console=console, ask=accept)
+    assert shell.context.settings.decision_model == 'typesafe:jev-latest'
+    assert store.load().decision_model == 'typesafe:jev-latest'

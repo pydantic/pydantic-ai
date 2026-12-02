@@ -247,6 +247,7 @@ async def chat(
     )
     with theme.use(lambda: shell.context.settings.theme, background=background), transcript.capture(console):
         await _decide_trust(shell, console=console)
+        await _offer_decision_model(shell, console=console)
     fresh = False
     warming: Thread | None = None
     served: WebHandoff | None = None
@@ -429,6 +430,39 @@ async def _decide_trust(
     level = 'Trusted' if trusted else "Untrusted: instruction files and skills reach the model as the repository's"
     held = '' if trust.scope.remembered else ' for this session'
     console.print(f'{level}{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+
+
+async def _offer_decision_model(
+    shell: SessionRuntime[DepsT, OutputT],
+    *,
+    console: Console,
+    ask: Callable[[], Awaitable[bool | None]] | None = None,
+) -> None:
+    """Offer to enable `typesafe:jev-latest` on startup when `TYPESAFE_API_KEY` is set and no decision model is set.
+
+    Runs before plugins load so `system_one`, `compaction`, and `cdp_browser` pick it up immediately in this session.
+    """
+    if (
+        shell.context.settings.decision_model is not None
+        or not os.environ.get('TYPESAFE_API_KEY')
+        or not (console.is_terminal and sys.stdin.isatty())
+    ):
+        return
+    if ask is None:
+        from pydantic_ai_pax.ui.menus.decision_prompt import ask_typesafe_decision_model
+
+        ask = partial(ask_typesafe_decision_model, console=console)
+    enable = await ask()
+    if enable is not True:
+        return
+    from pydantic_ai_pax.ui.menus.decision_prompt import TYPESAFE_DECISION_MODEL
+
+    shell.context.set_setting(['run.decision_model', TYPESAFE_DECISION_MODEL])
+    console.print(
+        f'Configured run.decision_model = {TYPESAFE_DECISION_MODEL}. Change it anytime in /model decision.',
+        style=theme.color(theme.INFO),
+        markup=False,
+    )
 
 
 async def _start_session(

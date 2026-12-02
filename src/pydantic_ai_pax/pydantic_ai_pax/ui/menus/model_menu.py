@@ -9,7 +9,7 @@ from typing import Literal, get_args, get_origin
 from anyio import to_thread
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from rich.console import Console
-from termflow.tui import MenuBuilder, MenuItem
+from termflow.tui import MenuBuilder, MenuItem, TextInputBuilder
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -39,6 +39,18 @@ _HINT = 'type to filter - Enter add and use model - Ctrl+S settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _CONNECTS = ('github-copilot', 'openrouter', 'vllm')
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
+DECISION_PROVIDERS = frozenset({'typesafe', 'system-one'})
+"""Providers whose models are decision models (`run.decision_model`), not chat models."""
+_DECISION_ENTRY = '__decision_model__'
+"""Sentinel menu value in `/model add`'s provider list that opens the decision-model submenu."""
+_DECISION_PRESETS: tuple[tuple[str, str], ...] = (
+    ('typesafe:jev-latest', 'TypeSafe Jev (latest) -- requires TYPESAFE_API_KEY'),
+    ('typesafe:jev-preview', 'TypeSafe Jev (preview) -- requires TYPESAFE_API_KEY'),
+    ('system-one:nimble', 'System One Nimble -- set base_url/api_key via /model settings'),
+    ('system-one:clm-latest', 'System One CLM (latest) -- set base_url/api_key via /model settings'),
+)
+_DECISION_CUSTOM = '__decision_custom__'
+_DECISION_CLEAR = '__decision_clear__'
 
 
 @dataclass(frozen=True)
@@ -290,6 +302,10 @@ class ModelMenu:
         """Make `name` the model for the next prompt."""
         return self._context.set_setting(['model', name])
 
+    def run_decision_menu(self, runners: Runners) -> str | None:
+        """Open the decision-model submenu using this menu's command context."""
+        return _run_decision_menu(self._context, runners)
+
     def model_for(self, name: object) -> CatalogModel | None:
         """Look a model up by its qualified name."""
         return next((model for model in self.models if model.name == name), None)
@@ -302,14 +318,19 @@ class ModelMenu:
         """Unique provider prefixes from the merged catalog."""
         return sorted({model.provider for model in self.models} | set(_CONNECTS))
 
-    def build_providers(self) -> Menu:
+    def build_providers(self, *, include_decision: bool = True) -> Menu:
         """Choose a provider before browsing its models."""
         providers = self.providers()
         current = provider_of(self.current or '')
+        items = [MenuItem(provider, value=provider) for provider in providers]
+        if include_decision:
+            current_dm = self._context.settings.decision_model
+            dm_label = f'Decision model ({current_dm or "none"})...'
+            items.append(MenuItem(dm_label, value=_DECISION_ENTRY))
         return (
             MenuBuilder('Providers')
             .style(markdown_style())
-            .items([MenuItem(provider, value=provider) for provider in providers])
+            .items(items)
             .searchable()
             .initial_index(providers.index(current) if current in providers else 0)
             .footer_hint('type to filter - Enter browse models - Esc close')
@@ -341,6 +362,12 @@ def run_model_flow(menu: ModelMenu, runners: Runners = TERMINAL, *, connect_prov
         selection = runners.run_list(menu.build_providers())
         if selection.cancelled or selection.item is None or not isinstance(selection.item.value, str):
             return messages
+        if selection.item.value == _DECISION_ENTRY:
+            picked = menu.run_decision_menu(runners)
+            if picked is not None:
+                messages.append(picked)
+                return messages
+            continue
         if selection.item.value in _CONNECTS and connect_provider:
             raise _ConnectProvider(messages, provider=selection.item.value)
         provider_menu = menu.for_provider(selection.item.value)
@@ -365,6 +392,70 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
                 continue
             messages.append(menu.choose(name))
         return True
+
+
+async def open_decision_model_menu(context: CommandContext, *, runners: Runners = TERMINAL) -> str:
+    """Open the decision-model submenu (`/model decision`)."""
+    message = await run_worker(partial(_run_decision_menu, context, runners))
+    return message or 'No changes.'
+
+
+def _run_decision_menu(context: CommandContext, runners: Runners) -> str | None:
+    """Pick or clear `run.decision_model`; returns the status message, or `None` when cancelled."""
+    current = context.settings.decision_model
+    presets = list(_DECISION_PRESETS)
+    if current is not None and current not in {name for name, _ in presets}:
+        presets.insert(0, (current, 'Currently configured decision model'))
+    items = [MenuItem(f'{name}{" (current)" if name == current else ""}', value=name) for name, _ in presets]
+    items.append(MenuItem('Custom decision model...', value=_DECISION_CUSTOM))
+    if current is not None:
+        items.append(MenuItem('Disable decision model (unset)', value=_DECISION_CLEAR))
+    descriptions = {name: desc for name, desc in presets}
+    descriptions[_DECISION_CUSTOM] = 'Enter a decision model such as typesafe:jev-latest or system-one:nimble.'
+    descriptions[_DECISION_CLEAR] = (
+        'Turn off the decision model for smart_search, compaction, cdp_browser, and system_one.'
+    )
+    initial = next((idx for idx, (name, _) in enumerate(presets) if name == current), 0)
+    menu = (
+        MenuBuilder('Decision Model')
+        .style(markdown_style())
+        .items(items)
+        .searchable()
+        .initial_index(initial)
+        .preview(lambda item: descriptions.get(str(item.value), ''))
+        .footer_hint('Enter select - Esc back')
+        .key_source(menu_key)
+        .build()
+    )
+    result = runners.run_list(menu)
+    if result.cancelled or result.item is None or not isinstance(result.item.value, str):
+        return None
+    choice = result.item.value
+    if choice == _DECISION_CLEAR:
+        return context.reset_setting('run.decision_model')
+    if choice == _DECISION_CUSTOM:
+        typed = runners.run_text(
+            TextInputBuilder('Decision model')
+            .style(markdown_style())
+            .prompt('Model: ')
+            .initial(current or 'typesafe:jev-latest')
+            .validator(lambda text: _decision_problem(context, text.strip()))
+            .footer_hint('Enter save - Esc back')
+            .key_source(menu_key)
+            .build()
+        )
+        if typed.cancelled or typed.value is None:
+            return None
+        choice = typed.value.strip()
+    return context.set_setting(['run.decision_model', choice])
+
+
+def _decision_problem(context: CommandContext, text: str) -> str | None:
+    try:
+        context.validate('run.decision_model', text)
+    except ValueError as exc:
+        return first_error(exc)
+    return None
 
 
 async def open_add_model_menu(
