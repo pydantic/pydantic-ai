@@ -501,6 +501,30 @@ def _interleaved_thinking_script(messages: list[ModelMessage], info: AgentInfo) 
     )
 
 
+def _signature_only_thinking_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Consecutive reasoning parts with a signature and no text, as redacted thinking produces."""
+    return ModelResponse(
+        parts=[
+            ThinkingPart('', signature=f'sig-{len(messages)}-a', provider_name='function'),
+            ThinkingPart('', signature=f'sig-{len(messages)}-b', provider_name='function'),
+            TextPart('Here is an answer.'),
+        ]
+    )
+
+
+def _interleaved_signature_only_thinking_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Reasoning with a signature and no text, between a response's text and its tool call."""
+    if _results_since_question(messages):
+        return ModelResponse(parts=[TextPart('It is sunny in Paris.')])
+    return ModelResponse(
+        parts=[
+            TextPart('Let me check.'),
+            ThinkingPart('', signature=f'sig-{len(messages)}', provider_name='function'),
+            ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id=f'call-{len(messages)}'),
+        ]
+    )
+
+
 def _reveal_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     results = _results_since_question(messages)
     if results == 0:
@@ -826,6 +850,12 @@ SCENARIOS = [
     Scenario(id='parallel_tool_calls', script=_parallel_tool_calls_script, setup=_get_weather_london_first),
     Scenario(id='thinking', script=_thinking_script),
     Scenario(id='interleaved_thinking', script=_interleaved_thinking_script, setup=_get_weather),
+    Scenario(id='signature_only_thinking', script=_signature_only_thinking_script),
+    Scenario(
+        id='interleaved_signature_only_thinking',
+        script=_interleaved_signature_only_thinking_script,
+        setup=_get_weather,
+    ),
     Scenario(
         id='canonical_system',
         script=_interleaved_thinking_script,
