@@ -31,12 +31,6 @@ SUPPORT: Mapping[str, Support] = {
         match='`IPythonCodeMode` is not supported under durable execution',
         issue=14494,
     ),
-    'ModelFallback': Support(
-        'broken',
-        "a fallback model named by a string that `ResolveModelId` builds isn't carried across the boundary by name",
-        match=r"The model instance '[^']+' was not registered with `DBOSDurability`",
-        issue=13249,
-    ),
     'RunContext.emit_in_unit': Support(
         'broken',
         'an event emitted in a step is not emitted again when recovery replays the step',
