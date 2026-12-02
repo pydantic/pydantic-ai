@@ -937,7 +937,10 @@ async def test_ask_agent_counts_usage_on_failed_turn(env: TestEnv):
 
 @pytest.mark.parametrize('stream', [True, False])
 async def test_ask_agent_leaves_the_name_to_the_caller(stream: bool):
-    """A turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name."""
+    """A turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
     cli_agent_var = Agent(TestModel())
 
     await ask_agent(cli_agent_var, 'hello', stream, Console(file=StringIO()), 'monokai')
