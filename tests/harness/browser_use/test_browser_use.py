@@ -1758,6 +1758,13 @@ class TestBrowserUse:
         ]
         assert [part.content for part in parts] == ['The answer is 42.']
 
+    # This doesn't name a durable engine: the harness durable-engine CI job collects every test module that does,
+    # and that job has no `browser_use` to import.
+    @pytest.mark.parametrize(('browser', 'toolset_id'), [(BrowserUse(), 'browser_use'), (BrowserUse(id='web'), 'web')])
+    def test_toolset_id_is_the_capability_id_or_browser_use(self, browser: BrowserUse[None], toolset_id: str) -> None:
+        """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it."""
+        assert browser.get_toolset().id == toolset_id
+
 
 class TestAgentSpec:
     def test_spec_schema_includes_browser_use(self) -> None:
@@ -2113,13 +2120,3 @@ class TestLocalFileNavigation:
         assert session.browser_profile.allowed_domains == ['http://trusted.example/*', 'https://trusted.example/*']
         assert await self._navigation_allowed(session, 'https://trusted.example/page') is True
         assert await self._navigation_allowed(session, 'https://trusted.example.attacker.test/') is False
-
-
-@pytest.mark.parametrize(('browser', 'toolset_id'), [(BrowserUse(), 'browser_use'), (BrowserUse(id='web'), 'web')])
-def test_the_toolset_id_is_the_capability_id_or_browser_use(browser: BrowserUse[None], toolset_id: str) -> None:
-    """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it.
-
-    This module avoids naming that engine: the harness durable-engine CI job collects every test module that does,
-    and that job has no `browser_use` to import.
-    """
-    assert browser.get_toolset().id == toolset_id
