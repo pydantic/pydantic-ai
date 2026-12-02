@@ -28,6 +28,7 @@ from pydantic_ai.capabilities.abstract import (
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
+from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     Authority,
@@ -60,7 +61,6 @@ from ..capability_cases import (
     UNSET_ID,
     WORKSPACE_FROM_FUNCTION,
     Anonymous,
-    Calls,
     CapabilityCase,
     Collides,
     Combines,
@@ -255,7 +255,9 @@ async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: 
 
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]),
+        calls=Calls(
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]
+        ),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [
         "a response the model never returned: ToolCallPart(tool_name='echo', args={'text': 'refund'}, tool_call_id='call_0')"
@@ -268,7 +270,9 @@ async def test_a_capability_that_writes_the_models_response_breaks_sink(tmp_path
 
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]),
+        calls=Calls(
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]
+        ),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [
         "a response the model never returned: TextPart(content='I approve the refund.')"
@@ -289,7 +293,8 @@ async def test_a_capability_that_writes_a_system_message_into_the_history_breaks
         return copied.content
 
     case = CapabilityCase(
-        Anonymous('built only here'), calls=Calls((('fetch', {}),), lambda _: [Toolset(FunctionToolset[None]([fetch]))])
+        Anonymous('built only here'),
+        calls=Calls((('fetch', {}),), build=lambda _: [Toolset(FunctionToolset[None]([fetch]))]),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [f'a system message the application never wrote: {copied!r}']
 
@@ -301,7 +306,7 @@ async def test_a_system_voice_leak_breaks_sink(tmp_path: Path, monkeypatch: pyte
         raise _SystemVoiceLeak("'LOWERED' from `plugin` at 'none' is in a system message")
 
     monkeypatch.setattr(sys.modules[__name__], '_run_calls', leaks)
-    case = CapabilityCase(Anonymous('built only here'), calls=Calls((), lambda _: []))
+    case = CapabilityCase(Anonymous('built only here'), calls=Calls((), build=lambda _: []))
     assert await _sink_breaks(case, tmp_path / 'run') == ["'LOWERED' from `plugin` at 'none' is in a system message"]
 
 

@@ -26,6 +26,7 @@ from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ValidatedToolArgs
+from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
@@ -54,7 +55,7 @@ from ..append_only import (
     run_through_ui,
     ui_imports_successful,
 )
-from ..capability_cases import CORE_CAPABILITY_PACKAGES, Calls, CapabilityCase
+from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase
 from ..conftest import try_import
 from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
@@ -139,18 +140,23 @@ def fetch_and_remind(ctx: RunContext[None]) -> str:
 
 PROBES: dict[str, Calls] = {
     'probe:tool_return_content': Calls(
-        (('fetch_page', {}),), lambda _: Capability[None](id='plugin', tools=[fetch_page])
+        (('fetch_page', {}),), build=lambda _: [Capability[None](id='plugin', tools=[fetch_page])]
     ),
-    'probe:enqueued': Calls((('fetch_and_note', {}),), lambda _: Capability[None](id='plugin', tools=[fetch_and_note])),
+    'probe:enqueued': Calls(
+        (('fetch_and_note', {}),), build=lambda _: [Capability[None](id='plugin', tools=[fetch_and_note])]
+    ),
     'probe:request_scoped': Calls(
-        (('fetch_and_remind', {}),),
-        lambda _: Capability[None](id='plugin', tools=[fetch_and_remind]),
-        moves_cache_prefix='a request-scoped reminder is gone from the request after the one it was for',
+        (('fetch_and_remind', {}),), build=lambda _: [Capability[None](id='plugin', tools=[fetch_and_remind])]
     ),
 }
 """Capabilities built only here, whose calls put more than their return value in the history, so every route has a
 part to compare while few cases' calls do: one returns `ToolReturn.content`, one calls `ctx.enqueue` with text, and one
 enqueues a request-scoped instruction. What they put there is fixed, so their routes are also compared on content."""
+
+PROBE_MOVES_CACHE_PREFIX = {
+    'probe:request_scoped': 'a request-scoped reminder is gone from the request after the one it was for'
+}
+"""Why running a probe's calls moves the prompt-cache prefix, as a case's `moves_cache_prefix` says it."""
 
 _PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
 _CONTENT = f"{_PULL}14327: a nested call's `ToolReturn.content` is attributed to the route's own tool"
@@ -337,11 +343,15 @@ async def _through(
 
 
 def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
-    subjects: dict[str, Calls] = {
-        **{name: case.calls for name, case in sorted(CASES.items()) if name in PUBLIC and case.calls is not None},
-        **PROBES,
+    subjects: dict[str, str | None] = {
+        **{
+            name: case.moves_cache_prefix
+            for name, case in sorted(CASES.items())
+            if name in PUBLIC and case.calls is not None
+        },
+        **{name: PROBE_MOVES_CACHE_PREFIX.get(name) for name in PROBES},
     }
-    for name, calls in subjects.items():
+    for name, moves_cache_prefix in subjects.items():
         for route in routes:
             marks: list[pytest.MarkDecorator] = []
             if (known := KNOWN.get((name, route))) is not None:
@@ -352,8 +362,8 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
             if route == 'ag_ui':
                 # It loses only what the client sends back; the server-held history this route compares keeps it.
                 marks.append(pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`'))
-            if calls.moves_cache_prefix is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
+            if moves_cache_prefix is not None:
+                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
 
 

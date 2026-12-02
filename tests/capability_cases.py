@@ -205,25 +205,6 @@ class DurableSteps:
     stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
 
-@dataclass(frozen=True, kw_only=True)
-class Calls(conformance.Calls):
-    """The public `Calls`, with why running them moves the prompt-cache prefix.
-
-    `moves_cache_prefix` belongs on `CapabilityCase`, beside `durable_steps`, but #14376 (the C1 route matrix) reads
-    it as `CASES[name].calls.moves_cache_prefix`. Whichever of the two lands second moves it there, and makes a
-    public case's `calls` the public `Calls` itself instead of a copy.
-    """
-
-    moves_cache_prefix: str | None = None
-    """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
-    that runs them one per response marks the run `moves_cache_prefix` with it."""
-
-    @classmethod
-    def of(cls, calls: conformance.Calls, *, moves_cache_prefix: str | None = None) -> Calls:
-        """The public `calls` of a case, for its `CapabilityCase`."""
-        return cls(calls.made, build=calls.build, follow_ups=calls.follow_ups, moves_cache_prefix=moves_cache_prefix)
-
-
 @dataclass(frozen=True)
 class CapabilityCase:
     """One capability: what two of it on one agent mean, and how the suites build it."""
@@ -236,11 +217,14 @@ class CapabilityCase:
     """The module its optional dependency group provides, when its module needs one; a test skips it without."""
     env: Mapping[str, str] = field(default_factory=dict[str, str])
     """Credentials it checks when it's built; nothing is sent, as the scripted model never calls its tools."""
-    calls: Calls | None = None
-    """Calls that run its tools, for the contracts and suites that call them: `Calls.of` the public ones, from
-    `CALLS`, unless they need a stand-in from the tests."""
+    calls: conformance.Calls | None = None
+    """Calls that run its tools, for the contracts and suites that call them: the public ones, from `CALLS`, unless
+    they need a stand-in from the tests."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    moves_cache_prefix: str | None = None
+    """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
+    that runs them one per response marks the run `moves_cache_prefix` with it."""
     launches_python: str | None = None
     """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
     the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
@@ -514,7 +498,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_instrumentation,
         ),
-        calls=Calls.of(CALLS['Instrumentation']),
+        calls=CALLS['Instrumentation'],
         durable_steps=ECHO_STEPS,
     ),
     'ReinjectSystemPrompt': CapabilityCase(
@@ -591,7 +575,7 @@ CASES: dict[str, CapabilityCase] = {
     'PrefixTools': CapabilityCase(
         Anonymous('structural wrapper, applied once per wrapped capability'),
         build=lambda _: PrefixTools(Toolset(FunctionToolset([_no_op_tool])), prefix='extra'),
-        calls=Calls.of(CALLS['PrefixTools']),
+        calls=CALLS['PrefixTools'],
         durable_steps=ECHO_STEPS,
     ),
     'DynamicCapability': CapabilityCase(
@@ -615,7 +599,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: MCP(local=MCPToolset(_mcp_server())),
         requires='fastmcp',
-        calls=Calls.of(CALLS['MCP']),
+        calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
@@ -625,7 +609,7 @@ CASES: dict[str, CapabilityCase] = {
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),
         build=lambda _: Toolset(FunctionToolset([_no_op_tool])),
-        calls=Calls.of(CALLS['Toolset']),
+        calls=CALLS['Toolset'],
         durable_steps=ECHO_STEPS,
     ),
     'Hooks': CapabilityCase(Anonymous('several hook bundles compose')),
@@ -684,12 +668,12 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'SetToolMetadata': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
-        calls=Calls.of(CALLS['SetToolMetadata']),
+        calls=CALLS['SetToolMetadata'],
         durable_steps=ECHO_STEPS,
     ),
     'IncludeToolReturnSchemas': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
-        calls=Calls.of(CALLS['IncludeToolReturnSchemas']),
+        calls=CALLS['IncludeToolReturnSchemas'],
         durable_steps=ECHO_STEPS,
     ),
     'DeferredCapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
