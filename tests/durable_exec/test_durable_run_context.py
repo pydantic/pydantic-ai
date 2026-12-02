@@ -29,7 +29,7 @@ from pydantic import (
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext, _function_schema
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     DurabilityEngineSpec,
@@ -783,30 +783,29 @@ MASKED_CASES = [
 
 
 @pytest.mark.parametrize('case', MASKED_CASES)
-async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(
-    case: MaskedCase, monkeypatch: pytest.MonkeyPatch
-):
+async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(case: MaskedCase):
     """A secret whose place in the JSON-mode dump can't be found is sent masked, and a warning says so, once per tool.
 
     A secret inside a `Json` value, or that is one, is part of a JSON string by then; the secret next to it is still
     sent. A set has no order to pair by. A serializer of the argument's own may reorder a sequence in JSON mode only:
     by position, account 2 would get account 1's secret, while the secret beside the sequence is still sent. A
     serializer that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by position,
-    `note` would get the secret. Not a VCR test: no model request is involved.
+    `note` would get the secret. Another tool of the same name warns as well, as its argument may differ. Not a VCR
+    test: no model request is involved.
     """
-    monkeypatch.setattr(_function_schema, '_tools_warned_of_masked_secrets', set[str]())
-    toolset = FunctionToolset[None]([case.function])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))[case.function.__name__]
-    validated = tool.args_validator.validate_python(case.model_args)
+    for _ in range(2):
+        toolset = FunctionToolset[None]([case.function])
+        tool = (await toolset.get_tools(ctx))[case.function.__name__]
+        validated = tool.args_validator.validate_python(case.model_args)
 
-    with pytest.warns(UserWarning) as record:
-        assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
-    assert [str(warning.message) for warning in record] == [case.warning]
+        with pytest.warns(UserWarning) as record:
+            assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+        assert [str(warning.message) for warning in record] == [case.warning]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
 
 
 class Referenced(BaseModel):

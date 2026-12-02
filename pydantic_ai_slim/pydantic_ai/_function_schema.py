@@ -12,20 +12,13 @@ from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, cast, get_args, get_origin
 
-from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError, types as pydantic_types
 from pydantic._internal import _decorators, _generate_schema
 from pydantic._internal._config import ConfigWrapper
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
-
-# Pydantic has no option to dump a secret's value in JSON mode, so the schemas of `SecretStr`, `SecretBytes` and
-# `Secret[T]` are told apart by the serializers that mask them.
-from pydantic.types import (
-    _serialize_secret,  # pyright: ignore[reportPrivateUsage]
-    _serialize_secret_field,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 
@@ -108,6 +101,8 @@ class FunctionSchema:
     """
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
+    warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
     @cached_property
     def parameter_names(self) -> dict[str, str]:
@@ -182,8 +177,8 @@ class FunctionSchema:
             name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
             for name, value in args_dict.items()
         }
-        if masked and self.name not in _tools_warned_of_masked_secrets:
-            _tools_warned_of_masked_secrets.add(self.name)
+        if masked and not self.warned_of_masked_secret:
+            self.warned_of_masked_secret = True
             warnings.warn(
                 f"Tool {self.name!r} will receive `'**********'` in place of the secret at "
                 f"{', '.join(f'`{path}`' for path in masked)} in its arguments, as its value can't be sent to the "
@@ -484,10 +479,10 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str],
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
     A model's fields and a dict's items are paired by their keys' JSON form, as a serializer may reorder a dict. An
-    item only `dumped` has, like a computed field, which `kept` leaves out, is kept as dumped. A sequence's items are paired by position,
-    only `by_position`: not when a serializer function of the argument's own may have reordered them in JSON mode.
-    Where the two dumps differ in shape, as a `Json` value or a serializer that
-    reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
+    item only `dumped` has, like a computed field, which `kept` leaves out, is kept as dumped. A sequence's items are
+    paired by position, only `by_position`: not when a serializer function of the argument's own may have reordered
+    them in JSON mode. Where the two dumps differ in shape, as a `Json` value or a serializer that reads the mode makes
+    them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
         # `isinstance` leaves `Secret`'s type parameter unknown.
@@ -552,8 +547,14 @@ def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | 
     return None
 
 
-_tools_warned_of_masked_secrets: set[str] = set()
-"""The tools `FunctionSchema.dump_json_parameters` warned about a masked secret for, so each warns once per process."""
+# Pydantic has no option to dump a secret's value in JSON mode, so the schemas of `SecretStr`, `SecretBytes` and
+# `Secret[T]` are told apart by the serializers that mask them. They're private, so they're looked up rather than
+# imported: if a Pydantic release renames them, no schema is a secret's, and secrets are sent masked, without a warning.
+_SECRET_SERIALIZERS: tuple[Any, ...] = tuple(
+    serializer
+    for name in ('_serialize_secret', '_serialize_secret_field')
+    if (serializer := getattr(pydantic_types, name, None)) is not None
+)
 
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
@@ -562,7 +563,7 @@ _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 def _is_secret_schema(schema: dict[str, Any]) -> bool:
     """Whether `schema` is that of a `SecretStr`, `SecretBytes` or `Secret[T]`, or a subclass, which JSON mode masks."""
     serialization = schema.get('serialization')
-    return is_str_dict(serialization) and serialization.get('function') in (_serialize_secret, _serialize_secret_field)
+    return is_str_dict(serialization) and serialization.get('function') in _SECRET_SERIALIZERS
 
 
 def _argument_serializers(
