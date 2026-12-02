@@ -118,7 +118,7 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
             return [*messages[:start], *step, *messages[end:]]
 
         ctx.messages[:] = await compact_with_span(
-            ctx, strategy=self.strategy_id, messages=messages, compact=prune, model_requested=True
+            ctx, strategy=self.strategy_id, messages=messages, compact=prune, reason='model_requested'
         )
         return result
 

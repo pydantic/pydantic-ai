@@ -198,6 +198,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'reset'
+
     work_log: WorkLog[AgentDepsT]
     """The `WorkLog` registered on the same agent, whose log the notice points at."""
 
@@ -438,7 +440,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='ResetCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,

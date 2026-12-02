@@ -28,11 +28,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness.compaction import (
-    FallbackCompaction,
-    SlidingWindowCompaction,
-    SummarizingCompaction,
-)
+from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._fallback_compaction import MAX_BACKGROUND_COMPACTIONS
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 

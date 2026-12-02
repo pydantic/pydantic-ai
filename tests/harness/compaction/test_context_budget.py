@@ -112,6 +112,8 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        # Like a context outside an agent run's event stream, so no compaction events are emitted.
+        _event_stream_buffer: None = None
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
 
@@ -1352,17 +1354,6 @@ class TestCompactNow:
 
         assert seen == ['the auth refactor']
 
-    async def test_suppresses_lifecycle_events_for_composed_strategies(self):
-        strategy: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_tokens=1,
-        )
-
-        with patch.object(RunContext, 'emit', new_callable=AsyncMock) as emit:
-            await compact_now(strategy, _history(4), model=TestModel())
-
-        emit.assert_not_awaited()
-
 
 class TestCompactNowSummarizes:
     """`compact_now` driving a strategy that really calls a model."""
@@ -1418,6 +1409,7 @@ class TestCompactNowSpan:
         return [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
 
     async def test_emits_the_compaction_span(self, capfire: CaptureLogfire):
+
         strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)
 
         await compact_now(strategy, _history(4), model=TestModel(), tracer=get_tracer('test'))
@@ -1442,6 +1434,7 @@ class TestCompactNowSpan:
         assert attributes['compaction.tokens_before'] == characters, 'the 4-characters heuristic was used instead'
 
     async def test_no_span_when_the_history_is_unchanged(self, capfire: CaptureLogfire):
+
         tiered: TieredCompaction[None] = TieredCompaction(
             tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
             target_tokens=1_000_000,
@@ -1452,6 +1445,7 @@ class TestCompactNowSpan:
         assert self._spans(capfire) == []
 
     async def test_the_span_names_the_focused_strategy(self, capfire: CaptureLogfire):
+
         tiered: TieredCompaction[None] = TieredCompaction(
             tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
             target_tokens=1,
@@ -1460,17 +1454,6 @@ class TestCompactNowSpan:
         await compact_now(tiered, _history(6), model=TestModel(), focus='auth', tracer=get_tracer('test'))
 
         assert self._spans(capfire)[0]['attributes']['compaction.strategy'] == 'tiered'
-
-    async def test_the_span_uses_an_explicit_strategy_id(self, capfire: CaptureLogfire):
-        class NamedStrategy:
-            strategy_id = 'persisted_name'
-
-            async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-                return messages[1:]
-
-        await compact_now(NamedStrategy(), _history(3), model=TestModel(), tracer=get_tracer('test'))
-
-        assert self._spans(capfire)[0]['attributes']['compaction.strategy'] == 'persisted_name'
 
     async def test_a_default_tracer_records_nothing(self, capfire: CaptureLogfire):
         strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)
@@ -1500,6 +1483,7 @@ class TestWithFocus:
 
 class TestNewExports:
     def test_capability_exposed_at_top_level(self):
+
         assert pydantic_ai_harness.ReportContextUsage is compaction.ReportContextUsage
 
 
@@ -1571,6 +1555,7 @@ class TestPositionalCompatibility:
         }
 
     def test_the_new_fields_stay_keyword_only(self):
+
         cases = [
             (SlidingWindowCompaction, 'max_fraction'),
             (SummarizingCompaction, 'max_fraction'),

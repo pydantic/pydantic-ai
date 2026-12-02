@@ -206,7 +206,7 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if get_compaction_reclaim(ctx) > 0:
             # A capability earlier in the chain already compacted the history for this request. The
             # request did not run, so it does not count against `max_per_run`.
-            self._accepted -= 1
+            self._uncount()
             return request_context
         messages: list[ModelMessage] = list(ctx.messages)
         request_ctx = context_for_request(ctx, request_context)
@@ -216,7 +216,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             messages=messages,
             compact=lambda: self._compact(request_ctx, messages, request.focus),
             tokenizer=self.tokenizer,
-            model_requested=True,
+            reason='model_requested',
+            focus=request.focus,
+            # A cancelled request did not run, so it does not count against `max_per_run`.
+            on_cancel=self._uncount,
         )
         ctx.messages[:] = compacted
         record_compaction_reclaim(
@@ -225,6 +228,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             estimate_token_count(compacted, self.tokenizer),
         )
         return replace(request_context, messages=compacted)
+
+    def _uncount(self) -> None:
+        """Take back an accepted request that did not run, so it does not count against `max_per_run`."""
+        self._accepted -= 1
 
     @durable_operation('compact')
     async def _compact(

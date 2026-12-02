@@ -130,5 +130,6 @@ async def compact_now(
         messages=messages,
         compact=lambda: focused.compact(messages, ctx),
         tokenizer=tokenizer,
-        emits=False,
+        # Between runs there is no event stream to dispatch the compaction events on, and no listener to cancel.
+        reason=None,
     )

@@ -1,332 +1,357 @@
-"""Compaction lifecycle event tests."""
+"""Harness strategies emit core's `CompactionStartEvent` and `CompactionEndEvent` around their compaction.
+
+These are conformance tests: once the strategies move onto core's `compact_history` hook (ruling 203,
+A2), core emits the events by construction and the same assertions hold.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
-import pydantic
-from inline_snapshot import snapshot
+import pytest
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, CompactionEndEvent, CompactionStartEvent, Hooks, on_event
-from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, UserPromptPart
-from pydantic_ai.models.test import TestModel
+from pydantic_ai.capabilities import AbstractCapability, Hooks, on_event
+from pydantic_ai.messages import (
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    CompactOnRequest,
+    DeduplicateFileReads,
     FallbackCompaction,
     SlidingWindowCompaction,
+    SummarizingCompaction,
     TieredCompaction,
+    compact_now,
 )
 
-
-def _history(*values: str) -> list[ModelMessage]:
-    return [ModelRequest(parts=[UserPromptPart(value)]) for value in values]
+Event = CompactionStartEvent | CompactionEndEvent
 
 
 @dataclass
-class _CancelFirst(AbstractCapability[None]):
-    events: list[CompactionStartEvent | CompactionEndEvent]
-    cancelled: bool = False
+class Recorder(AbstractCapability[Any]):
+    """Records the compaction events and cancels the first `cancel` start events."""
 
-    @on_event(CompactionStartEvent)
-    async def cancel_first(self, ctx: RunContext[None], event: CompactionStartEvent) -> None:
-        self.events.append(event)
-        if not self.cancelled:
-            event.cancel('activity in progress')
-            self.cancelled = True
-
-    @on_event(CompactionEndEvent)
-    async def record_end(self, ctx: RunContext[None], event: CompactionEndEvent) -> None:
-        self.events.append(event)
-
-
-async def test_cancelled_attempt_retries_and_then_emits_end() -> None:
-    events: list[CompactionStartEvent | CompactionEndEvent] = []
-    listener = _CancelFirst(events)
-    compaction = SlidingWindowCompaction(
-        max_messages=1,
-        keep_messages=1,
-        preserve_first_user_message=False,
-        receipts=True,
-    )
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[compaction, listener])
-
-    first = await agent.run('first trigger', message_history=_history('old one', 'old two'))
-    assert len(events) == 1
-    before = events[0]
-    assert isinstance(before, CompactionStartEvent)
-    assert before.strategy == 'sliding_window'
-    assert before.messages_before == 2
-    assert before.tokens_before is not None
-    assert before.cancelled
-    assert 'History before this point' not in first.all_messages_json().decode()
-
-    second = await agent.run('second trigger', message_history=first.all_messages())
-    assert [type(event) for event in events] == [CompactionStartEvent, CompactionStartEvent, CompactionEndEvent]
-    end = events[-1]
-    retry_before = events[-2]
-    assert isinstance(end, CompactionEndEvent)
-    assert isinstance(retry_before, CompactionStartEvent)
-    assert end.messages_before == retry_before.messages_before
-    assert end.messages_after < end.messages_before
-    assert end.tokens_before == retry_before.tokens_before
-    dropped_messages = end.messages_before - end.messages_after + 1  # the receipt itself adds one message
-    assert f'({dropped_messages} messages,' in second.all_messages_json().decode()
-
-
-async def test_hooks_capability_can_cancel_compaction() -> None:
-    hooks = Hooks[None]()
-
-    @hooks.on.event(CompactionStartEvent)
-    async def hold(ctx: RunContext[None], event: CompactionStartEvent) -> None:
-        event.cancel('application is mid-activity')
-
-    history = _history('old one', 'old two')
-    result = await Agent(
-        TestModel(custom_output_text='ok'),
-        deps_type=type(None),
-        capabilities=[SlidingWindowCompaction(max_messages=1, keep_messages=1), hooks],
-    ).run('trigger', message_history=history)
-
-    serialized = result.all_messages_json().decode()
-    assert 'old one' in serialized
-    assert 'old two' in serialized
-
-
-async def test_agent_listener_can_cancel_compaction() -> None:
-    """The docs' application-side path: `@agent.on_event`, no capability of its own."""
-    agent = Agent(
-        TestModel(custom_output_text='ok'),
-        capabilities=[SlidingWindowCompaction(max_messages=1, keep_messages=1)],
-    )
-    seen: list[str] = []
-
-    @agent.on_event(CompactionStartEvent)
-    async def hold(ctx: RunContext[None], event: CompactionStartEvent) -> None:
-        seen.append(event.strategy)
-        event.cancel('application is mid-activity')
-
-    result = await agent.run('trigger', message_history=_history('old one', 'old two'))
-
-    assert seen == ['sliding_window']
-    serialized = result.all_messages_json().decode()
-    assert 'old one' in serialized
-    assert 'old two' in serialized
-
-
-@dataclass
-class _RecordAll(AbstractCapability[None]):
-    events: list[CompactionStartEvent | CompactionEndEvent]
+    cancel: int = 0
+    events: list[Event] = field(default_factory=list[Event])
 
     @on_event(CompactionStartEvent, CompactionEndEvent)
-    async def record(self, ctx: RunContext[None], event: CompactionStartEvent | CompactionEndEvent) -> None:
+    async def record(self, ctx: RunContext[Any], event: Event) -> None:
         self.events.append(event)
+        if isinstance(event, CompactionStartEvent) and self.cancel:
+            self.cancel -= 1
+            event.cancel('activity in progress')
+
+    @property
+    def kinds(self) -> list[str]:
+        return [event.event_kind for event in self.events]
 
 
-def _ten_per_char(text: str) -> int:
-    return len(text) * 10
+def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
 
 
-async def test_tier_events_measure_with_the_configured_tokenizer() -> None:
-    events: list[CompactionStartEvent | CompactionEndEvent] = []
-    tiered = TieredCompaction(
-        tiers=[SlidingWindowCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False)],
-        target_tokens=1,
-        tokenizer=_ten_per_char,
+async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'done'
+
+
+def main_model() -> FunctionModel:
+    # A listener on an immediately dispatched event streams the run, so the model streams too.
+    return FunctionModel(reply, stream_function=stream_reply, model_name='main')
+
+
+def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('the summary')])
+
+
+def history(count: int = 4) -> list[ModelMessage]:
+    messages: list[ModelMessage] = []
+    for index in range(count // 2):
+        messages.append(ModelRequest.user_text_prompt(f'question {index} ' * 20))
+        messages.append(ModelResponse(parts=[TextPart(f'answer {index} ' * 20)]))
+    return messages
+
+
+def summarizing() -> SummarizingCompaction[Any]:
+    return SummarizingCompaction(
+        model=FunctionModel(summarize, model_name='summarizer'),
+        max_messages=3,
+        keep_messages=1,
+        preserve_first_user_message=False,
     )
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[tiered, _RecordAll(events)])
-
-    await agent.run('trigger', message_history=_history('old one', 'old two'))
-
-    assert [(type(event).__name__, event.strategy) for event in events] == [
-        ('CompactionStartEvent', 'tiered'),
-        ('CompactionStartEvent', 'sliding_window'),
-        ('CompactionEndEvent', 'sliding_window'),
-        ('CompactionEndEvent', 'tiered'),
-    ]
-    tiered_start, tier_start, tier_end, tiered_end = events
-    # The outer event is measured with the configured tokenizer; the per-tier events must
-    # agree with it rather than fall back to the four-characters-per-token heuristic.
-    assert tier_start.tokens_before == tiered_start.tokens_before
-    assert isinstance(tier_end, CompactionEndEvent)
-    assert isinstance(tiered_end, CompactionEndEvent)
-    assert tier_end.tokens_after == tiered_end.tokens_after
-    assert tiered_start.tokens_before is not None and tiered_start.tokens_before % 10 == 0
 
 
-async def test_fallback_events_measure_with_the_configured_tokenizer() -> None:
-    events: list[CompactionStartEvent | CompactionEndEvent] = []
-    fallback = FallbackCompaction(
-        [SlidingWindowCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False)],
-        max_tokens=1,
-        tokenizer=_ten_per_char,
+def sliding() -> SlidingWindowCompaction[Any]:
+    return SlidingWindowCompaction(max_messages=3, keep_messages=1, preserve_first_user_message=False)
+
+
+def agent(*capabilities: AbstractCapability[Any]) -> Agent[None, str]:
+    return Agent(main_model(), capabilities=list(capabilities))
+
+
+def summaries(messages: list[ModelMessage]) -> list[str]:
+    return [part.content for m in messages for part in m.parts if isinstance(part, CompactionPart) and part.content]
+
+
+@contextmanager
+def traced() -> Generator[InMemorySpanExporter]:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    Agent.instrument_all(InstrumentationSettings(tracer_provider=provider))
+    try:
+        yield spans
+    finally:
+        Agent.instrument_all(False)
+
+
+def compact_spans(spans: InMemorySpanExporter) -> list[ReadableSpan]:
+    return [span for span in spans.get_finished_spans() if span.name == 'compact_messages']
+
+
+async def test_a_summary_emits_start_and_end_with_its_record() -> None:
+    recorder = Recorder()
+    result = await agent(summarizing(), recorder).run('next', message_history=history())
+
+    start, end = recorder.events
+    assert isinstance(start, CompactionStartEvent) and isinstance(end, CompactionEndEvent)
+    assert (start.reason, start.model_name, start.provider_name, start.messages_before, start.cancelled) == (
+        'threshold',
+        'main',
+        'function',
+        5,
+        False,
     )
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[fallback, _RecordAll(events)])
-
-    await agent.run('trigger', message_history=_history('old one', 'old two'))
-
-    assert [(type(event).__name__, event.strategy) for event in events] == [
-        ('CompactionStartEvent', 'fallback'),
-        ('CompactionStartEvent', 'sliding_window'),
-        ('CompactionEndEvent', 'sliding_window'),
-        ('CompactionEndEvent', 'fallback'),
-    ]
-    fallback_start, candidate_start, candidate_end, fallback_end = events
-    assert candidate_start.tokens_before == fallback_start.tokens_before
-    assert isinstance(candidate_end, CompactionEndEvent)
-    assert isinstance(fallback_end, CompactionEndEvent)
-    assert candidate_end.tokens_after == fallback_end.tokens_after
-    assert fallback_start.tokens_before is not None and fallback_start.tokens_before % 10 == 0
+    record = end.record
+    assert (record.handler, record.reason, record.model_name, record.messages_before) == (
+        'summarizing',
+        'threshold',
+        'main',
+        5,
+    )
+    assert record.replaced is not None and len(record.replaced) == 5
+    compacted = result.all_messages()[: record.messages_after]
+    assert compacted[record.part_message_index].parts[record.part_index] is record.part
+    assert record.part.content == 'the summary'
+    # The kept tail is the request being answered, as it was.
+    assert record.messages_after - record.kept_from == 1
+    assert summaries(result.all_messages()) == ['the summary']
 
 
-class _InPlaceStrategy:
-    strategy_id = 'in_place'
+async def test_a_prune_emits_a_start_event_and_no_end_event() -> None:
+    """A strategy that only drops messages leaves no `CompactionPart` for a record, so no end event follows."""
+    recorder = Recorder()
+    result = await agent(sliding(), recorder).run('next', message_history=history())
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        messages.pop(0)
+    [start] = recorder.events
+    assert isinstance(start, CompactionStartEvent)
+    assert (start.reason, start.messages_before) == ('threshold', 5)
+    assert len(result.all_messages()) < 6, 'the window was applied'
+
+
+@pytest.mark.parametrize('compaction', [sliding, summarizing], ids=['sliding_window', 'summarizing'])
+async def test_a_cancelled_start_skips_the_compaction(compaction: Any) -> None:
+    hooks = Hooks[Any]()
+
+    @hooks.on.event(CompactionStartEvent)
+    async def hold(ctx: RunContext[Any], event: CompactionStartEvent) -> None:
+        event.cancel('activity in progress')
+
+    recorder = Recorder()
+    with traced() as spans:
+        result = await agent(hooks, compaction(), recorder).run('next', message_history=history())
+
+    [start] = recorder.events
+    assert isinstance(start, CompactionStartEvent)
+    assert (start.cancelled, start.cancel_reason) == (True, 'activity in progress')
+    assert len(result.all_messages()) == 6, 'the history was kept whole'
+    assert compact_spans(spans) == [], 'a cancelled attempt is not recorded as a compaction'
+
+
+async def test_an_agent_listener_can_cancel() -> None:
+    built = agent(sliding())
+    seen: list[str] = []
+
+    @built.on_event(CompactionStartEvent)
+    async def hold(ctx: RunContext[None], event: CompactionStartEvent) -> None:
+        seen.append(event.reason)
+        event.cancel()
+
+    result = await built.run('next', message_history=history())
+
+    assert seen == ['threshold']
+    assert len(result.all_messages()) == 6
+
+
+# Leftover 1: a composed compaction emits one pair, for the outer strategy.
+
+
+@dataclass
+class Counted:
+    """A strategy that records its calls, and fails with `fails`."""
+
+    fails: bool = False
+    calls: list[str] = field(default_factory=list[str])
+
+    async def compact(self, messages: list[ModelMessage], ctx: RunContext[Any]) -> list[ModelMessage]:
+        self.calls.append('compact')
+        if self.fails:
+            raise RuntimeError('unavailable')
         return messages
 
 
-async def test_in_place_strategy_reports_its_end_event() -> None:
-    events: list[CompactionStartEvent | CompactionEndEvent] = []
-    tiered = TieredCompaction(tiers=[_InPlaceStrategy()], target_tokens=1)
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[tiered, _RecordAll(events)])
+def tiered(counted: Counted) -> TieredCompaction[Any]:
+    return TieredCompaction(tiers=[counted, summarizing()], target_tokens=1)
 
-    result = await agent.run('trigger', message_history=_history('old one', 'old two'))
 
-    assert [(type(event).__name__, event.strategy) for event in events] == [
-        ('CompactionStartEvent', 'tiered'),
-        ('CompactionStartEvent', 'in_place'),
-        ('CompactionEndEvent', 'in_place'),
-        ('CompactionEndEvent', 'tiered'),
+def fallback(counted: Counted) -> FallbackCompaction[Any]:
+    counted.fails = True
+    return FallbackCompaction([counted, summarizing()], fallback_on=(RuntimeError,), max_tokens=1)
+
+
+@pytest.mark.parametrize(('composite', 'handler'), [(tiered, 'tiered'), (fallback, 'fallback')])
+async def test_a_composite_emits_one_pair(composite: Any, handler: str) -> None:
+    recorder = Recorder()
+    counted = Counted()
+    await agent(composite(counted), recorder).run('next', message_history=history())
+
+    assert counted.calls == ['compact']
+    assert recorder.kinds == ['compaction_start', 'compaction_end']
+    end = recorder.events[1]
+    assert isinstance(end, CompactionEndEvent) and end.record.handler == handler
+
+
+@pytest.mark.parametrize('composite', [tiered, fallback], ids=['tiered', 'fallback'])
+async def test_cancelling_a_composite_skips_every_tier(composite: Any) -> None:
+    recorder = Recorder(cancel=1)
+    counted = Counted()
+    result = await agent(composite(counted), recorder).run('next', message_history=history())
+
+    assert recorder.kinds == ['compaction_start']
+    assert counted.calls == [], 'no tier ran'
+    assert summaries(result.all_messages()) == []
+
+
+# Leftover 2: a cancelled attempt does not count as a compaction.
+
+
+def requesting(*call_ids: str) -> FunctionModel:
+    """A model that calls `compact_context` once per id, one call per response, then answers."""
+    pending = list(call_ids)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if pending:
+            yield {0: DeltaToolCall('compact_context', '{}', tool_call_id=pending.pop(0))}
+        else:
+            yield 'done'
+
+    return FunctionModel(stream_function=respond, model_name='main')
+
+
+def compact_returns(messages: list[ModelMessage]) -> list[str]:
+    return [
+        str(part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'compact_context'
     ]
-    for end in events[2:]:
-        assert isinstance(end, CompactionEndEvent)
-        assert (end.messages_before, end.messages_after) == (2, 1)
-    assert 'old one' not in result.all_messages_json().decode()
 
 
-@dataclass
-class _FailingStrategy:
-    calls: list[str]
-
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        self.calls.append('failed')
-        raise RuntimeError('failed')
-
-
-@dataclass
-class _DroppingStrategy:
-    calls: list[str]
-
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        self.calls.append('dropped')
-        return messages[1:]
-
-
-async def test_fallback_cancellation_does_not_advance_but_failure_does() -> None:
-    calls: list[str] = []
-    fallback = FallbackCompaction(
-        [_FailingStrategy(calls), _DroppingStrategy(calls)],
-        fallback_on=(RuntimeError,),
+async def test_a_cancelled_compaction_request_does_not_count_against_max_per_run() -> None:
+    recorder = Recorder(cancel=1)
+    strategy = Counted()
+    built = Agent(
+        requesting('c1', 'c2'),
+        capabilities=[CompactOnRequest(strategy, max_per_run=1), recorder],
     )
-    cancelled = False
 
-    @dataclass
-    class Listener(AbstractCapability[None]):
-        @on_event(CompactionStartEvent)
-        async def cancel_failure(self, ctx: RunContext[None], event: CompactionStartEvent) -> None:
-            nonlocal cancelled
-            if event.strategy == 'failing_strategy' and not cancelled:
-                event.cancel()
-                cancelled = True
+    result = await built.run('go', message_history=history())
 
-    tiered = TieredCompaction(tiers=[fallback], target_tokens=1)
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[tiered, Listener()])
-    first = await agent.run('trigger', message_history=_history('x' * 40, 'y' * 40))
-    assert calls == []
-
-    await agent.run('retry', message_history=first.all_messages())
-    assert calls == ['failed', 'dropped']
-
-
-def test_events_serialize() -> None:
-    adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
-    events: list[AgentStreamEvent] = [
-        CompactionStartEvent(strategy='sliding', messages_before=8, tokens_before=120),
-        CompactionEndEvent(
-            strategy='sliding',
-            messages_before=8,
-            messages_after=3,
-            tokens_before=120,
-            tokens_after=40,
-        ),
+    started = [event for event in recorder.events if isinstance(event, CompactionStartEvent)]
+    assert [(event.reason, event.cancelled) for event in started] == [
+        ('model_requested', True),
+        ('model_requested', False),
     ]
-
-    assert [adapter.dump_python(event, exclude_none=True) for event in events] == snapshot(
-        [
-            {
-                'strategy': 'sliding',
-                'messages_before': 8,
-                'tokens_before': 120,
-                'cancelled': False,
-                'event_kind': 'capability',
-                'kind': 'compaction.start',
-            },
-            {
-                'strategy': 'sliding',
-                'messages_before': 8,
-                'messages_after': 3,
-                'tokens_before': 120,
-                'tokens_after': 40,
-                'event_kind': 'capability',
-                'kind': 'compaction.end',
-            },
-        ]
+    assert strategy.calls == ['compact'], 'only the request that was not cancelled ran'
+    assert all(text.startswith('Compaction scheduled') for text in compact_returns(result.all_messages())), (
+        'the cancelled request was not counted, so the second one was accepted'
     )
 
 
-@dataclass
-class _Named:
-    strategy_id: str
-    drops: bool = True
+def tool_history() -> list[ModelMessage]:
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('read the files')]
+    for index, path in enumerate(['a.py', 'a.py', 'b.py', 'a.py']):
+        call_id = f'r{index}'
+        messages.append(ModelResponse(parts=[ToolCallPart('read_file', {'path': path}, tool_call_id=call_id)]))
+        messages.append(ModelRequest(parts=[ToolReturnPart('read_file', f'{path} body ' * 30, tool_call_id=call_id)]))
+    return messages
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        return messages[1:] if self.drops else messages
+
+def file_key(call: ToolCallPart) -> str | None:
+    args = call.args
+    return args.get('path') if isinstance(args, dict) and isinstance(args.get('path'), str) else None
 
 
-async def test_a_cancelled_tier_is_skipped_and_escalation_continues() -> None:
-    events: list[CompactionStartEvent | CompactionEndEvent] = []
-
-    @dataclass
-    class _CancelCheap(_RecordAll):
-        @on_event(CompactionStartEvent)
-        async def cancel_cheap(self, ctx: RunContext[None], event: CompactionStartEvent) -> None:
-            if event.strategy == 'cheap':
-                event.cancel('not now')
-
-    tiered = TieredCompaction[None](tiers=[_Named('cheap'), _Named('expensive')], target_tokens=1)
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[tiered, _CancelCheap(events)])
-
-    await agent.run('trigger', message_history=_history('old one ' * 20, 'old two ' * 20))
-
-    assert [(type(event).__name__, event.strategy) for event in events] == [
-        ('CompactionStartEvent', 'tiered'),
-        ('CompactionStartEvent', 'cheap'),
-        ('CompactionStartEvent', 'expensive'),
-        ('CompactionEndEvent', 'expensive'),
-        ('CompactionEndEvent', 'tiered'),
+def returns(messages: list[ModelMessage]) -> list[str]:
+    return [
+        str(part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'read_file'
     ]
 
 
-async def test_an_attempt_that_changes_nothing_emits_no_end_event() -> None:
-    events: list[CompactionStartEvent | CompactionEndEvent] = []
-    tiered = TieredCompaction[None](tiers=[_Named('unchanged', drops=False)], target_tokens=1)
-    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[tiered, _RecordAll(events)])
+@pytest.mark.parametrize(
+    'prune',
+    [
+        lambda: ClearToolResults(max_messages=3, keep_pairs=1),
+        lambda: DeduplicateFileReads(file_key=file_key),
+    ],
+    ids=['clear_tool_results', 'deduplicate_file_reads'],
+)
+async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(prune: Any) -> None:
+    recorder = Recorder(cancel=1)
+    with traced() as spans:
+        first = await agent(prune(), recorder).run('next', message_history=tool_history())
+        assert compact_spans(spans) == []
+        assert returns(first.all_messages()) == returns(tool_history()), 'the cancelled prune changed nothing'
 
-    await agent.run('trigger', message_history=_history('old one ' * 20, 'old two ' * 20))
+        second = await agent(prune(), recorder).run('again', message_history=first.all_messages())
 
-    assert [(type(event).__name__, event.strategy) for event in events] == [
-        ('CompactionStartEvent', 'tiered'),
-        ('CompactionStartEvent', 'unchanged'),
-    ]
+    assert recorder.kinds == ['compaction_start', 'compaction_start']
+    [span] = compact_spans(spans)
+    assert span.attributes is not None and span.attributes['compaction.strategy'] in {
+        'clear_tool_results',
+        'deduplicate_file_reads',
+    }
+    assert returns(second.all_messages()) != returns(tool_history())
+
+
+async def test_compact_now_emits_no_events() -> None:
+    """`compact_now` runs between runs, where there is no event stream and no listener to cancel."""
+    with patch.object(RunContext, '_publish_event', new_callable=AsyncMock) as publish:
+        compacted = await compact_now(
+            TieredCompaction(tiers=[summarizing()], target_tokens=1), history(), model=main_model()
+        )
+
+    publish.assert_not_awaited()
+    assert summaries(compacted) == ['the summary']

@@ -172,7 +172,7 @@ class TestSummarizingCompaction:
         [span] = _compact_spans(capfire)
         assert span['attributes']['error.type'] == f'pydantic_ai.exceptions.{error_type}'
         assert _compaction_attributes(span) == {
-            'compaction.strategy': 'SummarizingCompaction',
+            'compaction.strategy': 'summarizing',
             'compaction.skipped': 'summary_failed',
             'compaction.messages_before': 13,
             'compaction.tokens_before': 62,

@@ -192,6 +192,8 @@ def _make_ctx(
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        # Like a context outside an agent run's event stream, so no compaction events are emitted.
+        _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
         # `before_model_request` sees a context rebuilt for the request's model, and an
         # attribute merely assigned onto the fake would not survive that rebuild.
@@ -1552,6 +1554,7 @@ class TestExtractSystemPrompts:
 
 class TestExports:
     def test_exposed_under_submodule_and_top_level(self):
+
         names = [
             'SlidingWindowCompaction',
             'ClearToolResults',
@@ -1585,6 +1588,7 @@ class TestUserPromptMultiModal:
     """Cover `_request_part_text` and `_user_prompt_text` for non-string UserContent."""
 
     def test_estimate_with_text_content_parts(self):
+
         part = UserPromptPart(content=[TextContent(content='hello')])
         msgs: list[ModelMessage] = [ModelRequest(parts=[part])]
         # 5 chars / 4 = 1 token.
@@ -1605,6 +1609,7 @@ class TestUserPromptMultiModal:
         assert estimate_token_count(msgs) == 2
 
     def test_format_with_text_content(self):
+
         part = UserPromptPart(content=[TextContent(content='multi-part')])
         msgs: list[ModelMessage] = [ModelRequest(parts=[part])]
         text = format_transcript(msgs)
@@ -3324,6 +3329,7 @@ class TestSummarizingCompactionModel:
         assert MockAgent.call_args.kwargs['instructions'] == required
 
     def test_default_prompt_has_structured_sections(self):
+
         for heading in (
             '## Intent',
             '## Key decisions',
@@ -3486,6 +3492,7 @@ class TestClampOversizedMessages:
         assert result[0] is messages[0]
 
     async def test_request_messages_and_other_parts_untouched(self):
+
         big_user = _user('u' * 5_000)
         mixed = ModelResponse(parts=[ThinkingPart(content='t' * 5_000), TextPart(content='z' * 5_000)])
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
@@ -3761,6 +3768,7 @@ class TestPublicPath:
         assert summary_calls == request_limit - 1
 
     async def test_capabilities_wired_into_agent(self):
+
         agent = Agent(
             TestModel(),
             capabilities=[ClearToolResults(max_tokens=1, keep_pairs=0)],
@@ -3769,6 +3777,7 @@ class TestPublicPath:
         assert result.output is not None
 
     async def test_clamp_oversized_wired_into_agent(self):
+
         agent = Agent(
             TestModel(),
             capabilities=[ClampOversizedMessages(max_part_chars=1)],
@@ -3934,6 +3943,7 @@ class TestHelperBranchCoverage:
         assert estimate_token_count(msgs) == len('image_generation') // 4
 
     def test_user_prompt_text_skips_non_text_content(self):
+
         part = UserPromptPart(content=[ImageUrl(url='https://example.com/y.png'), 'hello'])
         msgs: list[ModelMessage] = [ModelRequest(parts=[part])]
         assert estimate_token_count(msgs) == len('hello') // 4
@@ -4041,6 +4051,7 @@ class TestCompactionSpan:
         assert 'pydantic_ai.root_conversation_id' not in summary_run['attributes']
 
     async def test_span_emitted_when_threshold_exceeded(self, capfire: CaptureLogfire) -> None:
+
         agent: Agent[None, str] = Agent(
             TestModel(),
             capabilities=[SlidingWindowCompaction(max_tokens=1, keep_messages=1)],
@@ -4061,6 +4072,7 @@ class TestCompactionSpan:
         assert attrs['compaction.tokens_before'] > attrs['compaction.tokens_after']
 
     async def test_no_span_when_threshold_not_exceeded(self, capfire: CaptureLogfire) -> None:
+
         agent: Agent[None, str] = Agent(
             TestModel(),
             capabilities=[SlidingWindowCompaction(max_tokens=1_000_000, keep_messages=1)],
@@ -4124,6 +4136,7 @@ class TestCompactionSpan:
         assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_no_span_for_non_oversized_or_skipped_parts(self, capfire: CaptureLogfire) -> None:
+
         comp = ClampOversizedMessages(max_part_chars=1_000, clamp_tool_call_args=True)
         messages: list[ModelMessage] = [
             ModelResponse(
@@ -4157,21 +4170,6 @@ class TestCompactionSpan:
         # The orchestrator drives each tier's `compact` directly, so only one span is emitted.
         assert len(spans) == 1
         assert spans[0]['attributes']['compaction.strategy'] == 'tiered'
-
-    async def test_span_measures_before_an_in_place_tier_edits_the_list(self, capfire: CaptureLogfire) -> None:
-        class InPlace:
-            async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-                messages.pop(0)
-                return messages
-
-        comp: TieredCompaction[None] = TieredCompaction(tiers=[InPlace()], target_tokens=1)
-        messages: list[ModelMessage] = [_user('first'), _assistant('a'), _user('second'), _assistant('b')]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
-
-        spans = _compact_spans(capfire)
-        assert len(spans) == 1
-        attrs = spans[0]['attributes']
-        assert (attrs['compaction.messages_before'], attrs['compaction.messages_after']) == (4, 3)
 
     async def test_tiered_reports_a_target_its_tiers_cannot_reach(
         self, capfire: CaptureLogfire, caplog: pytest.LogCaptureFixture
@@ -4396,8 +4394,6 @@ class TestCompactWithSpan:
 
     async def test_non_recording_tracer_skips_attributes(self):
         # A no-op tracer returns a non-recording span, so attribute computation is skipped.
-        # Events are disabled here because an emitted `CompactionStartEvent` legitimately
-        # invokes the tokenizer for its `tokens_before`.
         before: list[ModelMessage] = [_user('a'), _user('b')]
         after: list[ModelMessage] = [_user('a')]
         called = False
@@ -4411,7 +4407,7 @@ class TestCompactWithSpan:
             return after
 
         result = await compact_with_span(
-            _make_ctx(), strategy='Strat', messages=before, compact=_compact, tokenizer=_tokenizer, emits=False
+            _make_ctx(), strategy='Strat', messages=before, compact=_compact, tokenizer=_tokenizer
         )
         assert result is after
         assert called is False
@@ -4937,6 +4933,7 @@ class TestKeepUserMessages:
         assert kept[0].content == [TextContent(content='multimodal', metadata=_KEPT_USER_MESSAGE_METADATA)]
 
     async def test_bounds_text_inside_sequence_content(self):
+
         comp = SummarizingCompaction(
             model='test:m',
             max_messages=3,
@@ -5339,6 +5336,7 @@ class TestAnchoredIncremental:
         return 'asyncio'
 
     async def test_previous_summary_fed_as_anchor_with_update_instruction(self):
+
         captured: list[str] = []
 
         def summarize_fn(messages: list[ModelMessage], _info: AgentInfo) -> _MR:
@@ -5432,6 +5430,7 @@ class TestBridgePrefix:
         assert _BRIDGE_ANCHOR not in _summary_text(result)
 
     async def test_same_fallback_model_does_not_add_a_bridge(self):
+
         fallback = FallbackModel(TestModel(), TestModel())
         ctx = _make_ctx()
         ctx.model = fallback
@@ -5493,12 +5492,14 @@ class TestPinsSurviveStrategies:
 
 class TestStepPersistenceHandle:
     async def test_handle_is_run_id_and_reaches_the_receipt(self):
+
         sp: StepPersistence[None] = StepPersistence(store=InMemoryStepStore(), run_id='libr-1')
         assert isinstance(sp, TranscriptHandleProvider)
         assert sp.compaction_transcript_handle() == 'libr-1'
         assert 'Persisted run handle: libr-1.' in await _receipt_for(_CtxWith.capabilities(sp=sp))
 
     def test_handle_none_before_materialization(self):
+
         sp: StepPersistence[None] = StepPersistence(store=InMemoryStepStore())
         assert sp.compaction_transcript_handle() is None
 
