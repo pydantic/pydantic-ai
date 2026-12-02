@@ -409,6 +409,51 @@ class TestCDPDriver:
         assert 'Target.closeTarget' in methods
         assert 'Browser.close' not in methods
 
+    async def test_keep_open_and_headless_override(self, chrome: FakeChrome, tmp_path: Path) -> None:
+        profile_dir = tmp_path / 'keep-open-profile'
+        profile_dir.mkdir()
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            return (
+                _base_snapshot()
+                if op == 'snapshot'
+                else {'url': 'https://example.com/', 'title': 'Example', 'text': 'ok'}
+            )
+
+        chrome.driver_op_handler = handle_op
+        called = False
+
+        def outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal called
+            if not called:
+                called = True
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='drive',
+                            args={'goal': 'Open login page', 'headless': False, 'keep_open': True},
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content='left open')])
+
+        agent = Agent(
+            FunctionModel(outer),
+            capabilities=[
+                CDPBrowser(
+                    headless=True,
+                    user_data_dir=profile_dir,
+                    driver=_choice_model(['done']),
+                )
+            ],
+        )
+        await agent.run('go')
+        # First launch was eager (headless=True); headless=False triggered relaunch without --headless=new.
+        assert any('--headless=new' not in args for args in chrome.launches)
+        # Last launch was kept open: no Browser.close after the final launch.
+        methods = [m for _, m, _ in chrome.received]
+        assert methods[-1] != 'Browser.close'
+
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
             return _base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Go'}]) if op == 'snapshot' else {}
