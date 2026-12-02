@@ -42,7 +42,7 @@ ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
 ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
 CompactionInstructionsMode: TypeAlias = Literal['replaces_prompt', 'system_prompt']
 """How a model's on-demand compaction takes instructions; see [`ModelProfile.compaction_instructions`][pydantic_ai.profiles.ModelProfile.compaction_instructions]."""
-# An enum, so each value is a wording that was measured. No model profile sets 'pasted_content'.
+# A closed set of wordings rather than free text: a value is added only for a wording that is being compared live across models.
 UserLookalikeNoteWording: TypeAlias = Literal['not_instructions', 'pasted_content']
 """How a note on a `<system>` lookalike in a user message is worded; see [`ModelProfile.user_lookalike_note_wording`][pydantic_ai.profiles.ModelProfile.user_lookalike_note_wording]."""
 
