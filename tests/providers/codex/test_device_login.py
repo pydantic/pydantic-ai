@@ -40,6 +40,7 @@ TOKEN_URL = 'https://auth.openai.com/oauth/token'
 USER_CODE = {'device_auth_id': 'secret-device-auth-id', 'user_code': 'ABCD-EFGH', 'interval': '5'}
 APPROVED = {'authorization_code': 'secret-code', 'code_challenge': 'challenge', 'code_verifier': 'secret-verifier'}
 _SCRUBBED_KEYS = ('device_auth_id', 'user_code', 'authorization_code', 'code_verifier', 'code_challenge')
+_REPLAYABLE_EXPIRY = '2099-01-01T00:00:00+00:00'
 
 
 def scrub_device_request(request: RawRequest) -> RawRequest:
@@ -52,11 +53,18 @@ def scrub_device_request(request: RawRequest) -> RawRequest:
 
 
 def scrub_device_response(response: RawResponse) -> RawResponse:
-    """Keep the device challenge's one-time codes out of recorded responses."""
+    """Keep the device challenge's one-time codes out of recorded responses.
+
+    The code's expiry is moved far ahead, since `start()` compares it with the live clock and a recorded one
+    would expire the code on replay.
+    """
     response = cassette_hooks.before_record_response(response)
     if response.body:
         data: dict[str, object] = json.loads(response.body)
-        response.body = json.dumps({k: 'scrubbed' if k in _SCRUBBED_KEYS else v for k, v in data.items()}).encode()
+        data = {k: 'scrubbed' if k in _SCRUBBED_KEYS else v for k, v in data.items()}
+        if 'expires_at' in data:
+            data['expires_at'] = _REPLAYABLE_EXPIRY
+        response.body = json.dumps(data).encode()
     return response
 
 
@@ -101,6 +109,14 @@ def test_device_hooks_scrub_codes():
         RawResponse(status=200, headers={'content-type': ['application/json']}, body=json.dumps(APPROVED).encode())
     )
     assert json.loads(response.body or b'') == {key: 'scrubbed' for key in APPROVED}
+    response = scrub_device_response(
+        RawResponse(
+            status=200,
+            headers={'content-type': ['application/json']},
+            body=json.dumps({'interval': '5', 'expires_at': '2026-12-01T01:00:00+00:00'}).encode(),
+        )
+    )
+    assert json.loads(response.body or b'') == {'interval': '5', 'expires_at': '2099-01-01T00:00:00+00:00'}
     assert scrub_device_request(RawRequest(method='GET', uri=USER_CODE_URL, headers={}, body=None)).body is None
     assert scrub_device_response(RawResponse(status=204, headers={}, body=None)).body is None
 

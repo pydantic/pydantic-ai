@@ -49,5 +49,5 @@ interactions:
         device_auth_id: scrubbed
         user_code: scrubbed
         interval: "5"
-        expires_at: 2026-12-01T01:00:18.792052+00:00
+        expires_at: "2099-01-01T00:00:00+00:00"
   recorded_at: 2026-12-01T00:45:18.866519+00:00
