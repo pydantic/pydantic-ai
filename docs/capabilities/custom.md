@@ -1505,6 +1505,51 @@ When `for_run` returns a new instance, the capability's configuration is re-extr
 
 Never mutate `self` inside `for_run` — return a new instance instead. When `for_run` returns the original unchanged, the configuration cached at agent construction is reused, so mutations to `self` would not be picked up.
 
+## Setting up lazily {#lazy-setup}
+
+A capability can be [deferred](on-demand.md), loaded by the model or your code partway through a run, and a run may never load it. Resources should therefore be started when the capability becomes active, not when it is built or when the run starts. These rules keep a capability correct whether it is always on or loaded mid-run:
+
+1. **Put the resources a capability needs in a toolset it owns, or start them on first use.** [`get_toolset()`][pydantic_ai.capabilities.AbstractCapability.get_toolset] toolsets are entered when the capability becomes active, and a deferred capability's are entered only when it is [loaded](on-demand.md#connecting-waits-for-the-load). If entering one fails, the load fails with a readable error instead of ending the run. Don't start resources in `__init__`, `for_run` or `before_run`.
+2. **Treat `before_run` as a check, not as setup.** It runs only for capabilities active when the run starts, so anything the capability's tools need must also work when `before_run` never ran. Setup and teardown that must also work when the capability is loaded mid-run go in [`on_activate` and `on_deactivate`](#activation-hooks).
+3. **Put instructions that need I/O in the capability's own instructions.** A deferred capability's [instructions](#providing-instructions) are resolved when it is loaded and arrive with the load, so the I/O happens then rather than at the start of every run.
+4. **Don't block or wait for activation inside a hook.** Per-step hooks such as `before_model_request` only run once the capability is active. To branch on whether it is, read [`ctx.capability_active`][pydantic_ai.tools.RunContext.capability_active] or [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids].
+5. **Keep per-run state on the run, not the capability instance.** The instance is shared by every run of the agent; see [per-run state isolation](#per-run-state-isolation).
+
+```python {test="skip" lint="skip"}
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.toolsets import FunctionToolset
+
+
+class LedgerToolset(FunctionToolset[None]):
+    async def __aenter__(self):
+        self.session = await open_ledger_session()  # runs when the capability is activated
+        return self
+
+    async def __aexit__(self, *args):
+        await self.session.close()
+        return None
+
+
+class Ledger(AbstractCapability[None]):
+    id = 'ledger'
+    description = 'Reads and updates the ledger.'
+    defer_loading = True
+
+    def get_toolset(self):
+        return LedgerToolset()  # nothing connects until the model loads `ledger`
+```
+
+Which hook to use for what:
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] | Once per run, before any run hook | Returning a fresh instance for per-run state. Don't start resources here |
+| [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] | Once, as the run starts, for capabilities active then | Checks that concern the run as a whole. Not setup |
+| [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] | Each time the capability becomes active, including when [loaded mid-run](on-demand.md#activation-hooks) | Setup that isn't a toolset: a client, a background task, a claim on a resource |
+| [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] | When the run ends, also if it fails or is cancelled | Releasing what `on_activate` set up |
+| [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] | After the run produces a result | Changing the result. Not cleanup, as it's skipped when there's no result |
+| Owned toolset `__aenter__` | When the capability becomes active | Connections and processes the capability's tools use |
+
 ## Dynamically building a capability
 
 Capabilities can be built dynamically ahead of each agent run using a function that takes the agent [`RunContext`][pydantic_ai.tools.RunContext] and returns a capability or `None`. This is useful when the capability — its instructions, model settings, hooks, or contributed toolset — depends on information specific to a run, like its [dependencies](../dependencies.md).

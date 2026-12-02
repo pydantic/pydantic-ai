@@ -208,6 +208,27 @@ This is the same boundary as `core-boundary.md`, one level down: there, harness
 does not reimplement core semantics; here, a capability does not reimplement its
 dependency's operational policy.
 
+## Lazy Setup
+
+A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run or never. Start its resources at activation:
+
+- Put resources in a toolset the capability owns, whose `__aenter__`/`__aexit__` the framework times by activation, or start them on first use, as `PlaywrightBrowser` does. Don't start them in `__init__`, `for_run` or `before_run`. A failure to enter an owned toolset becomes a readable load failure.
+- `before_run` is a check, not setup. It never runs for a capability loaded mid-run, so whatever the tools need must also work without it, as `CapabilityCreation` does. Setup and teardown that must work then go in `on_activate`/`on_deactivate`.
+- Instructions that need I/O go in the capability's own instructions; a deferred capability's are resolved at the load.
+- Never block or wait for activation inside a hook. Read `ctx.capability_active` or `ctx.active_capability_ids` instead.
+- Per-run state lives on the run, not the shared capability instance.
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
+| `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
+| `on_deactivate` | Run end, also on failure or cancellation | Releasing what `on_activate` set up |
+| `after_run` | After the run produces a result | Changing the result, not cleanup |
+| Owned toolset `__aenter__` | At activation | Connections and processes the tools use |
+
+The core docs have the details: [Setting up lazily](https://ai.pydantic.dev/capabilities/custom/#lazy-setup).
+
 ## Composition Checks
 
 Before treating a capability as done, check how it composes with:
