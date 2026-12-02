@@ -189,7 +189,17 @@ def _messages(path: FilePath, file: BinaryContent) -> list[ModelMessage]:
     ]
 
 
-async def _probe(model: Model, path: FilePath, fmt: Format, settings: ModelSettings | None) -> Outcome:
+SERVER_FAULTS: dict[ProviderName, set[str]] = {
+    # Answered with HTTP 500 `Internal error encountered.` on every attempt, recorded on 2026-11-30 and again on
+    # 2026-12-02, where the other Office formats get a 400. Counted as a rejection, since the file can't be sent.
+    'google_vertex_interactions': {'document.xlsx'},
+}
+"""Formats a provider answers with a server error every time. Any other 5xx fails the probe rather than being pinned."""
+
+
+async def _probe(
+    model: Model, provider: ProviderName, path: FilePath, fmt: Format, settings: ModelSettings | None
+) -> Outcome:
     file = _file(fmt)
     # Core replaces a tool-returned file the adapter can't send with a note, so there's nothing to send.
     if path == 'tool_return' and unsupported_file_input(file, model.profile) is not None:
@@ -202,7 +212,10 @@ async def _probe(model: Model, path: FilePath, fmt: Format, settings: ModelSetti
             # Offered only where history calls it: given the tool next to the file, a model may call it instead.
             model_request_parameters=ModelRequestParameters(function_tools=[GET_FILE] if path == 'tool_return' else []),
         )
-    except ModelHTTPError:
+    except ModelHTTPError as e:
+        if e.status_code >= 500 and fmt.file not in SERVER_FAULTS.get(provider, set()):
+            # A one-off server fault says nothing about the file; re-record rather than pin it as a verdict.
+            raise  # pragma: no cover
         return 'rejected_by_provider'
     except ModelAPIError:
         # Any other API error, such as Pydantic AI refusing the request for a reason that isn't the file, needs a look.
@@ -244,7 +257,7 @@ async def test_probe(
         model_name=PROBE_MODELS[provider],
     )
     outcomes: dict[str, Outcome] = {
-        fmt.file: await _probe(model, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS
+        fmt.file: await _probe(model, provider, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS
     }
     key = _support_key(provider, path)
     if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
