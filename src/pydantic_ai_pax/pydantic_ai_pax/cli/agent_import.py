@@ -18,10 +18,18 @@ SPEC_SUFFIXES = ('.yaml', '.yml', '.json')
 """File extensions `--agent` reads as an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/)."""
 
 
-def import_agent(path: str) -> AbstractAgent[None, object]:
-    """Import `MODULE:ATTR`, or load an agent spec file, and return the agent instance it names.
+def is_spec_file(path: str) -> bool:
+    """Whether `path` names a YAML or JSON agent spec file rather than `MODULE:ATTR`."""
+    return Path(path).suffix.lower() in SPEC_SUFFIXES
 
-    A path ending in `.yaml`, `.yml`, or `.json` is an agent spec, built with `Agent.from_file`.
+
+def import_agent(path: str) -> tuple[AbstractAgent[None, object], str | None]:
+    """Import `MODULE:ATTR`, or load an agent spec file, and return `(agent, spec_model)`.
+
+    A path ending in `.yaml`, `.yml`, or `.json` is an agent spec, built with `Agent.from_file`; any model
+    name it declares is moved off `agent` into `spec_model` so Pax's model resolver handles `-m`, `/keys`,
+    and `/login` instead of `Agent.__aenter__` resolving it eagerly. For `MODULE:ATTR`, `spec_model` is `None`.
+
     The agent runs with `deps=None`, so one whose `deps_type` needs deps is refused here,
     before any model request.
 
@@ -31,8 +39,8 @@ def import_agent(path: str) -> AbstractAgent[None, object]:
     against the installed package instead, so it usually fails with "module not found".
     (`python -m pydantic_ai_pax` already puts it first, as for any script.)
     """
-    agent = _from_spec_file(path) if Path(path).suffix.lower() in SPEC_SUFFIXES else _from_module(path)
-    return _without_deps(path, agent)
+    agent, spec_model = _from_spec_file(path) if is_spec_file(path) else (_from_module(path), None)
+    return _without_deps(path, agent), spec_model
 
 
 def _from_module(path: str) -> AbstractAgent[None, object]:
@@ -64,14 +72,17 @@ def _from_module(path: str) -> AbstractAgent[None, object]:
     return target  # pyright: ignore[reportUnknownVariableType]
 
 
-def _from_spec_file(path: str) -> AbstractAgent[None, object]:
-    """The agent the spec file at `path` describes, naming the file in any error."""
+def _from_spec_file(path: str) -> tuple[AbstractAgent[None, object], str | None]:
+    """The agent the spec file at `path` describes, and its model name for Pax's resolver."""
     if not Path(path).is_file():
         raise FileNotFoundError(f'--agent {path}: no such agent spec file')
     try:
-        return Agent.from_file(path, defer_model_check=True)
+        agent = Agent.from_file(path, defer_model_check=True)
     except (UserError, ValidationError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(f'--agent {path}: not a valid agent spec: {exc}') from exc
+    model = agent.model if isinstance(agent.model, str) else None
+    agent.model = None
+    return agent, model
 
 
 def _without_deps(path: str, agent: AbstractAgent[None, object]) -> AbstractAgent[None, object]:

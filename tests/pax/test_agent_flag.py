@@ -62,11 +62,12 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_import_agent_resolves_instance_from_launch_directory(fixture_module: Path) -> None:
-    agent = import_agent(f'{_MODULE}:agent')
+    agent, spec_model = import_agent(f'{_MODULE}:agent')
     assert isinstance(agent, Agent)
+    assert spec_model is None
     assert sys.path[-1] == str(fixture_module)
     # A second resolution does not add the launch directory again.
-    assert import_agent(f'{_MODULE}:agent') is agent
+    assert import_agent(f'{_MODULE}:agent')[0] is agent
     assert sys.path.count(str(fixture_module)) == 1
 
 
@@ -81,7 +82,7 @@ def test_import_agent_leaves_sys_path_alone_for_an_importable_module(
     monkeypatch.setattr(sys, 'path', [str(installed), *sys.path])
     monkeypatch.delitem(sys.modules, 'clai_agent_flag_installed', raising=False)
 
-    assert isinstance(import_agent('clai_agent_flag_installed:agent'), Agent)
+    assert isinstance(import_agent('clai_agent_flag_installed:agent')[0], Agent)
     assert str(fixture_module) not in sys.path
 
 
@@ -155,7 +156,9 @@ def test_import_agent_errors(path: str, error: type[Exception], message: str) ->
 )
 @pytest.mark.usefixtures('fixture_module')
 def test_import_agent_accepts_an_agent_whose_deps_may_be_none(attr: str) -> None:
-    assert isinstance(import_agent(f'{_MODULE}:{attr}'), Agent)
+    agent, spec_model = import_agent(f'{_MODULE}:{attr}')
+    assert isinstance(agent, Agent)
+    assert spec_model is None
 
 
 @pytest.mark.parametrize(
@@ -360,12 +363,13 @@ def test_cli_terminal_opens_provider_spec_without_api_key(
 
 
 def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A spec naming a real provider model loads without its API key in the environment."""
+    """A spec naming a real provider model loads without its API key and returns its model name for Pax's resolver."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
     (tmp_path / 'provider.yml').write_text('model: anthropic:claude-sonnet-4-6\n', encoding='utf-8')
-    agent = import_agent('provider.yml')
-    assert agent.model == 'anthropic:claude-sonnet-4-6'
+    agent, spec_model = import_agent('provider.yml')
+    assert agent.model is None
+    assert spec_model == 'anthropic:claude-sonnet-4-6'
 
 
 @pytest.mark.parametrize(

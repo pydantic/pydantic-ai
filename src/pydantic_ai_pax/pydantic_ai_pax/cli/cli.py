@@ -19,7 +19,6 @@ from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
-    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
     from pydantic_ai_pax.config import Settings, UpdateChannel
     from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -196,6 +195,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
             from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
+            from pydantic_ai_pax.cli.agent_import import import_agent
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -221,7 +221,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
-        agent, spec_model = _launch_agent(args.agent)
+        agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
@@ -332,29 +332,18 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
         gc.enable()
 
 
-def _launch_agent(spec: str | None) -> 'tuple[AbstractAgent[None, object] | None, str | None]':
-    """Import `--agent`, routing a spec file's model name through Pax's resolver instead of `Agent.__aenter__`."""
-    if spec is None:
-        return None, None
-    from pydantic_ai import Agent
-    from pydantic_ai_pax.cli import agent_import
-
-    agent = agent_import.import_agent(spec)
-    if Path(spec).suffix.lower() in agent_import.SPEC_SUFFIXES and isinstance(agent.model, str):
-        assert isinstance(agent, Agent)
-        spec_model = agent.model
-        agent.model = None
-        return agent, spec_model
-    return agent, None
-
-
 def _resolve_paths(args: argparse.Namespace) -> None:
-    """Resolve `--database` and `--token-file` against the directory Pax was launched in."""
+    """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
         args.database = args.database.resolve()
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
+    if args.agent is not None:
+        from pydantic_ai_pax.cli.agent_import import is_spec_file
+
+        if is_spec_file(args.agent):
+            args.agent = str(Path(args.agent).resolve())
 
 
 def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> bool:
