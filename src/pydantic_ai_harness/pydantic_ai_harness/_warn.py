@@ -14,9 +14,12 @@ under its old name, `warn_callable_renamed` a method still callable under its ol
 from __future__ import annotations
 
 import functools
+import inspect
 import warnings
+import weakref
 from collections.abc import Callable
 from copy import copy
+from types import CodeType, FunctionType
 from typing import Literal, TypeVar
 
 from typing_extensions import TypedDict
@@ -84,7 +87,7 @@ def warn_default_changed(
         f'Pass `{option}={old!r}` to restore the previous behavior, or `{option}={new!r}` to keep '
         f'the new one and silence this warning.',
         category=HarnessDeprecationWarning,
-        stacklevel=stacklevel,
+        stacklevel=stacklevel_past_positional_shim(stacklevel),
     )
 
 
@@ -112,7 +115,7 @@ def warn_argument_renamed(owner: str, old: str, new: str, *, stacklevel: int = 3
         f'`{owner}({old}=...)` has been renamed to `{owner}({new}=...)`. '
         'Update the call; this deprecated alias will be removed in a future release.',
         category=HarnessDeprecationWarning,
-        stacklevel=stacklevel,
+        stacklevel=stacklevel_past_positional_shim(stacklevel),
     )
 
 
@@ -146,7 +149,7 @@ def warn_argument_ignored(owner: str, argument: str, fix: str, *, stacklevel: in
     warnings.warn(
         f'`{owner}({argument}=...)` is deprecated and ignored: {fix}',
         category=HarnessDeprecationWarning,
-        stacklevel=stacklevel,
+        stacklevel=stacklevel_past_positional_shim(stacklevel),
     )
 
 
@@ -175,7 +178,7 @@ def renamed_duration_limit(
         f"`{owner}(resource_limits={{'max_duration_seconds': ...}})`. "
         'Update the call; this deprecated alias will be removed in a future release.',
         category=HarnessDeprecationWarning,
-        stacklevel=stacklevel,
+        stacklevel=stacklevel_past_positional_shim(stacklevel),
     )
     renamed = copy(limits)
     renamed['max_duration_seconds'] = renamed.pop('max_duration_secs')
@@ -183,6 +186,65 @@ def renamed_duration_limit(
 
 
 _ClassT = TypeVar('_ClassT', bound=type)
+_SHIM_INIT_CODES: set[CodeType] = set()
+_CHECKED_INITS: weakref.WeakSet[FunctionType] = weakref.WeakSet()
+
+
+def stacklevel_past_positional_shim(stacklevel: int) -> int:
+    """Add one frame when `stacklevel` would blame `positional_args_deprecated`'s `__init__` wrapper.
+
+    `stacklevel` is what the caller would pass to `warnings.warn()`. Direct calls and wrapped
+    `@dataclass` subclasses have the shim frame on the stack; unwrapped subclasses (such as a
+    `@dataclass` subclass that adds positional fields) do not, so both reach the caller.
+    """
+    frame = inspect.currentframe()
+    for _ in range(stacklevel):
+        # Only unreachable when called shallower than `stacklevel` frames (e.g. top-level REPL).
+        if frame is None:  # pragma: no cover
+            return stacklevel
+        frame = frame.f_back
+    return stacklevel + 1 if frame is not None and frame.f_code in _SHIM_INIT_CODES else stacklevel
+
+
+def _wrap_init(cls: type, kept: tuple[str, ...], accepted: frozenset[str], old_order: tuple[str, ...]) -> None:
+    init = cls.__init__
+
+    def __init__(self: object, *args: object, **kwargs: object) -> None:
+        if len(kept) < len(args) <= len(old_order):
+            names = old_order[len(kept) : len(args)]
+            owner = type(self).__name__
+            _check_moved_arguments(owner, names, kept, accepted, kwargs)
+            _warn_positional_arguments(owner, names)
+            kwargs.update(zip(names, args[len(kept) :]))
+            args = args[: len(kept)]
+        init(self, *args, **kwargs)
+
+    functools.update_wrapper(__init__, init)
+    _SHIM_INIT_CODES.add(__init__.__code__)
+    _CHECKED_INITS.add(__init__)
+    setattr(cls, '__init__', __init__)
+
+
+def _maybe_wrap_subclass_init(
+    subcls: type, kept: tuple[str, ...], base_accepted: frozenset[str], old_order: tuple[str, ...]
+) -> None:
+    sub_init = subcls.__init__
+    # Non-Python `__init__` (e.g. a C `wrapper_descriptor`) cannot be inspected or weak-referenced.
+    if not isinstance(sub_init, FunctionType):  # pragma: no cover
+        return
+    _CHECKED_INITS.add(sub_init)
+    code = sub_init.__code__
+    sub_kept = code.co_varnames[1 : code.co_argcount]
+    sub_accepted = frozenset(code.co_varnames[1 : code.co_argcount + code.co_kwonlyargcount])
+    # Wrap a subclass's freshly generated `@dataclass` `__init__` when it keeps the parent's positional
+    # signature and accepts every parent field; a subclass that adds its own positional fields (or uses
+    # `*args`/`**kwargs`) keeps its own `__init__` untouched.
+    if (
+        not (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
+        and sub_kept == kept
+        and base_accepted <= sub_accepted
+    ):
+        _wrap_init(subcls, kept, sub_accepted, old_order)
 
 
 def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
@@ -195,8 +257,10 @@ def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
     keyword to the parameter that held its slot, with one warning per call. Type checkers still see the
     keyword-only signature `@dataclass` generates; this only keeps the old runtime calls working.
 
-    The wrapper adds a frame to every construction, so a warning `__post_init__` raises needs one more
-    `stacklevel` to reach the caller.
+    `@dataclass` subclasses that do not add positional fields have their generated `__init__` wrapped
+    lazily on first instantiation via `__new__`. `@dataclass` subclasses that add non-`KW_ONLY` fields
+    keep their own positional signature. Construction-time warnings use `stacklevel_past_positional_shim`
+    so both wrapped and unwrapped call paths report the caller.
 
     A name in `old_order` the constructor no longer takes stays in the list: a positional argument in its
     slot then raises `TypeError` instead of silently landing in the next field.
@@ -211,17 +275,19 @@ def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
         if old_order[: len(kept)] != kept:  # pragma: no cover
             raise TypeError(f'`{cls.__name__}` takes {kept} positionally, which `old_order` must start with.')
 
-        @functools.wraps(init)
-        def __init__(self: object, *args: object, **kwargs: object) -> None:
-            if len(kept) < len(args) <= len(old_order):
-                names = old_order[len(kept) : len(args)]
-                _check_moved_arguments(cls.__name__, names, kept, accepted, kwargs)
-                _warn_positional_arguments(cls.__name__, names)
-                kwargs.update(zip(names, args[len(kept) :]))
-                args = args[: len(kept)]
-            init(self, *args, **kwargs)
+        _wrap_init(cls, kept, accepted, old_order)
 
-        setattr(cls, '__init__', __init__)
+        # `@functools.wraps(init)` keeps `inspect.signature(cls)` showing the dataclass `__init__` signature
+        # on Python 3.11-3.12 (where `inspect` does not unwrap `__new__` to `object.__new__`), while
+        # `@dataclass` subclasses define their own `__init__` earlier in the MRO so `inspect.signature(Sub)`
+        # still sees `Sub.__init__`.
+        def __new__(subcls: type[object], *args: object, **kwargs: object) -> object:
+            if subcls.__init__ not in _CHECKED_INITS:
+                _maybe_wrap_subclass_init(subcls, kept, accepted, old_order)
+            return object.__new__(subcls)
+
+        functools.update_wrapper(__new__, init)
+        setattr(cls, '__new__', staticmethod(__new__))
         return cls
 
     return decorate

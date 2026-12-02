@@ -167,7 +167,6 @@ class Planning(AbstractCapability[AgentDepsT]):
                 'cache_ttl',
                 '`Planning` no longer places a cache breakpoint of its own: configure caching on the model instead '
                 '(such as `anthropic_cache_messages`).',
-                stacklevel=5,
             )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Planning[AgentDepsT]:

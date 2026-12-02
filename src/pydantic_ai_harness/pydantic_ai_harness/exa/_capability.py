@@ -165,7 +165,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         if self.num_results is not None:
             if self.max_results != EXA_DEFAULT_MAX_RESULTS:
                 raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
-            warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=5)
+            warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=4)
             self.max_results, self.num_results = self.num_results, None
         if not 1 <= self.max_results <= EXA_MAX_NUM_RESULTS:
             raise ValueError(f'max_results must be between 1 and {EXA_MAX_NUM_RESULTS}, got {self.max_results}')

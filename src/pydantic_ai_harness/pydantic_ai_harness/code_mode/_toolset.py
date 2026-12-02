@@ -83,7 +83,12 @@ from pydantic_ai_harness._monty_exec import (
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, renamed_duration_limit, warn_argument_renamed
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    renamed_duration_limit,
+    stacklevel_past_positional_shim,
+    warn_argument_renamed,
+)
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -130,17 +135,14 @@ _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 
 
 def monty_sandbox_from_url(
-    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str, *, stacklevel: int = 5
+    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str
 ) -> MontySandbox | None:
-    """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it.
-
-    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__` that calls this.
-    """
+    """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it."""
     if monty_sandbox_url is None:
         return monty_sandbox
     if monty_sandbox is not None:
         raise UserError('Pass `monty_sandbox` only; `monty_sandbox_url` is its deprecated form.')
-    warn_argument_renamed(owner, 'monty_sandbox_url', 'monty_sandbox', stacklevel=stacklevel)
+    warn_argument_renamed(owner, 'monty_sandbox_url', 'monty_sandbox', stacklevel=5)
     return monty_sandbox_url
 
 
@@ -170,12 +172,11 @@ def _binds(signature: inspect.Signature, *args: object, **kwargs: object) -> boo
     return True
 
 
-def as_os_handler(os_access: CodeModeOS | None, *, stacklevel: int = 4) -> AbstractOS | OsHandler | None:
+def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None:
     """Return `os_access` in the keyword-only shape Monty calls, warning once for the positional form.
 
     Called from the `__post_init__` of the dataclasses that take `os_access`, which store the result:
     their per-run copies re-run `__post_init__` and then see a handler that needs no warning.
-    `stacklevel` defaults to reporting the caller of that `__post_init__`.
     """
     if os_access is None or _is_os_handler(os_access):
         return os_access
@@ -184,7 +185,8 @@ def as_os_handler(os_access: CodeModeOS | None, *, stacklevel: int = 4) -> Abstr
         'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
         'The positional form will be removed in the next breaking release.',
         category=HarnessDeprecationWarning,
-        stacklevel=stacklevel,
+        # this function, `__post_init__`, the dataclass `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
     )
     callback: Callable[..., object] = os_access
 

@@ -57,7 +57,11 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -869,7 +873,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 '`summary_prompt` must contain a `{messages}` placeholder and no other replacement field; '
                 'write a literal brace as `{{` or `}}`. This will raise `ValueError` in a future release.',
                 HarnessDeprecationWarning,
-                stacklevel=4,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
 
     def with_focus(self, focus: str) -> SummarizingCompaction[AgentDepsT]:

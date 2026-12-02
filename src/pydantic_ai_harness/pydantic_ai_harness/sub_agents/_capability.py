@@ -23,7 +23,11 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
     RUN_OWNER,
@@ -405,7 +409,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'explicit sub-agents, use `include_self=True` to delegate to a fresh run of the agent with all '
                 'of its tools and capabilities, or use `tool_resolver` to give disk-loaded agents tools.',
                 category=HarnessDeprecationWarning,
-                stacklevel=4,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:

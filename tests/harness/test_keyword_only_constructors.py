@@ -329,3 +329,106 @@ def test_spec_loading_passes_the_subject_positionally_and_the_rest_by_keyword() 
             {'model': 'test', 'capabilities': [{'FileSystem': '.'}, {'ClearToolResults': {'max_messages': 4}}]},
             custom_capability_types=[FileSystem, ClearToolResults],
         )
+
+
+def test_a_subclass_without_new_positional_fields_keeps_the_positional_shim() -> None:
+    @dataclasses.dataclass
+    class SubShell(Shell[None]):
+        pass
+
+    @dataclasses.dataclass
+    class TaggedShell(Shell[None]):
+        _: dataclasses.KW_ONLY
+        tag: str = 'default'
+
+    class PlainSubShell(Shell[None]):
+        pass
+
+    # Signature stays keyword-only both before and after lazy wrapping.
+    assert [name for name, p in inspect.signature(SubShell).parameters.items() if p.kind is not p.KEYWORD_ONLY] == []
+    assert 'tag' in inspect.signature(TaggedShell).parameters
+
+    with pytest.warns(HarnessDeprecationWarning) as caught:
+        sub = SubShell(None, ['ls'])  # pyright: ignore[reportCallIssue]
+    assert [(str(w.message), w.filename) for w in caught] == [
+        (
+            'Passing `cwd`, `allowed_commands` positionally to `SubShell` is deprecated; pass them by keyword. '
+            'Positional arguments will stop working in 1.0.',
+            __file__,
+        )
+    ]
+    assert sub == SubShell(cwd=None, allowed_commands=['ls'])
+    assert [name for name, p in inspect.signature(SubShell).parameters.items() if p.kind is not p.KEYWORD_ONLY] == []
+
+    with pytest.warns(HarnessDeprecationWarning) as caught:
+        tagged = TaggedShell(None, ['ls'], tag='x')  # pyright: ignore[reportCallIssue]
+    assert [(str(w.message), w.filename) for w in caught] == [
+        (
+            'Passing `cwd`, `allowed_commands` positionally to `TaggedShell` is deprecated; pass them by keyword. '
+            'Positional arguments will stop working in 1.0.',
+            __file__,
+        )
+    ]
+    assert tagged == TaggedShell(cwd=None, allowed_commands=['ls'], tag='x')
+
+    with pytest.warns(HarnessDeprecationWarning) as caught:
+        plain = PlainSubShell(None, ['ls'])  # pyright: ignore[reportCallIssue]
+    assert [(str(w.message), w.filename) for w in caught] == [
+        (
+            'Passing `cwd`, `allowed_commands` positionally to `PlainSubShell` is deprecated; pass them by keyword. '
+            'Positional arguments will stop working in 1.0.',
+            __file__,
+        )
+    ]
+    assert plain == PlainSubShell(cwd=None, allowed_commands=['ls'])
+
+
+def test_construction_warnings_report_the_caller_for_direct_and_subclass_calls() -> None:
+    @dataclasses.dataclass
+    class SubShell(Shell[None]):
+        pass
+
+    @dataclasses.dataclass
+    class ExtraShell(Shell[None]):
+        tag: str = 'default'
+
+    @dataclasses.dataclass
+    class ExtraCodeMode(CodeMode[None]):
+        mount_mode: str | None = None
+
+    class VarArgsShell(Shell[None]):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            super().__init__()
+
+    # A subclass with its own positional field keeps its signature and does not hijack its own field.
+    assert [name for name, p in inspect.signature(ExtraShell).parameters.items() if p.kind is not p.KEYWORD_ONLY] == [
+        'tag'
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert ExtraShell('custom').tag == 'custom'
+        assert isinstance(VarArgsShell('ignored'), VarArgsShell)
+
+    def legacy_os(name: object, args: object, kwargs: object) -> object:
+        raise NotImplementedError
+
+    # Every lambda sits on its own line, so checking `w.lineno == build.__code__.co_firstlineno`
+    # catches an off-by-one `stacklevel` in either direction (into `_warn.py` or up to `build()`).
+    calls: tuple[Callable[[], object], ...] = (
+        lambda: Shell(cwd='.'),
+        lambda: SubShell(cwd='.'),
+        lambda: ExtraShell(cwd='.'),
+        lambda: CodeMode(os_access=legacy_os),
+        lambda: ExtraCodeMode(os_access=legacy_os),
+        lambda: CodeMode(monty_sandbox_url='http://example.test'),
+        lambda: ExtraCodeMode(monty_sandbox_url='http://example.test'),
+        lambda: CodeMode(resource_limits={'max_duration_secs': 1}),
+        lambda: ExtraCodeMode(resource_limits={'max_duration_secs': 1}),
+        lambda: SummarizingCompaction(summary_prompt='missing placeholder'),
+        lambda: SubAgents([SubAgent(_AGENT, name='helper')], inherit_tools=True),
+    )
+    for build in calls:
+        with pytest.warns(HarnessDeprecationWarning) as caught:
+            build()
+        assert [(w.filename, w.lineno) for w in caught] == [(__file__, build.__code__.co_firstlineno)]

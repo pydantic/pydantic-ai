@@ -349,7 +349,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 "`RepoContext` takes either `home_dir` or `walk_up='repo_root'` to stop the walk-up, not both."
             )
         if self.workspace_dir is not None:
-            warn_argument_ignored('RepoContext', 'workspace_dir', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=5)
+            warn_argument_ignored('RepoContext', 'workspace_dir', SET_WORKING_DIR_ON_THE_WORKSPACE)
         self._sniff_traversal_tools = (
             self.traversal_tool_names != _DEFAULT_TRAVERSAL_TOOL_NAMES
             or self.traversal_path_arg != _DEFAULT_TRAVERSAL_PATH_ARG

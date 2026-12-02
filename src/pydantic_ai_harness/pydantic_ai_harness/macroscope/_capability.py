@@ -94,7 +94,7 @@ class Macroscope(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         if self.cwd is not None:
-            warn_argument_ignored('Macroscope', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=5)
+            warn_argument_ignored('Macroscope', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
