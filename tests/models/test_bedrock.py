@@ -290,10 +290,17 @@ async def test_bedrock_openai_converse(
 
 
 @pytest.mark.parametrize(
-    'model_name', ['global.openai.gpt-5.6-sol', 'global.openai.gpt-5.6-luna', 'global.openai.gpt-5.6-terra']
+    'model_name',
+    [
+        'global.openai.gpt-5.6-sol',
+        'global.openai.gpt-5.6-luna',
+        'global.openai.gpt-5.6-terra',
+        'global.openai.gpt-6.2-sol',
+        'global.openai.gpt-6.2-astra',
+    ],
 )
 @pytest.mark.vcr(additional_matchers=['body'])
-async def test_gateway_bedrock_gpt_5_6_converse(
+async def test_gateway_bedrock_openai_converse(
     allow_model_requests: None, gateway_api_key: str | None, model_name: str
 ):
     provider = gateway_provider(

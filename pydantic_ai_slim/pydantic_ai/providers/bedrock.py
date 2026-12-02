@@ -726,6 +726,7 @@ _BEDROCK_OPENAI_30_MINUTE_CACHE_MODELS = frozenset(
         'gpt-6.1-sol',
         'gpt-6.1-terra',
         'gpt-6.2-sol',
+        'gpt-6.2-astra',
     }
 )
 
@@ -738,6 +739,7 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html
     if model_name in {
@@ -750,11 +752,12 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         'gpt-6.1-sol',
         'gpt-6.1-terra',
         'gpt-6.2-sol',
+        'gpt-6.2-astra',
     }:
         # Converse rejects `temperature`, `top_p` and `top_k` for these. Reasoning effort takes the Responses API
         # shape, `{'reasoning': {'effort': ...}}`: Converse rejects the flat `reasoning_effort` that gpt-oss takes as an
-        # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra and GPT-6.1
-        # Sol reject `effort='none'` here too, verified with live requests).
+        # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra, GPT-6.1 Sol
+        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests).
         return BedrockModelProfile(
             bedrock_disallows_sampling_settings=True,
             bedrock_supports_stop_sequences=False,
@@ -834,11 +837,13 @@ class BedrockProvider(Provider[BaseClient]):
             'deepseek': lambda model_name: _strip_builtin_tools(bedrock_deepseek_model_profile(model_name)),
             'openai': lambda model_name: merge_profile(
                 bedrock_openai_model_profile(model_name),
-                # Bedrock documents a 30-minute minimum TTL for these: GPT-6.1 Terra's is stated on its model card,
-                # which the prompt-caching page defers to for TTL, and the others' in the page's table. Other OpenAI
-                # models get automatic caching with no documented retention.
+                # Bedrock documents a 30-minute minimum TTL for these: GPT-6.1 Terra's, GPT-6.2 Sol's and GPT-6.2
+                # Astra's are stated on their model cards, which the prompt-caching page defers to for TTL, and the
+                # others' in the page's table. Other OpenAI models get automatic caching with no documented retention.
                 # https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
                 # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html
+                # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html
+                # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html
                 ModelProfile(default_cache_retention=timedelta(minutes=30))
                 if model_name in _BEDROCK_OPENAI_30_MINUTE_CACHE_MODELS
                 else None,
