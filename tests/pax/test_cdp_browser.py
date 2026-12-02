@@ -410,6 +410,8 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
         'headless',
         'chrome_path',
         'download_chrome',
+        'download_cloakbrowser',
+        'cloakbrowser',
         'chrome_sandbox',
         'user_data_dir',
         'allowed_domains',
@@ -441,7 +443,7 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.current(rows['block_private_addresses']) == 'false'
 
     for row in rows.values():
-        if row.key == 'download_chrome':
+        if row.key in ('download_chrome', 'download_cloakbrowser'):
             continue
         source.reset(row)
     assert source.settings == CDPBrowserSettings()
@@ -488,6 +490,46 @@ async def test_download_chrome_for_testing_extracts_binary(tmp_path: Path) -> No
     assert binary == tmp_path / '135.0.0.0' / rel_bin
     assert binary.is_file()
     assert binary.read_bytes() == b'#!/bin/sh\necho ok\n'
+
+
+async def test_download_cloakbrowser_extracts_binary_and_enables_flags(tmp_path: Path) -> None:
+    import io as _io
+    import tarfile
+
+    import httpx
+
+    from pydantic_ai_pax.builtin_plugins._chrome_download import (
+        _CLOAK_BUILDS,  # pyright: ignore[reportPrivateUsage]
+        cloakbrowser_platform,
+        download_cloakbrowser,
+    )
+
+    plat = cloakbrowser_platform()
+    version, archive_name, rel_bin = _CLOAK_BUILDS[plat]
+    assert archive_name.endswith('.tar.gz')
+    buf = _io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+        payload = b'#!/bin/sh\necho cloak\n'
+        info = tarfile.TarInfo(name=rel_bin)
+        info.size = len(payload)
+        info.mode = 0o755
+        tf.addfile(info, _io.BytesIO(payload))
+    tar_bytes = buf.getvalue()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=tar_bytes)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        binary = await download_cloakbrowser(tmp_path, client=client, releases_base='https://dl.example')
+
+    assert binary == tmp_path / version / rel_bin
+    assert binary.is_file()
+    assert binary.read_bytes() == b'#!/bin/sh\necho cloak\n'
+
+    loaded = await _load(_host({'chrome_path': str(binary), 'cloakbrowser': True}))
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert any(arg.startswith('--fingerprint=') for arg in browser.extra_args)
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

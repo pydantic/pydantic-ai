@@ -85,6 +85,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     preserve cookies, logins, and local storage across runs.
     """
 
+    extra_args: Sequence[str] = ()
+    """Additional command-line flags passed to Chrome on launch (e.g. CloakBrowser fingerprint flags)."""
+
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
     """The CDP commands the model may send. Defaults to `DEFAULT_ALLOWED_CDP_METHODS`."""
 
@@ -137,8 +140,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
-        # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
+        # Tuples, so list and tuple inputs compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
+        self.extra_args = tuple(self.extra_args)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )
@@ -180,6 +184,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
+            extra_args=self.extra_args,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             driver=self._driver,
@@ -196,6 +201,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | None = None,
+        extra_args: list[str] | None = None,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -210,6 +216,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
             user_data_dir=user_data_dir,
+            extra_args=() if extra_args is None else extra_args,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,

@@ -390,7 +390,7 @@ class PageDriver:
         self.ctx = ctx
         self.goal = goal
         self._history: list[str] = []
-        self._window_object_id: str | None = None
+        self._context_id: int | None = None
 
     def _text_model(self) -> DriverModel | None:
         if self.config.text_model is not None:
@@ -436,36 +436,44 @@ class PageDriver:
         except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError):
             return fallback
 
-    async def _resolve_window_id(self) -> str:
-        res = await self.tab.send('Runtime.evaluate', {'expression': 'window'})
-        result_obj = res.get('result')
-        if is_str_keyed_dict(result_obj):
-            object_id = result_obj.get('objectId')
-            if isinstance(object_id, str):
-                return object_id
-        raise CDPError(f'Could not resolve window object: {res!r}')
+    async def _resolve_context_id(self) -> int:
+        """Create an isolated JS world on the main frame so page scripts cannot see `_driver.js`."""
+        tree = await self.tab.send('Page.getFrameTree')
+        frame_tree = tree.get('frameTree')
+        frame = frame_tree.get('frame') if is_str_keyed_dict(frame_tree) else None
+        frame_id = frame.get('id') if is_str_keyed_dict(frame) else None
+        if not isinstance(frame_id, str):
+            raise CDPError(f'Could not resolve main frame id: {tree!r}')
+        world = await self.tab.send(
+            'Page.createIsolatedWorld',
+            {'frameId': frame_id, 'worldName': 'pydantic_ai_driver'},
+        )
+        ctx_id = world.get('executionContextId')
+        if isinstance(ctx_id, int):
+            return ctx_id
+        raise CDPError(f'Could not create isolated world: {world!r}')
 
     async def _call_js(self, op: str, element_id: int | None = None, value: str | None = None) -> dict[str, Any]:
         with anyio.fail_after(OP_TIMEOUT_SECONDS):
-            if self._window_object_id is None:
-                self._window_object_id = await self._resolve_window_id()
+            if self._context_id is None:
+                self._context_id = await self._resolve_context_id()
             try:
                 call_res = await self.tab.send(
                     'Runtime.callFunctionOn',
                     {
-                        'objectId': self._window_object_id,
+                        'executionContextId': self._context_id,
                         'functionDeclaration': DRIVER_JS,
                         'arguments': [{'value': op}, {'value': element_id}, {'value': value}],
                         'returnByValue': True,
                     },
                 )
             except CDPError:
-                # Navigation invalidates the window objectId; retry once with a fresh handle.
-                self._window_object_id = await self._resolve_window_id()
+                # Navigation invalidates the isolated execution context; retry once with a fresh world.
+                self._context_id = await self._resolve_context_id()
                 call_res = await self.tab.send(
                     'Runtime.callFunctionOn',
                     {
-                        'objectId': self._window_object_id,
+                        'executionContextId': self._context_id,
                         'functionDeclaration': DRIVER_JS,
                         'arguments': [{'value': op}, {'value': element_id}, {'value': value}],
                         'returnByValue': True,
@@ -522,7 +530,7 @@ class PageDriver:
             pass
         finally:
             event.cancel()
-        self._window_object_id = None
+        self._context_id = None
 
     async def _click_point(self, x: float, y: float) -> None:
         await self.tab.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})

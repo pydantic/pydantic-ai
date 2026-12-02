@@ -242,6 +242,10 @@ class FakeChrome:
             else:
                 await self._reply(message, {'frameId': PAGE_TARGET_ID})
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
+        elif method == 'Page.getFrameTree':
+            await self._reply(message, {'frameTree': {'frame': {'id': PAGE_TARGET_ID}}})
+        elif method == 'Page.createIsolatedWorld':
+            await self._reply(message, {'executionContextId': 42})
         elif method == 'Target.createTarget':
             target_id = f'extra-target-{len(self.received)}'
             await self._reply(message, {'targetId': target_id})

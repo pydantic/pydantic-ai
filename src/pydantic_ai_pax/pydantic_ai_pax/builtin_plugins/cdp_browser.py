@@ -27,7 +27,10 @@ from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.builtin_plugins._chrome_download import (
     chrome_for_testing_platform,
+    cloakbrowser_extra_args,
+    cloakbrowser_platform,
     download_chrome_for_testing,
+    download_cloakbrowser,
 )
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.models.decision_model import decision_model
@@ -54,6 +57,10 @@ class CDPBrowserSettings(BaseModel):
     chrome_path: str | None = Field(
         default=None,
         description='Path to the Chrome or Chromium binary; leave blank to use `CHROME_PATH` or auto-detect.',
+    )
+    cloakbrowser: bool = Field(
+        default=False,
+        description='Pass CloakBrowser fingerprint flags on launch (use with a CloakBrowser binary).',
     )
     chrome_sandbox: bool = Field(
         default=True,
@@ -176,6 +183,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
         profile_dir = settings.user_data_dir if settings.user_data_dir is not None else state_dir() / 'chrome-profile'
+        extra_args = cloakbrowser_extra_args(headless=settings.headless) if settings.cloakbrowser else ()
         return (
             CDPBrowser[DepsT](
                 id=CAPABILITY_ID,
@@ -185,6 +193,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
                 user_data_dir=profile_dir,
+                extra_args=extra_args,
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
                 driver=self.driver_model,
@@ -200,7 +209,10 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         source = CDPBrowserSource(self.host)
         return SettingsMenu(
             source=source,
-            actions={'download_chrome': partial(_download_chrome_action, source)},
+            actions={
+                'download_chrome': partial(_download_chrome_action, source),
+                'download_cloakbrowser': partial(_download_cloakbrowser_action, source),
+            },
         )
 
 
@@ -227,6 +239,21 @@ _ROWS: tuple[FieldRow, ...] = (
         label='Download Chrome',
         description='Download Google Chrome for Testing for this OS into Pax state and set Chrome path.',
         default='',
+    ),
+    FieldRow(
+        key='download_cloakbrowser',
+        label='Download CloakBrowser',
+        description='Download CloakBrowser (fingerprint-patched Chromium) for this OS, set Chrome path, and enable CloakBrowser flags.',
+        default='',
+    ),
+    FieldRow(
+        key='cloakbrowser',
+        label='CloakBrowser flags',
+        description='Pass CloakBrowser fingerprint flags on launch. Enabled automatically by Download CloakBrowser.',
+        default='false',
+        choices=_BOOL_CHOICES,
+        choice_labels={'true': 'on', 'false': 'off'},
+        allow_custom=False,
     ),
     FieldRow(
         key='chrome_sandbox',
@@ -286,6 +313,11 @@ class CDPBrowserSource(Generic[DepsT]):
                 return f'install ({chrome_for_testing_platform()})'
             except RuntimeError:
                 return 'unsupported OS'
+        if row.key == 'download_cloakbrowser':
+            try:
+                return f'install ({cloakbrowser_platform()})'
+            except RuntimeError:
+                return 'unsupported OS'
         if row.key == 'user_data_dir':
             return settings.user_data_dir or ''
         if row.key == 'allowed_domains':
@@ -317,7 +349,10 @@ class CDPBrowserSource(Generic[DepsT]):
         value: JsonValue = raw
         if row.key == 'allowed_domains':
             value = [part.strip() for part in raw.split(',')]
-        elif row.key in ('headless', 'chrome_sandbox', 'block_private_addresses') and raw in _BOOL_CHOICES:
+        elif (
+            row.key in ('headless', 'chrome_sandbox', 'block_private_addresses', 'cloakbrowser')
+            and raw in _BOOL_CHOICES
+        ):
             value = raw == 'true'
         data[row.key] = value
         return CDPBrowserSettings.model_validate(data)
@@ -346,6 +381,34 @@ async def _download_chrome_action(source: CDPBrowserSource[DepsT], dialogs: Dial
     if not finished or not downloaded:
         return 'Download cancelled.'
     binary = downloaded[0]
-    updated = source.settings.model_copy(update={'chrome_path': str(binary)})
+    updated = source.settings.model_copy(update={'chrome_path': str(binary), 'cloakbrowser': False})
     source.save(updated)
     return f'Downloaded Chrome for Testing to {binary} and saved Chrome path.'
+
+
+async def _download_cloakbrowser_action(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> str:
+    """Download CloakBrowser for the current OS, save its path as `chrome_path`, and enable fingerprint flags."""
+    try:
+        plat = cloakbrowser_platform()
+    except RuntimeError as exc:
+        return str(exc)
+    dest = state_dir() / 'cloakbrowser'
+    downloaded: list[Path] = []
+
+    async def task(show: Callable[[str], None]) -> None:
+        downloaded.append(await download_cloakbrowser(dest, on_status=show))
+
+    try:
+        finished = await dialogs.wait(
+            title='Download CloakBrowser',
+            description=f'Downloading CloakBrowser ({plat}) into {dest}. Press Esc to cancel.',
+            task=task,
+        )
+    except (RuntimeError, httpx.HTTPError, OSError) as exc:
+        return f'Download failed: {exc}'
+    if not finished or not downloaded:
+        return 'Download cancelled.'
+    binary = downloaded[0]
+    updated = source.settings.model_copy(update={'chrome_path': str(binary), 'cloakbrowser': True})
+    source.save(updated)
+    return f'Downloaded CloakBrowser to {binary}, saved Chrome path, and enabled CloakBrowser flags.'

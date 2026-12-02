@@ -172,6 +172,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | Path | None = None,
+        extra_args: Sequence[str] = (),
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         driver: CDPDriver | None = None,
@@ -184,6 +185,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.user_data_dir = user_data_dir
+        self.extra_args = tuple(extra_args)
         self.allowed_methods = frozenset(allowed_methods)
         self.driver = driver
         self._lazy = False
@@ -235,7 +237,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             if attach:
                 self._client, attached = await stack.enter_async_context(
                     connect_or_launch_chrome(
-                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
                         headless=effective_headless,
                         chrome_path=self.chrome_path,
                         sandbox=self.chrome_sandbox,
@@ -246,7 +248,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             else:
                 self._client = await stack.enter_async_context(
                     launch_chrome(
-                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
                         headless=effective_headless,
                         chrome_path=self.chrome_path,
                         sandbox=self.chrome_sandbox,
