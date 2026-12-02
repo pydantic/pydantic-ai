@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import TypeVar
 from uuid import uuid4
 
 import pytest
@@ -31,7 +31,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.cdp_browser import CDPBrowser
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, PeerConnection, Peers
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -109,7 +109,6 @@ _BINDING_REFUSALS: dict[str, tuple[Callable[[], AbstractCapability[None]], str]]
         'PlaywrightBrowser does not support durable execution (e.g. Temporal',
     ),
     'CDPBrowser': (CDPBrowser, 'CDPBrowser does not support durable execution (e.g. Temporal'),
-    'Peers': (lambda: Peers(InMemoryPeerNetwork()), 'Peers does not support durable execution: inbox reads'),
 }
 
 
@@ -132,6 +131,34 @@ def test_binding_to_a_durable_agent_is_refused(engine: str, capability: str) -> 
     build, message = _BINDING_REFUSALS[capability]
     with pytest.raises(UserError, match=f'^{re.escape(message)}'):
         Agent(TestModel(), name=f'{engine}_refusal', deps_type=type(None), capabilities=[build(), durability])
+
+
+class _WatchedNetwork(InMemoryPeerNetwork):
+    """An in-memory network that records each handle that joins it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.joined: list[str] = []
+
+    def join(
+        self, *, handle: str, inbox: LocalPeerInbox | None = None, workspace: str = '', title: str = ''
+    ) -> PeerConnection:
+        self.joined.append(handle)
+        return super().join(handle=handle, inbox=inbox, workspace=workspace, title=title)
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+def test_peers_is_refused_before_it_joins_its_network(engine: str) -> None:
+    """`Peers` refuses a durable agent before it takes a handle on the network, so no peer sees it."""
+    network = _WatchedNetwork()
+    with pytest.raises(UserError, match=r'^Peers does not support durable execution: inbox reads'):
+        Agent(
+            TestModel(),
+            name=f'{engine}_refusal',
+            deps_type=type(None),
+            capabilities=[Peers[None](network), _durability(engine)],
+        )
+    assert network.joined == []
 
 
 _IPYTHON_REFUSAL = "`IPythonCodeMode` is not supported under durable execution: a kernel's state cannot be replayed."
@@ -174,8 +201,11 @@ async def _refusal_from_started_run(
     return str(excinfo.value)
 
 
+T = TypeVar('T')
+
+
 @contextmanager
-def _set(variable: ContextVar[Any], value: object) -> Generator[None]:
+def _set(variable: ContextVar[T], value: T) -> Generator[None]:
     token = variable.set(value)
     try:
         yield
@@ -275,13 +305,15 @@ def test_ipython_code_mode_is_refused_in_an_aws_lambda_handler() -> None:
 @_ipython_tests
 @_needs_sdk('azure_durable_task')
 def test_ipython_code_mode_is_refused_in_an_azure_durable_task_orchestrator() -> None:
+    from durabletask import task
+
     from pydantic_ai_harness.azure_durable_task import run_durable
 
     from .azure_durable_task.worker import InMemoryWorker, completed
 
     agent, durability, _ = _agent('azure_durable_task')
 
-    def orchestrator(context: Any, payload: object) -> Generator[Any, Any, str]:
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, str]:
         return (yield from run_durable(context, lambda: _refusal(agent, durability)))
 
     worker = InMemoryWorker()
