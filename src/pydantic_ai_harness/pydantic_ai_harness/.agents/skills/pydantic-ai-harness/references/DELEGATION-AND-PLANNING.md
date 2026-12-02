@@ -197,8 +197,8 @@ Gotchas:
   `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model) is started once more without it
   (under a new run ID when recorded as a task). Under durable execution, a delegation to `self` can
   count through the engine, where an `openai-codex:` or `openai-chatgpt:` child's count fails as a
-  `UserError` and is not retried: on DBOS and Prefect always, on Temporal when `self` is the only
-  delegate or `dynamic_agents` or `task_control` is set
+  `UserError` and is not retried: on every engine when `self` is the only delegate, on DBOS and
+  Prefect always, and on Temporal also when `dynamic_agents` or `task_control` is set
   ([#14194](https://github.com/pydantic/pydantic-ai/issues/14194)). A `SubAgent.usage_limits` that
   sets the flag itself is kept and fails like a top-level run, and a remote worker applies the
   announced limits as received.
@@ -257,6 +257,11 @@ orchestrator = Agent(
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
+- Under durable execution, keep `self` as the only delegate: `delegate_task` then runs outside a durable unit on
+  every engine, and the child's requests become the parent's own units. Next to other delegates, a delegation to
+  `self` runs in a unit, which works on DBOS, Prefect and Render Workflows, and on Temporal with a `models` option.
+  AWS Lambda and Azure Durable Task raise an error, and Absurd and pgtask replay the wrong results on a retry
+  ([#13204](https://github.com/pydantic/pydantic-ai/issues/13204)).
 
 ## DelegationReports
 
@@ -518,6 +523,11 @@ Gotchas:
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
   activity.
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
+  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
+  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
+  no warning.
 
 ## See also
 
