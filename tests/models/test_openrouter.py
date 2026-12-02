@@ -75,6 +75,7 @@ with try_import() as imports_successful:
         OpenRouterModel,
         OpenRouterModelSettings,
         _map_openrouter_provider_details,  # pyright: ignore[reportPrivateUsage]
+        _map_openrouter_usage,  # pyright: ignore[reportPrivateUsage]
         _openrouter_settings_to_openai_settings,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletion,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletionChunk,  # pyright: ignore[reportPrivateUsage]
@@ -1235,6 +1236,8 @@ async def test_openrouter_google_nested_schema(allow_model_requests: None, openr
     assert [(r.provider_details or {}).get('upstream_inference_cost') for r in responses] == snapshot(
         [0.0003253, 0.0002265]
     )
+    # The fee is zero here, so the run's cost is the upstream costs' sum, which only the BYOK branch counts.
+    assert result.usage.cost == Decimal('0.0003253') + Decimal('0.0002265')
     assert result.usage == snapshot(
         RunUsage(
             details={'reasoning_tokens': 0, 'image_tokens': 0},
@@ -3644,3 +3647,39 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
+    ('usage', 'cost'),
+    [
+        pytest.param(
+            {'cost': 0.001, 'is_byok': True, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.003'),
+            id='byok-fee-plus-upstream',
+        ),
+        pytest.param(
+            {'cost': 0.001, 'is_byok': False, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.001'),
+            id='not-byok-cost-only',
+        ),
+        pytest.param({'cost': 0.001, 'is_byok': True}, Decimal('0.001'), id='byok-without-upstream'),
+    ],
+)
+def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: Decimal):
+    """`usage.cost` is OpenRouter's `cost`, plus the upstream inference cost when the key is BYOK.
+
+    A unit test rather than VCR: a recorded BYOK response has a waived (zero) fee, so it can't show the fee being added.
+    """
+    response = _OpenRouterChatCompletion.model_validate(
+        {
+            'id': 'gen-1',
+            'provider': 'OpenAI',
+            'object': 'chat.completion',
+            'created': 0,
+            'model': 'openai/gpt-4.1',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2, **usage},
+        }
+    )
+    request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
+    assert request_usage.cost == cost
