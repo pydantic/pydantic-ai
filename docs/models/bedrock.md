@@ -526,6 +526,25 @@ For more details on boto3 retry configuration, see the [AWS boto3 documentation]
 !!! note
     Unlike other providers that use httpx for HTTP requests, Bedrock uses boto3's native retry mechanisms. The retry strategies described in [Transport retries](../retries.md#transport-retries) do not apply to Bedrock.
 
+### Concurrent requests
+
+boto3 is synchronous, so `BedrockConverseModel` makes each Bedrock call, and reads each event of a streamed response, in a worker thread through [`anyio.to_thread.run_sync`][anyio.to_thread.run_sync]. These threads come from AnyIO's default thread limiter, which allows 40 at a time per event loop and is shared with everything else on that loop that runs sync code in AnyIO's worker threads, such as sync tools and other sync functions the agent runs for you, and Starlette's and FastAPI's sync endpoints. A [thread executor](../tools-advanced.md#thread-executor-for-long-running-servers) moves the agent's sync functions off the limiter, but not Bedrock's own calls. A non-streamed request holds its thread until the response arrives, and a streamed one holds a thread while it waits for each event, which is most of its life.
+
+Once all 40 are taken, a request waits for a free thread, both to be sent and to read each event of its stream. The wait counts toward [`request_timeout`](../timeouts.md#model-request-deadlines) and [`first_event_timeout`](../timeouts.md#waiting-for-the-first-event), so a healthy request can fail with [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout], and a [`FallbackModel`](overview.md#fallback-model) falls back on it. Raising `max_pool_connections` in the boto3 client's `Config` doesn't help: the requests are waiting for a thread, not a connection.
+
+To allow more requests at once, raise the limit at startup, from inside the event loop:
+
+```python {title="bedrock_thread_limit.py"}
+import anyio.to_thread
+
+
+async def main():
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 100  # (1)!
+    ...
+```
+
+1. Each event loop has its own default limiter, so set it in the loop your agents run in, such as at the top of `main()` or in your server's lifespan handler, before the requests start. The limit is the number of worker threads that can run at once, so size it for the Bedrock requests and sync functions you expect in flight together.
+
 ## Bedrock Mantle
 
 [Amazon Bedrock Mantle](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html) serves OpenAI GPT-5.x and GPT-OSS models through an OpenAI-compatible API. See [OpenAI model routes](#bedrock-openai-model-routes) for which models are also available through Converse. Use the `bedrock-mantle:` prefix:
