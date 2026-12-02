@@ -1028,7 +1028,7 @@ async def test_tool_availability_announcement_on_a_model_without_tool_addition_i
     announcement = 'The following tool(s) are now available: `later`'
 
     def later() -> str:
-        return 'later ran'
+        return 'later ran'  # pragma: no cover
 
     toolset = FunctionToolset()
 
