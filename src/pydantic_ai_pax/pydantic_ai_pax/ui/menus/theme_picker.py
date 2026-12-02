@@ -36,8 +36,8 @@ def theme_preview(name: str, *, width: int) -> str:
             for event in parser.parse_line(line):
                 renderer.render(event)
         palette = theme.current()
-        # Over another palette, the default's colours still need the terminal's own light background.
-        canvas = palette.bg if palette else theme.light_background()
+        # Over another palette, the default's colours still need the terminal's own background.
+        canvas = palette.bg if palette else (theme.reported_background() or theme.light_background())
         console.print(
             Syntax('return "ready"', 'python', theme=theme.syntax_theme(), background_color=canvas or 'default')
         )
@@ -49,8 +49,10 @@ def theme_preview(name: str, *, width: int) -> str:
         console.print('test | context: 2.4k | ready', style=theme.color(theme.MUTED))
         if palette is not None:
             background = Style(color=palette.fg, bgcolor=palette.bg)
+        elif canvas is not None:
+            background = Style(color='#000000' if theme.light_background() else '#FFFFFF', bgcolor=canvas)
         else:
-            background = Style(color='#000000', bgcolor=canvas) if canvas else Style()
+            background = Style()
     sample = Text.from_ansi(output.getvalue().rstrip('\n'))
     preview = Console(file=StringIO(), width=width, force_terminal=True, color_system='truecolor')
     with preview.capture() as capture:
