@@ -1352,14 +1352,9 @@ binds harness `Skills` with `missing_directories='skip'` and
 a file, a single skill package, or unreadable is skipped with a notice, and the
 earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, for the `/skill-name` commands and the startup notices, and
-harness reads them again at the start of every turn for the model's catalog.
-With a plugin's capability function in the run, the run's workspace is chosen
-after `Skills` reads its catalog, so `coder` reads the catalog from the project
-directory. In an untrusted folder, those skills are then offered through
-`list_skills` and `load_skill`, which read the project directory too, even when
-the function supplies a sandbox. A `/skill-name` command reads them again when it
-runs, so it sends the current `SKILL.md`, and fails with a message when the
-skill is gone.
+harness reads them again at the start of every turn for the model's catalog. A
+`/skill-name` command reads them again when it runs, so it sends the current
+`SKILL.md`, and fails with a message when the skill is gone.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
@@ -3197,6 +3192,14 @@ An entry may also be a function that takes a `RunContext` and returns a
 capability (or `None`), for tools that should only exist in some runs, or that
 read settings saved since the plugin loaded.
 
+Such a function may return a workspace of its own, such as a sandbox, so Pax
+lets a workspace it returns take over from the session's directory. If yours
+never does, you can say so by wrapping it in `WorkspacelessCapability` from
+`pydantic_ai_pax.runtime.session`. Pax then attaches the session's directory up
+front, and a run whose function returns a workspace anyway fails instead of
+running somewhere else. A plain function works too; the wrapper only rules that
+case out.
+
 Markdown in streamed answers and thinking uses OSC 8 hyperlinks for link labels
 when writing to a terminal. The URL is also shown as text. Transcript replay keeps
 hyperlinks after resize, but does not replay clipboard, title, or palette commands.
@@ -3213,10 +3216,13 @@ diffs even with `display.tool_output` off. A finished shell command always adds 
 (`⎿ exit 0 · 23 lines`, red when it fails), and a failed or refused call
 whose result a renderer does not claim gets a red row with the reason. Other shell output and grep
 results are hidden from the terminal, not from the model; in the interactive prompt, Ctrl+O shows
-a command's returned output under its row. Set `/set display.tool_output true`
-to show those details; `display.shell_lines` and `display.grep_lines` then control
-preview lengths (20 lines each by default). This setting does not suppress file
-diffs, plugin renderers, or interactive questions. With `/set display.tool_calls grouped`,
+a command's returned output under its row. Consecutive calls of the read-only file tools
+(`read_file`, `file_info`, `list_directory`, `list_files`, `find_files`, `search_files`, and
+`grep`) that no renderer claims share one `● Explored …` line there, and Ctrl+O lists them
+under it. Set `/set display.tool_output true` to show those details; `display.shell_lines`
+and `display.grep_lines` then control preview lengths (20 lines each by default). This
+setting does not suppress file diffs, plugin renderers, or interactive questions. With
+`/set display.tool_calls grouped`,
 calls no renderer claims are counted by tool on one line instead, except `edit_file` and
 `write_file`, which still print their summary and diff; `display.tool_output`
 has no effect, and anything a renderer draws ends that line.
@@ -4441,6 +4447,8 @@ with a provider, so no real model is called `add` or `settings`. `/model add`
 and `/model settings` remain as deprecated spellings.
 The list persists across sessions. The currently configured model is retained
 when upgrading; `/set model NAME` also saves the model in this list.
+Cloudflare suggestions include a representative verified set of native chat models and the Clef
+decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded.
 
 ### Terminal themes
 
@@ -4680,9 +4688,11 @@ accepted request when a turn fails or is cancelled.
 
 ## Headless CLI runs
 
-`pax -p "PROMPT" [-m PROVIDER:NAME]` runs one saved turn without an editor.
-Session and turn hooks still run; stream renderers do not. Host console output
-is suppressed, and stdout contains only the final answer. Plugin load failures
+`pax PROMPT` or `pax -p "PROMPT"` (`-p` alone reads the prompt from stdin) runs one
+saved turn without an editor. Session and turn hooks still run; stream renderers do
+not. Host console output is suppressed, and stdout contains only the final answer:
+the output as it is when it is a string, otherwise as JSON, or a JSON object with an
+`output` key under `--output-format json`. Plugin load failures
 abort the run. The `ask_user` plugin is skipped even if saved settings enable or
 replace it; this does not change those settings. `host.full_screen()` raises in
 headless mode. Plugins must not bypass the host by reading terminal input or
