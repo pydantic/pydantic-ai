@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.conftest import try_import
 
-from ._delegation import delegating, worker
+from ._delegation import delegating
 
 with try_import() as imports_successful:
     from prefect import flow
@@ -38,13 +38,22 @@ def nesting(agent_name: str, calls: list[str], nested: list[bool]) -> FunctionMo
 
 
 async def test_delegation_runs_in_a_task(prefect_test_server: None) -> None:
+    """`delegate_task` runs in a task of its own, so a plain delegate's request is made inside it."""
     calls: list[str] = []
     nested: list[bool] = []
+    worker_tasks: list[str | None] = []
+
+    def work(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        context = TaskRunContext.get()
+        worker_tasks.append(context.task.name if context is not None else None)
+        return ModelResponse(parts=[TextPart('from the worker')])
+
+    worker = Agent(FunctionModel(work), name='worker')
     agent = Agent(
         nesting('worker', calls, nested),
         name='subagents_prefect_plain',
         deps_type=type(None),
-        capabilities=[SubAgents[None](agents=[SubAgent(worker(calls))], agent_folders=None), PrefectDurability[None]()],
+        capabilities=[SubAgents[None](agents=[SubAgent(worker)], agent_folders=None), PrefectDurability[None]()],
     )
 
     @flow
@@ -52,8 +61,9 @@ async def test_delegation_runs_in_a_task(prefect_test_server: None) -> None:
         return (await agent.run('go')).output
 
     assert await run() == 'lead got: from the worker'
-    assert calls == ['lead', 'worker', 'lead']
+    assert calls == ['lead', 'lead']
     assert nested == [False, False]
+    assert worker_tasks == ['Call Tool: delegate_task']
 
 
 async def test_delegation_to_self_runs_the_child_requests_in_the_flow(prefect_test_server: None) -> None:
