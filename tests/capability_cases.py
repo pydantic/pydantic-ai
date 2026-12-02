@@ -222,7 +222,9 @@ class DurableSteps:
     """The requests the calls make once each, as the built-in engines' suites count them in `REQUESTS`: a case's
     stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
-    def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd']) -> tuple[str, ...]:
+    def for_engine(
+        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask']
+    ) -> tuple[str, ...]:
         """The units the calls record under `engine`."""
         match engine:
             case 'dbos':
@@ -235,6 +237,8 @@ class DurableSteps:
                 return self.aws_lambda
             case 'absurd':
                 return self.absurd
+            case 'pgtask':
+                return self.pgtask
 
 
 @dataclass(frozen=True)
