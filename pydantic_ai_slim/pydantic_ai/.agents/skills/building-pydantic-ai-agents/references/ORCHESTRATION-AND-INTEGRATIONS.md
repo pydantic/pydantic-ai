@@ -24,11 +24,15 @@ Delegating tools and output functions must be `async def` and use `await delegat
 
 Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
 application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
-`ctx.prompt` (the parent run's user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`; pass parts through as a list with your label as a text part), labelled as the user's, rather than relying on the parent's paraphrase.
-Word the parent's guidance as coming from the parent ("The parent agent asks you to research ..."), and keep it, like
-any other run-time text, out of the delegate's `instructions=` and system prompt, which are the application's voice: a
-delegate that treats whatever the parent model wrote as the application's rules also inherits anything the parent was
-talked into.
+`ctx.prompt`, labelled as the user's, rather than relying on the parent's paraphrase. `ctx.prompt` is the parent run's
+user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`. Word the
+parent's guidance as coming from the parent ("The parent agent asks you to research ..."). Label each with a tag
+registered once at module level (`pydantic_ai.framing.register_tag('user_request')` and
+`register_tag('parent_request')`) and render it with `wrap(tag, body)`, not an f-string, so neither can close the
+other's frame or forge `<system>`; when `ctx.prompt` is a list, `wrap` its `str` parts and pass the other parts
+through unchanged. Keep both, like any other run-time text, out of the delegate's `instructions=` and system prompt,
+which are the application's voice: a delegate that treats whatever the parent model wrote as the application's rules
+also inherits anything the parent was talked into.
 
 Good split:
 
