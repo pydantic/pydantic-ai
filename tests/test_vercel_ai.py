@@ -351,11 +351,11 @@ def _streaming_tool_history_body(part: dict[str, object]) -> dict[str, object]:
 
 @pytest.mark.parametrize('dynamic', [False, True])
 def test_build_run_input_accepts_raw_input_and_input_encoding_on_input_streaming_parts(dynamic: bool):
-    """AI SDK 7 sends `rawInput`/`inputEncoding` on an `input-streaming` tool part; history carrying them must validate.
+    """An `input-streaming` tool part carrying `rawInput` and `inputEncoding` validates, in both part families.
 
-    A turn interrupted while tool arguments were still streaming leaves the part in
-    `input-streaming` with both fields set, and `useChat` sends it back with the next message.
-    Both fields are spec-defined on this state only, so they are accepted but not acted on.
+    The AI SDK sends the part back this way when the user stopped the turn while the call's arguments were still
+    streaming. It sets `inputEncoding` only when the server's stream declared one, which Pydantic AI's never does, so
+    the real-client round trip in `tests/ui_roundtrip` covers `rawInput` alone.
     """
     part: dict[str, object] = {
         'type': 'dynamic-tool' if dynamic else 'tool-lookup',
@@ -375,48 +375,6 @@ def test_build_run_input_accepts_raw_input_and_input_encoding_on_input_streaming
     assert isinstance(parsed_part, DynamicToolInputStreamingPart if dynamic else ToolInputStreamingPart)
     assert parsed_part.raw_input == '{"query": "par'
     assert parsed_part.input_encoding == 'json'
-
-
-async def test_post_chat_accepts_interrupted_streaming_history_with_raw_input():
-    """The same history reaches `Agent` through the adapter instead of failing request validation with a 422."""
-    part: dict[str, object] = {
-        'type': 'tool-lookup',
-        'toolCallId': 'call_1',
-        'state': 'input-streaming',
-        'input': {'query': 'par'},
-        'rawInput': '{"query": "par',
-        'inputEncoding': 'json',
-    }
-    data = _streaming_tool_history_body(part)
-
-    async def receive() -> dict[str, Any]:
-        return {'type': 'http.request', 'body': json.dumps(data).encode('utf-8')}
-
-    starlette_request = Request(
-        scope={
-            'type': 'http',
-            'method': 'POST',
-            'headers': [(b'content-type', b'application/json')],
-        },
-        receive=receive,
-    )
-
-    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=Agent(model=TestModel()))
-
-    assert isinstance(response, StreamingResponse)
-
-    chunks: list[str | dict[str, Any]] = []
-
-    async def send(data: MutableMapping[str, Any]) -> None:
-        body = cast(bytes, data.get('body', b'')).decode('utf-8').strip().removeprefix('data: ')
-        if not body:
-            return
-        if body == '[DONE]':
-            chunks.append('[DONE]')
-
-    await response.stream_response(send)
-
-    assert chunks == ['[DONE]']
 
 
 @pytest.mark.parametrize('dynamic', [False, True])
