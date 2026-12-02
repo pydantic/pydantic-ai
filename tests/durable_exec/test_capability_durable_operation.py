@@ -2146,6 +2146,37 @@ async def test_decorated_model_request_hook_round_trips_request_only_mutation() 
     assert sent_request.parts[0].content == 'replaced'
 
 
+class EnqueueInBeforeModelRequest(AbstractCapability[Any]):
+    id = 'enqueue_before_model'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue('later')
+        return request_context  # pragma: no cover
+
+
+async def test_decorated_model_request_hook_rejects_enqueue() -> None:
+    """A durable model request hook gets the guarded run context, like every other durable unit.
+
+    The unit's recorded result is replayed without re-running the hook, so an enqueued message would
+    reach the model on the first run and be dropped on replay.
+    """
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='enqueue_before_model',
+        capabilities=[EnqueueInBeforeModelRequest(), RecordingDurability()],
+    )
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('test')
+
+    assert str(exc_info.value) == snapshot(
+        "`ctx.enqueue()` is not supported inside a durable unit: the durable runtime replays the unit's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from journal-level code instead."
+    )
+
+
 class RecordModelInBeforeModelRequest(AbstractCapability[Any]):
     id = 'record_model'
 

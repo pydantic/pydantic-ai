@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, replace
-from functools import update_wrapper, wraps
+from functools import partial, update_wrapper, wraps
 from typing import Any, Generic, ParamSpec, TypeVar, cast, get_type_hints
 
 from pydantic_ai._function_schema import (
@@ -239,6 +239,27 @@ def durable_operation_dispatch(
     if agent is not None and any(leaf is capability for leaf in leaf_capabilities(agent.root_capability)):
         return dispatcher
     return None
+
+
+def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
+    """Whether `function` is a capability's `@durable_operation` method, bound or bound through one `functools.partial`, that the current run dispatches as its own durable unit."""
+    target: object = function
+    bound_args: tuple[object, ...] = ()
+    if isinstance(target, partial):
+        partial_function = cast('partial[object]', target)
+        target = partial_function.func
+        bound_args = (*partial_function.args, *partial_function.keywords.values())
+    capability = getattr(target, '__self__', None)
+    marker = get_durable_operation_marker(target)
+    if marker is None or not isinstance(capability, AbstractCapability):
+        return False
+    # As `_call_durable_operation` finds it: an explicit run context argument, else the ambient one.
+    ctx: RunContext[Any] | None = get_current_run_context()
+    for value in bound_args:
+        if isinstance(value, RunContext):
+            ctx = cast(RunContext[Any], value)
+            break
+    return ctx is not None and durable_operation_dispatch(ctx, capability.id, marker.name) is not None
 
 
 def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
