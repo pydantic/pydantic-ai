@@ -192,7 +192,7 @@ async def test_the_flow_polls_until_the_answer_arrives(
     monkeypatch.setattr(external_events, 'sleep', approve_instead_of_sleeping)
 
     assert await _run(_agent(records, timeout=timeout)) == 'success: deleted a.txt'
-    assert slept == [external_events._POLL_INTERVAL_SECONDS]  # pyright: ignore[reportPrivateUsage]
+    assert slept == [2.0]
 
 
 async def test_an_answer_from_ask_does_not_wait() -> None:
