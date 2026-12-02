@@ -100,10 +100,10 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     async def _server_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """The server's tools as a native call would find them: after the run's `prepare_tools` filters."""
         toolset: Any = self.wrapped
-        parent = ctx.tool_manager
         # Not yet set while the run's first step collects its tools, when only the bridge's presence is decided.
-        if parent is not None and parent.root_capability is not None:
-            toolset = PreparedToolset(self.wrapped, parent.root_capability.prepare_tools)
+        root_capability = ctx.tool_manager.root_capability if ctx.tool_manager is not None else None
+        if root_capability is not None:
+            toolset = PreparedToolset(self.wrapped, root_capability.prepare_tools)
         tools = await toolset.get_tools(ctx)
         # The capability offers no native MCP tool at `'none'`, so a local tool never steps aside for one.
         return {
