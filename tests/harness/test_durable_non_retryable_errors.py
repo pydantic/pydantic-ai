@@ -149,7 +149,7 @@ def failing_tool_agent(
 ) -> tuple[Agent[None, str], list[str]]:
     """An agent whose `act` tool raises `make_error()`, and the record of each time the tool ran."""
     calls: list[str] = []
-    agent = Agent(FunctionModel(tool_then_text), name=name, capabilities=[capability])
+    agent = Agent(FunctionModel(tool_then_text), name=name, deps_type=type(None), capabilities=[capability])
 
     @agent.tool_plain
     def act() -> str:
