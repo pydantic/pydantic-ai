@@ -43,7 +43,7 @@ def _build_run_context() -> RunContext[Any]:
     ('query', 'description'),
     [
         ('прогноз погоды', 'Получить прогноз погоды для города.'),
-        ('ını hava durumu', 'Şehir için hava durumu tahmini.'),
+        ('şehir için durum', 'Şehir için durum tahmini.'),
         ('πρόγνωση καιρού', 'Λήψη πρόγνωσης καιρού για μια πόλη.'),
     ],
 )
