@@ -524,7 +524,7 @@ Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromp
 
 Some state lives outside the agent and changes during a conversation: the state of the UI the user is looking at, a document your application has open, a tool's structured result. Re-sending it in full every turn costs its whole size each time, replacing it rewrites earlier history and busts the prompt cache, and writing it into the [instructions](#providing-instructions) from `deps` gives client-supplied data the application's voice.
 
-Values go in state, not in instructions. Instructions say how the agent should behave, and stay the same while what they're about changes; the current value of something goes in state, which Pydantic AI records, compares and renders for you. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state], next to your [`@agent.instructions`][pydantic_ai.agent.Agent.instructions]:
+Values go in state, not in instructions. A value your code reads at run time rather than writes itself, such as the user's name, a UI's state or a document's contents, belongs in state, even when it doesn't change. Instructions say how the agent should behave, and stay the same while what they're about changes; state, which Pydantic AI records, compares and renders for you, says what things currently are. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state], next to your [`@agent.instructions`][pydantic_ai.agent.Agent.instructions]:
 
 ```python {title="agent_state.py"}
 from pydantic_ai import Agent, RunContext
@@ -542,7 +542,7 @@ print(result.output)
 #> success (no tool calls)
 ```
 
-1. `authority` is required: it says whose words the value is, which the framework can't tell. A value from the user's client, or about the user, is `'user'`, and one a server or tool reported is `'none'`; `'operator'`, which sends the value as a mid-conversation system message, is for state your own code produces.
+1. `authority` is required: it says whose words the value is, which the framework can't tell. Anything the user wrote or controls, such as their name (even one typed at sign-up) or a UI's state, is `'user'`, and a value a server or tool reported is `'none'`; `'operator'`, which sends the value in the application's voice with system authority, is for state your own code decides.
 2. The key is the function's name, `current_user`, the way a tool's name is; pass `key=` to choose another. Like an instructions function, it can be sync or async and can leave out the [`RunContext`][pydantic_ai.tools.RunContext]. Registering two functions for the same key raises a `UserError`.
 
 _(This example is complete, it can be run "as is")_
@@ -584,7 +584,7 @@ print(current.text)
 #> {"milk":1,"eggs":12}
 ```
 
-1. State from the user's client belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` has no default authority: `'operator'` sends the value as a mid-conversation system message, so keep that for state your own code produces.
+1. A cart the user fills belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` has no default authority: `'operator'` sends the value in the application's voice with system authority, so keep that for state your own code decides.
 2. Nothing changed, so nothing is added to the history.
 3. Every statement stores the full value, so reading it back is looking up the last one.
 
@@ -597,7 +597,7 @@ Each key is its own stream in the history, recorded as a [`StatePart`][pydantic_
 - **The full value comes back every so often.** After eight changes in a row the next statement is the full value, so the model never has to apply more than a few patches in its head, and again after a [compaction](../message-history.md#compact-when-the-context-window-fills) or a history processor that drops a statement, so the history after it stands on its own.
 - **Leaving a key out withdraws it.** A key a capability stated before and doesn't state now, or states as `None`, is withdrawn: the model is told that its earlier values no longer apply.
 
-A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's a mid-conversation system message; below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
+A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's a `<system>` block in the user turn, in the application's voice, which the model is told has system authority, on every model: the system channel holds instructions only, and state is part of the conversation, as Claude Code's `<system-reminder>` blocks are. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. Either way, a statement is its own part, after the user's text in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
 
 To state state from your own capability, return a mapping from `get_state()`. Values are text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or anything Pydantic can serialize to JSON:
 

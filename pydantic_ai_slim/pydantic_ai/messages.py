@@ -5731,8 +5731,10 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     with [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue], and the same recording applies.
 
     The part reaches the model by its [authority][pydantic_ai.messages.Authority], which its source gives it: at
-    `'operator'` as a mid-conversation system message, below it as framed data on the user channel behind a note saying
-    where it came from, never in the application's voice.
+    `'operator'` as a `<system>` block in the user turn, in the application's voice with system authority, on every
+    model (the system channel holds instructions only), and below it as framed data on the user channel behind a note
+    saying where it came from, never in the application's voice. Either way it's its own part after the user's text in
+    the request it's recorded in.
 
     Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
     (`namespace`, `name`, `tag` and `note`), for a kind of state with its own frame tag and note. Statements are tracked
@@ -5822,11 +5824,8 @@ class _RenderedStatePart(StatePart, _register=False):
     form: Literal['full', 'diff', 'json-patch'] = 'full'
     """What the model is sent: the full value, a unified diff or a JSON Patch."""
 
-    inline_system: bool = True
-    """Whether the model supports mid-conversation system messages, which words a withdrawal's note."""
-
     @classmethod
-    def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch'], inline_system: bool = True) -> Self:
+    def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch']) -> Self:
         """`part` as it's rendered in `form`."""
         return cls(
             key=part.key,
@@ -5843,7 +5842,6 @@ class _RenderedStatePart(StatePart, _register=False):
             rendering=part.rendering,
             kind=part.kind,
             form=form,
-            inline_system=inline_system,
         )
 
 

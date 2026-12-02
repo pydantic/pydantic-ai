@@ -1783,7 +1783,9 @@ async def test_connect_seeds_each_state_statement_in_full_with_a_withdrawal_kept
             ),
             (
                 'user',
-                ['<system><pyai:context id="state:cart">\nThis context has been withdrawn.\n</pyai:context></system>'],
+                [
+                    '<system><pyai:context id="state:cart">\nThis context has been withdrawn, and the withdrawal stays in effect until replaced again.\n</pyai:context></system>'
+                ],
             ),
             (
                 'user',

@@ -73,10 +73,11 @@ class ContextState(AbstractCapability[AgentDepsT]):
     """The [authority][pydantic_ai.messages.Authority] the state is stated with. Required: who the state comes from is
     the one thing the framework can't tell.
 
-    State that comes from the user's client, such as a UI's, should be `'user'`: the model then reads it as data the
-    application attached on the user's behalf, never as the application's own words. Use `'none'` for state a server or
-    tool reported. At `'operator'` it goes out as a mid-conversation system message, so only use it for state your own
-    code produces.
+    Anything the user wrote or controls, such as their name (even one typed at sign-up) or the state of a UI, should be
+    `'user'`: the model then reads it as data the application attached on the user's behalf, never as the
+    application's own words. Use `'none'` for state a server or tool reported. At `'operator'` it goes out as a
+    `<system>` block in the user turn, in the application's voice with system authority, so only use it for state your
+    own code decides.
     """
 
     render: Callable[[Any], StructuredContent] | None = None

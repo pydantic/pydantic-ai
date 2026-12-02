@@ -173,6 +173,16 @@ class LookalikeNaming(TypedDict, total=False):
     frame_tag: str
 
 
+@dataclass(repr=False)
+class UserTurnSystemPromptPart(SystemPromptPart):
+    """A statement of state at `'operator'` authority, as `render_capability_part` renders it.
+
+    Every profile sends it as a `<system>` block in the user turn, behind the announcement of what those blocks mean,
+    rather than as a mid-conversation system message, so the system channel holds instructions only (550 A). Made
+    fresh on every request and never stored.
+    """
+
+
 @dataclass(frozen=True)
 class RenderedCapabilityPart:
     """What a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] reaches the model as, within one `prepare_messages` pass.
@@ -281,18 +291,17 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
     it; `prepare_messages` renders a change as a `_RenderedStatePart` with the form it takes after the statements
     the model has.
 
-    - `'operator'`: a system message with a `<pyai:context>` element for the value, a `<pyai:context_diff>` for a change
-      and a withdrawal sentence, each with the id `state:<key>`.
+    - `'operator'`: a `<system>` block in the user turn (a `UserTurnSystemPromptPart`) with a `<pyai:context>` element
+      for the value, a `<pyai:context_diff>` for a change and a withdrawal sentence, each with the id `state:<key>`.
     - Below it: framed data on the user channel behind a note, never in the application's voice.
     """
     form = part.form if isinstance(part, _RenderedStatePart) else 'full'
-    inline_system = part.inline_system if isinstance(part, _RenderedStatePart) else True
     authority = effective_authority(part)
     withdrawn = part.content is None
     if authority == 'operator':
         element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
         if withdrawn:
-            text = _context_element(element_id, _withdrawal_text(inline_system=inline_system))
+            text = _context_element(element_id, _withdrawal_text(inline_system=False))
         elif form == 'full':
             text = f'{_context_element(element_id, part.text or "")}\n{_SUPERSESSION_SENTENCE}'
         else:
@@ -302,7 +311,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
                 id=element_id,
                 format='json-patch' if form == 'json-patch' else None,
             )
-        system = SystemPromptPart(text, timestamp=part.timestamp)
+        system = UserTurnSystemPromptPart(text, timestamp=part.timestamp)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     assert part.rendering.tag is not None
     attrs: dict[str, str | None] = {'key': part.key}

@@ -3128,8 +3128,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     ) -> Callable[[StateFunc[AgentDepsT]], StateFunc[AgentDepsT]]:
         """Decorator to register a function that returns the current value of a piece of state the model sees.
 
-        Values go in state, not in instructions: the instructions say how the agent behaves, and stay the same while
-        the state they're about changes. The function is called before each model request, and Pydantic AI records
+        Values go in state, not in instructions: a value your code reads at run time rather than writes itself, such as
+        the user's name, a UI's state or a document's contents, belongs in state even when it doesn't change. The
+        instructions say how the agent behaves, and stay the same while what they're about changes. The function is
+        called before each model request, and Pydantic AI records
         what changed in the message history as [`StatePart`][pydantic_ai.messages.StatePart]s, as
         [`ContextState`][pydantic_ai.capabilities.ContextState], which this builds, describes: a value that didn't
         change adds nothing, and a change is appended rather than rewriting what the model saw before.
@@ -3150,10 +3152,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         ```
 
         Args:
-            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for state
-                from the user's client, such as a UI's, `'none'` for state a server or tool reported, and
-                `'operator'` only for state your own code produces, which goes out as a mid-conversation system
-                message. Required, as on [`ContextState`][pydantic_ai.capabilities.ContextState.authority].
+            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
+                anything the user wrote or controls, such as their name or a UI's state, `'none'` for state a server or
+                tool reported, and `'operator'` only for state your own code decides, which goes out as a `<system>`
+                block in the user turn with system authority. Required, as on
+                [`ContextState`][pydantic_ai.capabilities.ContextState.authority].
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
 
         Raises:

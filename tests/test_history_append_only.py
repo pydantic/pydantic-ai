@@ -251,11 +251,14 @@ def look_up_archive(topic: str) -> str:
     return 'Nothing archived.'  # pragma: no cover
 
 
-def _changing_cart(authority: Authority) -> Fixture:
-    """`ContextState` over a cart the conversation's tool calls add to, big enough that a change is a patch."""
+def _changing_cart(authority: Authority, *, items: int = 15) -> Fixture:
+    """`ContextState` over a cart the conversation's tool calls add to, big enough that a change is a patch.
+
+    With no `items`, the cart is empty, so there's no state until the first tool call adds to it.
+    """
 
     def build(_: Path) -> list[AbstractCapability[Any]]:
-        cart: dict[str, Any] = {'items': [f'item {i}' for i in range(15)]}
+        cart: dict[str, Any] = {'items': [f'item {i}' for i in range(items)]}
 
         def add_to_cart(item: str) -> str:
             """Add an item to the cart."""
@@ -263,7 +266,7 @@ def _changing_cart(authority: Authority) -> Fixture:
             return 'Added.'
 
         return [
-            ContextState(key='cart', value=lambda ctx: cart, authority=authority),
+            ContextState(key='cart', value=lambda ctx: cart if cart['items'] else None, authority=authority),
             Toolset(FunctionToolset([add_to_cart], id='cart_tools')),
         ]
 
@@ -281,6 +284,9 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
         f'ContextState(authority={authority!r})': (_changing_cart(authority), _CART_SCENARIO)
         for authority in ('operator', 'user', 'none')
     },
+    # Operator state first stated mid-run, after a tool result: its `<system>` block in the user turn brings the
+    # announcement of what those blocks mean, on every model (550 A), and the earlier requests are still repeated.
+    "ContextState(authority='operator', first stated mid-run)": (_changing_cart('operator', items=0), _CART_SCENARIO),
     # Two deferred capabilities, the first loaded, with tools declared out of name order: the loaded tools
     # must keep the order their deferred entries were sent in, ahead of the other capability's.
     'Capability(defer_loading=True)': (

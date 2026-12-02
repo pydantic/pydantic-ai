@@ -378,7 +378,7 @@ def has_state_parts(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-def project_state(messages: list[ModelMessage], *, inline_system: bool) -> list[ModelMessage]:
+def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` with each `StatePart` in the post-compaction window as the form the model is sent it in.
 
     Statements before the latest compaction are left out: the compaction ended them, and every live key was stated
@@ -404,30 +404,22 @@ def project_state(messages: list[ModelMessage], *, inline_system: bool) -> list[
         for part_index, part in enumerate(message.parts):
             if not isinstance(part, StatePart):
                 parts.append(part)
-            elif (index, part_index) >= start and (
-                rendered := _projected(part, last, fold, inline_system=inline_system)
-            ) is not None:
+            elif (index, part_index) >= start and (rendered := _projected(part, last, fold)) is not None:
                 parts.append(rendered)
         projected.append(replace(message, parts=parts))
     return projected
 
 
-def _projected(
-    part: StatePart, last: dict[StateKey, StatePart], fold: StateFold, *, inline_system: bool
-) -> StatePart | None:
+def _projected(part: StatePart, last: dict[StateKey, StatePart], fold: StateFold) -> StatePart | None:
     """What `part` is sent as after the statements `fold` holds, or `None` to leave it out."""
     if part.on_change == 'rewrite' or last[state_key(part)].on_change == 'rewrite':
         if part is not last[state_key(part)] or part.content is None:
             return None
         fold.apply(part)
-        return _RenderedStatePart.of(part, form='full', inline_system=inline_system)
+        return _RenderedStatePart.of(part, form='full')
     previous = fold.apply(part)
     if part.content is None:
-        return (
-            _RenderedStatePart.of(part, form='full', inline_system=inline_system)
-            if previous is not None and previous.text is not None
-            else None
-        )
+        return _RenderedStatePart.of(part, form='full') if previous is not None and previous.text is not None else None
     form = change_format(part)
     if (
         form is not None
@@ -435,5 +427,5 @@ def _projected(
         and previous.hash == part.base_hash
         and previous.authority == effective_authority(part)
     ):
-        return _RenderedStatePart.of(part, form=form, inline_system=inline_system)
-    return _RenderedStatePart.of(part, form='full', inline_system=inline_system)
+        return _RenderedStatePart.of(part, form=form)
+    return _RenderedStatePart.of(part, form='full')

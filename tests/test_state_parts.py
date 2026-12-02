@@ -269,7 +269,7 @@ async def test_unchanged_state_records_nothing_and_a_change_is_recorded_with_its
     ]
 
 
-async def test_state_at_operator_authority_is_a_system_message():
+async def test_state_at_operator_authority_is_a_system_block_in_the_user_turn():
     received = Received()
     agent = state_agent(received, authority='operator')
     deps = Deps(cart())
@@ -277,14 +277,18 @@ async def test_state_at_operator_authority_is_a_system_message():
     deps.state = cart(qty=30)
     await agent.run('Two', deps=deps, message_history=first.all_messages())
 
-    (full,) = [part for part in received.messages[0][-1].parts if isinstance(part, SystemPromptPart)]
-    assert full.content.startswith('<pyai:context id="state:cart">\n{"items"')
-    assert full.content.endswith(
-        'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.'
+    # Not a system message, even on a profile with a mid-conversation system role: the system channel holds
+    # instructions only (550 A). It's its own user part, after the user's text.
+    for request in (received.messages[0][-1], received.messages[1][-1]):
+        assert not any(isinstance(part, SystemPromptPart) for part in request.parts)
+    full = received.texts(0)[1]
+    assert full.startswith('<system><pyai:context id="state:cart">\n{"items"')
+    assert full.endswith(
+        'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.</system>'
     )
     assert received.texts(1) == [
         'Two',
-        '<pyai:context_diff id="state:cart" format="json-patch">\n[{"op":"replace","path":"/items/3/qty","value":30}]\n</pyai:context_diff>',
+        '<system><pyai:context_diff id="state:cart" format="json-patch">\n[{"op":"replace","path":"/items/3/qty","value":30}]\n</pyai:context_diff></system>',
     ]
 
 
@@ -336,7 +340,7 @@ async def test_a_diff_at_operator_authority_and_a_structured_value_that_is_not_p
     change = records(fourth.all_messages())[-1]
     # Its text isn't plain JSON, so it's a unified diff of that text.
     assert change.change is not None and change.change.startswith('--- before')
-    assert received.texts(-1)[1].startswith('<pyai:context_diff id="state:cart">\n--- before')
+    assert received.texts(-1)[1].startswith('<system><pyai:context_diff id="state:cart">\n--- before')
 
 
 async def test_withdrawal_and_an_empty_value():
@@ -364,18 +368,19 @@ async def test_withdrawal_and_an_empty_value():
     assert StatePart.current(fourth.all_messages(), 'cart') is not None
 
 
-async def test_withdrawal_at_operator_authority_and_without_inline_system_messages():
-    for profile, sentence in [
-        (INLINE, 'This context has been withdrawn.'),
-        (ModelProfile(supports_inline_system_prompts=False), 'withdrawal stays in effect'),
-    ]:
+async def test_withdrawal_at_operator_authority_with_and_without_inline_system_messages():
+    for profile in (INLINE, ModelProfile(supports_inline_system_prompts=False)):
         received = Received()
         agent = state_agent(received, authority='operator', profile=profile)
         deps = Deps({'a': 1})
         first = await agent.run('One', deps=deps)
         deps.state = None
         await agent.run('Two', deps=deps, message_history=first.all_messages())
-        assert sentence in ' '.join(received.texts(1))
+        # A `<system>` block either way, so it says the withdrawal stays in effect.
+        assert received.texts(1)[-1] == (
+            '<system><pyai:context id="state:cart">\nThis context has been withdrawn, and the withdrawal stays in effect '
+            'until replaced again.\n</pyai:context></system>'
+        )
 
 
 async def test_a_key_a_capability_stops_stating_is_withdrawn_and_other_keys_stay():
@@ -803,7 +808,7 @@ async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authorit
     assert authorities['own'] == ('operator', 'OperatorSource')
     texts = received.texts(0)
     assert any(text == '<state key="client">client text</state>' for text in texts)
-    assert any(text.startswith('<pyai:context id="state:own">') for text in texts)
+    assert any(text.startswith('<system><pyai:context id="state:own">') for text in texts)
 
     # A source above the ceiling is capped, as `ctx.enqueue` caps a part.
     capped_agent = Agent(
@@ -909,7 +914,7 @@ async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_i
         # Asked once, for the request after the load, which is the first to state it.
         assert len(calls) == 1
         assert not any('state:doc' in text for text in received.texts(0))
-        assert any(text.startswith('<pyai:context id="state:doc">') for text in received.texts(1))
+        assert any(text.startswith('<system><pyai:context id="state:doc">') for text in received.texts(1))
         assert [part.content for part in records(result.all_messages())] == ['The document.']
 
 
@@ -1026,8 +1031,8 @@ async def test_a_state_part_subclass_and_the_core_kind_have_their_own_ids_in_the
         ],
     )
     await agent.run('One', deps=Deps('shop cart'))
-    contexts = [text.split('\n')[0] for text in received.texts(0) if text.startswith('<pyai:context')]
-    assert contexts == ['<pyai:context id="shop.cart:cart">', '<pyai:context id="state:cart">']
+    contexts = [text.split('\n')[0] for text in received.texts(0) if text.startswith('<system><pyai:context')]
+    assert contexts == ['<system><pyai:context id="shop.cart:cart">', '<system><pyai:context id="state:cart">']
 
 
 async def test_a_combined_capability_that_overrides_get_state_says_what_it_states():
@@ -1192,7 +1197,7 @@ async def test_agent_state_takes_an_explicit_key_and_sync_or_async_functions_wit
     texts = received.texts(0)
     assert '<state key="weather">{"sky":"clear"}</state>' in texts
     assert '<state key="cart_contents">{"items":["milk"]}</state>' in texts
-    assert any(text.startswith('<pyai:context id="state:mode">\nshopping\n') for text in texts)
+    assert any(text.startswith('<system><pyai:context id="state:mode">\nshopping\n') for text in texts)
 
 
 def test_agent_state_requires_an_authority_and_a_key_once():
@@ -1310,14 +1315,88 @@ async def test_every_adapter_sends_state_statements_in_the_channel_of_their_auth
         text = '\n'.join(block.value for message in wire for block in message.blocks)
         assert f'key="{authority}_state"' in text or authority == 'operator'
         if authority == 'operator':
-            # The application's voice: system messages where the provider has them, `<system>` blocks where it doesn't.
-            assert f'<pyai:context id="state:{authority}_state">' in text + json.dumps(body.system)
-            assert f'<pyai:context_diff id="state:{authority}_state" format="json-patch">' in text + json.dumps(
-                body.system
-            )
+            # The application's voice, as a `<system>` block in the user turn on every provider, never in the system
+            # prompt or a system message: the system channel holds instructions only (550 A).
+            carrying = [
+                message
+                for message in wire
+                if f'id="state:{authority}_state"' in ''.join(block.value for block in message.blocks)
+            ]
+            assert {message.role for message in carrying} == {case.baseline[0].role}
+            assert f'<pyai:context id="state:{authority}_state">' in text
+            assert f'<pyai:context_diff id="state:{authority}_state" format="json-patch">' in text
+            assert 'state:operator_state' not in json.dumps(body.system)
         else:
             # The note is in the application's voice; the body, which closes the frame, is on the user channel alone.
             carrying = [message for message in wire if '</state>' in ''.join(block.value for block in message.blocks)]
             assert {message.role for message in carrying} == {case.baseline[0].role}
             assert f'<{"state"} key="{authority}_state" change="json-patch">' in text
             assert 'pyai:context' not in json.dumps(body.system)
+
+
+async def test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_results():
+    """Pin (a) of 550 A: a change made mid-run is sent with the request being sent then, not held for the next user turn."""
+    received = Received()
+
+    def upgrade(ctx: RunContext[Deps]) -> str:
+        ctx.deps.state = {'plan': 'pro'}
+        return 'Upgraded.'
+
+    agent = state_agent(
+        received,
+        authority='operator',
+        key='account',
+        responses=[ModelResponse(parts=[ToolCallPart('upgrade', {}, 'call_1')])],
+    )
+    agent.tool(upgrade)
+    result = await agent.run('Upgrade me', deps=Deps({'plan': 'basic'}))
+
+    tool_results_request = result.all_messages()[2]
+    assert isinstance(tool_results_request, ModelRequest)
+    assert [type(part).__name__ for part in tool_results_request.parts] == ['ToolReturnPart', 'StatePart']
+    sent = received.messages[1][-1]
+    assert isinstance(sent, ModelRequest)
+    assert [type(part).__name__ for part in sent.parts] == ['ToolReturnPart', 'UserPromptPart']
+    assert received.texts(1) == [
+        '<system><pyai:context_diff id="state:account" format="json-patch">\n[{"op":"replace","path":"/plan","value":"pro"}]\n</pyai:context_diff></system>'
+    ]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES])
+async def test_operator_state_is_its_own_part_after_the_users_text_and_renders_the_same_after_a_round_trip(
+    case: MapperCase,
+):
+    """Pins (b) and (c) of 550 A: the block is its own part, never merged into the user's text, and always follows it."""
+    received = Received()
+    agent = state_agent(received, authority='operator', key='account')
+    deps = Deps({'plan': 'basic'})
+    first = await agent.run('One', deps=deps)
+    deps.state = {'plan': 'pro'}
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+
+    # Stored as its own part, after the user's.
+    for request in (second.all_messages()[0], second.all_messages()[2]):
+        assert isinstance(request, ModelRequest)
+        assert [type(part).__name__ for part in request.parts] == ['UserPromptPart', 'StatePart']
+    # Sent as its own user part, after the user's text, which is left as it was.
+    assert received.texts(0)[0] == 'One' and received.texts(0)[1].startswith(
+        '<system><pyai:context id="state:account">'
+    )
+    assert received.texts(1) == [
+        'Two',
+        '<system><pyai:context_diff id="state:account" format="json-patch">\n[{"op":"replace","path":"/plan","value":"pro"}]\n</pyai:context_diff></system>',
+    ]
+
+    # On the wire, a provider may join the two in one user turn, but they stay two blocks in the same order, and a
+    # history reloaded from storage is sent exactly as the one it was dumped from.
+    reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(second.all_messages()))
+    body = await case.body(second.all_messages())
+    assert await case.body(reloaded) == body
+    texts = [block.value for message in case.wire(body.messages) for block in message.blocks if block.kind == 'text']
+    assert texts.index('Two') < next(i for i, text in enumerate(texts) if 'pyai:context_diff' in text)
+    # What the blocks are is announced once, ahead of the first: in a system message on a model with a system role,
+    # and in the system prompt, where there is one, on a model without.
+    announced = (json.dumps(body.system) + json.dumps(body.messages)).count('inside user turns')
+    assert announced <= 1
+    if case.id in ('anthropic', 'openai-chat', 'openai-responses'):
+        assert announced == 1

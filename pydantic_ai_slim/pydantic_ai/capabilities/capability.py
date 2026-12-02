@@ -512,7 +512,8 @@ class Capability(AbstractCapability[AgentDepsT]):
     ) -> Callable[[StateFunc[AgentDepsT]], StateFunc[AgentDepsT]]:
         """Decorator to register a function that returns the current value of a piece of state the model sees.
 
-        Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: the function may take
+        Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: a value your code reads at run time rather than writes
+        itself belongs in state, not in instructions, even when it doesn't change. The function may take
         [`RunContext`][pydantic_ai.tools.RunContext] (or no arguments) and may be sync or async, and the key defaults to
         its name. The state is stated as this capability's, at no more than its
         [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], once it's loaded if it
@@ -531,7 +532,9 @@ class Capability(AbstractCapability[AgentDepsT]):
         ```
 
         Args:
-            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with. Required, as on
+            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
+                anything the user wrote or controls, `'none'` for what a server or tool reported, `'operator'` only for
+                state your own code decides. Required, as on
                 [`ContextState`][pydantic_ai.capabilities.ContextState.authority].
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
 
