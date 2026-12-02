@@ -31,6 +31,8 @@ ERROR_TYPE = re.compile(r'[a-z][a-z.-]*')
 PROVIDER_CODE = re.compile(r'[0-9]{1,6}')
 # The shape of an OpenCode Go usage window's name, such as `5 hour`, `weekly` or `monthly`.
 GO_LIMIT_NAME = re.compile(r'(?:[0-9]{1,3} )?[a-z]{1,10}')
+# The shape of an OpenCode 2.2.5 session id, such as `ses_dd1f990caffeLsBQfyyXPP69Ly`.
+SESSION_ID = re.compile(r'ses_[0-9A-Za-z]{1,64}')
 LOGFIRE_URL = 'https://logfire-api.pydantic.dev'
 
 
@@ -92,11 +94,16 @@ ZAI = Provider(
 # OpenCode 2.2.5 spells for the `low` variant of a Coding Plan model (`zaiChat` in packages/core/src/variant.ts), which
 # send Z.AI `reasoning_effort: "low"`. Set on the model rather than chosen as a variant, they also reach the agents
 # that title, compact and summarize the run.
+# DeepSeek V4.1 Flash on Mistral reasons only when a request sets `reasoning_effort` (`docs/capabilities/thinking.md`),
+# and OpenCode 2.2.5 sets none for it unless the model's settings do. Its entry sends `reasoning_effort: "high"`, the
+# lowest effort above `none` recorded as accepted for this model: the cassette of
+# `test_reasoning_wire_contract[mistral-deepseek-v4-1-flash-thinking-true]` in `tests/test_thinking_wire_contract.py`.
 MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
     'zai-coding-plan/glm-5.4': {
         'limit': {'context': 1_000_000, 'output': 131_072},
         'settings': {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoningEffort': 'low'},
     },
+    'mistral/deepseek-v4-1-flash-1017': {'settings': {'reasoningEffort': 'high'}},
 }
 # OpenCode Zen's free models, with no key: OpenCode 2.2.5 then sends Zen the key `public`. Zen reports a spent free
 # allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`: `toSessionError` in
@@ -152,6 +159,13 @@ class AnswerRejected(ValueError):
     """A caller's `validate` rejected the answer a run served; its message names why without repeating the answer."""
 
 
+class AnswerInvalid(AnswerRejected):
+    """The answer's text failed the caller's schema, which a correction turn can ask the model to fix.
+
+    Raise it only after reading every line of the run's stream as an event.
+    """
+
+
 @dataclass
 class Attempt:
     """One run of the fallback chain. A run whose process failed also records its stream's last `error` event."""
@@ -177,6 +191,8 @@ class Attempt:
     """Whether the failed run's stream holds a `step_finish` event; `None` while the run has not failed."""
     rejected: bool = False
     """Whether the caller's `validate` rejected the answer the run served."""
+    correction_turn: bool = False
+    """Whether the run continued its session once to correct an answer that failed the caller's schema."""
 
 
 def step_tokens(line: str) -> Counter[str] | None:
@@ -348,6 +364,7 @@ def _export_run(
         'retry_after_ms': attempt.retry_after_ms,
         'step_finish': attempt.finished,
         'rejected': attempt.rejected or None,
+        'correction_turn': attempt.correction_turn or None,
     }
     values = {
         **resource,
@@ -420,6 +437,15 @@ def _report_failure(attempt: Attempt, output: Path) -> None:
     print(f'OpenCode run on {attempt.provider.model} on {attempt.provider.plan} failed with {described}.')
 
 
+def _session_id(output: Path) -> str | None:
+    """The id of the session that wrote the stream's last event, when it is shaped like OpenCode's.
+
+    `AnswerInvalid` comes only after every line of the stream read as an event.
+    """
+    session = _EVENT.validate_json(output.read_bytes().rstrip(b'\n').rpartition(b'\n')[2]).get('sessionID')
+    return session if isinstance(session, str) and SESSION_ID.fullmatch(session) else None
+
+
 def _has_key(provider: Provider) -> bool:
     """Whether the workflow passed `provider`'s key, or `provider` serves without one."""
     return provider.secret_variable is None or bool(os.environ.get(provider.secret_variable))
@@ -433,11 +459,35 @@ def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
     # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
     if not attempt.finished and attempt.error_type in provider.handover_errors:
         return f'{provider.model} refused the run before its first step; retrying'
+    # A provider answers 410 Gone for a model it has retired, such as OpenCode Go's `hy4-flash-free` on 2026-11-30,
+    # which OpenCode 2.2.5 types `provider.invalid-request`. Retrying it never succeeds, and the next link may serve.
+    if not attempt.finished and attempt.error_type == 'provider.invalid-request' and attempt.status == 410:
+        return f'{provider.model} is no longer served (status 410); retrying'
     if attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
         return f'{provider.model} rate-limited the run after it took steps; restarting the run'
     if provider.restart_on_failure and attempt.error_type in restart_errors:
         return f'{provider.model} failed the run with {attempt.error_type}; restarting the run'
     return None
+
+
+def _keyed_links(configured_chain: str) -> list[Provider]:
+    """The links a `PR_REVIEW_MODEL_CHAIN` value names whose key is set, or none, with a warning, when it is invalid."""
+    try:
+        configured = [
+            replace(CHAIN_LINKS[entry.model.partition('/')[0], entry.secret], model=entry.model, declares_model=True)
+            for entry in _CHAIN.validate_json(configured_chain)
+        ]
+    except (ValidationError, KeyError):
+        configured = []
+    # A link without its key is left out, so a run never waits on a provider it cannot reach.
+    keyed = [link for link in configured if _has_key(link)]
+    if not keyed:
+        # A maintainer types the value, and it could hold a key by mistake, so the warning never repeats it.
+        print(
+            '::warning::The `PR_REVIEW_MODEL_CHAIN` variable is invalid or names no secret that is set, so this '
+            'run uses the default chain; see `.github/workflows/AGENTS.md` for its format.'
+        )
+    return keyed
 
 
 def run_with_fallback(
@@ -454,25 +504,29 @@ def run_with_fallback(
     configured_chain: str = '',
     restart_errors: frozenset[str] = frozenset(),
     validate: Callable[[T], object] = lambda result: None,
+    correct: Callable[[list[str], dict[str, str], TextIO, T, AnswerInvalid], T] | None = None,
 ) -> tuple[T, Provider]:
     """Launch OpenCode on Go, then on the Z.AI Coding Plan, while Go refuses the run.
 
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
-    the run with one of its `handover_errors` before the run finished a step, or, with `restart_on_rate_limit`,
-    rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
-    in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to
-    `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks the last link's result itself.
-    The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus
-    `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model, so such links
-    take turns being tried first. `launch` runs the command in the environment it is given and writes the event stream
-    to the stream it is given, which `output` holds after each run. Each run gets a config that allows only its
-    provider, and an environment whose only provider key is that account's. A run whose process fails prints its model,
-    OpenCode error type, status and provider code, and for a `provider.go-limit` the Go usage window and its
-    retry-after. Each run appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned
-    result and `output` come from the run that served, so a run the chain moved past shows only as its `Attempt` and its
-    span, which count that run's own steps and tokens.
+    the run with one of its `handover_errors`, or answered 410 Gone, before the run finished a step, or, with
+    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also
+    hands it on after an error in `restart_errors`, whether or not the run finished a step. Every link but the last
+    passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks
+    the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
+    the run's session once: `correct` runs the command it is given, which adds `--session`, in the same environment and
+    stream, sends its own message, and returns the served result with its own added. That turn runs with what is left of
+    `steps`, and `validate` checks its result. The next link runs the run from scratch, and each link runs it at most
+    once. The workflow's run number plus `matrix_index`, the run's place in its job matrix, rotates each run of
+    consecutive links on one model, so such links take turns being tried first. `launch` runs the command in the
+    environment it is given and writes the event stream to the stream it is given, which `output` holds after each run.
+    Each run gets a config that allows only its provider, and an environment whose only provider key is that account's.
+    A run whose process fails prints its model, OpenCode error type, status and provider code, and for a
+    `provider.go-limit` the Go usage window and its retry-after. Each run appends an `Attempt` to `attempts`, so a
+    caller can report a chain that raised. The returned result and `output` come from the run that served, so a run the
+    chain moved past shows only as its `Attempt` and its span, which count that run's own steps and tokens.
 
     With `LOGFIRE_TOKEN` set, OpenCode exports its spans and logs to Logfire over OTLP/HTTP. Their resource attributes
     name the repository, the workflow run, its attempt and job, then `attributes`, then the run's plan and its place in
@@ -507,10 +561,11 @@ def run_with_fallback(
                 output.open('w', encoding='utf-8') as stream,
             ):
                 temp_root = Path(temp)
-                config_dir = temp_root / 'config' / 'opencode'
-                config_dir.mkdir(parents=True)
-                config = read_only_config(agent=agent, provider=provider, steps=steps)
-                (config_dir / 'opencode.json').write_text(json.dumps(config), encoding='utf-8')
+                config = temp_root / 'config' / 'opencode' / 'opencode.json'
+                config.parent.mkdir(parents=True)
+                config.write_text(
+                    json.dumps(read_only_config(agent=agent, provider=provider, steps=steps)), encoding='utf-8'
+                )
                 env = {
                     'HOME': str(temp_root),
                     'PATH': os.environ['PATH'],
@@ -549,7 +604,29 @@ def run_with_fallback(
                     # The next run overwrites the stream, and a failed run's usage is recorded nowhere else.
                     stream.flush()
                     attempt.steps, attempt.tokens = _stream_usage(output)
-                check(result)
+                try:
+                    check(result)
+                except AnswerInvalid as rejection:
+                    if correct is None or (session := _session_id(output)) is None:
+                        raise
+                    print(f'{rejection}, from {provider.model}; continuing its session once to correct the answer.')
+                    attempt.correction_turn = True
+                    # OpenCode counts a new message's steps from 1, so this config keeps the turn inside the run's own.
+                    remaining = None if steps is None else steps - attempt.steps
+                    config.write_text(
+                        json.dumps(read_only_config(agent=agent, provider=provider, steps=remaining)), encoding='utf-8'
+                    )
+                    try:
+                        result = correct([*command, '--session', session], env, stream, result, rejection)
+                    except subprocess.CalledProcessError:
+                        # The answer stays rejected, so a failed turn hands the run on as the rejection would have.
+                        stream.flush()
+                        _report_failure(attempt, output)
+                        raise rejection from None
+                    finally:
+                        stream.flush()
+                        attempt.steps, attempt.tokens = _stream_usage(output)
+                    check(result)
                 served = True
         except subprocess.CalledProcessError:
             _report_failure(attempt, output)
@@ -564,25 +641,7 @@ def run_with_fallback(
         print(f'OpenCode run served by {provider.model} on {provider.plan}.')
         return result, provider
 
-    # A link without its key is left out, so a run never waits on a provider it cannot reach.
-    keyed: list[Provider] = []
-    if configured_chain:
-        try:
-            configured = [
-                replace(
-                    CHAIN_LINKS[entry.model.partition('/')[0], entry.secret], model=entry.model, declares_model=True
-                )
-                for entry in _CHAIN.validate_json(configured_chain)
-            ]
-        except (ValidationError, KeyError):
-            configured = []
-        keyed = [link for link in configured if _has_key(link)]
-        if not keyed:
-            # A maintainer types the value, and it could hold a key by mistake, so the warning never repeats it.
-            print(
-                '::warning::The `PR_REVIEW_MODEL_CHAIN` variable is invalid or names no secret that is set, so this '
-                'run uses the default chain; see `.github/workflows/AGENTS.md` for its format.'
-            )
+    keyed = _keyed_links(configured_chain) if configured_chain else []
     if not keyed:
         # Every workflow that runs the default chain passes Go's key, so an empty one is a broken secret binding.
         if not _has_key(OPENCODE_GO):
