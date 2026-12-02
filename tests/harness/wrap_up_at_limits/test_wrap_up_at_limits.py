@@ -252,15 +252,29 @@ class TestWrapUpAtLimits:
 
         assert wrap_ups(result.new_messages()) == [('Stop and summarize.', 'request_limit')]
 
-    async def test_two_on_one_agent_combine_into_one_with_the_later_prompt(self) -> None:
+    @pytest.mark.parametrize(
+        ('prompts', 'expected'),
+        [
+            pytest.param(('first', 'second'), 'second', id='both-custom'),
+            pytest.param(('first', None), 'first', id='custom-first'),
+            pytest.param((None, 'second'), 'second', id='custom-later'),
+            pytest.param((None, None), DEFAULT_WRAP_UP_PROMPT, id='both-default'),
+        ],
+    )
+    async def test_two_on_one_agent_combine_into_one_with_the_later_custom_prompt(
+        self, prompts: tuple[str | None, str | None], expected: str
+    ) -> None:
         model = _Researcher()
         looked_up: list[str] = []
-        agent = _agent(model, looked_up, WrapUpAtLimits(prompt='first'), WrapUpAtLimits(prompt='second'))
+        capabilities = [
+            WrapUpAtLimits[None]() if prompt is None else WrapUpAtLimits[None](prompt=prompt) for prompt in prompts
+        ]
+        agent = _agent(model, looked_up, *capabilities)
 
         result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=2))
 
         # One wrap-up prompt on the final request, which turns the function tools off once, not one per instance.
-        assert wrap_ups(result.new_messages()) == [('second', 'tool_calls_limit')]
+        assert wrap_ups(result.new_messages()) == [(expected, 'tool_calls_limit')]
         assert sorted(looked_up) == ['a1', 'b1']
         assert [choice for choice, _, _ in model.requests] == [None, 'none']
 
@@ -269,7 +283,8 @@ class TestWrapUpAtLimits:
         [
             pytest.param((10.0, 30.0), 2, 'timeout', id='larger-later'),
             pytest.param((30.0, 10.0), 2, 'timeout', id='larger-first'),
-            pytest.param((None, 30.0), 2, 'timeout', id='one-unset'),
+            pytest.param((None, 30.0), 2, 'timeout', id='first-unset'),
+            pytest.param((30.0, None), 2, 'timeout', id='later-unset'),
             pytest.param((None, None), 4, 'request_limit', id='none-set'),
         ],
     )

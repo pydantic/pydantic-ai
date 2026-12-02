@@ -111,19 +111,30 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
-        """Combine `WrapUpAtLimits` sharing an id into one: the later `prompt` wins, and the larger `timeout_margin`.
+        """Combine `WrapUpAtLimits` sharing an id: the later custom `prompt` and the larger `timeout_margin` win.
 
-        The larger margin wraps up earlier, so neither instance's reserve is cut short. The combined one doesn't wrap up
-        for time only when no instance does. The merge's other state, such as the lowest authority ceiling, is kept.
+        A custom `prompt` survives a later plain `WrapUpAtLimits()`, falling back to `DEFAULT_WRAP_UP_PROMPT` only
+        when no instance changed it. The larger margin wraps up earlier, so neither instance's reserve is cut short.
+        The combined one doesn't wrap up for time only when no instance does. The merge's other state, such as the
+        lowest authority ceiling, is kept.
         """
         merged = super().combine(capabilities)
         assert isinstance(merged, WrapUpAtLimits)
+        prompts = [
+            capability.prompt
+            for capability in capabilities
+            if isinstance(capability, WrapUpAtLimits) and capability.prompt != DEFAULT_WRAP_UP_PROMPT
+        ]
         margins = [
             capability.timeout_margin
             for capability in capabilities
             if isinstance(capability, WrapUpAtLimits) and capability.timeout_margin is not None
         ]
-        return replace_no_init(merged, timeout_margin=max(margins) if margins else None)
+        return replace_no_init(
+            merged,
+            prompt=prompts[-1] if prompts else DEFAULT_WRAP_UP_PROMPT,
+            timeout_margin=max(margins) if margins else None,
+        )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
         """Return a fresh capability, so each run measures its own steps."""
