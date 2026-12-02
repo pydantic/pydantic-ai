@@ -464,7 +464,11 @@ def _capability_registry(
         label='capability',
     )
     modules_tier = _modules_tier(namespace.modules)
-    built_ins: dict[str, _Target] = dict(CAPABILITY_TYPES)
+    # Each built-in under its own serialization name, as the registry has always read it, rather than under
+    # whatever key it was registered with in `CAPABILITY_TYPES`.
+    built_ins: dict[str, _Target] = {
+        name: cls for cls in CAPABILITY_TYPES.values() if (name := cls.get_serialization_name()) is not None
+    }
     entry_point_tier = (
         _entry_point_tier(namespace.entry_points, built_ins.keys()) if namespace.entry_points is not None else {}
     )
