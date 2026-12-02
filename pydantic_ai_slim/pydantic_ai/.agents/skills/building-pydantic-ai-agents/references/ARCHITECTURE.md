@@ -75,19 +75,18 @@ Dynamic schema at runtime?
 
 ### Choosing How Many Agents
 
-Ask this before choosing a multi-agent pattern. Take the first rung that does the job: each one down adds model calls that can disagree, and state that more than one place writes.
+Ask this before choosing a multi-agent pattern. Take the first rung that does the job, and cache model output when the input repeats, whichever rung you land on: each one down adds model calls that can disagree, and state that more than one place writes.
 
 ```
 Can plain code decide it (a rule, a lookup, a calculation)?
 ├── Yes → Write the code; no model call
 └── No → Is it one call with no tools and no retries?
-    ├── Yes → Use model_request (pydantic_ai.direct), or cache the output when the input repeats
+    ├── Yes → Use model_request (pydantic_ai.direct)
     └── No → Can one structured answer cover it?
         ├── Yes → One agent with output_type=MyModel (field and model validators check it, and a failed check is a retry)
-        └── No → Does it need to look things up or act along the way?
-            ├── Yes → One agent with tools
-            └── No, the steps need different models, instructions, permissions or budgets
-                └── Several agents → see Choosing a Multi-Agent Pattern
+        └── No → Do the steps need different models, instructions, tools/permissions or budgets?
+            ├── No → One agent with tools (or output_type validators if it needs no lookups)
+            └── Yes → Several agents → see Choosing a Multi-Agent Pattern
 ```
 
 Several agents that each extract a different fact from the same input is the most common over-split: they disagree, and no one owns the combined decision. Use one agent whose `output_type` holds all the facts. When a later step decides something from them, keep that in code between a typed extraction and the next agent (programmatic hand-off), not in another agent reading the same input.
