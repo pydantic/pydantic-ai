@@ -10,12 +10,12 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from stat import S_IMODE
-from typing import TypedDict
 
 import anyio
 import pytest
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import ReinjectSystemPrompt
