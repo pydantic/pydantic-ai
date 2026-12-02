@@ -717,7 +717,7 @@ def Rubric(
         description='How urgent the ticket is.',
     )
 
-    agent = Agent('openai:gpt-5.2', output_type=Urgency)
+    agent = Agent('openai:gpt-5.6', output_type=Urgency)
     result = agent.run_sync('Our payment run fails in an hour and finance is waiting on a fix.')
     print(result.output)
     #> 3
@@ -736,9 +736,7 @@ def Rubric(
             f'`Rubric` levels are numbered without gaps, but got {numbers!r}. '
             'For options that are not on one scale, use `Choices`.'
         )
-    if undescribed := [
-        number for number in numbers if not isinstance(described[number], str) or not described[number].strip()
-    ]:
+    if undescribed := [number for number in numbers if not described[number].strip()]:
         raise exceptions.UserError(f'`Rubric` levels each need a description, but {undescribed!r} lack one.')
     return _build_choices(
         {number: Choice(described[number]) for number in numbers},
