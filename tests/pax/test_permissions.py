@@ -507,7 +507,7 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
 
 
 async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:
-    """`BrowserAnswerer` sends `action='tool'` and `[Approve, Deny]` for a held `_require_tool_approval` call."""
+    """`BrowserAnswerer` sends `action='tool'` and `[Approve, Deny]` for a held `require_tool_approval` call."""
     asked: list[QuestionAsked] = []
     opened = anyio.Event()
 
