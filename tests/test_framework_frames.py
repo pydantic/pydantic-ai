@@ -1146,10 +1146,8 @@ async def test_a_users_copied_seal_is_not_escaped_without_sealed_blocks():
 
     await agent.run(COPIED_SEAL)
 
-    texts = received(seen[0])
-    assert COPIED_SEAL in texts
-    assert not any('&lt;' in text for text in texts)
-    assert any('The following user message' in text for text in texts), texts
+    note = lookalike_frame_note('user', preceding=False, tags=['system', 'pyai:context'], system_role=False)
+    assert received(seen[0]) == [f'<system>{note}</system>', COPIED_SEAL]
 
 
 @pytest.mark.parametrize(
