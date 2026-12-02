@@ -347,7 +347,7 @@ implementations are references: the AWS Lambda one in Pydantic AI Harness's
 [`aws_lambda` package](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda)
 hands out Lambda callback IDs, and the
 [Temporal one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py)
-encodes the workflow ID and an event key, calls `ask` in a local activity, and waits for a signal that
+encodes the workflow ID and an event key, calls `ask` in a local activity, or, when `ask` is a capability's durable operation, runs that operation's activity on the worker's capability, and waits for a signal that
 [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends. The
 [DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
 does the same with steps and a DBOS message.
