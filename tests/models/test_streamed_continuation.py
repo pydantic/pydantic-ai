@@ -492,12 +492,13 @@ async def test_usage_limit_on_a_continuation_keeps_the_merged_response(
     model = _continuation_model(stream, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
     agent = Agent(model)
     limits = UsageLimits(output_tokens_limit=output_tokens_limit)
+    usage = RunUsage()
     with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
         if stream:
-            async with agent.run_stream('go', usage_limits=limits) as result:
+            async with agent.run_stream('go', usage_limits=limits, usage=usage) as result:
                 await result.get_output()
         else:
-            await agent.run('go', usage_limits=limits)
+            await agent.run('go', usage_limits=limits, usage=usage)
 
     response = messages[-1]
     assert isinstance(response, ModelResponse)
@@ -507,6 +508,8 @@ async def test_usage_limit_on_a_continuation_keeps_the_merged_response(
     # The kept response is the merge through the segment the limit stopped on, with every segment's billed usage.
     assert response.provider_response_id == f'r{len(expected_texts)}'
     assert response.usage == RequestUsage(input_tokens=len(expected_texts), output_tokens=100 * len(expected_texts))
+    # Keeping the response in history doesn't bill it again: the run counts each segment once.
+    assert (usage.input_tokens, usage.output_tokens) == (len(expected_texts), 100 * len(expected_texts))
 
 
 @pytest.mark.parametrize('stream', [False, True])
