@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.run import AgentRunResultEvent
+from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
@@ -49,6 +49,7 @@ from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once
 
 from ...conftest import try_import
+from .._background_job import BackgroundJobModel
 from ._task import PGTaskDatabase, checkpoints, run_in_task
 
 with try_import() as code_mode_available:
@@ -207,6 +208,71 @@ class TestReplay:
         assert counter['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == [('crash__model.request', 0)]
 
+    async def test_run_identity_is_stable_across_attempts(self, pgtask_db: PGTaskDatabase) -> None:
+        seen: list[tuple[str | None, str | None]] = []
+        crash = [True]
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool
+        def probe(ctx: RunContext[object]) -> str:
+            seen.append((ctx.run_id, ctx.conversation_id))
+            return 'probed'
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                return ModelResponse(parts=[ToolCallPart('probe')])
+            if crash:
+                crash.pop()
+                raise RuntimeError('crash')
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'), name='a', toolsets=[toolset], capabilities=[PGTaskDurability()]
+        )
+        results: list[AgentRunResult[str]] = []
+        others: list[AgentRunResult[str]] = []
+
+        async def body(attempt: int) -> None:
+            try:
+                results.append(await agent.run('hi'))
+            except RuntimeError:
+                assert attempt == 1
+            others.append(await agent.run('hi'))
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        [result] = results
+        other, replayed_other = others
+        assert seen == [(result.run_id, result.conversation_id), (other.run_id, other.conversation_id)]
+        assert (replayed_other.run_id, replayed_other.conversation_id) == (other.run_id, other.conversation_id)
+        assert other.run_id != result.run_id
+
+    async def test_run_inside_a_step_does_not_shift_later_run_ids(self, pgtask_db: PGTaskDatabase) -> None:
+        # The sub-agent run inside the tool step doesn't happen again when the step replays.
+        sub_agent = Agent(_make_model(), name='sub', capabilities=[PGTaskDurability()])
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        async def delegate() -> str:
+            return (await sub_agent.run('hi')).output
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('delegate')),
+            name='a',
+            toolsets=[toolset],
+            capabilities=[PGTaskDurability()],
+        )
+        run_ids: list[str] = []
+
+        async def body(attempt: int) -> None:
+            await agent.run('hi')
+            run_ids.append((await sub_agent.run('hi')).run_id)
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        first, replayed = run_ids
+        assert replayed == first
+
     async def test_function_tool_runs_once(self, pgtask_db: PGTaskDatabase) -> None:
         tool_calls = {'calls': 0}
         toolset = FunctionToolset[object](id='tools')
@@ -361,6 +427,51 @@ class TestReplay:
         assert primary['calls'] == cheap['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request', 0), ('a__model.request.cheap', 0)]
 
+    async def test_diverged_replay_serves_another_calls_result(self, pgtask_db: PGTaskDatabase) -> None:
+        # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
+        # that model calls the tool with its arguments in the opposite order. A tool step is looked up by
+        # name and occurrence alone, so each call is served the other call's checkpoint.
+        lookups = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        def lookup(key: str) -> str:
+            lookups['calls'] += 1
+            return key.upper()
+
+        a = ToolCallPart('lookup', {'key': 'a'}, 'lookup_a')
+        b = ToolCallPart('lookup', {'key': 'b'}, 'lookup_b')
+        agent = Agent(
+            _tool_calling_model(a, b),
+            name='diverge',
+            toolsets=[toolset],
+            capabilities=[PGTaskDurability(models={'v2': _tool_calling_model(b, a)})],
+        )
+        returned: list[dict[str, object]] = []
+
+        async def body(attempt: int) -> None:
+            result = await agent.run('go', model='v2' if attempt == 2 else None)
+            returned.append(
+                {
+                    p.tool_call_id: p.content
+                    for m in result.all_messages()
+                    for p in m.parts
+                    if isinstance(p, ToolReturnPart)
+                }
+            )
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        first_returns, replayed_returns = returned
+        assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
+        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
+        # run should either fail or return each call's own result; update this test to match.
+        assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
+            'pgtask no longer serves a diverged replay the checkpoint of another call; '
+            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
+        )
+        assert lookups['calls'] == 2
+
     async def test_string_default_model_gets_unsuffixed_step_name(self, pgtask_db: PGTaskDatabase) -> None:
         agent = Agent('test', name='strdef', capabilities=[PGTaskDurability()])
 
@@ -448,6 +559,17 @@ class TestRuntimeToolsets:
 
         await run_in_task(pgtask_db, body)
         assert calls == {'calls': 0}
+
+    async def test_realtime_session_rejected(self, pgtask_db: PGTaskDatabase) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[PGTaskDurability()])
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(UserError, match='Realtime sessions cannot run in pgtask task code'):
+                async with agent.realtime('openai:gpt-realtime').session():
+                    pass  # pragma: no cover
+
+        await run_in_task(pgtask_db, body)
 
     async def test_override_toolsets_rejected(self, pgtask_db: PGTaskDatabase) -> None:
         calls = {'calls': 0}
@@ -924,6 +1046,34 @@ class TestCodeMode:
 
         await run_in_task(pgtask_db, body, attempts=2)
         assert calls['calls'] == 1
+
+
+class TestDurableSleep:
+    async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(self, pgtask_db: PGTaskDatabase) -> None:
+        """Each wait between polls of a background job is a pgtask sleep, which suspends the task and keeps the job.
+
+        The worker runs the task again once the wake time has passed: the run replays the requests from their
+        checkpoints, passes the recorded sleeps straight away, and continues the same job, until it's ready.
+        """
+        model = BackgroundJobModel(delay=0.05, checks=2)
+        agent = Agent(model, name='a', capabilities=[PGTaskDurability()])
+        outputs: list[str] = []
+
+        async def body(attempt: int) -> None:
+            outputs.append((await agent.run('go')).output)
+
+        # The first two runs suspend at a sleep, so only the third one finishes.
+        task_id = await run_in_task(pgtask_db, body, attempts=3)
+
+        assert outputs == ['ready']
+        assert (model.requests, model.cancelled) == (3, [])
+        assert list(await checkpoints(pgtask_db, task_id)) == [
+            ('a__model.request', 0),
+            ('a__sleep', 0),
+            ('a__model.request', 1),
+            ('a__sleep', 1),
+            ('a__model.request', 2),
+        ]
 
 
 class TestRetryAfter:

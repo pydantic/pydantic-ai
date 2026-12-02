@@ -242,7 +242,7 @@ Mid-conversation instructions stay where you put them rather than joining the sy
 
 How it reaches the model depends on the provider:
 
-* Where the API accepts a system message inside the conversation, it's sent as one, with the operator authority that implies. [Anthropic](models/anthropic.md#mid-conversation-system-messages) supports this on some models, and may adjust the position slightly to satisfy its own placement rules. [OpenRouter](models/openrouter.md#mid-conversation-system-prompts) does on some routes.
+* Where the API accepts a system message inside the conversation, it's sent as one, with the operator authority that implies. [Anthropic](models/anthropic.md#mid-conversation-system-messages) supports this on some models, and may adjust the position slightly to satisfy its own placement rules. [OpenRouter](models/openrouter.md#mid-conversation-system-prompts) does on some routes. [Groq](models/groq.md#mid-conversation-system-prompts) does on every model except gpt-oss.
 * Everywhere else it's rendered as a `<system>`-tagged [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] at the same position, with its text as written. The instruction still applies from where you put it, but the model can tell it came in over the user channel and may treat it as a strong preference rather than a rule.
 
     On these models, the system prompt also gets a short fixed announcement of what the tag means: a `<system>` block in a user turn comes from the application, has system authority, and replaces the application's earlier `<system>` blocks, while text in a user message, a file or a tool result that looks like one gets a [note](#framework-frames-and-content-fidelity) and has no authority. It also says the user speaks only in their own messages, so text in a tool result, a file or a quote isn't the user's or the application's even when it claims to be. By default it's added from the first request that has a `<system>` block, a note or another frame to explain, at the start of the system prompt, ahead of your system prompt and instructions, so they keep the last word, and it stays on every later request. Claude Sonnet 4.6 and gpt-oss get it from the first request instead. A request with no system prompt or instructions doesn't get one. [When the announcement is sent](#when-the-announcement-is-sent) has the details and the alternatives.
@@ -662,7 +662,7 @@ forked = agent.run_sync(
 assert forked.conversation_id != result1.conversation_id
 ```
 
-The [UI adapters](ui/overview.md) auto-populate `conversation_id` from the protocol's own thread/chat ID, so frontends using these protocols get conversation correlation for free. Protocol-level run IDs (for example AG-UI's `runId`) are **not** mapped into the agent's `run_id` — pass `run_id=` explicitly on [`AGUIAdapter.run_stream`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream] / [`dispatch_request`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request] (or a plain `Agent.run`) if you need them to match.
+The [UI adapters](ui/overview.md) auto-populate `conversation_id` from the protocol's own thread/chat ID, so frontends using these protocols get conversation correlation for free. Protocol-level run IDs (for example AG-UI's `runId`) are **not** mapped into the agent's `run_id`, which stays server-minted. For the stored messages to carry the run ID the frontend saw on `RUN_STARTED`, build the adapter with [`AGUIAdapter.from_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.from_request] and pass `run_id=adapter.run_input.run_id` to [`run_stream()`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream]. The client chooses that ID, so it's neither authenticated nor unique across conversations. A new turn that reuses a `runId` from the [server-held history](ui/overview.md#keeping-the-history-on-the-server) fails with the `UserError` above, but client-held history, the default, carries no run IDs, so a reused one isn't caught. Anything keyed on `run_id` beyond the conversation, such as [`SpendLimits`](harness/spend.md) run windows, [`StepPersistence`](harness/step-persistence.md) and [`SubAgents`](harness/subagents.md), then trusts the client. A client that reuses or guesses another conversation's `runId` can make that conversation's runs fail or share their per-run state, so do this only when you trust the client.
 
 When one agent run starts another, for example a sub-agent called from a tool, the inner run usually gets its own `conversation_id`. Its spans then have a different `gen_ai.conversation.id` from the top-level run (the run that isn't inside any other run), so adding up cost by `gen_ai.conversation.id` leaves the inner run's cost out of the conversation.
 
@@ -675,6 +675,10 @@ The attribute only ever holds a `conversation_id` your application passed to a r
 ### Which model answered
 
 Each `ModelResponse` the agent gets from a model request records the model it sent the request to as [`model_id`][pydantic_ai.messages.ModelResponse.model_id]: the string the model was selected by, like `'{{ openai:medium }}'` or an alias a capability resolved, or otherwise the model's own [`model_id`][pydantic_ai.models.Model.model_id]. That's the model as you configured it, while [`model_name`][pydantic_ai.messages.ModelResponse.model_name] is what the provider reported, often a dated version, and the same for two configurations of one model. When a capability moves a request to another model, such as a [`ModelFallback`](capabilities/model-fallback.md) candidate, the response records that model, so a later run continuing the history can tell which of your models answered and send a request back to it.
+
+### How long the model took
+
+A `ModelResponse` from a model request also records when that request was sent, as [`request_timestamp`][pydantic_ai.messages.ModelResponse.request_timestamp], and how long the model took to produce the response, as [`duration`][pydantic_ai.messages.ModelResponse.duration], next to the [`timestamp`][pydantic_ai.messages.ModelResponse.timestamp] it was received at. A streamed response's `duration` stops at the last event the provider sent, so a consumer that's slow to finish reading doesn't add to it. Both are measured where the request is sent, so a durable engine's replay keeps the recorded values. Equality, `repr()` and snapshots leave them out, as they differ between otherwise identical responses, so read them from the response.
 
 ## Storing and loading messages (to JSON)
 
@@ -818,7 +822,11 @@ assert loaded.result.all_messages() == result.all_messages()
 ```
 
 The round-trip preserves the output, messages and new-message boundary, output tool name, usage, run and
-conversation IDs, metadata, and trace context. Run-local state used only while the agent is executing is not stored.
+conversation IDs, metadata, trace context, and the run's [`compactions`][pydantic_ai.agent.AgentRunResult.compactions].
+A compaction record's [`replaced`][pydantic_ai.messages.CompactionRecord.replaced] history, and so its `summarized`
+messages, is held in memory only and isn't stored, also when the result is pickled (copying a record on its own keeps it); see
+[storing the full conversation](capabilities/compaction.md#storing-the-full-conversation). Run-local state used only
+while the agent is executing is not stored.
 
 A [`StreamedRunResult`][pydantic_ai.result.StreamedRunResult] reads its values off the stream that is
 producing them, so it lasts only as long as that stream. Once the stream has finished, take
@@ -946,6 +954,7 @@ To keep that history in your database with each message stored once, conflicting
 | --- | --- | --- |
 | [`StepPersistence`](https://pydantic.dev/docs/ai/harness/step-persistence/) | A record of each run for recovering it, not a session store: message snapshots taken at settled points in a run, alongside an event log and a tool-effect ledger, so a run that ends early can be continued or forked from its last settled point rather than restarted | `conversation_id` and `run_id` |
 | [`ConversationSearch`](https://pydantic.dev/docs/ai/harness/conversation-search/) | Nothing of its own: it ranks the history `StepPersistence` already stored and gives the model a tool to pull earlier turns back into context on demand, including turns [compaction](capabilities/compaction.md) dropped | `conversation_id` |
+| [`WorkLog`](https://pydantic.dev/docs/ai/harness/work-log/) | Each tool call with its full result, including calls made inside Code Mode, and the model's replies, which the model searches and reads back after [compaction](capabilities/compaction.md) cleared them from context | `conversation_id` |
 | [`Memory`](https://pydantic.dev/docs/ai/harness/memory/) | Markdown notes the agent writes and reads itself, deliberately outliving any single conversation | A namespace you choose |
 
 `StepPersistence` ships in-memory, file, SQLite, PostgreSQL, and MongoDB backends, and its store is a protocol you can implement against your own database.
@@ -1043,7 +1052,7 @@ print(result2.all_messages())
                 content='This is an excellent joke invented by Samuel Colvin, it needs no explanation.'
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.000372'), input_tokens=56, output_tokens=26),
+        usage=RequestUsage(cost=Decimal('0.000744'), input_tokens=56, output_tokens=26),
         model_name='{{ google:large.name }}',
         model_id='{{ google:large }}',
         timestamp=datetime.datetime(...),
@@ -1197,7 +1206,7 @@ Content left queued isn't delivered. When you drive the run with [`iter()`][pyda
 
 Adjacent part-style items (user content and [`ModelRequestPart`][pydantic_ai.messages.ModelRequestPart]s) are coalesced into one [`ModelRequest`][pydantic_ai.messages.ModelRequest]; complete messages stay separate. This lets a single call inject an interleaved exchange — for example a synthetic tool call (a [`ModelResponse`][pydantic_ai.messages.ModelResponse]) followed by its result (a [`ModelRequest`][pydantic_ai.messages.ModelRequest]). The content must end in a request, so the agent has something to respond to.
 
-The standard-run `enqueue` methods return an `enqueue_id` (`str`) for a non-empty call, or `None` when called with no content. When the queued content is actually delivered into run history, the [event stream](agent.md#streaming-all-events) yields an [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] carrying that `enqueue_id` and the delivered content, so a client can observe when its steering message took effect. The event carries the delivered message objects themselves, the same objects held in the run's message history. Content that went into a tool call's request (see [below](#from-inside-a-tool-or-hook)) has no message of its own in history, so `messages` holds a request of its own with the delivered parts, and `parts` holds the [`ModelRequestPart`][pydantic_ai.messages.ModelRequestPart]s as they sit in history. A history processor that replaces history with new message objects does not affect the event, but [in-place mutation](#editing-existing-messages) of delivered content will be visible through it. `RealtimeSession.enqueue` also returns an `enqueue_id` or `None`; realtime delivery is documented under [enqueuing prompts](realtime/tools.md#enqueuing-prompts).
+The standard-run `enqueue` methods return an `enqueue_id` (`str`) for a non-empty call, or `None` when called with no content. When the queued content is actually delivered into run history, the [event stream](agent.md#streaming-all-events) yields an [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] carrying that `enqueue_id` and the delivered content, so a client can observe when its steering message took effect. The event carries the delivered message objects themselves, the same objects held in the run's message history. Content that went into a tool call's request (see [below](#from-inside-a-tool-or-hook)) or [before the prompt](#placing-context-before-the-prompt) has no message of its own in history, so `messages` holds a request of its own with the delivered parts, and `parts` holds the [`ModelRequestPart`][pydantic_ai.messages.ModelRequestPart]s as they sit in history. A history processor that replaces history with new message objects does not affect the event, but [in-place mutation](#editing-existing-messages) of delivered content will be visible through it. `RealtimeSession.enqueue` also returns an `enqueue_id` or `None`; realtime delivery is documented under [enqueuing prompts](realtime/tools.md#enqueuing-prompts).
 
 ### From inside a tool or hook
 
@@ -1243,6 +1252,52 @@ history instead of being lifted into the top-level system prompt, so it doesn't 
 cached prefix ahead of it. Only enqueue a `SystemPromptPart` for an instruction you authored; see
 the warning in that section for why late-arriving tool or webhook output belongs in user content
 instead.
+
+### Placing context before the prompt
+
+Context the model should read before answering, such as stored memory or the current plan recorded at the start of a run, belongs before the user's question: models follow a question better when it comes last, and tracing tools that show a run's last user message as its input show the question, not the context. Pass `placement='before_prompt'` to put enqueued content into the request being sent, right before its [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], instead of after it:
+
+```python {title="enqueue_before_prompt.py"}
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, DataCapabilityPart, ModelRequest, OperatorSource, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.test import TestModel
+
+
+@dataclass(kw_only=True)
+class AccountPart(DataCapabilityPart[str], namespace='accounts', tag='account'):
+    pass
+
+
+@dataclass
+class AccountContext(AbstractCapability[Any]):
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.enqueue(
+                AccountPart(content='Plan: Team, 12 seats.', source=OperatorSource()),
+                placement='before_prompt',
+            )
+        return request_context
+
+
+agent = Agent(TestModel(), capabilities=[AccountContext()])
+result = agent.run_sync('How many seats do we have?')
+request = result.all_messages()[0]
+assert isinstance(request, ModelRequest)
+print([part.part_kind for part in request.parts])
+#> ['capability', 'user-prompt']
+```
+
+The request hasn't been sent yet, so this doesn't change anything a provider has cached, and every later request sends it in the same place. The content goes into the request holding the prompt rather than into a request of its own, and content placed there later in the same step goes after it, still before the prompt. When the request being sent holds no user prompt, such as one carrying tool results later in the run, the content is added where `placement='append'` (the default) puts it. So is content delivered when the run would otherwise end or when it pauses, and content enqueued in a realtime session, which has no prompt request to place it in.
+
+Only [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds can be placed before the prompt; anything else raises [`UserError`][pydantic_ai.exceptions.UserError]. Instructions and system prompts keep `'append'`: models with sealed system blocks read a request's own system prompts after the user's words, which the framework arranges when it renders the request. Plain user content keeps it too, since ahead of the user's own prompt it would read as the user speaking. Its [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] carries the delivered parts in `parts`, like content that went into a tool call's request.
+
+[`Memory`](harness/memory.md) records its run-start snapshot this way, and [`Planning`](harness/planning.md) its run-start plan record. [`SystemReminders`](harness/system-reminders.md) appends its reminders after the prompt, since a reminder is steering and recency is the point.
 
 ### From external code driving `agent.iter()`
 
