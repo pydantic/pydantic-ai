@@ -1553,6 +1553,33 @@ def test_sanitize_messages_drops_files_api_urls_by_default():
     assert preserved == messages
 
 
+@pytest.mark.parametrize(
+    ('url', 'kept'),
+    [
+        pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', False, id='v1'),
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', False, id='v1beta'),
+        pytest.param('http://generativelanguage.googleapis.com/v1beta/files/abc123', True, id='http'),
+        pytest.param('https://generativelanguage.googleapis.com:8443/v1beta/files/abc123', True, id='other-port'),
+        pytest.param('https://generativelanguage.googleapis.com.example/v1beta/files/abc123', True, id='other-host'),
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/models/abc123', True, id='other-path'),
+    ],
+)
+def test_sanitize_messages_files_api_url_forms(url: str, kept: bool):
+    item = DocumentUrl(url=url, media_type='application/pdf')
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=['look', item])])]
+
+    adapter = _make_dummy_adapter(messages)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        sanitized = adapter.sanitize_messages(adapter.messages)
+
+    assert isinstance(sanitized[0], ModelRequest)
+    user_part = sanitized[0].parts[0]
+    assert isinstance(user_part, UserPromptPart)
+    assert user_part.content == (['look', item] if kept else ['look'])
+    assert any("provider(s) ['google']" in str(warning.message) for warning in caught) is not kept
+
+
 def test_sanitize_messages_counts_files_api_urls_in_the_uploaded_files_warning():
     """Google Files API file URLs nested in tool return parts are dropped and named in the same warning as an `UploadedFile`."""
     files_api_url = DocumentUrl(

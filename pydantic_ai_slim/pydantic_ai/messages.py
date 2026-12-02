@@ -1100,7 +1100,8 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile` or a non-HTTP URL stays a mapping.
+    URL with `force_download` reset. An `UploadedFile`, a Google Files API file URL or a non-HTTP URL stays a
+    mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1109,7 +1110,9 @@ def _check_file_provenance(value: Any) -> Any:
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
         if mapping.get('kind') == 'uploaded-file' or not (
-            isinstance(url, str) and urlparse(url).scheme.lower() in ('http', 'https')
+            isinstance(url, str)
+            and urlparse(url).scheme.lower() in ('http', 'https')
+            and not _utils.names_google_files_api_file(url)
         ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:

@@ -316,9 +316,9 @@ A file item a tool returned, such as an [`ImageUrl`][pydantic_ai.messages.ImageU
 records the file items it holds when it is serialized, and only those are reconstructed, so a mapping a tool
 returned stays that mapping even when it spells out one of these items. History saved by an earlier version
 has no such record. In it, a mapping shaped like a URL item is reconstructed only as an HTTP(S) URL with
-`force_download` reset, and uploaded files and non-HTTP URLs stay mappings. If that history's tool results
-came only from your own code, not from data a third party wrote, such as a record an MCP server or an
-external API returned, load it with
+`force_download` reset, and uploaded files, Google Files API file URLs and non-HTTP URLs stay mappings. If
+that history's tool results came only from your own code, not from data a third party wrote, such as a
+record an MCP server or an external API returned, load it with
 `ModelMessagesTypeAdapter.validate_json(data, context={'pydantic_ai': {'rebuild_unrecorded_tool_files': True}})`
 (or `validate_python`) and its files load as they did before. This rebuilds every file-shaped mapping in those
 tool results as a file, whatever produced it. Save the history again afterwards, and it carries the record and
