@@ -32,7 +32,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, Terminal
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
-from pydantic_ai_pax.cli import headless
+from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.config import PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -47,6 +47,7 @@ from pydantic_ai_pax.runtime.permissions import (
     approval_handler,
     approval_question,
     decision,
+    floor_notice,
     proposed_diff,
     session_permissions,
 )
@@ -54,7 +55,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope, undecided_notice
 from tests.pax.test_speculative_mode import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -500,22 +501,32 @@ async def test_trusting_the_folder_lifts_the_floor_and_a_projects_mode_is_no_cho
 
 
 @pytest.mark.parametrize(
-    ('trusted', 'chosen', 'notice'),
-    [(False, None, True), (False, 'full', False), (True, None, False)],
+    ('trust_decision', 'chosen', 'lines', 'runs'),
+    [
+        (None, None, ('undecided', 'floor'), False),
+        (False, None, ('floor',), False),
+        (None, 'full', ('undecided',), True),
+        (False, 'full', (), True),
+        (True, None, (), True),
+    ],
 )
 async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    trusted: bool,
+    trust_decision: bool | None,
     chosen: str | None,
-    notice: bool,
+    lines: tuple[str, ...],
+    runs: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     store = SettingsStore(tmp_path / 'config.db')
     if chosen:
         store.set('run.permissions', chosen)
-    store.set_workspace_trust(tmp_path.resolve(), trusted=trusted)
+    if trust_decision is not None:
+        store.set_workspace_trust(tmp_path.resolve(), trusted=trust_decision)
+    trust = WorkspaceTrust.saved(store, tmp_path.resolve())
+    notices = {'undecided': undecided_notice(trust), 'floor': floor_notice(store, trust)}
     ran: list[str] = []
     code = await headless.run_headless(
         text='clean up',
@@ -526,8 +537,37 @@ async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
     )
     captured = capsys.readouterr()
     assert code == 0
-    assert ('Permissions are read-only here, as this folder is untrusted' in captured.err) is notice
-    assert ran == ([] if notice else [COMMAND])
+    assert captured.err == ''.join(f'{notices[line]}\n' for line in lines)
+    assert ran == ([COMMAND] if runs else [])
+
+
+@pytest.mark.parametrize(
+    ('trust_decision', 'chosen', 'floor'),
+    [(None, None, True), (False, None, True), (None, 'full', False), (False, 'full', False), (True, None, False)],
+)
+async def test_web_launch_prints_the_floor_notice_only_for_an_untrusted_folder_you_chose_no_mode_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_decision: bool | None, chosen: str | None, floor: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    if chosen:
+        store.set('run.permissions', chosen)
+    if trust_decision is not None:
+        store.set_workspace_trust(tmp_path.resolve(), trusted=trust_decision)
+
+    async def serve(shell: SessionRuntime[None, str], **_: object) -> None:
+        return None
+
+    monkeypatch.setattr(web, '_serve_web', serve)
+    console = Console(file=io.StringIO(), width=1000)
+    await web.run_web(
+        settings_for=cli._settings_for(store, model=None, request_limit=None),  # pyright: ignore[reportPrivateUsage]
+        store=store,
+        project=ProjectSettings(),
+        console=console,
+    )
+    text = console.file.getvalue()  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
+    assert ('Permissions are read-only here, as this folder is untrusted' in text) is floor
 
 
 @pytest.mark.parametrize('trusted', [False, True])
