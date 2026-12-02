@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import os
 import re
+import warnings
 import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -320,6 +321,14 @@ def _set_google_ws_gateway_auth(client: GoogleClient, api_key: str) -> None:
     raw_headers['Authorization'] = f'Bearer {api_key}'
 
 
+_GATEWAY_END_USER_ID = re.compile(r'[A-Za-z0-9._:@+=-]{1,128}')
+
+
+def _is_gateway_end_user_id(user_id: str) -> bool:
+    """Whether the Gateway accepts `user_id` in `X-Pydantic-End-User-Id`; it rejects the request otherwise."""
+    return _GATEWAY_END_USER_ID.fullmatch(user_id) is not None and not user_id.startswith('pydantic:')
+
+
 class _GatewayRequestHook:
     """Request hook for the gateway provider.
 
@@ -352,11 +361,16 @@ class _GatewayRequestHook:
         inject(headers)
         request.headers.update(headers)
 
-        # Read per request, so a client shared across runs sends each run's own end user. A value that
-        # can't be a header value as-is (non-ASCII or control characters) is left out rather than failing the request.
-        user_id = _run_user.resolve_user_id(None)
-        if user_id is not None and user_id.isascii() and user_id.isprintable():
-            request.headers['X-Pydantic-End-User-Id'] = user_id
+        # Read per request, so a client shared across runs sends each run's own end user.
+        if (user_id := _run_user.resolve_user_id(None)) is not None:
+            if _is_gateway_end_user_id(user_id):
+                request.headers['X-Pydantic-End-User-Id'] = user_id
+            else:
+                warnings.warn(
+                    "The run's `user_id` isn't a valid Gateway end-user ID, so it isn't sent to the Gateway: "
+                    'it must be 1 to 128 of `A-Z a-z 0-9 . _ : @ + = -` and not start with `pydantic:`.',
+                    UserWarning,
+                )
 
         if 'Authorization' not in request.headers:
             request.headers['Authorization'] = f'Bearer {self._api_key}'
