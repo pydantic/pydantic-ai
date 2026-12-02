@@ -26,7 +26,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness.absurd import AbsurdDurability, fail_external_event, resolve_external_event
 
-from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
+from ._task import absurd_clock, checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
 
 @dataclass
@@ -138,6 +138,25 @@ async def test_a_timeout_denies_the_call(absurd: AsyncAbsurd) -> None:
 
     assert result.output == 'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
     assert records.asked_about == [['call-1']]
+    assert records.deleted == []
+
+
+async def test_a_sub_second_timeout_is_rounded_up_to_whole_seconds(absurd: AsyncAbsurd) -> None:
+    """Absurd takes whole seconds, so a 1.5-second timeout wakes the task after 2 seconds, never before 1.5."""
+    records = _Records()
+    agent = _agent(records, timeout=timedelta(seconds=1.5))
+    start = datetime.now(UTC)
+    async with absurd_clock(absurd, start):
+        task_id = await _suspend_on_the_wait(absurd, agent)
+
+    async with absurd_clock(absurd, start + timedelta(seconds=1.9)):
+        assert await absurd.claim_tasks(batch_size=1) == []
+    async with wake_sleeping_task(absurd, task_id, start + timedelta(seconds=2.5)):
+        result = await agent.run('delete a.txt')
+
+    assert result.output == (
+        'denied: No decision on this tool call arrived: No resolution arrived within 0:00:01.500000.'
+    )
     assert records.deleted == []
 
 
