@@ -322,7 +322,7 @@ OPT_OUT_SHAPES = snapshot(
             "request: user 'And in Oslo?', baseline",
             "response: get_forecast({'city': 'Oslo'})",
             'request: get_forecast return',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            "response: text \"Unknown tool name: 'get_forecast'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'weather'.\"",
         ],
         'sliding': [
             "request: user 'Weather in Athens?', baseline",
@@ -330,7 +330,7 @@ OPT_OUT_SHAPES = snapshot(
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
             'request: get_forecast return',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            "response: text \"Unknown tool name: 'get_forecast'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'weather'.\"",
         ],
         'relevance-dropping': [
             "request: user 'Weather in Athens?', baseline",
@@ -339,7 +339,7 @@ OPT_OUT_SHAPES = snapshot(
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
             'request: get_forecast return',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            "response: text \"Unknown tool name: 'get_forecast'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'weather'.\"",
         ],
         'relevance-summarizing': [
             "request: user 'Weather in Athens?', baseline",
@@ -347,7 +347,7 @@ OPT_OUT_SHAPES = snapshot(
             'request: compaction',
             "response: get_forecast({'city': 'Oslo'})",
             'request: get_forecast return, baseline',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            "response: text \"Unknown tool name: 'get_forecast'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'weather'.\"",
         ],
     }
 )
@@ -382,6 +382,9 @@ class TestCapabilityLoadsAcrossCompaction:
         # Recorded again the way it was recorded: a delta, and the reveal of its tools.
         assert _shape(messages) == CODE_LOAD_SHAPES[name]
 
+    @pytest.mark.moves_cache_prefix(
+        reason='unloading a capability takes its tools off the wire, deferred ones included'
+    )
     @pytest.mark.parametrize(('name', 'make'), STRATEGIES)
     async def test_the_opt_out_unloads_and_says_so(
         self, name: str, make: Callable[..., AbstractCapability[None]]

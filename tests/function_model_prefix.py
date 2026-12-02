@@ -87,12 +87,16 @@ class RequestRecorder:
             # ignored settings then.
             with suppress_warnings():
                 _, prepared = model.prepare_request(model_settings, model_request_parameters)
+            with warnings.catch_warnings():
+                # The history as authored may hold a deprecated part, which copying it would warn about.
+                warnings.simplefilter('ignore')
+                authored = copy.deepcopy(self.authored.get(id(model)))
             recorded = RecordedRequest(
                 model,
                 copy.deepcopy(messages),
                 copy.deepcopy(merge_model_settings(model.settings, model_settings)),
                 copy.deepcopy(replace(model_request_parameters, output_mode=prepared.output_mode)),
-                copy.deepcopy(self.authored.get(id(model))),
+                authored,
             )
         except UserError:
             # A request the test model rejects (a native tool it lacks, say) fails the run, and isn't checked.
