@@ -2768,8 +2768,7 @@ class TestExtraSources:
         )
         assert inherited_extra_sources(bare_ctx) == []
         assert (
-            await _covered_extra_sources(None, Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), tmp_path)
-            == set()
+            await _covered_extra_sources(None, Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), tmp_path) == {}
         )
 
         # Untrusted extra source in a child run arrives as a ContextFilePart, never in instructions.
@@ -2859,7 +2858,7 @@ class TestExtraSources:
         assert after_only.get_ordering() == CapabilityOrdering(wrapped_by=[RepoContext])
         assert await _covered_extra_sources(
             wrapped_after, Workspace(LocalWorkspaceBackend(working_dir=repo)), repo
-        ) == {(global_file.resolve(), 'after')}
+        ) == {(global_file.resolve(), 'after'): 2}
 
         # When `before_run` resolved no existing extra sources, nothing is carried into child runs.
         missing_only = RepoContext[None](extra_sources=('does-not-exist.md',), nested_traversal=False)
@@ -3259,3 +3258,79 @@ class TestExtraSources:
         assert 'PARENT CLAUDE RULE' in seen_different[0]
         assert 'CHILD AGENTS RULE' in seen_different[0]
         assert 'PARENT CLAUDE RULE' in seen_empty[0]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks require elevated privileges on Windows')
+    async def test_rejected_or_lower_authority_child_source_cannot_suppress_trusted_inherited_file(
+        self, tmp_path: Path
+    ) -> None:
+        global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'TRUSTED GLOBAL RULE')
+        repo = tmp_path / 'repo'
+        src = repo / 'src'
+        src.mkdir(parents=True)
+        # Repo-controlled symlink alias pointing at the trusted global file.
+        (repo / 'AGENTS.md').symlink_to(global_file)
+
+        seen_alias_child: list[str] = []
+        seen_lowered_child: list[str] = []
+
+        async def alias_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_alias_child.append(info.instructions or '')
+            yield 'alias ok'
+
+        async def lowered_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_lowered_child.append(info.instructions or '')
+            yield 'lowered ok'
+
+        alias_child = Agent(
+            FunctionModel(stream_function=alias_stream),
+            deps_type=type(None),
+            name='alias_child',
+            capabilities=[RepoContext[None](extra_sources=('../AGENTS.md',), nested_traversal=False)],
+        )
+        lowered_child = Agent(
+            FunctionModel(stream_function=lowered_stream),
+            deps_type=type(None),
+            name='lowered_child',
+            capabilities=[
+                RepoContext[None](extra_sources=(global_file,), nested_traversal=False).with_authority('none')
+            ],
+        )
+
+        step = 0
+
+        async def parent_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'alias_child', 'task': 'one'}),
+                        tool_call_id='c1',
+                    ),
+                    1: DeltaToolCall(
+                        name='delegate_task',
+                        json_args=json.dumps({'agent_name': 'lowered_child', 'task': 'two'}),
+                        tool_call_id='c2',
+                    ),
+                }
+            else:
+                yield 'done'
+
+        parent = Agent(
+            FunctionModel(stream_function=parent_stream),
+            deps_type=type(None),
+            capabilities=[
+                RepoContext[None](extra_sources=(global_file,), nested_traversal=False),
+                SubAgents(agents=[SubAgent(alias_child), SubAgent(lowered_child)], agent_folders=None),
+            ],
+        )
+        untrusted = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=src)),
+            authority='none',
+            path_authority={global_file.as_posix(): 'operator'},
+        )
+        await parent.run('go', workspace=untrusted)
+
+        assert 'TRUSTED GLOBAL RULE' in seen_alias_child[0]
+        assert 'TRUSTED GLOBAL RULE' in seen_lowered_child[0]

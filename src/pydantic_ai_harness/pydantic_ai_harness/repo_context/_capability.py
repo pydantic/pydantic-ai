@@ -57,6 +57,9 @@ from pydantic_ai_harness.repo_context._loader import (
 )
 from pydantic_ai_harness.repo_context._toolset import RepoContextToolset
 
+_AUTHORITY_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
 _INVENTORY_HINT = (
     'Call `{tool_name}` to map where this repo keeps its coding-assistant setup '
     '(instruction dirs, skills, sub-agents, and hooks) so you can inspect it.'
@@ -844,14 +847,20 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
         resolved_extras = await resolve_extra_sources(
             workspace, working_dir, self.sources, self.filenames, autoload_symlink_roots=symlink_roots
         )
-        covered = await _covered_extra_sources(ctx.root_capability, workspace, working_dir)
-        resolved_extras = [extra for extra in resolved_extras if (extra.target, extra.position) not in covered]
-        if not resolved_extras:
-            return
         extra_paths = [
             extra.source_path for extra in resolved_extras if not extra.source_path.is_relative_to(working_dir)
         ]
         autoload_view = _autoload_view(workspace, working_dir, None, symlink_roots, extra_paths)
+        covered = await _covered_extra_sources(ctx.root_capability, workspace, working_dir)
+        cap_rank = _AUTHORITY_RANK[self._effective_authority]
+        uncovered = [
+            extra
+            for extra in resolved_extras
+            if covered.get((extra.target, extra.position), -1)
+            < min(cap_rank, _AUTHORITY_RANK[await autoload_view.authority_of(extra.label.as_posix())])
+        ]
+        if not uncovered:
+            return
 
         async def authority_of(path: Path) -> Authority:
             return await autoload_view.authority_of(path.as_posix())
@@ -861,7 +870,7 @@ class _InheritedExtraSources(AbstractCapability[AgentDepsT]):
             working_dir,
             None,
             self.filenames,
-            resolved_extras=resolved_extras,
+            resolved_extras=uncovered,
             include_walk_up=False,
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
@@ -977,20 +986,38 @@ def inherited_extra_sources(ctx: RunContext[AgentDepsT]) -> list[AbstractCapabil
     return inherited
 
 
+async def _record_covered_sources(
+    capability: RepoContext[Any],
+    cap_authority: Authority,
+    workspace: Workspace,
+    working_dir: Path,
+    covered: dict[tuple[Path, Literal['before', 'after']], int],
+) -> None:
+    symlink_roots = await _resolve_symlink_roots(workspace, capability.autoload_symlink_roots)
+    sources = tuple(coerce_context_source(raw) for raw in capability.extra_sources)
+    resolved = await resolve_extra_sources(
+        workspace, working_dir, sources, capability.filenames, autoload_symlink_roots=symlink_roots
+    )
+    extra_paths = [extra.source_path for extra in resolved if not extra.source_path.is_relative_to(working_dir)]
+    autoload_view = _autoload_view(workspace, working_dir, None, symlink_roots, extra_paths)
+    cap_rank = _AUTHORITY_RANK[cap_authority]
+    for extra in resolved:
+        level = await autoload_view.authority_of(extra.label.as_posix())
+        if extra.requires_operator_authority and level != 'operator':
+            continue
+        key = (extra.target, extra.position)
+        covered[key] = max(covered.get(key, -1), min(cap_rank, _AUTHORITY_RANK[level]))
+
+
 async def _covered_extra_sources(
     root: AbstractCapability[Any] | None, workspace: Workspace, working_dir: Path
-) -> set[tuple[Path, Literal['before', 'after']]]:
+) -> dict[tuple[Path, Literal['before', 'after']], int]:
     if root is None:
-        return set()
-    covered: set[tuple[Path, Literal['before', 'after']]] = set()
-    for capability, _ in _unwrapped_capabilities(root):
+        return {}
+    covered: dict[tuple[Path, Literal['before', 'after']], int] = {}
+    for capability, cap_authority in _unwrapped_capabilities(root):
         if isinstance(capability, RepoContext) and capability.autoload_instructions and capability.extra_sources:
-            symlink_roots = await _resolve_symlink_roots(workspace, capability.autoload_symlink_roots)
-            sources = tuple(coerce_context_source(raw) for raw in capability.extra_sources)
-            resolved = await resolve_extra_sources(
-                workspace, working_dir, sources, capability.filenames, autoload_symlink_roots=symlink_roots
-            )
-            covered.update((extra.target, extra.position) for extra in resolved)
+            await _record_covered_sources(capability, cap_authority, workspace, working_dir, covered)
     return covered
 
 
