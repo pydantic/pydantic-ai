@@ -210,6 +210,12 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # the live probe on https://github.com/pydantic/pydantic-ai/issues/14291. Set here rather than in
                 # `openai_model_profile` for the same reason as the key above.
                 openai_chat_completion_tokens_omit_reasoning=model_name.startswith('gemini'),
+                # OpenAI doesn't store a response whose stream is cut off, and answers a 404 to a request that sends back
+                # its unfinished reasoning item (verified live on gpt-5-mini, gpt-5.6-luna and gpt-6.2-sol, 2026-12).
+                # Set here rather than in `openai_model_profile` because the behavior is unverified on the
+                # OpenAI-compatible endpoints that share it. `OpenAIResponsesModel` turns it off for an Azure OpenAI
+                # client.
+                openai_responses_rejects_cut_off_reasoning=True,
                 # The Batch API is OpenAI's own: set here rather than in `openai_model_profile`, which OpenAI-compatible
                 # providers share without necessarily serving `/v1/batches`. `OpenAIResponsesModel` turns it off for an
                 # Azure OpenAI client.
