@@ -108,8 +108,8 @@ class OverlaySession(CDPSession):
     async def send(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
         params = params or {}
         if method in ('Page.captureScreenshot', 'Page.printToPDF'):
-            await self._call('hide')
             try:
+                await self._call('hide')
                 return await super().send(method, params)
             finally:
                 await self._post('show')

@@ -67,6 +67,8 @@ DRIVER_JS = Path(__file__).with_name('_driver.js').read_text(encoding='utf-8')
 REQUEST_TIMEOUT_SECONDS = 30.0
 OP_TIMEOUT_SECONDS = 10.0
 INPUT_TIMEOUT_SECONDS = 10.0
+DIALOG_DECISION_SECONDS = 8.0
+MAX_DIALOG_DECISIONS = 5
 SETTLE_TIMEOUT_SECONDS = 2.5
 SETTLE_POLL_SECONDS = 0.15
 NAV_LOAD_TIMEOUT_SECONDS = 10.0
@@ -149,6 +151,7 @@ class PageDriver:
         self._instrument = _nested_instrumentation(ctx)
         self._trace_context = otel_context.get_current()
         self._input_scope = anyio.CancelScope()
+        self._dialog_decisions = 0
 
     def _text_model(self) -> DriverModel | None:
         if self.config.text_model is not None:
@@ -171,13 +174,11 @@ class PageDriver:
         """Answer a JS dialog opened during `drive`: accept an `alert`, ask the model about the rest.
 
         Chrome delivers the dialog on its event loop, outside the drive's task, so the drive's trace context is
-        attached here for the dialog model's run. The input event that opened the dialog is held until it is
-        answered, so its deadline waits while the model decides.
+        attached here for the dialog model's run.
         """
         dialog_type = str(params.get('type', ''))
         message = str(params.get('message', ''))
         token = otel_context.attach(self._trace_context)
-        self._input_scope.deadline = math.inf
         try:
             if dialog_type == 'alert':
                 accept = True
@@ -187,14 +188,19 @@ class PageDriver:
                 accept = False
             await self.client.send('Page.handleJavaScriptDialog', {'accept': accept}, session_id)
         finally:
-            self._input_scope.deadline = anyio.current_time() + INPUT_TIMEOUT_SECONDS
             otel_context.detach(token)
 
     async def _decide_dialog(self, dialog_type: str, message: str) -> bool:
-        """Ask the decision model; without it, leave a page that asks to be left and stay on any other."""
+        """Ask the decision model; without it, leave a page that asks to be left and stay on any other.
+
+        The input event that opened the dialog is held until it is answered, so its deadline is paused while the model
+        decides and resumes with the time it had left. Each decision is bounded by `DIALOG_DECISION_SECONDS`, and a
+        drive asks about at most `MAX_DIALOG_DECISIONS` dialogs, so a page opening them in a loop cannot hold the tab.
+        """
         fallback = dialog_type == 'beforeunload'
-        if not _has_request_room(self.ctx):
+        if self._dialog_decisions >= MAX_DIALOG_DECISIONS or not _has_request_room(self.ctx):
             return fallback
+        self._dialog_decisions += 1
         agent: Agent[None, bool] = Agent(
             self.config.model,
             name='cdp_driver_dialog',
@@ -207,11 +213,16 @@ class PageDriver:
         state = StructuredContent(
             value={'goal': self.goal, 'dialog_type': dialog_type, 'message': message, 'history': self._history[-5:]}
         )
+        remaining = self._input_scope.deadline - anyio.current_time()
+        self._input_scope.deadline = math.inf
         try:
-            result = await agent.run([state], usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))
+            with anyio.move_on_after(DIALOG_DECISION_SECONDS):
+                return (await agent.run([state], usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))).output
         except MODEL_ERRORS:
-            return fallback
-        return result.output
+            pass
+        finally:
+            self._input_scope.deadline = anyio.current_time() + remaining
+        return fallback
 
     async def _resolve_context_id(self) -> int:
         """Create an isolated JS world on the main frame so page scripts cannot see `_driver.js`."""

@@ -6,6 +6,7 @@ binding, so these cover what the overlay does with the page's answers, including
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -88,12 +89,25 @@ class TestOverlay:
         await _run([CLICK], [CLICK])
         assert [m for _, m, _ in chrome.received].count('Input.dispatchMouseEvent') == 2
 
-    async def test_calls_still_in_flight_are_cancelled_when_the_run_ends(self, chrome: FakeChrome) -> None:
+    async def test_calls_still_in_flight_are_cancelled_when_the_run_ends(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         chrome.hanging_overlay_ops = {'show'}
+        cancelled: list[str] = []
+        evaluate = overlay_module.OverlaySession._evaluate  # pyright: ignore[reportPrivateUsage]
+
+        async def recording(self: overlay_module.OverlaySession, op: str, *args: object) -> object:
+            try:
+                return await evaluate(self, op, *args)
+            except asyncio.CancelledError:
+                cancelled.append(op)
+                raise
+
+        monkeypatch.setattr(overlay_module.OverlaySession, '_evaluate', recording)
         await _run([SCREENSHOT])
-        # The run ended, and with it the browser, although the page never answered `show`.
-        assert 'show' in chrome.overlay_ops
-        assert chrome.process.returncode is not None
+        # The page never answered `show`, so the run's teardown cancelled the call rather than leaving it to the
+        # connection closing under it.
+        assert cancelled == ['show']
 
     async def test_the_binding_is_added_once(self, chrome: FakeChrome) -> None:
         await _run([CLICK], [EVALUATE], [CLICK])

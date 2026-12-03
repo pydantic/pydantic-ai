@@ -223,6 +223,16 @@ class TestDriveBudget:
         # One request per pick, and none for the alert.
         assert requests == 2
 
+    @pytest.mark.parametrize('limit', ['MAX_DIALOG_DECISIONS', 'DIALOG_DECISION_SECONDS'])
+    async def test_a_dialog_past_the_decision_limits_stays_on_the_page(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, limit: str
+    ) -> None:
+        monkeypatch.setattr(driver_module, limit, 0)
+        chrome.driver_op_handler = _page()
+        chrome.mouse_dialog = 'confirm'
+        await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'done']))))
+        assert chrome.dialog_answers == [False]
+
     async def test_a_dialog_model_error_falls_back_to_staying_on_the_page(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         chrome.mouse_dialog = 'confirm'
