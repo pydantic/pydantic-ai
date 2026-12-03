@@ -11,7 +11,8 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelRequestContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -1166,3 +1167,22 @@ async def test_a_subagent_report_step_is_dropped_where_a_user_prompt_step_is_kep
     result = await compact_now(compaction, history, model=TestModel())
 
     assert any('answer answer' in label for label in _shape(result)) is from_user
+
+
+async def test_judge_capabilities_observe_judge_requests() -> None:
+    """`judge_capabilities` attach to the internal judge agent and survive `with_focus`."""
+    seen: list[str | None] = []
+
+    class Recorder(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            seen.append(ctx.conversation_id)
+            return response
+
+    compaction = RelevanceCompaction(
+        _Judge().model, max_tokens=1_000, keep_tokens=10, judge_capabilities=(Recorder(),)
+    ).with_focus('keep errors')
+    await compact_now(compaction, _history('a ', 'b '), model=TestModel(), conversation_id='conv-1')
+
+    assert seen and all(cid == 'conv-1' for cid in seen)
