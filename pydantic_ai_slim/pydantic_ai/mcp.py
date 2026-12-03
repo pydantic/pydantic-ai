@@ -1355,7 +1355,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     async def _connected(self) -> AsyncGenerator[None]:
         """Enter the toolset around a direct request to the server, refusing one that only resolves per run.
 
-        On a kept-alive stdio session, the request's run is recorded while it's in flight (see `_sampling_run_context`).
+        Sampling callbacks can run without the caller's run context, so keep it available while the request is in flight
+        (see `_sampling_run_context`).
         """
         if self._resolves_per_run:
             raise exceptions.UserError(
@@ -1488,7 +1489,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._server_capabilities = server_capabilities
                     self._instructions = instructions
                     self._session_run_context = session_run_context
-                    self._calling_run_contexts = [] if keeps_connection else None
+                    self._calling_run_contexts = []
             self._running_count += 1
         return self
 
