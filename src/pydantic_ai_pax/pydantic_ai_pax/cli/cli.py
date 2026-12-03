@@ -448,6 +448,7 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
         session_id=relaunch.session_id,
         new_session_id=relaunch.new_session_id,
         launch_plugins=relaunch.launch_plugins,
+        relaunch_only=args.agent is not None and relaunch.only_plugins is not None and not relaunch.launch_plugins,
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
@@ -455,10 +456,6 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
     if relaunch.only_plugins is not None:
         # Kept through `/update` as through `/reload`: a plugin enabled meanwhile, such as `web` for `/web`.
         os.environ[_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
-        if args.agent is not None and not relaunch.launch_plugins:
-            # Marks a relaunch whose `--agent -x` plugins were all disabled or removed, so an ambient
-            # `CLAI_RELAUNCH_ONLY` (e.g. from `.env`) cannot turn plugins on for a bare `--agent` launch.
-            argv.append('--relaunch-only')
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 
@@ -727,12 +724,15 @@ def relaunch_argv(
     session_id: str | None,
     new_session_id: str | None = None,
     launch_plugins: 'Sequence[str]' = (),
+    relaunch_only: bool = False,
 ) -> list[str]:
     """The launch options to restart with after `/update`, resuming `session_id` instead of any `--resume`.
 
     An unsaved conversation started with `--session-id` restarts under `new_session_id`. The token
     `--token-file` names stays in its file. `launch_plugins` are the `-x` plugins the launch still loads,
     read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
+    `relaunch_only` adds `--relaunch-only` when an `--agent -x` launch has no `-x` left but still keeps
+    its `only_plugins` restriction, so an ambient `CLAI_RELAUNCH_ONLY` cannot turn plugins on for bare `--agent`.
     """
     argv = [executable]
     if args.web:
@@ -751,6 +751,8 @@ def relaunch_argv(
         argv += ['--request-limit', str(args.request_limit)]
     for name in launch_plugins:
         argv += ['--plugin', name]
+    if relaunch_only:
+        argv.append('--relaunch-only')
     if args.database is not None:
         argv += ['--database', str(args.database)]
     if session_id is not None:

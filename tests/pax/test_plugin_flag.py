@@ -655,6 +655,7 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     )
     cli.run()
     assert len(execed) == 1
+    assert ('--relaunch-only' in execed[0]) is (not relaunch_launch)
     monkeypatch.setattr(sys, 'argv', execed[0])
     cli.run()
     assert 'CLAI_RELAUNCH_ONLY' not in os.environ
@@ -848,16 +849,12 @@ async def test_agent_with_compaction_skips_compaction_plugin_in_headless(
     assert 'z_menu' not in captured.err
 
 
-def _identity_history(messages: list[ModelMessage]) -> list[ModelMessage]:  # pragma: no cover
-    return messages
-
-
 @pytest.mark.parametrize(
     ('capabilities', 'expected'),
     [
         pytest.param([], frozenset[str](), id='plain-agent'),
         pytest.param([Coder()], frozenset[str](), id='coder-without-compaction'),
-        pytest.param([ProcessHistory(_identity_history)], frozenset[str](), id='process-history'),
+        pytest.param([ProcessHistory(lambda _ctx, messages: messages)], frozenset[str](), id='process-history'),
         pytest.param([NativeCompaction()], frozenset[str](), id='native-compaction'),
         pytest.param([FallbackCompaction([SlidingWindowCompaction()])], frozenset({COMPACTION_FACTORY}), id='fallback'),
         pytest.param(
