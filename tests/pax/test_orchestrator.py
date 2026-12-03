@@ -734,13 +734,25 @@ async def test_held_call_keeps_the_terminal_answer_path() -> None:
     assert answerer.questions == []
 
 
-async def test_workspace_approval_uses_its_session_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Approval cards follow the workspace session context, not the default session.
+@pytest.mark.parametrize('summary_tool', ['session_read', 'session_wait'])
+async def test_the_orchestrator_reports_workspace_approvals_to_the_human(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summary_tool: str
+) -> None:
+    """A real orchestrator turn receives a human handoff while a workspace approval stays pending.
 
-    This local handler and transport boundary is independent of provider responses.
+    A deterministic model checks local routing and transport without depending on a provider response.
     """
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
-    async with parent(tmp_path) as made:
+
+    def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        part = (
+            ToolCallPart(summary_tool, {'workspace': 'inert'})
+            if not returned(messages)
+            else TextPart('Please answer the approval in workspace inert, then tell me to continue.')
+        )
+        return streamed(ModelResponse(parts=[part]))
+
+    async with parent(tmp_path, model=FunctionModel(stream_function=stream)) as made:
         checkout = tmp_path / 'checkout'
         checkout.mkdir()
         made.tools.workspaces().registry.save(
@@ -789,11 +801,19 @@ async def test_workspace_approval_uses_its_session_context(tmp_path: Path, monke
             await anyio.wait_all_tasks_blocked()
             assert call.tool_call_id in view.questions
             assert made.service.answerer.asked(made.service.default().id) == []
-            for summary in (await made.tools.session_read('inert'), await made.tools.session_wait('inert')):
-                assert 'Workspace inert is waiting on a tool approval' in summary
-                assert call.tool_call_id not in summary
-                assert APPROVE not in summary
-                assert DENY not in summary
+            with made.service.hub.subscribe() as page:
+                await made.orchestrator.send('Check the workspace session.')
+                seen = await converse(made.orchestrator, page.queue, [])
+            end = seen[-1]
+            assert isinstance(end, TurnEnded) and end.outcome == 'completed'
+            called = [event.item.name for event in seen if isinstance(event, ItemAdded) and event.item.kind == 'tool']
+            assert called == [summary_tool]
+            [summary] = returned((await made.orchestrator.load()).messages)
+            assert 'Workspace inert is waiting on a tool approval' in summary
+            assert 'Ask the user to answer it in that session, then end your turn.' in summary
+            assert call.tool_call_id not in summary
+            assert APPROVE not in summary
+            assert DENY not in summary
             refused = await made.tools.session_answer(
                 'inert', call.tool_call_id, [SessionAnswer(header=APPROVAL_HEADER, selected=[APPROVE])]
             )
