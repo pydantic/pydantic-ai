@@ -182,6 +182,18 @@ def _to_acp_usage(usage: RunUsage) -> schema.Usage:
     )
 
 
+def _session_not_found(session_id: str, *, reason: str | None = None) -> acp.RequestError:
+    """Build ACP's `-32002 Resource not found` error for an unknown session.
+
+    `acp.RequestError.resource_not_found` keys its payload under `uri`, whereas ACP's error
+    table expects `sessionId`.
+    """
+    data: dict[str, object] = {'sessionId': session_id}
+    if reason is not None:
+        data['reason'] = reason
+    return acp.RequestError(-32002, 'Resource not found', data)
+
+
 class _TurnCancelled(Exception):
     """Raised internally to unwind a turn the client cancelled mid-flight (e.g. via a permission dialog)."""
 
@@ -559,7 +571,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise RuntimeError('prompt() called before on_connect()')
         state = self._sessions.get(session_id)
         if state is None:
-            raise acp.RequestError.invalid_params({'session_id': session_id})
+            raise _session_not_found(session_id)
 
         user_content = prompt_blocks_to_user_content(prompt)
         async with state.lock:
@@ -568,9 +580,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 # lock. Running now would resurrect the discarded state: `cancel` could no longer
                 # reach the turn, and its commit would persist the orphaned history over the
                 # live session.
-                raise acp.RequestError.invalid_params(
-                    {'session_id': session_id, 'reason': 'session was closed while the prompt was queued'}
-                )
+                raise _session_not_found(session_id, reason='session was closed while the prompt was queued')
             state.cancel_requested = False
             turn = asyncio.ensure_future(self._run_turn(state, prompt, user_content))
             state.active_turn = turn
@@ -1032,7 +1042,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         """Switch the session's model through ACP's stable session config option surface."""
         state = self._sessions.get(session_id)
         if state is None:
-            raise acp.RequestError.invalid_params({'session_id': session_id})
+            raise _session_not_found(session_id)
         if config_id != _MODEL_CONFIG_ID:
             raise acp.RequestError.invalid_params({'config_id': config_id, 'reason': 'unknown config option'})
         if not isinstance(value, str) or value not in self._models:
