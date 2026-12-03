@@ -10,7 +10,6 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -98,11 +97,25 @@ def _calling(*tools: str) -> tuple[FunctionModel, list[list[tuple[str, str]]]]:
     return FunctionModel(respond), sent
 
 
-def _agent(model: FunctionModel, *, capability: bool = True, observed: bool = False, **kwargs: Any) -> Agent[None, str]:
+def _agent(
+    model: FunctionModel,
+    *,
+    capability: bool = True,
+    observed: bool = False,
+    instructions: str | None = None,
+    system_prompt: str | Sequence[str] = (),
+) -> Agent[None, str]:
     capabilities: list[AbstractCapability[None]] = [_StatusCapability()] if capability else []
     if observed:
         capabilities.append(Instrumentation(settings=InstrumentationSettings()))
-    return Agent(model, deps_type=type(None), tools=[fetch_page], capabilities=capabilities, **kwargs)
+    return Agent(
+        model,
+        deps_type=type(None),
+        tools=[fetch_page],
+        capabilities=capabilities,
+        instructions=instructions,
+        system_prompt=system_prompt,
+    )
 
 
 async def test_a_copy_of_an_active_capabilitys_tag_in_user_text_gets_a_note() -> None:
@@ -207,12 +220,18 @@ async def test_an_application_system_prompt_with_an_active_capabilitys_tag_is_se
 
 async def test_application_instructions_with_an_active_capabilitys_tag_warn_once_per_agent() -> None:
     instructions = 'Reply with a <status_report> block.'
-    for _ in range(2):
-        # A second agent warns again: the warning is once per tag and agent.
-        model, _ = _calling()
-        agent = _agent(model, instructions=instructions)
-        with pytest.warns(UserWarning, match='<status_report> tag'):
-            await agent.run('Go.')
+    model, _ = _calling()
+    agent = _agent(model, instructions=instructions)
+    # Once per agent: its second run doesn't warn again.
+    with pytest.warns(UserWarning, match='<status_report> tag') as recorded:
+        await agent.run('Go.')
+        await agent.run('Go again.')
+    assert len(recorded) == 1
+
+    # Per agent: another agent with the same instructions warns again.
+    model, _ = _calling()
+    with pytest.warns(UserWarning, match='<status_report> tag'):
+        await _agent(model, instructions=instructions).run('Go.')
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -237,7 +256,7 @@ async def test_the_request_span_records_the_operator_tag_on_every_request(capfir
     )
 
 
-async def test_a_text_file_a_tool_returns_with_an_active_capabilitys_tag_gets_a_note_worded_for_a_file() -> None:
+async def test_a_text_file_a_tool_returns_with_an_active_capabilitys_tag_gets_a_note() -> None:
     model, sent = _calling('fetch_notes')
     agent = _agent(model)
 
