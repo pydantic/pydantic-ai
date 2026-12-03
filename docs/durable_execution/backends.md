@@ -368,7 +368,7 @@ implementations are references: the AWS Lambda one in Pydantic AI Harness's
 [`aws_lambda` package](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda)
 hands out Lambda callback IDs, and the
 [Temporal one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py)
-encodes the workflow ID and an event key, calls `ask` in a local activity, and waits for a signal that
+encodes the workflow ID and an event key, calls `ask` in a local activity, or, when `ask` is a capability's durable operation, runs that operation's activity on the worker's capability, and waits for a signal that
 [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends.
 
 Code inside a durable unit, such as a tool, can't wait: the wait has to be recorded in the run
@@ -428,6 +428,20 @@ so the configured backoff applies. Temporal sets the result as the failed activi
 `next_retry_delay`. An engine with no way to set the delay of one retry, or no durable timer to wait
 it with, should say in its documentation that it doesn't wait `retry_after`, rather than sleep in the
 process that runs the unit.
+
+## Errors a retry can't fix
+
+Some errors fail a durable unit the same way on every attempt: a misconfiguration (`UserError`), a
+usage limit checked against the usage the unit started with (`UsageLimitExceeded`), an expired
+suspended response, a workspace timeout.
+[`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS] lists them, and
+[`is_non_retryable(error)`][pydantic_ai.durable_exec.is_non_retryable] says whether the exception a
+unit failed with is one of them or a subclass of one, an `UnsupportedSettingWarning` a model raised
+for a `fallback_on` that names it, or a `FallbackExceptionGroup` whose every error is one of these.
+Check it where your engine decides whether to retry a failed unit, such as a step's retry predicate,
+and fail the unit once when it returns `True`. If the engine's retry policy can't be told to skip an
+error, have the unit return the failure as its result and raise it again outside the unit, so the
+engine records the unit as finished rather than retrying it.
 
 ## Replays and telemetry
 
