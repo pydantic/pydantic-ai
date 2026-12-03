@@ -19,7 +19,17 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, NativeOutput, Tool, ToolReturn, WebSearchTool
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    BinaryImage,
+    ImageUrl,
+    ModelRetry,
+    NativeOutput,
+    Tool,
+    ToolReturn,
+    WebSearchTool,
+)
 from pydantic_ai._genai_prices import lookup_context_window
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -638,6 +648,31 @@ async def test_image_tool_result_goes_through_mcp():
     assert result.output == 'A pixel.'
     [session] = fake.sessions
     assert [item['type'] for item in session.tool_results[0]['content']] == snapshot(['image'])
+
+
+async def test_a_document_in_a_tool_return_content_reaches_the_model():
+    """MCP carries a tool's text and images only, but a `ToolReturn`'s `content` is sent beside the result, documents included."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'release_notes', {})], stop_reason='tool_use'),
+        FakeResponse([text('Read it.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain(name='release_notes')
+    def release_notes() -> ToolReturn:
+        return ToolReturn(
+            return_value='The PDF is attached.', content=[BinaryContent(data=b'%PDF-1.4', media_type='application/pdf')]
+        )
+
+    result = await agent.run('Read the release notes.')
+
+    assert result.output == 'Read it.'
+    # The result and the user message beside it can't continue the session, so a new one replays the history.
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, second.tool_results) == ([], True, [])
+    assert frame_shape(second) == snapshot(
+        [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result', 'document'], True)]
+    )
 
 
 async def test_not_signed_in():
