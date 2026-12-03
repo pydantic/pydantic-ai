@@ -24,6 +24,7 @@ from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPBrowserToolset, CDPDriver, _driver as driver_module
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -480,7 +481,7 @@ class TestDriveModels:
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))), usage_limits=limits)
         assert 'status: done' in report
 
-    async def test_the_runs_own_model_writes_text_with_the_runs_settings(self, chrome: FakeChrome) -> None:
+    async def test_the_runs_own_model_inherits_only_its_data_handling_settings(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         text_settings: list[object] = []
         outer_turn = outer_agent_responses('Search')
@@ -493,12 +494,17 @@ class TestDriveModels:
 
         agent = Agent(
             FunctionModel(outer_or_text),
-            model_settings={'temperature': 0.25},
+            model_settings={'temperature': 0.25, 'extra_headers': {'x-tenant': 'acme'}},
             capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done'])))],
         )
-        report = drive_report(await agent.run('go', model_settings={'max_tokens': 99}))
+        # Forcing the outer model to call `drive` names a tool the text run doesn't have; it must not carry over.
+        report = drive_report(
+            await agent.run(
+                'go', model_settings={'max_tokens': 99, 'tool_choice': ToolOrOutput(function_tools=['drive'])}
+            )
+        )
         assert 'Typed \'shoes\' into "Search"' in report
-        assert text_settings == [{'temperature': 0.25, 'max_tokens': 99}]
+        assert text_settings == [{'timeout': 30.0, 'extra_headers': {'x-tenant': 'acme'}}]
 
 
 class TestDrivePrompts:

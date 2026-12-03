@@ -20,8 +20,9 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, AgentRunResult, Choices, RunContext, StructuredContent
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.settings import ModelSettings
-from pydantic_ai_harness._models import host_instrumentation, is_request_response_model, is_request_settings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai_harness._inherited_settings import inherited_run_settings
+from pydantic_ai_harness._models import host_instrumentation, is_request_response_model
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import has_request_room, reserved_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
@@ -157,15 +158,15 @@ class PageDriver:
         )
 
     def _settings_for(self, model: DriverModel) -> ModelSettings:
-        """The run's own resolved settings when reusing its model, so its choices (such as not storing) carry over.
+        """A `REQUEST_TIMEOUT_SECONDS` timeout, so a hung request can't hold the tab for a provider's default.
 
-        Any other model gets a `REQUEST_TIMEOUT_SECONDS` timeout, so a hung request can't hold the tab for a
-        provider client's default timeout.
+        Reusing the run's own model also inherits its data-handling settings (such as not storing), but not its
+        output, tool, reasoning or timeout settings, which belong to the outer run.
         """
-        settings = self.ctx.model_settings
-        if model is self.ctx.model and settings is not None and is_request_settings(settings):
-            return settings
-        return {'timeout': REQUEST_TIMEOUT_SECONDS}
+        timeout: ModelSettings = {'timeout': REQUEST_TIMEOUT_SECONDS}
+        if model is not self.ctx.model:
+            return timeout
+        return merge_model_settings(timeout, inherited_run_settings(self.ctx.model_settings)) or timeout
 
     async def handle_dialog(self, session_id: str, params: dict[str, object]) -> None:
         """Answer a JS dialog opened during `drive`: accept an `alert`, ask the model about the rest.

@@ -1,4 +1,4 @@
-"""Private helpers for narrowing a run's model, its settings and its instrumentation."""
+"""Private helpers for narrowing a run's model and finding its instrumentation."""
 
 from __future__ import annotations
 
@@ -9,11 +9,7 @@ from typing_extensions import TypeIs
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.models import Model
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.realtime.settings import RealtimeModelSettings
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
-
-_REALTIME_ONLY_KEYS = frozenset(RealtimeModelSettings.__annotations__) - frozenset(ModelSettings.__annotations__)
 
 
 def is_request_response_model(model: object) -> TypeIs[Model[Any]]:
@@ -40,11 +36,3 @@ def host_instrumentation(ctx: RunContext[AgentDepsT]) -> InstrumentationSettings
     if ctx.root_capability is not None:
         ctx.root_capability.apply(select)
     return found
-
-
-def is_request_settings(settings: ModelSettings | RealtimeModelSettings) -> TypeIs[ModelSettings]:
-    """Whether a run's resolved settings are for request-response models, with provider keys kept.
-
-    Only a realtime session's settings carry keys `ModelSettings` doesn't declare.
-    """
-    return not (settings.keys() & _REALTIME_ONLY_KEYS)
