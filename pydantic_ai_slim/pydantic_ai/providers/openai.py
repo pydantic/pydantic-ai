@@ -106,7 +106,8 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # (checked live with `gpt-4.1-mini` and `gpt-6.1-terra`, 2026-11-23). Set here rather than in
                 # `openai_model_profile`, which OpenAI-compatible endpoints share, and strict ones reject a
                 # mid-conversation `system` message with a 400 (https://github.com/pydantic/pydantic-ai/issues/14135).
-                supports_inline_system_prompts=True,
+                # gpt-oss keeps the `<system>` blocks its own profile asks for (see `openai_model_profile`).
+                supports_inline_system_prompts=not model_name.startswith('gpt-oss'),
                 # Fine-tuned models keep the conservative string-bound behavior.
                 json_schema_transformer=(
                     OpenAIJsonSchemaTransformer if model_name.startswith('ft:') else _OpenAIJsonSchemaTransformer
