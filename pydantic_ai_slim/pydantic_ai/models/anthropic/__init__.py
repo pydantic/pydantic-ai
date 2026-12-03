@@ -3611,7 +3611,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             anthropic_messages.append({'role': 'assistant', 'content': assistant_content_params})
 
     def _late_native_tool_return_ids(self, message: ModelResponse) -> set[str]:
-        """The ids of the replayed native tool returns in `message` whose call was made in an earlier response."""
+        """The ids of the native tool returns in `message` whose call isn't a replayed native tool call in `message`."""
         call_ids = {
             part.tool_call_id
             for part in message.parts

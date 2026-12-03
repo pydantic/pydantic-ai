@@ -241,22 +241,6 @@ _LATE_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
 ]
 
 
-def _tool_search_agent(model: AnthropicModel, model_settings: AnthropicModelSettings | None = None) -> Agent[None, str]:
-    agent = Agent(model, capabilities=[ToolSearch(strategy='regex')], model_settings=model_settings)
-
-    @agent.tool_plain
-    def get_time() -> str:
-        """The current time."""
-        return '12:00'  # pragma: no cover
-
-    @agent.tool_plain(defer_loading=True)
-    def get_weather(city: str) -> str:
-        """The current weather in a city."""
-        return 'Sunny'  # pragma: no cover
-
-    return agent
-
-
 @pytest.mark.parametrize(
     ('model_name', 'model_settings'),
     [
@@ -278,7 +262,21 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
     model_settings: AnthropicModelSettings | None,
 ):
     """Anthropic answers a request whose late `tool_search_tool_result` is an assistant turn ahead of the reasoning."""
-    agent = _tool_search_agent(anthropic_model(model_name, capture=True), model_settings)
+    agent = Agent(
+        anthropic_model(model_name, capture=True),
+        capabilities=[ToolSearch(strategy='regex')],
+        model_settings=model_settings,
+    )
+
+    @agent.tool_plain
+    def get_time() -> str:
+        """The current time."""
+        return '12:00'  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:
+        """The current weather in a city."""
+        return 'Sunny'  # pragma: no cover
 
     result = await agent.run('Thanks. Just say done.', message_history=_LATE_TOOL_SEARCH_RESULT_HISTORY)
 
