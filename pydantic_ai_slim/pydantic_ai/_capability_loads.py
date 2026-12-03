@@ -127,16 +127,19 @@ def _run_loader(ctx: RunContext[Any]) -> CapabilityLoader[Any] | None:
 
 def capability_load_tool_name(ctx: RunContext[Any]) -> str:
     """The name of the tool the model loads capabilities with in this run, `load_capability` unless a `CapabilityLoader` renamed it."""
+    from pydantic_ai.capabilities._deferred_capability_loader import loader_tool_name
     from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
     loader = _run_loader(ctx)
-    return loader.resolved_tool_name if loader is not None else LOAD_CAPABILITY_TOOL_NAME
+    return loader_tool_name(loader) if loader is not None else LOAD_CAPABILITY_TOOL_NAME
 
 
 def capability_load_noun(ctx: RunContext[Any]) -> CapabilityNoun:
     """What the model-facing text of this run calls a capability, `capability` unless a `CapabilityLoader` chose a noun."""
+    from pydantic_ai.capabilities._deferred_capability_loader import loader_noun
+
     loader = _run_loader(ctx)
-    return loader.resolved_noun if loader is not None else DEFAULT_CAPABILITY_NOUN
+    return loader_noun(loader) if loader is not None else DEFAULT_CAPABILITY_NOUN
 
 
 def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:

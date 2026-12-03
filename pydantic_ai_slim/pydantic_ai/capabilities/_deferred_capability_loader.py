@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from pydantic_ai._deferred_capabilities import (
     DEFERRED_CAPABILITY_CATALOG_ID,
@@ -119,16 +119,6 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
 
-    @property
-    def resolved_noun(self) -> CapabilityNoun:
-        """The singular and plural `noun` stands for."""
-        return resolve_capability_noun(self.noun)
-
-    @property
-    def resolved_tool_name(self) -> str:
-        """The name of the load tool: `tool_name`, or `load_` and the singular noun."""
-        return self.tool_name if self.tool_name is not None else f'load_{self.resolved_noun["singular"]}'
-
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
 
@@ -137,7 +127,7 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
         if not catalog:
             # An explicit loader with nothing deferred has no tool, so no catalog pointing at one either.
             return None
-        return await _render_deferred_capability_catalog(ctx, catalog, self.resolved_tool_name, self.resolved_noun)
+        return await _render_deferred_capability_catalog(ctx, catalog, loader_tool_name(self), loader_noun(self))
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
@@ -180,7 +170,17 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         return DeferredCapabilityLoaderToolset(
             wrapped=toolset,
-            tool_name=self.resolved_tool_name,
-            noun=self.resolved_noun,
-            name_from_noun=self.tool_name is None and self.resolved_tool_name != LOAD_CAPABILITY_TOOL_NAME,
+            tool_name=loader_tool_name(self),
+            noun=loader_noun(self),
+            name_from_noun=self.tool_name is None and loader_tool_name(self) != LOAD_CAPABILITY_TOOL_NAME,
         )
+
+
+def loader_noun(loader: CapabilityLoader[Any]) -> CapabilityNoun:
+    """The singular and plural `loader.noun` stands for."""
+    return resolve_capability_noun(loader.noun)
+
+
+def loader_tool_name(loader: CapabilityLoader[Any]) -> str:
+    """The name of `loader`'s tool: its `tool_name`, or `load_` and the singular noun."""
+    return loader.tool_name if loader.tool_name is not None else f'load_{loader_noun(loader)["singular"]}'

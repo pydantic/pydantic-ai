@@ -4975,13 +4975,23 @@ def test_noun_is_what_the_default_wording_renders_for() -> None:
         'Load a listed capability whenever it is plausibly relevant to the task.'
         ' Loading makes the capability instructions and any tools it provides available.'
     )
-    assert CapabilityLoader[object]().resolved_noun == {'singular': 'capability', 'plural': 'capabilities'}
-    assert CapabilityLoader[object](noun='capability').resolved_noun == {
-        'singular': 'capability',
-        'plural': 'capabilities',
-    }
-    assert CapabilityLoader[object]().resolved_tool_name == 'load_capability'
-    assert CapabilityLoader[object](noun='playbook').resolved_noun == {'singular': 'playbook', 'plural': 'playbooks'}
+
+
+async def test_an_explicit_capability_noun_renders_like_the_default() -> None:
+    """`noun='capability'` pluralizes as 'capabilities', so it's byte-identical to passing no noun."""
+    seen: list[tuple[list[tuple[str, str | None]], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(([(tool.name, tool.description) for tool in info.function_tools], request.instructions))
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    await Agent(FunctionModel(respond), capabilities=[_refunds_capability()]).run('hi')
+    await Agent(FunctionModel(respond), capabilities=[_refunds_capability(), CapabilityLoader(noun='capability')]).run(
+        'hi'
+    )
+    assert seen[0] == seen[1]
 
 
 async def test_tool_name_overrides_the_name_derived_from_the_noun() -> None:
@@ -5061,8 +5071,5 @@ def test_the_noun_round_trips_through_an_agent_spec() -> None:
     )
 
     assert isinstance(by_string, CapabilityLoader) and isinstance(by_dict, CapabilityLoader)
-    assert by_string.resolved_tool_name == 'load_playbook'
-    assert (by_dict.resolved_noun, by_dict.resolved_tool_name) == (
-        {'singular': 'story', 'plural': 'stories'},
-        'read_story',
-    )
+    assert (by_string.noun, by_string.tool_name) == ('playbook', None)
+    assert (by_dict.noun, by_dict.tool_name) == ({'singular': 'story', 'plural': 'stories'}, 'read_story')
