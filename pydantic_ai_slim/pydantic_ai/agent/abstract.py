@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import functools
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import (
@@ -17,14 +18,14 @@ from concurrent.futures import Executor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from types import FrameType, TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, overload
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict, TypeIs, TypeVar
 
-from pydantic_graph import End
+from pydantic_graph import End, GraphRunContext
 
 from .. import (
     _agent_graph,
@@ -40,16 +41,18 @@ from .. import (
     usage as _usage,
 )
 from .._cancel import CancellationToken, RunBinding, provide_run_binding
+from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import set_current_run_context
+from .._run_context import check_realtime_durability, set_current_run_context
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AgentCapability
+from ..capabilities._dynamic import wrap_capability_funcs
 from ..conversation import Conversation
 from ..exceptions import RunCancelled
 from ..output import OutputDataT, OutputSpec, PendingModelResponse
 from ..result import AgentStream, FinalResult, StreamedRunResult
-from ..run import AgentRun, AgentRunResult, AgentRunResultEvent
+from ..run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
 from ..settings import ModelSettings
 from ..template import TemplateStr
 from ..tool_manager import ToolManager
@@ -137,6 +140,23 @@ class AgentRetries(TypedDict, total=False):
     output: int
 
 
+class CompactionOptions(TypedDict, total=False):
+    """How a run compacts its message history before its first model request, with `compact=` on a run method.
+
+    `compact=True` is shorthand for `{'reason': 'manual'}`. The request is served like
+    [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction], by the capabilities'
+    [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks.
+
+    Keys:
+        reason: Why the history is compacted, reported on the compaction events and the run's
+            [`compactions`][pydantic_ai.agent.AgentRunResult.compactions]. Default: `'manual'`.
+        focus: What the compaction should keep, like the argument to a `/compact` command.
+    """
+
+    reason: _messages.CompactionReason
+    focus: str
+
+
 _RunStreamEventsRunner: TypeAlias = Callable[[EventStreamHandler[Any]], Awaitable[AgentRunResult[OutputDataT]]]
 """Starts the background agent run with the internal event-forwarding handler and returns its result."""
 
@@ -214,6 +234,17 @@ class AgentRunEvents(
         all; iterating afterwards raises `RunCancelled` with empty `messages`.
         """
         self._binding.cancellation.cancel()
+
+    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+        """Ask for the message history to be compacted before the run's next model request attempt.
+
+        See [`AgentRun.request_compaction`][pydantic_ai.run.AgentRun.request_compaction]. To compact before the
+        run's first request, pass `compact=` to `run_stream_events()` instead.
+
+        Raises:
+            UserError: If called before the first iteration has started the run, or after it has ended.
+        """
+        self._agent_run().request_compaction(reason=reason, focus=focus)
 
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages from the run, including messages supplied as history.
@@ -349,7 +380,15 @@ class _RunStreamEventsContext(Generic[OutputDataT], AbstractAsyncContextManager[
         traceback: TracebackType | None,
     ) -> None:
         if self._iterator is not None:
-            await self._iterator.aclose()
+            try:
+                await self._iterator.aclose()
+            except asyncio.CancelledError as exc:
+                # An external cancellation landing during teardown escapes the drain. It's the run's own
+                # `CancelledError`, already carrying the run state, unless the run's teardown turned its
+                # cancellation into another error: `asyncio.gather` then raises a fresh, bare one.
+                if RunCancelled.from_cancellation(exc) is None:
+                    self._iterator._attach_run_state(exc)  # pyright: ignore[reportPrivateUsage]
+                raise
             # An external cancellation of the consumer task keeps propagating as `CancelledError`;
             # ride the run state along on it, mirroring the translation funnel's behavior for
             # `run()`/`iter()`. Attached after `aclose()` so teardown-committed history is included.
@@ -360,6 +399,20 @@ class _RunStreamEventsContext(Generic[OutputDataT], AbstractAsyncContextManager[
 def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> list[_messages.ModelMessage]:
     """What the run's end added to the history, when it paused for deferred tools; nothing at any other end."""
     return added if isinstance(output, DeferredToolRequests) else []
+
+
+@dataclass
+class _FinalResultCut:
+    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
+
+    final_result_event: _messages.FinalResultEvent | None = None
+
+    async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
+        async for event in stream:
+            yield event
+            if isinstance(event, _messages.FinalResultEvent):
+                self.final_result_event = event
+                break
 
 
 class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
@@ -515,6 +568,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AgentRunResult[OutputDataT]: ...
 
@@ -544,6 +598,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AgentRunResult[RunOutputDataT]: ...
 
@@ -572,6 +627,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AgentRunResult[Any]:
         """Run the agent with a user prompt in async mode.
@@ -626,6 +682,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             event_stream_handler: Optional handler for events from the model's streaming response and the agent's execution of tools to use for this run. Under a durability capability, this per-run handler runs workflow-side; model events are replayed after each model request completes. For handler I/O inside the durable boundary, pass `event_stream_handler=` to the durability capability.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
+            compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
 
         Returns:
@@ -659,7 +716,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 toolsets=toolsets,
                 capabilities=capabilities,
                 workspace=workspace,
+                compact=compact,
                 spec=spec,
+                infer_name=False,
             ) as agent_run:
                 # Drive via next() so capability hooks fire for each node. `next()` already streams a
                 # node when a capability's `wrap_run_event_stream` needs its events; a `run()`-level
@@ -683,13 +742,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             # `node.stream()` applies the capability chain, so the handler sees the same
                             # events a capability's `wrap_run_event_stream` yields.
                             async with n.stream(agent_run.ctx) as stream:
-                                run_ctx = _agent_graph.build_run_context(agent_run.ctx)
-                                await _handler(run_ctx, stream)
-                                # If the handler returns normally, drain whatever it left unconsumed so the
-                                # node can finish through any stream wrappers. Cancellation paths interrupt
-                                # the handler and do not reach this drain.
-                                async for _ in stream:
-                                    pass
+                                await self._hand_events_to(
+                                    _handler, _agent_graph.build_run_context(agent_run.ctx), stream
+                                )
                         return await agent_run._advance_graph(n)  # pyright: ignore[reportPrivateUsage]
 
                     _stream_step = _stream_and_advance
@@ -737,6 +792,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AgentRunResult[OutputDataT]: ...
 
@@ -766,6 +822,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AgentRunResult[RunOutputDataT]: ...
 
@@ -794,6 +851,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AgentRunResult[Any]:
         """Synchronously run the agent with a user prompt.
@@ -852,6 +910,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             event_stream_handler: Optional handler for events from the model's streaming response and the agent's execution of tools to use for this run. Under a durability capability, this per-run handler runs workflow-side; model events are replayed after each model request completes. For handler I/O inside the durable boundary, pass `event_stream_handler=` to the durability capability.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
+            compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
 
         Returns:
@@ -886,9 +945,138 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 event_stream_handler=event_stream_handler,
                 capabilities=capabilities,
                 workspace=workspace,
+                compact=compact,
                 spec=spec,
             )
         )
+
+    async def compact_history(
+        self,
+        message_history: Sequence[_messages.ModelMessage],
+        *,
+        focus: str | None = None,
+        reason: _messages.CompactionReason = 'manual',
+        conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> CompactionRunResult:
+        """Compact a message history without continuing the conversation, for example while the user is idle.
+
+        It's a run that ends after its compaction step: like [`run()`][pydantic_ai.agent.AbstractAgent.run] with
+        `compact=`, it compacts the history before its first model request, with the capabilities'
+        [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks and the
+        [compaction events](../capabilities/compaction.md#compaction-events), and then ends instead of sending that
+        request. Its whole lifecycle runs, so `after_run` gets its result, with an `output` of `None`, and under
+        [durable execution](../durable_execution/overview.md) it's a run like any other. No model request is sent, so
+        `after_model_request` hooks don't run.
+
+        If no capability compacts, or a [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] listener
+        cancels the compaction, the result holds the history as it was given and no compactions. On an agent with no
+        capability that has a `compact_history` hook, no compaction starts and the run also warns, with a
+        `UserWarning`, that the request was dropped. A capability that answers the request itself, like a
+        `wrap_model_request` that doesn't call its handler, or that ends the step another way, such as with a retry or
+        a submitted output, also means nothing is compacted: its response is discarded, and the run never continues
+        the conversation. A message a hook queues during the run with
+        [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue] isn't answered, so `all_messages()` ends with it
+        as a request, and the next run sends it with its prompt.
+
+        It relies on this agent's [`run()`][pydantic_ai.agent.AbstractAgent.run] reaching an
+        [`Agent`][pydantic_ai.agent.Agent] run, and the first `Agent` run it starts is the one that compacts: a
+        `run()` that first runs another agent, like a router or a guardrail, has that one compact instead. A `run()`
+        that never reaches an `Agent` run raises [`UserError`][pydantic_ai.exceptions.UserError] once it returns.
+
+        Example:
+        ```python {test="skip"}
+        from pydantic_ai import Agent
+        from pydantic_ai.capabilities import NativeCompaction
+
+        agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[NativeCompaction()])
+
+        async def main():
+            result = await agent.run('Our API uses PostgreSQL 17 behind pgbouncer. Note that down.')
+            compacted = await agent.compact_history(result.all_messages(), focus='the infrastructure decisions')
+            result = await agent.run('Which database do we use?', message_history=compacted.all_messages())
+        ```
+
+        Args:
+            message_history: The history to compact. It can't end with tool calls that weren't answered yet, or with
+                a suspended response, which a run has to continue first.
+            focus: What the compaction should keep, like the argument to a `/compact` command, given to the hooks as
+                [`CompactionRequest.focus`][pydantic_ai.capabilities.CompactionRequest.focus].
+            reason: Why the history is compacted, reported on the compaction events and the result's
+                [`compactions`][pydantic_ai.agent.CompactionRunResult.compactions], like `'cache_expiry'` when
+                compacting before the prompt cache expires.
+            conversation_id: ID of the conversation the history belongs to. If omitted, falls back to the most
+                recent `conversation_id` on `message_history`, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
+            run_id: Optional ID for this run, as for [`run()`][pydantic_ai.agent.AbstractAgent.run].
+            model: Optional model to compact for, required if `model` was not set when creating the agent.
+            instructions: Optional additional instructions for the conversation's request the history is compacted
+                with.
+            deps: Optional dependencies to use for this run.
+            model_settings: Optional settings for the conversation's request the history is compacted with.
+            usage_limits: Optional limits on token usage.
+            cancellation_token: Token used to cancel this run from another task or thread.
+            timeout: Optional maximum duration of the run, in seconds.
+            usage: Optional usage to start with.
+            metadata: Optional metadata to attach to this run.
+            infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+            toolsets: Optional additional toolsets for this run.
+            event_stream_handler: Optional handler for this run's events, such as the compaction events.
+            capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/)
+                for this run, merged with the agent's configured capabilities.
+            spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+
+        Returns:
+            The compacted history, the compaction's record and the run's usage.
+        """
+        if infer_name and self.name is None:
+            self._infer_name(inspect.currentframe())
+
+        compact: CompactionOptions = {'reason': reason}
+        if focus is not None:
+            compact['focus'] = focus
+        # Through `run()`, so an agent wrapper's run methods, like a durable agent's, see a run like any other.
+        with compaction_only_run() as pending:
+            run_result = await self.run(
+                message_history=message_history,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                model=model,
+                instructions=instructions,
+                deps=deps,
+                model_settings=model_settings,
+                usage_limits=usage_limits,
+                cancellation_token=cancellation_token,
+                timeout=timeout,
+                usage=usage,
+                metadata=metadata,
+                infer_name=False,
+                toolsets=toolsets,
+                event_stream_handler=event_stream_handler,
+                capabilities=capabilities,
+                compact=compact,
+                spec=spec,
+            )
+        if not pending.claimed:
+            # The run that returned ran however its `run()` runs, so its history may well continue the conversation.
+            raise exceptions.UserError(
+                f'`compact_history()` needs the `run()` of {type(self).__name__} to reach an `Agent` run, which '
+                'compacts the history and ends, but it returned without starting one: nothing was compacted.'
+            )
+        return CompactionRunResult._of(run_result)  # pyright: ignore[reportPrivateUsage]
 
     @overload
     def run_stream(
@@ -916,6 +1104,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[result.StreamedRunResult[AgentDepsT, OutputDataT]]: ...
 
@@ -945,11 +1134,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[result.StreamedRunResult[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
-    async def run_stream(  # noqa: C901
+    async def run_stream(
         self,
         user_prompt: str | Sequence[_messages.UserContent] | None = None,
         *,
@@ -974,6 +1164,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AsyncGenerator[result.StreamedRunResult[AgentDepsT, Any]]:
         """Run the agent with a user prompt in async streaming mode.
@@ -1037,45 +1228,46 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 Note that it does _not_ receive any events after the final result is found.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
+            compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
 
         Returns:
             The result of the run.
         """
         if infer_name and self.name is None:
-            # f_back because `asynccontextmanager` adds one frame
-            if frame := inspect.currentframe():  # pragma: no branch
-                self._infer_name(frame.f_back)
-            # This generator's frame would otherwise refer to itself and keep `deps` alive until garbage collection.
-            del frame
+            self._infer_name_from_generator(inspect.currentframe())
 
         event_stream_handler = event_stream_handler or self.event_stream_handler
 
         yielded = False
-        async with self.iter(
-            user_prompt,
-            output_type=output_type,
-            conversation=conversation,
-            message_history=message_history,
-            deferred_tool_results=deferred_tool_results,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            model=model,
-            deps=deps,
-            instructions=instructions,
-            model_settings=model_settings,
-            usage_limits=usage_limits,
-            cancellation_token=cancellation_token,
-            timeout=timeout,
-            usage=usage,
-            metadata=metadata,
-            retries=retries,
-            infer_name=False,
-            toolsets=toolsets,
-            capabilities=capabilities,
-            workspace=workspace,
-            spec=spec,
-        ) as agent_run:
+        async with (
+            self.iter(
+                user_prompt,
+                output_type=output_type,
+                conversation=conversation,
+                message_history=message_history,
+                deferred_tool_results=deferred_tool_results,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                model=model,
+                deps=deps,
+                instructions=instructions,
+                model_settings=model_settings,
+                usage_limits=usage_limits,
+                cancellation_token=cancellation_token,
+                timeout=timeout,
+                usage=usage,
+                metadata=metadata,
+                retries=retries,
+                infer_name=False,
+                toolsets=toolsets,
+                capabilities=capabilities,
+                workspace=workspace,
+                compact=compact,
+                spec=spec,
+            ) as agent_run,
+            agent_run._deliver_rejection_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
+        ):
             # Handle wrap_run short-circuit: result is already available
             if agent_run.result is not None:
                 graph_ctx = agent_run.ctx
@@ -1099,111 +1291,38 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
                 if self.is_model_request_node(node):
                     async with node.stream(graph_ctx) as stream:
-                        final_result_event = None
+                        # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
+                        # final result without hiding later events from capabilities: the rest of the stream still
+                        # flows through them as it's consumed.
+                        cut = _FinalResultCut()
+                        truncated = cut.events(stream)
+                        # Drains after the handler (same as the `run()` path) so the response is fully built.
+                        await self._hand_events_to(event_stream_handler, run_ctx, truncated)
 
-                        async def stream_to_final(
-                            stream: AgentStream,
-                        ) -> AsyncIterator[_messages.AgentStreamEvent]:
-                            nonlocal final_result_event
-                            async for event in stream:
-                                yield event
-                                if isinstance(event, _messages.FinalResultEvent):
-                                    final_result_event = event
-                                    break
-
-                        # `node.stream()` applies the capability chain, so `stream_to_final` truncates
-                        # the handler's view at the final result without hiding later events from
-                        # capabilities: the rest of the stream still flows through them as it's consumed.
-                        truncated = stream_to_final(stream)
-                        if event_stream_handler is not None:
-                            await event_stream_handler(run_ctx, truncated)
-                        # Drain after the handler (same as the `run()` path) so the response is fully
-                        # built; cancellation/`break` interrupt the handler and don't reach here.
-                        async for _ in truncated:
-                            pass
-
-                        if final_result_event is not None:
+                        if cut.final_result_event is not None:
                             final_result = FinalResult(
-                                None, final_result_event.tool_name, final_result_event.tool_call_id
+                                None, cut.final_result_event.tool_name, cut.final_result_event.tool_call_id
                             )
                             yielded = True
 
                             messages = graph_ctx.state.message_history.copy()
-
-                            async def on_complete() -> None:
-                                """Called when the stream has completed.
-
-                                The model response will have been added to messages by now
-                                by `StreamedRunResult._marked_completed`.
-                                """
-                                nonlocal final_result
-                                final_result = FinalResult(
-                                    await stream.get_output(), final_result.tool_name, final_result.tool_call_id
-                                )
-
-                                # When we get here, the `ModelRequestNode` has completed streaming after the final result was found.
-                                # When running an agent with `agent.run`, we'd then move to `CallToolsNode` to execute the tool calls and
-                                # find the final result.
-                                # We also want to execute tool calls (in case `agent.end_strategy` is not `'early'`) here, but
-                                # we don't want to run the `CallToolsNode` logic to determine the final output, as it would be
-                                # wasteful and could produce a different result (e.g. when text output is followed by tool calls).
-                                # So we call `process_tool_calls` directly and then end the run with the found final result.
-
-                                parts: list[_messages.ModelRequestPart] = []
-                                # A response the provider is still working on ended the run as `PendingModelResponse`,
-                                # so its tool calls aren't complete and don't run.
-                                pending = isinstance(final_result.output, PendingModelResponse)
-                                async for _event in _agent_graph.process_tool_calls(
-                                    tool_manager=graph_ctx.deps.tool_manager,
-                                    tool_calls=[] if pending else stream.response.tool_calls,
-                                    tool_call_results=None,
-                                    tool_call_metadata=None,
-                                    final_result=final_result,
-                                    ctx=graph_ctx,
-                                    output_parts=parts,
-                                ):
-                                    pass
-
-                                # To allow this message history to be used in a future run without dangling tool calls,
-                                # append a new ModelRequest using the tool returns and retries
-                                if parts:
-                                    messages.append(
-                                        _agent_graph.final_tool_results_request(
-                                            parts, graph_ctx.state, final_result.output
-                                        )
-                                    )
-
-                                # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
-                                # Content queued at a deferred pause is recorded as the run ends, after `messages`
-                                # was copied, so it's carried over even if a handler fails on its event. Any other
-                                # end leaves `messages` as copied.
-                                recorded_from = len(graph_ctx.state.message_history)
-                                try:
-                                    await agent_run._run_node_with_hooks(  # pyright: ignore[reportPrivateUsage]
-                                        _agent_graph.SetFinalResult(final_result),
-                                        agent_run._stream_and_advance,  # pyright: ignore[reportPrivateUsage]
-                                        event_stream_handler,
-                                    )
-                                finally:
-                                    messages.extend(
-                                        _recorded_at_pause(
-                                            final_result.output, graph_ctx.state.message_history[recorded_from:]
-                                        )
-                                    )
-
-                                # The tool calls above (and any agents they delegated to) added usage to the run
-                                # after the stream snapshotted it. The final response itself is only recorded once
-                                # this node finishes, so the stream still adds it on top of the refreshed snapshot.
-                                stream._refresh_initial_run_ctx_usage()  # pyright: ignore[reportPrivateUsage]
-
                             streamed_result = StreamedRunResult(
                                 messages,
                                 graph_ctx.deps.new_message_index,
                                 stream,
-                                on_complete,
+                                functools.partial(
+                                    self._complete_streamed_run,
+                                    agent_run,
+                                    graph_ctx,
+                                    stream,
+                                    messages,
+                                    final_result,
+                                    event_stream_handler,
+                                ),
+                                compactions=graph_ctx.state.compactions,
                             )
-                            streamed_result._full_history_from = (  # pyright: ignore[reportPrivateUsage]
-                                graph_ctx.state.appended_messages,
+                            streamed_result._settled_from = (  # pyright: ignore[reportPrivateUsage]
+                                graph_ctx.state,
                                 len(messages),
                             )
                             yield streamed_result
@@ -1214,12 +1333,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             break
                 elif self.is_call_tools_node(node):
                     async with node.stream(agent_run.ctx) as stream:
-                        if event_stream_handler is not None:
-                            await event_stream_handler(run_ctx, stream)
-                        # Drain after the handler, same as the `ModelRequestNode` branch above, so the
+                        # Drains after the handler, same as the `ModelRequestNode` branch above, so the
                         # capability chain `node.stream()` wrapped around the node's events finalizes here.
-                        async for _ in stream:
-                            pass
+                        await self._hand_events_to(event_stream_handler, run_ctx, stream)
 
                 # Advance through the documented streaming exception: `before_node_run` already
                 # fired above, so `wrap_node_run` encloses graph advancement only, followed by the
@@ -1232,26 +1348,26 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     agent_run._advance_graph,  # pyright: ignore[reportPrivateUsage]
                     event_stream_handler,
                 )
-                if isinstance(next_node, End) and agent_run.result is not None:
-                    # A final output could have been produced by the CallToolsNode rather than the ModelRequestNode,
-                    # if a tool function raised CallDeferred or ApprovalRequired.
-                    # In this case there's no response to stream, but we still let the user access the output etc as normal.
-                    yield StreamedRunResult(
-                        graph_ctx.state.message_history,
-                        graph_ctx.deps.new_message_index,
-                        run_result=agent_run.result,
-                    )
-                    yielded = True
-                    break
-                if not isinstance(next_node, _agent_graph.AgentNode):
-                    raise exceptions.AgentRunError(  # pragma: lax no cover
-                        'Should have produced a StreamedRunResult before getting here'
-                    )
-                node = cast(_agent_graph.AgentNode[Any, Any], next_node)
+                match next_node:
+                    case End() if agent_run.result is not None:
+                        # A final output could have been produced by the CallToolsNode rather than the ModelRequestNode,
+                        # if a tool function raised CallDeferred or ApprovalRequired.
+                        # In this case there's no response to stream, but we still let the user access the output etc as normal.
+                        yield StreamedRunResult(
+                            graph_ctx.state.message_history,
+                            graph_ctx.deps.new_message_index,
+                            run_result=agent_run.result,
+                        )
+                        yielded = True
+                        break
+                    case _agent_graph.AgentNode():
+                        node = next_node
+                    case _:  # pragma: lax no cover
+                        raise exceptions.AgentRunError('Should have produced a StreamedRunResult before getting here')
 
             # A model request hook (e.g. `after_model_request`) runs once the consumer is done with the
             # stream, so its `ModelRetry` can only be seen here, after the response was already streamed.
-            if self.is_model_request_node(node) and isinstance(node._result, _agent_graph.ModelRequestNode):  # pyright: ignore[reportPrivateUsage]
+            if self._retried_after_streaming(node):
                 raise exceptions.UnexpectedModelBehavior(
                     'A model request hook rejected the streamed response with `ModelRetry`, and retries are not supported in `run_stream()`'
                 )
@@ -1293,6 +1409,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> result.StreamedRunResultSync[AgentDepsT, OutputDataT]: ...
 
@@ -1321,6 +1438,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> result.StreamedRunResultSync[AgentDepsT, RunOutputDataT]: ...
 
@@ -1348,6 +1466,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> result.StreamedRunResultSync[AgentDepsT, Any]:
         """Run the agent with a user prompt in sync streaming mode.
@@ -1423,6 +1542,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 Note that it does _not_ receive any events after the final result is found.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
+            compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
 
         Returns:
@@ -1456,6 +1576,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 event_stream_handler=event_stream_handler,
                 capabilities=capabilities,
                 workspace=workspace,
+                compact=compact,
                 spec=spec,
             )
         )
@@ -1485,6 +1606,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[AgentRunEvents[OutputDataT]]: ...
 
@@ -1513,6 +1635,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[AgentRunEvents[RunOutputDataT]]: ...
 
@@ -1540,6 +1663,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[AgentRunEvents[Any]]:
         """Run the agent with a user prompt in async mode and stream events from the run.
@@ -1619,6 +1743,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
+            compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
 
         Returns:
@@ -1652,6 +1777,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 event_stream_handler=event_stream_handler,
                 capabilities=capabilities,
                 workspace=workspace,
+                compact=compact,
                 spec=spec,
             )
 
@@ -1682,6 +1808,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, OutputDataT]]: ...
 
@@ -1710,6 +1837,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, RunOutputDataT]]: ...
 
@@ -1739,6 +1867,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> AsyncGenerator[AgentRun[AgentDepsT, Any]]:
         """A contextmanager which can be used to iterate over the agent graph's nodes as they are executed.
@@ -1842,6 +1971,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
+            compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
 
         Returns:
@@ -2051,11 +2181,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         yield
 
     def _check_realtime_signaling(self) -> None:
-        """Raise if this agent can't issue a provider request for a browser call here and now.
+        """Raise if this agent can't open a realtime session or issue a provider request for a browser call here and now.
 
-        `_resolve_realtime_session` applies the same check, for the signaling that resolves the agent;
-        [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], which needs no resolution, calls
-        this directly. Durable agents override it to refuse inside a workflow.
+        `_resolve_realtime_session` applies the same check, for sessions and the signaling that resolves the
+        agent; [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], which needs no resolution,
+        calls this directly. `Agent` defers to its durability capability, and the durable wrapper agents
+        override it, so both refuse in workflow code outside a durable unit.
         """
 
     @asynccontextmanager
@@ -2089,24 +2220,141 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         raise NotImplementedError
         yield  # pragma: no cover
 
+    @staticmethod
+    async def _hand_events_to(
+        handler: EventStreamHandler[Any] | None,
+        run_ctx: RunContext[Any],
+        events: AsyncIterable[_messages.AgentStreamEvent],
+    ) -> None:
+        """Hand a node's events to `handler`, if any, then drain whatever it left unconsumed.
+
+        The drain lets the node finish through any stream wrappers. Cancellation paths interrupt the handler and do not
+        reach it.
+        """
+        if handler is not None:
+            await handler(run_ctx, events)
+        async for _ in events:
+            pass
+
+    @staticmethod
+    async def _complete_streamed_run(
+        agent_run: AgentRun[Any, Any],
+        graph_ctx: GraphRunContext[_agent_graph.GraphAgentState, _agent_graph.GraphAgentDeps[Any, Any]],
+        stream: AgentStream[Any, Any],
+        messages: list[_messages.ModelMessage],
+        final_result: FinalResult[Any],
+        event_stream_handler: EventStreamHandler[Any] | None,
+    ) -> None:
+        """Called when the stream `run_stream()` yielded has completed.
+
+        The model response will have been added to messages by now
+        by `StreamedRunResult._marked_completed`.
+        """
+        final_result = FinalResult(await stream.get_output(), final_result.tool_name, final_result.tool_call_id)
+
+        # When we get here, the `ModelRequestNode` has completed streaming after the final result was found.
+        # When running an agent with `agent.run`, we'd then move to `CallToolsNode` to execute the tool calls and
+        # find the final result.
+        # We also want to execute tool calls (in case `agent.end_strategy` is not `'early'`) here, but
+        # we don't want to run the `CallToolsNode` logic to determine the final output, as it would be
+        # wasteful and could produce a different result (e.g. when text output is followed by tool calls).
+        # So we call `process_tool_calls` directly and then end the run with the found final result.
+
+        parts: list[_messages.ModelRequestPart] = []
+        # A response the provider is still working on ended the run as `PendingModelResponse`,
+        # so its tool calls aren't complete and don't run.
+        pending = isinstance(final_result.output, PendingModelResponse)
+        async for _event in _agent_graph.process_tool_calls(
+            tool_manager=graph_ctx.deps.tool_manager,
+            tool_calls=[] if pending else stream.response.tool_calls,
+            tool_call_results=None,
+            tool_call_metadata=None,
+            final_result=final_result,
+            ctx=graph_ctx,
+            output_parts=parts,
+        ):
+            pass
+        # Processing the tool calls can add calls a tool deferred while running to a
+        # `DeferredToolRequests` output, so the stream's output is the processed one.
+        stream._cached_output = final_result.output  # pyright: ignore[reportPrivateUsage]
+
+        # To allow this message history to be used in a future run without dangling tool calls,
+        # append a new ModelRequest using the tool returns and retries
+        if parts:
+            messages.append(_agent_graph.final_tool_results_request(parts, graph_ctx.state, final_result.output))
+
+        # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
+        # Content queued at a deferred pause is recorded as the run ends, after `messages`
+        # was copied, so it's carried over even if a handler fails on its event. Any other
+        # end leaves `messages` as copied.
+        recorded_from = len(graph_ctx.state.message_history)
+        try:
+            await agent_run._run_node_with_hooks(  # pyright: ignore[reportPrivateUsage]
+                _agent_graph.SetFinalResult(final_result),
+                agent_run._stream_and_advance,  # pyright: ignore[reportPrivateUsage]
+                event_stream_handler,
+            )
+        finally:
+            messages.extend(_recorded_at_pause(final_result.output, graph_ctx.state.message_history[recorded_from:]))
+
+        # The tool calls above (and any agents they delegated to) added usage to the run
+        # after the stream snapshotted it. The final response itself is only recorded once
+        # this node finishes, so the stream still adds it on top of the refreshed snapshot.
+        stream._refresh_initial_run_ctx_usage()  # pyright: ignore[reportPrivateUsage]
+
+    def _retried_after_streaming(self, node: _agent_graph.AgentNode[Any, Any]) -> bool:
+        """Whether a model request hook rejected the response `run_stream()` streamed with `ModelRetry`."""
+        return self.is_model_request_node(node) and isinstance(node._result, _agent_graph.ModelRequestNode)  # pyright: ignore[reportPrivateUsage]
+
+    def _infer_name_from_generator(self, generator_frame: FrameType | None) -> None:
+        """Infer the agent name for a method that runs as an `asynccontextmanager` generator, from its caller's frame.
+
+        `asynccontextmanager` adds one frame between the generator and its caller.
+        """
+        if generator_frame is not None:  # pragma: no branch
+            self._infer_name(generator_frame.f_back)
+
     def _infer_name(self, function_frame: FrameType | None) -> None:
         """Infer the agent name from the call frame.
 
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
-        assert self.name is None, 'Name already set'
-        if function_frame is not None:  # pragma: no branch
-            if parent_frame := function_frame.f_back:  # pragma: no branch
-                for name, item in parent_frame.f_locals.items():
-                    if item is self:
-                        self.name = name
-                        return
-                if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
-                    # if we couldn't find the agent in locals and globals are a different dict, try globals
-                    for name, item in parent_frame.f_globals.items():
-                        if item is self:
-                            self.name = name
-                            return
+        # Another thread's run can name the agent between the caller's `name` check and here.
+        if self.name is not None:
+            return
+        if function_frame is None or not (parent_frame := self._entry_point_caller(function_frame)):
+            # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
+            # returns `None` only when no Python frame outside the agent called the entry point.
+            return  # pragma: no cover
+        for name, item in parent_frame.f_locals.items():
+            if item is self:
+                self.name = name
+                return
+        if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+            # if we couldn't find the agent in locals and globals are a different dict, try globals
+            for name, item in parent_frame.f_globals.items():
+                if item is self:
+                    self.name = name
+                    return
+
+    def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
+        """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
+
+        A frame whose first parameter `self` is this agent, like a subclass's `run` that calls `super().run()` or a
+        function taking the agent as `self`, would name the agent `self`. An `asynccontextmanager` method runs one
+        frame below its caller, under contextlib's `__aenter__`.
+        """
+        frame = function_frame.f_back
+        while (
+            frame is not None
+            and frame.f_code.co_argcount
+            and frame.f_code.co_varnames[0] == 'self'
+            and frame.f_locals.get('self') is self
+        ):
+            frame = frame.f_back
+            if frame is not None and frame.f_globals.get('__name__') == 'contextlib':
+                frame = frame.f_back
+        return frame
 
     @staticmethod
     @contextmanager
@@ -2164,9 +2412,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Use a custom async sleep function for agent-graph delays during the context.
 
         By default the agent graph uses `anyio.sleep` when it needs to wait during a run (e.g. between
-        polls of a suspended/background model response). Durable execution integrations (e.g. Temporal and
-        DBOS) register their engine's durable sleep here so delays survive workflow replays and don't
-        waste activity time.
+        polls of a suspended/background model response). Durability capabilities register their engine's
+        durable sleep here for their runs, from
+        [`BaseDurabilityCapability.durable_sleep`][pydantic_ai.durable_exec.BaseDurabilityCapability.durable_sleep],
+        so delays survive workflow replays and don't waste activity time.
         """
         with _agent_graph.set_agent_graph_sleep(sleep_func):
             yield
@@ -2478,6 +2727,8 @@ class AgentRealtime(Generic[AgentDepsT]):
         from pydantic_ai.realtime import RealtimeModel, infer_realtime_model
 
         self._agent._check_realtime_signaling()  # pyright: ignore[reportPrivateUsage]
+        # A durability capability passed for this call isn't the agent's, so the check above doesn't see it.
+        check_realtime_durability(wrap_capability_funcs(self._capabilities))
         model = self._model if isinstance(self._model, RealtimeModel) else infer_realtime_model(self._model)
         await model.hang_up(session)
 

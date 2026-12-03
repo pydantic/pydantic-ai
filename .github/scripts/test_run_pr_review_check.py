@@ -17,6 +17,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import quote
 
 import pytest
@@ -27,8 +28,18 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import douwebot_opencode_run
 import run_pr_review_check
-from douwebot_opencode_run import CHAIN_LINKS, OPENCODE_GO, ZAI, ZAI_BACKUP, Provider, run_with_fallback
-from pr_review_checks import CHECKS, GENERAL, ReviewCheck
+from douwebot_opencode_run import (
+    CHAIN_LINKS,
+    MISTRAL,
+    OPENCODE_GO,
+    OPENCODE_ZEN_FREE,
+    ZAI,
+    AnswerInvalid,
+    AnswerRejected,
+    Provider,
+    run_with_fallback,
+)
+from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
 from run_pr_review_check import (
     Usage,
     build_prompt,
@@ -193,6 +204,83 @@ def test_context_regenerates_a_diff_another_path_overwrote(tmp_path: Path) -> No
     assert not (written / shared).exists()
 
 
+def test_review_diffs_against_the_base_its_file_list_compares_against(tmp_path: Path) -> None:
+    """An event's `base.sha` can lag a base-branch commit the head already holds, as on #11485.
+
+    The PR files API, behind the shared file list, compares against the base branch's tip, so the `detect` step and the
+    review must too, or a base-branch file gets no row.
+    """
+    origin = tmp_path / 'origin'
+    origin.mkdir()
+    _git(origin, 'init', '-q', '-b', 'main')
+    _git(origin, 'config', 'user.email', 'test@example.com')
+    _git(origin, 'config', 'user.name', 'Test')
+    (origin / 'a.py').write_text('a = 1\n')
+    _git(origin, 'add', '.')
+    _git(origin, 'commit', '-q', '-m', 'main')
+    lagging = _git(origin, 'rev-parse', 'HEAD')
+    _git(origin, 'checkout', '-q', '-b', 'stack')
+    (origin / 'stacked.py').write_text('b = 1\n')
+    _git(origin, 'add', '.')
+    _git(origin, 'commit', '-q', '-m', 'base branch')
+    _git(origin, 'checkout', '-q', '-b', 'feature')
+    (origin / 'a.py').write_text('a = 2\n')
+    _git(origin, 'commit', '-q', '-am', 'head')
+    head = _git(origin, 'rev-parse', 'HEAD')
+    workspace = tmp_path / 'workspace'
+    _git(tmp_path, 'clone', '-q', str(origin), str(workspace / 'pr-head'))
+    (workspace / '.github' / 'scripts').mkdir(parents=True)
+    (workspace / '.github' / 'scripts' / 'pr_review_checks.py').symlink_to(
+        WORKSPACE / '.github' / 'scripts' / 'pr_review_checks.py'
+    )
+    jobs = yaml.load(
+        (WORKSPACE / '.github' / 'workflows' / 'pr-review-checks.yml').read_text(encoding='utf-8'),
+        Loader=yaml.BaseLoader,
+    )['jobs']
+    [selection] = [step for step in jobs['detect']['steps'] if step.get('name') == 'Select checks and files']
+    [review] = [step for step in jobs['review']['steps'] if step.get('name') == 'Review with OpenCode']
+    values = {
+        'github.event.pull_request.base.sha': lagging,
+        'github.event.pull_request.base.ref': 'stack',
+        'github.event.pull_request.head.sha': head,
+    }
+
+    def evaluate(value: str) -> str:
+        return re.sub(r'\$\{\{ (\S+) \}\}', lambda expression: values[expression[1]], value)
+
+    output = tmp_path / 'output'
+    subprocess.run(
+        ['bash', '-e', '-c', selection['run']],
+        cwd=workspace,
+        env={
+            **os.environ,
+            **{name: evaluate(value) for name, value in selection['env'].items()},
+            'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}',
+            'GITHUB_OUTPUT': str(output),
+            'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
+            # The step fetches from GitHub; this repository stands in for it.
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': f'url.{origin}.insteadOf',
+            'GIT_CONFIG_VALUE_0': 'https://github.com/pydantic/pydantic-ai.git',
+        },
+        check=True,
+        capture_output=True,
+    )
+    for line in output.read_text().splitlines():
+        name, _, value = line.partition('=')
+        values[f'needs.detect.outputs.{name}'] = value
+    base = evaluate(review['env']['BASE_SHA'])
+    context = workspace / '.github' / '.review-context'
+    (context / 'diff').mkdir(parents=True)
+    (context / 'pr-details.json').write_text('{}')
+    (context / 'diff' / 'a.py.diff').write_text('NL:1 +a = 2\n')
+    (context / 'changed-files.txt').write_text('a.py\t+1 -1\tdiff/a.py.diff\n')
+    # As `run_pr_review_check.main` does before it starts the review.
+    files = select(changed_files(workspace / 'pr-head', base, head))['general']
+    written = write_context('general', files, workspace, base=base, head=head)
+    assert (written / 'changed-files.txt').read_text() == 'a.py\t+1 -1\tdiff/a.py.diff\n'
+
+
 @pytest.mark.parametrize('check', CHECKS, ids=lambda check: check.name)
 def test_prompt_fills_every_placeholder(check: ReviewCheck) -> None:
     """Each check's prompt carries its fragment and limits, with no placeholder left."""
@@ -273,7 +361,6 @@ def _fake_opencode(
     monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
-    monkeypatch.delenv('ZAI_BACKUP_API_KEY', raising=False)
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
     return launches
@@ -317,7 +404,7 @@ def test_coding_plan_failure_names_its_error_type(
         _review(tmp_path)
     assert len(launches.read_text().splitlines()) == 2
     assert capsys.readouterr().out.splitlines()[-1] == (
-        'OpenCode run on zai-coding-plan/glm-5.4 on the primary Coding Plan failed with error type unknown.'
+        'OpenCode run on zai-coding-plan/glm-5.4 on the Coding Plan failed with error type unknown.'
     )
 
 
@@ -470,6 +557,15 @@ ANSWER = [
     json.dumps({'type': 'text', 'part': {'messageID': 'msg_final', 'text': _result('a.py')}}),
     json.dumps({'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop', 'tokens': {'input': 5}}}),
 ]
+# A `PR_REVIEW_MODEL_CHAIN` whose Coding Plan link has a next link, which `_fake_opencode` runs with the Coding Plan's
+# script and without its key.
+GO_GLM_ZEN = json.dumps(
+    [
+        {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
+        {'model': ZAI.model, 'secret': 'ZAI_API_KEY'},
+        {'model': OPENCODE_ZEN_FREE.model, 'secret': None},
+    ]
+)
 
 
 @pytest.mark.parametrize(
@@ -494,10 +590,10 @@ ANSWER = [
         ),
         pytest.param(
             f'printf "%s\\n" {shlex.quote(_step(10))}',
-            ValueError,
+            AnswerRejected,
             {
                 'pr_review_checks.outcome': 'FAILED',
-                'pr_review_checks.exception': 'ValueError',
+                'pr_review_checks.exception': 'AnswerRejected',
                 'pr_review_checks.steps': '1',
                 'pr_review_checks.tokens': '21',
                 'pr_review_checks.input_tokens': '10',
@@ -533,7 +629,8 @@ def test_review_span_reports_every_outcome_and_the_plan_of_its_last_run(
 ) -> None:
     """A complete, rejected or failed review exports its span, with its plan, its runs and how its last run failed.
 
-    Each run also exports a child span with its steps and tokens and how it failed.
+    Each run also exports a child span with its steps and tokens and how it failed. The last link's rejected answer
+    fails the review after its run served, so the review span still counts that run's steps and tokens.
     """
     _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', zai)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
@@ -548,7 +645,7 @@ def test_review_span_reports_every_outcome_and_the_plan_of_its_last_run(
         **{f'pr_review_checks.{key}': value for key, value in failure.items()},
         'pr_review_checks.provider': 'zai-coding-plan',
         'pr_review_checks.model': 'zai-coding-plan/glm-5.4',
-        'pr_review_checks.plan': 'the primary Coding Plan',
+        'pr_review_checks.plan': 'the Coding Plan',
         'pr_review_checks.attempts': '2',
     }
     steps, tokens = usage
@@ -574,18 +671,22 @@ def test_review_span_marks_a_review_the_chain_restarted(
     restart: dict[str, object],
     usage: tuple[int, int],
 ) -> None:
-    """A review the first account rate-limited after steps is marked restarted; a handover before a step is not.
+    """A review the Coding Plan rate-limited after steps is marked restarted; a handover before a step is not.
 
-    Both reach the backup account as the third attempt, and the first account's run keeps its Z.AI code.
+    Both reach the next link as the third attempt, and the Coding Plan's run keeps its Z.AI code.
     """
     rate_limited = f'printf "%s\\n" {steps} {shlex.quote(RATE_LIMITED)}; exit 1'
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
     zai = f'if [ "$ZHIPU_API_KEY" = zai-key ]; then {rate_limited}; else {answer}; fi'
     launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', zai)
-    monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_GLM_ZEN)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
-    assert [line.split()[-1] for line in launches.read_text().splitlines()] == ['go-key', 'zai-key', 'zai-backup-key']
+    assert launches.read_text().splitlines() == [
+        'opencode-go/deepseek-v4.1-flash go-key ',
+        'zai-coding-plan/glm-5.4  zai-key',
+        'opencode/hy4-flash-free  ',
+    ]
     *runs, span = exported
     assert _span_attributes(span) == {
         **REVIEW_ATTRIBUTES,
@@ -597,19 +698,382 @@ def test_review_span_marks_a_review_the_chain_restarted(
         'pr_review_checks.input_tokens': '5',
         'pr_review_checks.output_tokens': '0',
         'pr_review_checks.cache_read_tokens': '0',
-        'pr_review_checks.provider': 'zai-coding-plan',
-        'pr_review_checks.model': 'zai-coding-plan/glm-5.4',
-        'pr_review_checks.plan': 'the backup Coding Plan',
+        'pr_review_checks.provider': 'opencode',
+        'pr_review_checks.model': 'opencode/hy4-flash-free',
+        'pr_review_checks.plan': 'the OpenCode Zen free tier',
         'pr_review_checks.attempts': '3',
         **restart,
     }
-    # The first account's run keeps its steps and tokens, though the review's own come from the run that served.
+    # The Coding Plan's run keeps its steps and tokens, though the review's own come from the run that served.
     run_steps, run_tokens = usage
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
         _run(ZAI, 2, {**RATE_LIMIT, 'step_finish': bool(restart)}, steps=run_steps, tokens=run_tokens),
-        _run(ZAI_BACKUP, 3, {}, steps=1, tokens=5),
+        _run(OPENCODE_ZEN_FREE, 3, {}, steps=1, tokens=5),
     ]
+
+
+def _provider_error(kind: str) -> str:
+    """The `error` event OpenCode 2.2.5 writes when a provider fails a run with `kind` after a 200 response."""
+    return json.dumps({'type': 'error', 'error': {'type': kind, 'message': 'Rate limit reached', 'status': 200}})
+
+
+@pytest.mark.parametrize(
+    ('kind', 'steps', 'restart'),
+    [
+        pytest.param(kind, shlex.quote(_step(10)), {'pr_review_checks.restarted': True}, id=f'{kind}-after-a-step')
+        for kind in ['provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota']
+    ]
+    + [
+        pytest.param(kind, '', {}, id=f'{kind}-before-a-step')
+        for kind in ['provider.transport', 'provider.internal', 'provider.invalid-output']
+    ],
+)
+def test_go_provider_failure_restarts_the_review_on_the_next_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    steps: str,
+    restart: dict[str, object],
+) -> None:
+    """A transport, internal, invalid-output or quota failure on Go reruns the review.
+
+    The next link reviews from scratch, whether or not Go's run took a step. A quota before a step is Go's own refusal,
+    which hands the run on instead.
+    """
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    launches = _fake_opencode(
+        tmp_path, monkeypatch, f'printf "%s\\n" {steps} {shlex.quote(_provider_error(kind))}; exit 1', answer
+    )
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    assert (
+        f'opencode-go/deepseek-v4.1-flash failed the run with {kind}; '
+        'restarting the run on zai-coding-plan/glm-5.4 on the Coding Plan.'
+    ) in capsys.readouterr().out.splitlines()
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.attempts']) == ('COMPLETE', '2')
+    assert {key: value for key, value in attributes.items() if key == 'pr_review_checks.restarted'} == restart
+    failure = {'error_type': kind, 'error_status': '200', 'step_finish': bool(restart)}
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, failure, steps=1 if restart else 0, tokens=21 if restart else 0),
+        _run(ZAI, 2, {}, steps=1, tokens=5),
+    ]
+
+
+@pytest.mark.parametrize(
+    'kind', ['provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota']
+)
+@pytest.mark.usefixtures('exported')
+def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """A Mistral link hands a review on after a transport, internal, invalid-output or quota failure, as Go does."""
+    failure = f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error(kind))}; exit 1'
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    mistral_then_zai = f'case "$4" in mistral/*) {failure} ;; *) {answer} ;; esac'
+    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', mistral_then_zai)
+    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
+    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [MISTRAL.model, ZAI.model]
+    assert (
+        f'{MISTRAL.model} failed the run with {kind}; restarting the run on {ZAI.model} on {ZAI.plan}.'
+        in capsys.readouterr().out.splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ('go', 'zai', 'models'),
+    [
+        pytest.param(
+            f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error("provider.content-filter"))}; exit 1',
+            'exit 1',
+            [OPENCODE_GO.model],
+            id='go-content-filter',
+        ),
+        *(
+            pytest.param(
+                f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1',
+                f'if [ "$ZHIPU_API_KEY" = zai-key ]; then printf "%s\\n" {shlex.quote(_step(10))} '
+                f'{shlex.quote(_provider_error(kind))}; exit 1; else exit 1; fi',
+                [OPENCODE_GO.model, ZAI.model],
+                id=f'coding-plan-{kind.removeprefix("provider.")}',
+            )
+            for kind in ['provider.transport', 'provider.quota']
+        ),
+    ],
+)
+@pytest.mark.usefixtures('exported')
+def test_other_provider_failures_still_fail_the_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, go: str, zai: str, models: list[str]
+) -> None:
+    """Only Go and Mistral links restart a review after a transport, internal, invalid-output or quota failure.
+
+    Go's content filter, and a Coding Plan link's transport failure or quota spent after a step, fail the review even
+    with a link after it.
+    """
+    launches = _fake_opencode(tmp_path, monkeypatch, go, zai)
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_GLM_ZEN)
+    with pytest.raises(subprocess.CalledProcessError):
+        run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == models
+
+
+def test_rejected_answer_restarts_the_review_on_the_next_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A link whose answer the review rejects hands the review to the next link, which reviews from scratch.
+
+    The rejected run's span marks it rejected and failed, and the review span marks the review restarted.
+    """
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(_step(10))}', answer)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    assert (
+        'The review answer was rejected: OpenCode review did not stop normally, from opencode-go/deepseek-v4.1-flash; '
+        'restarting the run on zai-coding-plan/glm-5.4 on the Coding Plan.'
+    ) in capsys.readouterr().out.splitlines()
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.attempts']) == ('COMPLETE', '2')
+    assert attributes['pr_review_checks.restarted'] is True
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, {'rejected': True}, steps=1, tokens=21),
+        _run(ZAI, 2, {}, steps=1, tokens=5),
+    ]
+    assert [run.get('status') for run in runs] == [{'code': 2}, None]
+
+
+def _in_session(session: str, text: str, tokens: int) -> list[str]:
+    """The text and `step_finish` events of an answer, each naming its session as OpenCode 2.2.5 does."""
+    part = {'messageID': f'msg_{tokens}', 'sessionID': session}
+    return [
+        json.dumps({'type': 'text', 'sessionID': session, 'part': {**part, 'text': text}}),
+        json.dumps(
+            {
+                'type': 'step_finish',
+                'sessionID': session,
+                'part': {**part, 'reason': 'stop', 'tokens': {'input': tokens}},
+            }
+        ),
+    ]
+
+
+def _correcting_go(tmp_path: Path, first: list[str], corrected: list[str], status: int = 0) -> str:
+    """A Go script that serves `first`, then `corrected` and exits with `status` when continued in its session.
+
+    It records the step budget of each run's config, and the message that continued the session.
+    """
+    printed = ' '.join(shlex.quote(line) for line in first)
+    fixed = ' '.join(shlex.quote(line) for line in corrected)
+    config = '"$XDG_CONFIG_HOME/opencode/opencode.json"'
+    return (
+        f'grep -o \'"steps": [0-9]*\' {config} >> {shlex.quote(str(tmp_path / "budgets"))}; '
+        f'case " $* " in *" --session ses_review "*) cat > {shlex.quote(str(tmp_path / "correction"))}; '
+        f'printf "%s\\n" {fixed}; exit {status} ;; *) printf "%s\\n" {printed} ;; esac'
+    )
+
+
+INVALID = 'The review answer was rejected: validation failed: json_invalid (expected value at line 1 column 1)'
+
+
+def test_invalid_answer_gets_one_correction_turn_in_its_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An answer that fails the schema continues its own session once, in the rest of its step budget.
+
+    The correction names only the validation error, the corrected answer serves the review, and the run's span and the
+    review's count both turns.
+    """
+    go = _correcting_go(
+        tmp_path, _in_session('ses_review', 'Still reading.', 7), _in_session('ses_review', _result('a.py'), 5)
+    )
+    launches = _fake_opencode(tmp_path, monkeypatch, go, 'exit 1')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model] * 2
+    assert (tmp_path / 'budgets').read_text().splitlines() == ['"steps": 100', '"steps": 99']
+    correction = (tmp_path / 'correction').read_text()
+    assert correction == run_pr_review_check.CORRECTION.format(rejection=INVALID)
+    assert 'Still reading' not in correction
+    assert (
+        f'{INVALID}, from {OPENCODE_GO.model}; continuing its session once to correct the answer.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    assert _span_attributes(span) == {
+        **REVIEW_ATTRIBUTES,
+        'pr_review_checks.outcome': 'COMPLETE',
+        'pr_review_checks.findings': '0',
+        'pr_review_checks.dropped_findings': '1',
+        'pr_review_checks.steps': '2',
+        'pr_review_checks.tokens': '12',
+        'pr_review_checks.input_tokens': '12',
+        'pr_review_checks.output_tokens': '0',
+        'pr_review_checks.cache_read_tokens': '0',
+        'pr_review_checks.provider': 'opencode-go',
+        'pr_review_checks.model': OPENCODE_GO.model,
+        'pr_review_checks.plan': 'OpenCode Go',
+        'pr_review_checks.attempts': '1',
+    }
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, {'correction_turn': True}, steps=2, tokens=12)]
+    assert runs[0].get('status') is None
+
+
+@pytest.mark.parametrize(
+    ('first', 'corrected', 'status', 'failure', 'usage', 'reason'),
+    [
+        pytest.param(
+            _in_session('ses_review', 'Still reading.', 7),
+            _in_session('ses_review', '{"outcome": "COMPLETE"}', 9),
+            0,
+            {'correction_turn': True, 'rejected': True},
+            (2, 16),
+            'The review answer was rejected: validation failed: missing',
+            id='still-invalid',
+        ),
+        pytest.param(
+            _in_session('-ses_review', 'Still reading.', 7),
+            [],
+            0,
+            {'rejected': True},
+            (1, 7),
+            INVALID,
+            id='session-not-shaped-like-opencodes',
+        ),
+        pytest.param(
+            _in_session('ses_review', 'Still reading.', 7),
+            [GO_REFUSAL],
+            1,
+            {'correction_turn': True, 'rejected': True, **GO_LIMIT, 'step_finish': True},
+            (1, 7),
+            INVALID,
+            id='turn-refused',
+        ),
+    ],
+)
+def test_invalid_answer_without_a_corrected_one_restarts_the_review_on_the_next_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+    first: list[str],
+    corrected: list[str],
+    status: int,
+    failure: dict[str, object],
+    usage: tuple[int, int],
+    reason: str,
+) -> None:
+    """An invalid answer whose correction turn fails or cannot start hands the review on, as before the turn existed.
+
+    So does one still invalid after the turn. A turn Go refused before its own step names Go's error on the run's span.
+    """
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    launches = _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, first, corrected, status), answer)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    steps, tokens = usage
+    go_runs = [OPENCODE_GO.model] * (2 if corrected else 1)
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [*go_runs, ZAI.model]
+    assert (
+        f'{reason}, from {OPENCODE_GO.model}; restarting the run on {ZAI.model} on {ZAI.plan}.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    assert _span_attributes(span)['pr_review_checks.restarted'] is True
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, failure, steps=steps, tokens=tokens),
+        _run(ZAI, 2, {}, steps=1, tokens=5),
+    ]
+
+
+def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A correction turn that reaches the time budget ends the review `INCOMPLETE`, as a first run does.
+
+    Its run served, so its span marks the turn without marking the run rejected.
+    """
+    _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, _in_session('ses_review', 'Still reading.', 7), []))
+    review = run_pr_review_check.run_opencode
+
+    def stopped_turn(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        if '--session' in command:
+            # `test_time_budget_stops_the_review` shows `run_opencode` stopping a run at its budget this way.
+            return Usage(stopped=True)
+        return review(command, prompt, cwd=cwd, env=env, log=log, seconds=seconds)
+
+    monkeypatch.setattr(run_pr_review_check, 'run_opencode', stopped_turn)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert (
+        f'{INVALID}, from {OPENCODE_GO.model}; continuing its session once to correct the answer.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.attempts']) == ('INCOMPLETE', '1')
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, {'correction_turn': True}, steps=1, tokens=7)]
+    assert runs[0].get('status') is None
+    result = json.loads((tmp_path / 'runner-temp' / 'pr-review-checks-result' / 'general.json').read_text())
+    assert result['coverage'] == 'Review stopped at its time budget of 25 minutes.'
+
+
+def test_last_links_invalid_answer_fails_the_review_without_a_correction_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """The caller checks the last link's answer after the chain returns, so it gets no correction turn.
+
+    An answer there that fails the schema fails the review, and the review span names `AnswerInvalid`.
+    """
+    invalid = ' '.join(shlex.quote(line) for line in _in_session('ses_review', 'Still reading.', 7))
+    launches = _fake_opencode(
+        tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', f'printf "%s\\n" {invalid}'
+    )
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    with pytest.raises(AnswerInvalid):
+        run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.exception']) == (
+        'FAILED',
+        'AnswerInvalid',
+    )
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
+        _run(ZAI, 2, {}, steps=1, tokens=7),
+    ]
+
+
+def test_review_stopped_at_its_time_budget_is_not_restarted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]], expire_budget: list[float]
+) -> None:
+    """A review its time budget stopped is incomplete; the next link never reviews it again."""
+    _fake_opencode(tmp_path, monkeypatch, 'exec sleep 30')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    *runs, span = exported
+    assert (len(runs), _span_attributes(span)['pr_review_checks.outcome']) == (1, 'INCOMPLETE')
 
 
 @pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM], ids=['sigint', 'sigterm'])
@@ -750,7 +1214,7 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     [env] = [step['env'] for step in steps if step.get('name') == 'Review with OpenCode']
     assert env['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
     linked = {secret for _, secret in CHAIN_LINKS if secret}
-    assert linked == {'OPENCODE_API_KEY', 'ZAI_API_KEY', 'ZAI_BACKUP_API_KEY'}
+    assert linked == {'OPENCODE_API_KEY', 'ZAI_API_KEY', 'MISTRAL_API_KEY'}
     assert {name: env[name] for name in linked} == {name: f'${{{{ secrets.{name} }}}}' for name in linked}
 
 
@@ -777,26 +1241,47 @@ def test_unparseable_answer_at_the_step_budget_is_incomplete(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ('text', 'finish', 'reason'),
+    ('text', 'finish', 'rejected', 'reason'),
     [
-        pytest.param('Still reading.', 'stop', 'validation failed: json_invalid', id='not-json'),
-        pytest.param('{"outcome": "COMPLETE"}', 'stop', 'validation failed: missing', id='not-the-schema'),
-        pytest.param(_result('a.py'), 'tool-calls', 'OpenCode review did not stop normally', id='not-stopped'),
+        pytest.param(
+            'Still reading.',
+            'stop',
+            AnswerInvalid,
+            'validation failed: json_invalid (expected value at line 1 column 1)',
+            id='not-json',
+        ),
+        pytest.param(
+            '{"outcome": "COMPLETE"}', 'stop', AnswerInvalid, 'validation failed: missing', id='not-the-schema'
+        ),
+        pytest.param(
+            f'{_result("a.py")}\nDone.',
+            'stop',
+            AnswerInvalid,
+            'validation failed: json_invalid (trailing characters at line 2 column 1)',
+            id='text-after-the-json',
+        ),
+        pytest.param(
+            _result('a.py'), 'tool-calls', AnswerRejected, 'OpenCode review did not stop normally', id='not-stopped'
+        ),
         pytest.param(
             f'```json\n{_result("a.py")}\n```\nDone.',
             'stop',
-            'validation failed: json_invalid',
+            AnswerInvalid,
+            'validation failed: json_invalid (expected value at line 1 column 1)',
             id='text-after-the-fence',
         ),
     ],
 )
 def test_rejected_answer_under_the_budget_fails_with_its_reason(
-    tmp_path: Path, text: str, finish: str, reason: str
+    tmp_path: Path, text: str, finish: str, rejected: type[AnswerRejected], reason: str
 ) -> None:
-    """A rejected answer is a reviewer error, and the error says why without repeating the answer."""
-    with pytest.raises(ValueError) as error:
+    """A rejected answer is a reviewer error, and the error says why without repeating the answer.
+
+    Only an answer that failed the schema can get a correction turn.
+    """
+    with pytest.raises(AnswerRejected) as error:
         check_result(CHECK, ['a.py'], _stream(tmp_path, text, finish=finish), Usage(steps=1), changed=CHANGED)
-    assert str(error.value) == f'The review answer was rejected: {reason}'
+    assert (type(error.value), str(error.value)) == (rejected, f'The review answer was rejected: {reason}')
 
 
 @pytest.mark.parametrize(
@@ -841,6 +1326,15 @@ def test_code_fence_inside_a_json_string_stays_in_the_answer(tmp_path: Path, fen
     text = f'```json\n{answer}\n```' if fenced else answer
     result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, text), Usage(steps=2), changed=CHANGED)
     assert (result.outcome, result.coverage) == ('COMPLETE', coverage)
+
+
+def test_malformed_stream_line_rejects_the_stream_without_a_correction_turn(tmp_path: Path) -> None:
+    """Only an answer read from a well-formed stream failed the schema; a correction turn cannot mend the stream."""
+    stream = _stream(tmp_path, _result('a.py'))
+    stream.write_text('not an event\n' + stream.read_text(encoding='utf-8'), encoding='utf-8')
+    with pytest.raises(AnswerRejected) as error:
+        check_result(CHECK, ['a.py'], stream, Usage(steps=1), changed=CHANGED)
+    assert type(error.value) is AnswerRejected
 
 
 def test_undecodable_stream_names_only_its_error_type(tmp_path: Path) -> None:

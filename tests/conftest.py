@@ -13,7 +13,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -28,6 +28,7 @@ import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
 from coverage import Coverage
+from genai_prices.types import ModelInfo, ModelPrice, PriceContext
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
@@ -71,7 +72,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, collection_guard, cost_guards, gc_isolation, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -93,6 +94,10 @@ with suppress(ImportError):
 # https://github.com/pydantic/pydantic-ai/issues/7660.
 with suppress(ImportError):
     import openai  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# Every request a test prepares checks that no text below `'operator'` reaches the model as a system message (C2 in
+# `agent_docs/capability-conformance.md`).
+pydantic_ai.models._check_system_voice = True  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -139,6 +144,7 @@ os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.pluginmanager.register(collection_guard, collection_guard.PLUGIN_NAME)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
@@ -468,12 +474,14 @@ def anyio_backend(pytestconfig: pytest.Config) -> str:
 # Each entry should say why the blocking call is acceptable; anything not listed here should be
 # fixed (e.g. offloaded to a thread with `anyio.to_thread.run_sync`) rather than exempted.
 BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
-    # pytest-examples finds the caller of a captured `print()` with `inspect.stack()`, which resolves
-    # each frame's file with `os.path.abspath`, and matches it to the example with `Path.samefile`,
-    # which calls `os.stat`. An example printing from inside a running event loop trips the detector
-    # on the harness's own calls. Exempting the capture entry point leaves these calls from example
-    # and library code detectable.
-    ('os.stat', 'pytest_examples/run_code.py', '__call__'),
+    # pytest-examples' print capture matches the caller of a captured `print()` to the example with
+    # `Path.samefile`, which calls `os.stat`, in `_include_file` (and the `include_print` callback it
+    # calls) and in `_find_line_number`. Its own entry point, `MockPrintFunction.__call__`, also finds
+    # the caller with `inspect.stack()`, which calls `os.path.abspath` and `os.stat`; `test_docs_examples`
+    # replaces that entry point with `mock_print`, which calls only the first two. An example printing
+    # from inside a running event loop trips the detector on these calls. Exempting the capture's own
+    # functions leaves calls from example and library code outside the capture detectable.
+    ('os.stat', 'pytest_examples/run_code.py', ('__call__', '_include_file', '_find_line_number')),
     ('os.path.abspath', 'pytest_examples/run_code.py', '__call__'),
     # On Windows, `ntpath.relpath` makes each path absolute with `GetFullPathNameW`, which reads no disk for
     # the absolute paths the file tools pass it.
@@ -1070,6 +1078,30 @@ def fresh_cache_mark_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(instrumentation_capability, '_conversation_cache_marks', ConversationCacheMarkStore())
 
 
+PRICES_AS_OF = datetime(2026, 12, 1, tzinfo=UTC)
+"""The latest date tests price a request at, so a price change genai-prices schedules can't break them."""
+
+
+@pytest.fixture(autouse=True)
+def prices_as_of_a_fixed_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price every request at its own time, or at `PRICES_AS_OF` if that is earlier.
+
+    A response's timestamp is the current time in most tests, so without this a cost they pin changes on
+    the day genai-prices' data schedules a new price, with no code change. A test that prices at an earlier
+    date on purpose keeps that date. Raise `PRICES_AS_OF`, and update the costs it changes, to test newer
+    prices.
+    """
+    get_prices = ModelInfo.get_prices
+
+    def get_prices_as_of(
+        self: ModelInfo, request_timestamp: datetime, price_context: PriceContext | None = None
+    ) -> ModelPrice:
+        aware = request_timestamp if request_timestamp.tzinfo else request_timestamp.replace(tzinfo=UTC)
+        return get_prices(self, min(aware, PRICES_AS_OF), price_context)
+
+    monkeypatch.setattr(ModelInfo, 'get_prices', get_prices_as_of)
+
+
 DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
     # Anthropic, retires 2026-06-15: https://github.com/pydantic/pydantic-ai/issues/14036
     'claude-sonnet-4-20250514',
@@ -1083,6 +1115,10 @@ DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
     'claude-opus-4-5-20251101',
     # Anthropic, no retirement date: https://github.com/pydantic/pydantic-ai/issues/14036
     'claude-mythos-preview',
+    # Google, retires 2026-10-20 on Google Cloud and 2026-12-01 on the Gemini API:
+    # https://github.com/pydantic/pydantic-ai/issues/14676
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
     # OpenAI, retires 2025-07-14: https://github.com/pydantic/pydantic-ai/issues/14037
     'gpt-4.5-preview',
     # OpenAI, retires 2025-10-27: https://github.com/pydantic/pydantic-ai/issues/14037
@@ -2155,8 +2191,18 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
     return view
 
 
+def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
 def server_history_agent(
-    toolsets: Sequence[AbstractToolset[None]] = (),
+    toolsets: Sequence[AbstractToolset[None]] = (), *, system_prompt: str | Sequence[str] = ()
 ) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
     """An agent for the UI adapters' server-held history tests, with the model requests and tool runs it records.
 
@@ -2181,6 +2227,7 @@ def server_history_agent(
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         toolsets=toolsets,
+        system_prompt=system_prompt,
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -2189,6 +2236,26 @@ def server_history_agent(
         return f'Deleted {path}'
 
     return agent, requests, deleted
+
+
+def history_with_server_system_prompts() -> list[ModelMessage]:
+    """A trusted stored history opening with a stale copy of the agent's prompt, and carrying the server's own after it.
+
+    One system prompt an earlier run enqueued, and server context in a later request.
+    """
+    return [
+        ModelRequest(parts=[SystemPromptPart('Stale prompt'), UserPromptPart('where am I?')]),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='loc-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1'),
+                SystemPromptPart('Enqueued in an earlier run'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[SystemPromptPart('Server context'), UserPromptPart('hi')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
 
 
 # endregion

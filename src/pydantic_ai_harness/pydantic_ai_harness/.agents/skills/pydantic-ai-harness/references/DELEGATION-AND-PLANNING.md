@@ -137,7 +137,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
+  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow an operator one; read operator-owned ones through `workspace=`.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
@@ -150,7 +152,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   callback enables `delegate_task(working_directory=...)`. Import `DelegationWorkspaceRequest` from
   `pydantic_ai_harness.sub_agents`. Validate permitted delegates and paths in the callback.
   Keep returned workspaces alive until background children finish. Parent/delegate read-only restrictions
-  still apply; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
+  still apply, and the delegate's workspace gets the lowest authority the parent gives anything in or above
+  that directory: `'none'` for a directory outside the parent's working directory unless a parent
+  `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
@@ -181,7 +185,8 @@ Gotchas:
   call, and resume with `deferred_tool_results=delegated_results(result.output, answers)`: the child continues from
   its history. Approving the delegate call itself approves none of the child's calls: it reruns the task. The child's history waits
   server-side in `deferred_state_store` (in memory per instance when unset; pass a shared store to resume in
-  another process). Durable
+  another process). A resume runs the sub-agent and tools registered under the same delegate and tool
+  names at resume time, even if a later deployment replaced their implementation. Durable
   execution and `task_control` refuse it.
 - `SubAgent(keep_partial_output=True)` appends the child's last text response, framed as
   `<partial_output>`, to the steering message when its timeout or own usage budget stops it. The text
@@ -192,8 +197,8 @@ Gotchas:
   `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model) is started once more without it
   (under a new run ID when recorded as a task). Under durable execution, a delegation to `self` can
   count through the engine, where an `openai-codex:` or `openai-chatgpt:` child's count fails as a
-  `UserError` and is not retried: on DBOS and Prefect always, on Temporal when `self` is the only
-  delegate or `dynamic_agents` or `task_control` is set
+  `UserError` and is not retried: on every engine when `self` is the only delegate, on DBOS and
+  Prefect always, and on Temporal also when `dynamic_agents` or `task_control` is set
   ([#14194](https://github.com/pydantic/pydantic-ai/issues/14194)). A `SubAgent.usage_limits` that
   sets the flag itself is kept and fails like a top-level run, and a remote worker applies the
   announced limits as received.
@@ -252,6 +257,11 @@ orchestrator = Agent(
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
+- Under durable execution, keep `self` as the only delegate: `delegate_task` then runs outside a durable unit on
+  every engine, and the child's requests become the parent's own units. Next to other delegates, a delegation to
+  `self` runs in a unit, which works on DBOS, Prefect and Render Workflows, and on Temporal with a `models` option.
+  AWS Lambda and Azure Durable Task raise an error, and Absurd and pgtask replay the wrong results on a retry
+  ([#13204](https://github.com/pydantic/pydantic-ai/issues/13204)).
 
 ## DelegationReports
 
@@ -324,8 +334,9 @@ or title `list_peers` shows; pass the returned connection and the same inbox to 
   for tools with side effects: a peer message can steer the run into any unapproved tool.
 - Joining `InMemoryPeerNetwork` without an inbox is send-only; incoming messages are rejected.
   `LocalPeerInbox(accepting=False)` refuses new messages and retains already-pending messages.
-- Do not combine `Peers` with durable-execution capabilities. Construction raises `UserError` because
-  the engine records neither inbox reads nor sends, so a replay could diverge.
+- Do not combine `Peers` with durable-execution capabilities or the deprecated wrapper agents
+  (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`). Construction raises `UserError` because the engine
+  records neither inbox reads nor sends, so a replay could diverge.
 
 ## DynamicWorkflow
 
@@ -367,6 +378,8 @@ models; `True` makes them follow the parent run's resolved model, e.g. after a p
 `resource_limits=None` (backstop 256 MB, no time cap; dict merges, `'unlimited'` disables),
 `call_scheduler=None` (a `(RunContext) -> WorkflowCallScheduler` factory, called once per `run_workflow`
 call, for integrations that decide when sub-agent calls start; not called under `DBOSDurability`),
+`monty_sandbox=None` (a Monty server root URL, or a function returning an `AsyncMontyRemote` such as
+`logfire.agent_sandboxes`, to run the script on a remote worker; same values as Code Mode's),
 `id`/`description`/`defer_loading`.
 
 Gotchas:
@@ -387,6 +400,9 @@ Gotchas:
   budget...', 'last_error': ..., 'completed': [...]}`; later calls in that run are refused.
 - Children do not inherit the parent's workspace: give each its own workspace capability. Children
   gathered in parallel on one checkout can overwrite each other's edits.
+- With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
+  a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
+  Temporal the script runs in workflow code, so the worker must be reachable on replay.
 - `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
@@ -508,6 +524,11 @@ Gotchas:
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
   activity.
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
+  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
+  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
+  no warning.
 
 ## See also
 

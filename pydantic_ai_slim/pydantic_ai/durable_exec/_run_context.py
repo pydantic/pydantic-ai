@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, overload
 
+from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
@@ -18,7 +19,13 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
 
-from ._toolset import DispatchSnapshots, validation_context_from_agent
+from ._toolset import (
+    CompactionRequestGuard,
+    DispatchSnapshots,
+    compaction_request_not_supported_message,
+    validation_context_from_agent,
+)
+from ._utils import agent_instrumentation_settings
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -58,7 +65,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # Fields that `serialize_run_context` doesn't carry but that are still readable inside a unit, as
 # `None` unless the framework attaches something: `agent` and `root_capability` are re-attached
 # from the worker's agent instance by `restore`, `pending_messages` is replaced by an `EnqueueGuard`
-# so `ctx.enqueue()` raises an explanation, and `tool_manager` is documented to be `None` inside a
+# so `ctx.enqueue()` raises an explanation, `_compaction_requests` by a `CompactionRequestGuard` so
+# `ctx.request_compaction()` does too, and `tool_manager` is documented to be `None` inside a
 # unit — `available_tool_names` then reads the snapshot serialized at dispatch time (see the
 # property override below), or falls back to `discovered_tool_names` without one.
 # `realtime_session` is a live session object that cannot cross the boundary, and its contract
@@ -69,6 +77,7 @@ _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
     'pending_messages',
+    '_compaction_requests',
     'tool_manager',
     'realtime_session',
     '_durable_operations',
@@ -351,8 +360,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
         `root_capability` so custom subclasses don't need to know about either. Setting
         `root_capability` lets the durability capability fire the capability chain against the live
         model stream inside the unit. The workspace is rebuilt from its serialized
-        [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages` gets a guard so
-        `ctx.enqueue()` raises the shared explanation worded with `engine_spec`'s nouns.
+        [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages` and `_compaction_requests` get
+        guards so `ctx.enqueue()` and `ctx.request_compaction()` raise the shared explanations worded with
+        `engine_spec`'s nouns.
         `ctx.validation_context` is rebuilt from the agent's `validation_context` setting the first
         time it's read.
         """
@@ -366,6 +376,10 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # without re-running it, so an enqueue would be dropped.
         ctx.__dict__['pending_messages'] = EnqueueGuard(
             engine_spec.durable_unit_noun, engine_spec.durable_container_noun
+        )
+        # The same goes for a compaction request: the run would never see it.
+        ctx.__dict__['_compaction_requests'] = CompactionRequestGuard(
+            compaction_request_not_supported_message(engine_spec.durable_unit_noun, engine_spec.durable_container_noun)
         )
         return ctx
 
@@ -404,3 +418,24 @@ def _tool_names_by_kind(ctx: RunContext[Any]) -> dict[str, str]:
         if tool_def.tool_kind is not None:
             names.setdefault(tool_def.tool_kind, name)
     return names
+
+
+def restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) -> None:
+    """Give `ctx.tracer` the tracer the worker's agent would trace a run with.
+
+    A run always has a tracer, a no-op one when it isn't instrumented, so tools open spans without checking
+    for one. The live tracer can't cross the durable unit boundary, so it's resolved here the way model units
+    resolve their instrumentation: from the worker's agent, which can't see an `Instrumentation` passed to a
+    single `run()`. A tracer the subclass already restored is left alone, and so is the content flag beside it.
+
+    The run's `trace_include_content` crosses the boundary, but the unit's spans go to this worker's
+    tracer, so they record content only if this worker's instrumentation allows it too, as model requests do.
+    """
+    if 'tracer' in ctx.__dict__:
+        return
+    settings = agent_instrumentation_settings(agent) if agent is not None else None
+    if 'trace_include_content' in ctx.__dict__:
+        ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
+    ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
+    assert isinstance(ctx, DurableRunContext)
+    ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]

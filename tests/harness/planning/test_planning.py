@@ -72,7 +72,7 @@ from pydantic_ai_harness.planning._toolset import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr, RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 from tests.harness._rendering import sent_messages
 from tests.models.conftest import cache_breakpoints, json_objects
 
@@ -280,12 +280,6 @@ async def test_concurrent_runs_plan_tools_do_not_wait_for_each_other() -> None:
             tg.start_soon(partial(agent.run, 'first', deps=first_store))
             await first_store.entered.wait()
             tg.start_soon(partial(agent.run, 'second', deps=second_store))
-
-
-class FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
 async def test_run_copy_keeps_registered_toolset() -> None:
@@ -1334,7 +1328,7 @@ class TestReminder:
         ctx = _ctx()
         enqueued: list[object] = []
 
-        def record(*content: object, priority: object = 'asap') -> None:
+        def record(*content: object, priority: object = 'asap', placement: object = 'append') -> None:
             enqueued.extend(content)
 
         ctx.enqueue = record
@@ -1391,6 +1385,33 @@ class TestReminder:
         """A history ending in a suspended response is echoed to the provider verbatim, so nothing is added."""
         cap = await self._cap('Do X')
         assert await self._enqueued(cap, [ModelResponse(parts=[TextPart('prior')])]) == []
+
+    async def test_run_start_record_goes_before_the_prompt_and_a_tool_loop_record_after_the_results(self) -> None:
+        """A run starting without the plan reads it before the question; in the tool loop it follows the results.
+
+        The store changes outside the plan tools during the run, so the second request records the plan again.
+        """
+        store = InMemoryPlanStore()
+        await store.set_items([PlanItem(id='a', content='Do X')])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('bump', {}, tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[Planning(store=store)])
+
+        @agent.tool_plain
+        async def bump() -> str:
+            await store.add_item(PlanItem(id='b', content='Do Y'))
+            return 'bumped'
+
+        result = await agent.run('Continue the work')
+        assert [
+            [type(part).__name__ for part in message.parts]
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+        ] == snapshot([['PlanReminderPart', 'UserPromptPart'], ['ToolReturnPart'], ['PlanReminderPart']])
 
     async def test_plan_is_enqueued_on_the_user_channel(self) -> None:
         """The model-written plan goes on the user channel, never in system voice."""

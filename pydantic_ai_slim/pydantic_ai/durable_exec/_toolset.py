@@ -27,6 +27,7 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
@@ -39,7 +40,14 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
-from pydantic_ai.messages import InstructionPart, ToolReturn, ToolReturnContent, _RecordsContentFiles  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import (
+    _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
+    InstructionPart,
+    ToolReturn,
+    ToolReturnContent,
+    UserContent,
+    _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
@@ -53,6 +61,7 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
+    from pydantic_ai._function_schema import FunctionSchema
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.mcp import MCPToolset
 
@@ -467,6 +476,84 @@ class _ToolContentResult(_RecordsContentFiles):
     kind: Literal['tool_content_result'] = 'tool_content_result'
 
 
+@dataclass
+class _RawContentItem:
+    """A `ToolReturn.content` item that isn't `UserContent`, kept as the tool returned it."""
+
+    value: Any
+    _: KW_ONLY
+    kind: Literal['raw_content_item'] = 'raw_content_item'
+
+
+def _content_item_discriminator(value: Any) -> str:
+    if isinstance(value, _RawContentItem) or (is_str_dict(value) and value.get('kind') == 'raw_content_item'):
+        return 'raw'
+    return 'content'
+
+
+_ContentItem = Annotated[
+    Annotated[UserContent, Tag('content')] | Annotated[_RawContentItem, Tag('raw')],
+    Discriminator(_content_item_discriminator),
+]
+
+
+@dataclass
+class _ToolReturnWithRawContentResult(_RecordsContentFiles):
+    """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+
+    # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
+    # `content` or `metadata`.
+    _content_field: ClassVar[str] = 'return_value'
+
+    return_value: ToolReturnContent
+    _: KW_ONLY
+    content: list[_ContentItem]
+    metadata: Any = None
+    tools: list[str] | None = None
+
+
+@dataclass
+class _ToolReturnWithRawContent(_RecordsContentFiles):
+    # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
+    # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
+    # part into that part; this keeps such items as the tool returned them, so the run sees the same
+    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
+    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
+    # keeps its existing shape.
+    _content_field: ClassVar[str] = 'result'
+
+    result: _ToolReturnWithRawContentResult
+    _: KW_ONLY
+    kind: Literal['tool_return_with_raw_content'] = 'tool_return_with_raw_content'
+
+
+def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWithRawContent:
+    content = result.content
+    if (
+        isinstance(content, str)
+        or not isinstance(content, Sequence)
+        or all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+    ):
+        return _ToolReturn(result=result)
+    return _ToolReturnWithRawContent(
+        result=_ToolReturnWithRawContentResult(
+            return_value=result.return_value,
+            content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
+            metadata=result.metadata,
+            tools=result.tools,
+        )
+    )
+
+
+def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
+    return ToolReturn(
+        result.return_value,
+        content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
+        metadata=result.metadata,
+        tools=result.tools,
+    )
+
+
 CallToolResult = Annotated[
     _ApprovalRequired
     | _CallDeferred
@@ -474,6 +561,7 @@ CallToolResult = Annotated[
     | _ValidationError
     | _ToolReturn
     | _ToolContentResult
+    | _ToolReturnWithRawContent
     | _ToolFailed
     | _RunCancelled,
     Discriminator('kind'),
@@ -489,6 +577,8 @@ private. Payloads journaled by earlier versions stay loadable.
 async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     try:
         result = await coro
+        if isinstance(result, ToolReturn):
+            return _record_tool_return(cast(ToolReturn[Any], result))
         if is_str_dict(result) and result.get('kind') == 'tool-return':
             return _ToolContentResult(result=result)
         return _ToolReturn(result=result)
@@ -520,6 +610,8 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
 def unwrap_tool_call_result(result: CallToolResult) -> Any:
     if isinstance(result, _ToolReturn | _ToolContentResult):
         return result.result
+    if isinstance(result, _ToolReturnWithRawContent):
+        return _tool_return_with_raw_content(result.result)
     if isinstance(result, _ApprovalRequired):
         raise ApprovalRequired(metadata=result.metadata)
     if isinstance(result, _CallDeferred):
@@ -577,14 +669,53 @@ def revalidate_function_args(
     toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
 ) -> dict[str, Any]:
     """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON."""
+    if (function_schema := _validating_function_schema(toolset, tool)) is not None:
+        return function_schema.revalidate(tool_args, context=context)
+    return tool.args_validator.validate_python(tool_args, context=context)
+
+
+def dump_json_function_args(
+    toolset: FunctionToolset[Any],
+    tool: ToolsetTool[Any],
+    tool_args: dict[str, Any],
+    *,
+    by_alias: bool | None,
+    round_trip: bool = False,
+) -> dict[str, Any]:
+    """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
+
+    A validated `Json` value is the parsed value, which the tool's schema rejects when
+    `revalidate_function_args` validates it again. So each argument whose parameter takes a `Json`
+    value is dumped by that parameter's schema in JSON mode, with those values as JSON strings again.
+
+    A `SecretStr`, `SecretBytes` or `Secret[T]` dumps in JSON mode as `'**********'`, which the tool
+    would get as the secret. So each argument whose parameter takes one is dumped by its schema in
+    JSON mode, with each secret replaced by its value: the secret is sent to the durable unit and
+    lands in the engine's history, as the model response that requested the call already does,
+    including a secret a hook added or a validator built, which that response doesn't hold.
+
+    Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
+    argument dumps as it did. Every other argument is returned as it is, so what the engine journals
+    for it doesn't change.
+    """
+    function_schema = _validating_function_schema(toolset, tool)
+    return (
+        tool_args
+        if function_schema is None
+        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
+    )
+
+
+def _validating_function_schema(toolset: FunctionToolset[Any], tool: ToolsetTool[Any]) -> FunctionSchema | None:
+    """The function schema whose validator produced `tool`'s arguments, if `tool` is one of `toolset`'s functions."""
     if (
         isinstance(tool, FunctionToolsetTool)
         and (source := toolset.tools.get(tool.original_name or tool.tool_def.name)) is not None
         # Only the source's own validator produced arguments in the shape `revalidate` expects.
         and tool.args_validator is source.function_schema.validator
     ):
-        return source.function_schema.revalidate(tool_args, context=context)
-    return tool.args_validator.validate_python(tool_args, context=context)
+        return source.function_schema
+    return None
 
 
 @dataclass
@@ -604,6 +735,30 @@ class DispatchSnapshots:
     active_capability_ids: set[str] = field(repr=False)
     _deferred_capability_ids: set[str] = field(repr=False)
     _tool_names_by_kind: dict[str, str] = field(repr=False)
+
+
+class CompactionRequestGuard(CompactionRequests):
+    """Replaces the run's compaction requests inside a durable unit, where `ctx.request_compaction()` can't be supported.
+
+    Like an enqueue, a request made inside a unit whose recorded result is replayed without re-running its code
+    would be silently dropped on recovery, so it raises an explanatory `UserError` instead.
+    """
+
+    def __init__(self, message: str):
+        super().__init__()
+        self._message = message
+
+    def request(self, requested: RequestedCompaction) -> None:
+        raise UserError(self._message)
+
+
+def compaction_request_not_supported_message(unit_noun: str, container_noun: str) -> str:
+    """The shared `ctx.request_compaction()` error, worded for one engine's durable unit and container."""
+    return (
+        f'`request_compaction` is not supported inside a durable {unit_noun}: the durable runtime replays '
+        f"the {unit_noun}'s recorded result without re-running your code, so the request would be dropped "
+        f'on recovery. Request compaction from a capability hook, which runs in {container_noun}-level code.'
+    )
 
 
 class CancelGuard(RunCancellation):
@@ -634,7 +789,7 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
 
 
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
-    """Return a copy of `ctx` whose `enqueue()` and `cancel()` raise, for user code in a durable unit.
+    """Return a copy of `ctx` whose `enqueue()`, `request_compaction()` and `cancel()` raise, for user code in a durable unit.
 
     Every engine's durable units go through it: on the live context for the in-process engines
     (DBOS steps, Prefect tasks), and on the reconstructed context for Temporal activities and
@@ -646,6 +801,9 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     return replace(
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
+        _compaction_requests=CompactionRequestGuard(
+            compaction_request_not_supported_message(unit_noun, container_noun)
+        ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
     )
 
@@ -661,6 +819,7 @@ def unwrap_recorded_tool_call_result(result: Any) -> Any:
         result,
         _ToolReturn
         | _ToolContentResult
+        | _ToolReturnWithRawContent
         | _ApprovalRequired
         | _CallDeferred
         | _ModelRetry
