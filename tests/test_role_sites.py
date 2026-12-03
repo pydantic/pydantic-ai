@@ -29,6 +29,8 @@ _MAPS_PREPARED = (
     "maps a `SystemPromptPart` that `prepare_messages` already rendered: a capability part below 'operator' arrives "
     'as framed user text (`render_capability_part`), never as a `SystemPromptPart`'
 )
+_LIFTS_PREPARED = _MAPS_PREPARED.replace('maps', 'lifts', 1)
+"""`_MAPS_PREPARED` for a function that lifts the prepared `SystemPromptPart` out of the history."""
 _SENDS_PREPARED = (
     "sends the system prompt lifted from the request, made of the agent's instructions and its `SystemPromptPart`s, "
     "which `prepare_messages` already rendered: a capability part below 'operator' arrives as framed user text "
@@ -145,7 +147,7 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/bedrock.py', 'BedrockConverseModel.count_tokens', SYSTEM_CHANNEL): (
         'counts the prompt the request sends: ' + _SENDS_PREPARED
     ),
-    (CORE + 'models/cohere.py', 'CohereModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace('maps', 'lifts', 1),
+    (CORE + 'models/cohere.py', 'CohereModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/cohere.py', 'CohereModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
     (CORE + 'models/decision.py', '_request_entry', SYSTEM_CHANNEL): (
         "labels a system part as `{'system': ...}` material in a decision question's history for a judge model to "
@@ -158,17 +160,13 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/google_interactions/__init__.py', 'GoogleInteractionsModel._build_request', SYSTEM_CHANNEL): (
         'the request instructions, joined: operator-resolved agent instructions'
     ),
-    (CORE + 'models/groq.py', 'GroqModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace('maps', 'lifts', 1),
+    (CORE + 'models/groq.py', 'GroqModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/groq.py', 'GroqModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
-    (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_messages', ROLE_LITERAL): (
-        _MAPS_PREPARED.replace('maps', 'lifts', 1)
-    ),
+    (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_messages', ROLE_LITERAL): (_LIFTS_PREPARED),
     (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
-    (CORE + 'models/mistral.py', 'MistralModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace(
-        'maps', 'lifts', 1
-    ),
+    (CORE + 'models/mistral.py', 'MistralModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/mistral.py', 'MistralModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
-    (CORE + 'models/xai.py', 'XaiModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace('maps', 'lifts', 1),
+    (CORE + 'models/xai.py', 'XaiModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/xai.py', 'XaiModel._map_request_parts', ROLE_LITERAL): _MAPS_PREPARED,
     (CORE + 'models/openai/_chat_model.py', 'system_prompt_message', ROLE_LITERAL): (
         'the one helper that builds an OpenAI Chat system or developer message; its callers pass a prepared '
@@ -258,6 +256,8 @@ def test_every_role_site_has_a_reason():
         ('def f():\n    return system(x)', {('m.py', 'f', ROLE_LITERAL)}),
         ("class C:\n    def f(self):\n        return self.m('system', x)", {('m.py', 'C.f', ROLE_LITERAL)}),
         ('def f():\n    return client.create(system=prompt)', {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ('def f():\n    return client.create(system=params.system)', {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ('def f(system):\n    return client.create(system=system)', {('m.py', 'f', SYSTEM_CHANNEL)}),
         ("def f():\n    return {'system_instruction': x}", {('m.py', 'f', SYSTEM_CHANNEL)}),
         ('def f():\n    config.system_instruction = x', {('m.py', 'f', SYSTEM_CHANNEL)}),
         ('def f():\n    return system_frame(x, sealed=False)', {('m.py', 'f', SYSTEM_FRAME)}),

@@ -25,8 +25,8 @@ SYSTEM_FRAME = 'system-frame'
 _VOICES = frozenset({'system', 'developer'})
 _SDK_MESSAGE = re.compile(r'(System|Developer)\w*Message|Message\w*(System|Developer)')
 _SYSTEM_CHANNEL_NAMES = frozenset({'system', 'system_instruction'})
-_NOT_A_PROMPT = frozenset({'system', 'canonical_system', 'provider_name', 'inline_system'})
-"""What a `system=` argument holds when it's the provider's own name rather than a prompt."""
+_NOT_A_PROMPT = frozenset({'self.system', 'self.canonical_system', 'provider_name', 'OMIT'})
+"""The exact `system=` values that hold the provider's own name, or an `OMIT` reset, rather than a prompt."""
 _FRAME_FUNCTIONS = frozenset({'frame', 'wrap', 'open_tag', 'frame_tags'})
 
 
@@ -89,11 +89,7 @@ class _Visitor(ast.NodeVisitor):
         for keyword in node.keywords:
             if keyword.arg == 'role' and _is_voice_literal(keyword.value):
                 self._add(ROLE_LITERAL)
-            if (
-                keyword.arg in _SYSTEM_CHANNEL_NAMES
-                and _name(keyword.value) not in _NOT_A_PROMPT
-                and _name(keyword.value) != 'OMIT'
-            ):
+            if keyword.arg in _SYSTEM_CHANNEL_NAMES and ast.unparse(keyword.value) not in _NOT_A_PROMPT:
                 self._add(SYSTEM_CHANNEL)
         self.generic_visit(node)
 
