@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import anyio
@@ -215,6 +216,7 @@ async def test_usercode_alias_and_naive_expiry_are_accepted() -> None:
 
     assert authorization.user_code == 'WXYZ'
     assert authorization.interval == 3
+    assert authorization.expires_at == datetime(2099, 1, 1, tzinfo=UTC)
 
 
 async def test_expired_code_raises(delays: list[float]) -> None:

@@ -327,14 +327,15 @@ class OpenAICodexDeviceAuthorization:
     """A Codex device-code login challenge: show the user `user_code` and send them to `verification_uri`.
 
     `device_auth_id` identifies the challenge when polling and is excluded from `repr`. `interval` is the polling
-    interval in seconds, and `expires_at` is when the code stops working, if the service said.
+    interval in seconds, and `expires_at` is when the code stops working, in UTC when the service gave no zone, if
+    the service said.
     """
 
-    user_code: Annotated[str, Field(min_length=1)]
+    device_auth_id: str = field(repr=False)
+    user_code: str
     verification_uri: str = _DEVICE_VERIFICATION_URI
-    interval: Annotated[int, Field(gt=0)] = 5
+    interval: int = 5
     expires_at: datetime | None = None
-    device_auth_id: Annotated[str, Field(min_length=1)] = field(repr=False)
 
 
 @dataclass
@@ -388,14 +389,16 @@ class OpenAICodexDeviceOAuthFlow:
         except ValidationError:
             raise UserError('OpenAI Codex returned an invalid device-code response.') from None
         valid_for = _DEVICE_MAX_WAIT
-        if result.expires_at is not None:
-            expires_at = result.expires_at if result.expires_at.tzinfo else result.expires_at.replace(tzinfo=UTC)
+        # A timestamp without a zone is UTC, so `expires_at` is always zone-aware for the caller too.
+        expires_at = result.expires_at
+        if expires_at is not None:
+            expires_at = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
             valid_for = min(valid_for, max(0.0, (expires_at - datetime.now(UTC)).total_seconds()))
         authorization = OpenAICodexDeviceAuthorization(
+            device_auth_id=result.device_auth_id,
             user_code=result.user_code,
             interval=result.interval,
-            expires_at=result.expires_at,
-            device_auth_id=result.device_auth_id,
+            expires_at=expires_at,
         )
         self._authorization = authorization, received_at + valid_for
         return authorization
