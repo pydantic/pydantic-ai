@@ -7,7 +7,7 @@ Each interaction is shown for `delay` seconds before it takes effect:
 
 - Real input (`Input.dispatchMouseEvent`, `DOM.focus`): the target is known here, so the overlay is shown and the
   command sent `delay` later.
-- `el.click()` and `form.submit()` in the agent's JavaScript: the page stages them, shows them, and performs them
+- `el.click()`, `form.submit()` and `form.requestSubmit()` in the agent's JavaScript: the page stages them, shows them, and performs them
   `delay` later. The agent's command is kept open until they are done, so the click has happened by the time
   `browser_cdp` returns. The one difference the agent can see is that the click has not happened yet on the next
   line of the same script, which `STAGING_INSTRUCTIONS` tells it.
@@ -39,9 +39,9 @@ OVERLAY_DELAY = 0.3
 
 STAGING_INSTRUCTIONS = """\
 
-`el.click()` and `form.submit()` in `Runtime.evaluate` take effect just after that expression finishes, though
-before `browser_cdp` returns. So don't read the result of a click in the same expression: read it with another
-`browser_cdp` call, which can be in the same turn.\
+`el.click()`, `form.submit()` and `form.requestSubmit()` in `Runtime.evaluate` or `Runtime.callFunctionOn` take
+effect just after that expression finishes, though before `browser_cdp` returns. So don't read the result of a
+click in the same expression: read it with another `browser_cdp` call, which can be in the same turn.\
 """
 """For the agent, when clicks are staged, which is whenever the overlay is on."""
 
