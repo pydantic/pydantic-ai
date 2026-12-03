@@ -734,6 +734,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         produced a valid result) or absorb it as a skip.
         """
         max_output_retries = self.ctx.deps.max_output_retries
+        if self.ctx.state.is_incomplete_tool_call(call):
+            # Known to be cut off, so no output validate hook or repair sees it. Re-prompting would cut it off again.
+            return _OutputCallResult(call=call, args_valid=False, raise_exc=self.ctx.state.incomplete_tool_call_error())
         try:
             validated = await self.tool_manager.validate_output_tool_call(call, schema=self.schema)
         except exceptions.UnexpectedModelBehavior as e:
@@ -752,11 +755,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # `validation_error` is always a `ToolRetryError` here — unlike the function-tool
             # path, which also handles `ToolFailedError`.
             assert isinstance(validated.validation_error, ToolRetryError)
-            # Re-prompting the model with the same token limit would only cut the arguments off again.
-            try:
-                self.ctx.state.check_incomplete_tool_call(call)
-            except exceptions.IncompleteToolCall as e:
-                return _OutputCallResult(call=call, args_valid=False, raise_exc=e)
             self.output_retries_increment += 1
             return _OutputCallResult(
                 call=call, args_valid=False, retry_part=tool_bound_retry_part(validated.validation_error)
@@ -856,28 +854,29 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Tracked like an output tool's status part, so retry-wins can replace it.
             self.winning_output_part = part
 
-    def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
-        """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
+    def _reject_if_cut_off(self, call: _messages.ToolCallPart) -> ValidatedToolCall[DepsT] | None:
+        """Fail a function tool call that the response was cut off on, before its arguments are validated.
 
-        Re-prompting the model with the same token limit would only cut the arguments off again, so the call isn't
-        retried, as an output tool call isn't. When the response also has a final result, or an output tool call whose
-        arguments are valid, the call is retried as before instead, so a response with a valid output doesn't fail the
-        run. (`'exhaustive'` validates function tool calls before it runs any output tool, so the final result isn't
+        Returns `None` for a call that wasn't cut off, which is validated as usual. A cut-off call never reaches the
+        validate hooks (so a `before_tool_validate` repair can't complete it), and isn't executed.
+
+        Re-prompting the model with the same token limit would only cut the call off again, so the call raises
+        `IncompleteToolCall`, as an output tool call does. When the response also has a final result, or an output
+        tool call whose arguments are valid, the call is retried instead, so a response with a valid output doesn't fail
+        the run. (`'exhaustive'` validates function tool calls before it runs any output tool, so the final result isn't
         known yet then.) The output tool calls are only validated once the call is known to be cut off, so a response
         that isn't doesn't run the output type's validators an extra time. Their validity is an approximation: the
         capabilities' output validate hooks don't run, so an output tool call a hook would have repaired counts as
         invalid here, and the run raises instead of retrying the cut-off call.
         """
-        if (
-            not validated.args_valid
-            and self.final_result is None
-            and self.ctx.state.is_incomplete_tool_call(validated.call)
-            and not any(
-                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
-                for i in self.output_indices
-            )
+        if not self.ctx.state.is_incomplete_tool_call(call):
+            return None
+        if self.final_result is None and not any(
+            self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
+            for i in self.output_indices
         ):
-            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
+            raise self.ctx.state.incomplete_tool_call_error()
+        return self.tool_manager.reject_cut_off_tool_call(call)
 
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
@@ -919,18 +918,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 yield _messages.FunctionToolCallEvent(call)
                 continue
             try:
-                if isinstance(deferred_result, ToolApproved):
-                    metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
-                    validated = await self._validate_approved_call(call, approved=deferred_result, metadata=metadata)
-                else:
-                    validated = await self.tool_manager.validate_tool_call(call)
+                validated = await self._validate_function_call(call, approved=deferred_result)
             except exceptions.UnexpectedModelBehavior:
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
-            self._raise_if_cut_off(validated)
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
+
+    async def _validate_function_call(
+        self, call: _messages.ToolCallPart, *, approved: DeferredToolResult | None = None
+    ) -> ValidatedToolCall[DepsT]:
+        """Validate a function call, unless the response was cut off on it, which `_reject_if_cut_off` fails instead.
+
+        An approved call was checked when it was deferred, and its `override_args` replace what was cut off.
+        """
+        if isinstance(approved, ToolApproved):
+            metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
+            return await self._validate_approved_call(call, approved=approved, metadata=metadata)
+        return self._reject_if_cut_off(call) or await self.tool_manager.validate_tool_call(call)
 
     async def _validate_approved_call(
         self,
@@ -1382,12 +1388,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         for call in calls:
             try:
-                validated = await self.tool_manager.validate_tool_call(call)
+                validated = await self._validate_function_call(call)
             except exceptions.UnexpectedModelBehavior:
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
-            self._raise_if_cut_off(validated)
 
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 

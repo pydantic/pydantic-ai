@@ -190,6 +190,28 @@ def are_tool_call_args_cut_off(call: _messages.ToolCallPart) -> bool:
     return False
 
 
+def is_tool_call_cut_off(response: _messages.ModelResponse, call: _messages.ToolCallPart | None = None) -> bool:
+    """Whether the response was cut off mid-tool-call, which is decided from the response alone, before any validation.
+
+    When `call` is given, only whether it is the tool call that was cut off. Only the response's last tool call can
+    have been cut off, in one of two ways:
+
+    - `finish_reason == 'length'`: the token limit ended the response, so the call is cut off when its arguments
+      are empty or JSON that doesn't parse (see `are_tool_call_args_cut_off`). Arguments that parse are complete.
+    - `state == 'incomplete'`: the stream ended before the provider's terminal event, so nothing confirms the call
+      finished and it counts as cut off even if its arguments parse.
+    """
+    if not (
+        response.parts
+        and isinstance(tool_call := response.parts[-1], _messages.ToolCallPart)
+        and (call is None or call.tool_call_id == tool_call.tool_call_id)
+    ):
+        return False
+    if response.finish_reason == 'length':
+        return are_tool_call_args_cut_off(tool_call)
+    return response.state == 'incomplete'
+
+
 def truncated_output_message(max_tokens: int | None) -> str:
     """The error message for structured text output that the token limit cut off into incomplete JSON."""
     return (
@@ -199,8 +221,17 @@ def truncated_output_message(max_tokens: int | None) -> str:
     )
 
 
-def incomplete_tool_call_message(max_tokens: int | None) -> str:
-    """The `IncompleteToolCall` message for a tool call whose arguments the token limit cut off."""
+def incomplete_tool_call_message(max_tokens: int | None, *, stream_ended: bool = False) -> str:
+    """The `IncompleteToolCall` message for a tool call that the token limit, or the end of the stream, cut off.
+
+    With `stream_ended`, the response was recorded as `'incomplete'` rather than reaching a token limit: the stream
+    ended before the provider's terminal event, so the tool call can't be known to have finished.
+    """
+    if stream_ended:
+        return (
+            'The response stream ended before the provider finished the response, while it was generating a tool call, '
+            "so the tool call's arguments may be incomplete and it was not executed."
+        )
     return (
         f'Model token limit ({max_tokens or "provider default"}) exceeded while generating a tool call, '
         'resulting in incomplete arguments. Increase the `max_tokens` model setting, or simplify the prompt '

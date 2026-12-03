@@ -2,13 +2,14 @@ import importlib
 import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Any
 
 import json_repair
 import pytest
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, IncompleteToolCall
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestParameters
@@ -101,6 +102,51 @@ class TestRepairToolArguments:
             for message in result.all_messages()
             for part in message.parts
         )
+
+    @pytest.mark.parametrize(
+        'cut_off', [{'state': 'incomplete'}, {'finish_reason': 'length'}], ids=['stream', 'length']
+    )
+    async def test_known_cut_off_call_is_not_repaired(self, tmp_path: Path, cut_off: dict[str, Any]) -> None:
+        """Adding the closing brace would make a cut-off call look complete, so it's never repaired, written back or run."""
+        call = ToolCallPart(
+            'write_file', '{"path": "hello.txt", "content": "hello"', provider_name='openai', tool_call_id='call_1'
+        )
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[call], **cut_off)
+
+        # Not `model_for`: a streamed `FunctionModel` response is always `'complete'` and has no provider identity.
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[RepairToolArguments(), FileSystem(root_dir=tmp_path, content_hashes=False)],
+        )
+        with pytest.raises(IncompleteToolCall):
+            await agent.run('Write hello.txt', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert not (tmp_path / 'hello.txt').exists()
+        assert call.args == '{"path": "hello.txt", "content": "hello"'
+        assert call.provider_details is None
+
+    async def test_complete_call_is_still_repaired(self, tmp_path: Path) -> None:
+        """The same arguments on a complete response are repaired, and the original is kept in `provider_details`."""
+        calls = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                call = ToolCallPart('write_file', '{"path": "hello.txt", "content": "hello"', provider_name='openai')
+                return ModelResponse(parts=[call])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[RepairToolArguments(), FileSystem(root_dir=tmp_path, content_hashes=False)],
+        )
+        result = await agent.run('Write hello.txt', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert (tmp_path / 'hello.txt').read_text() == 'hello'
+        call = result.all_messages()[1].parts[0]
+        assert isinstance(call, ToolCallPart)
+        assert call.provider_details == {'original_args': '{"path": "hello.txt", "content": "hello"'}
 
     @pytest.mark.parametrize('arguments', ['{"path": "hello.txt",}', '{"path": "hello.txt"}', 'not JSON'])
     async def test_invalid_schema_still_retries(
