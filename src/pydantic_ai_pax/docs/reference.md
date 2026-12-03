@@ -277,8 +277,8 @@ sends the ones above it as the repository's data, and marks the ones it surfaces
 works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
-for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
-whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
+for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the authority of its file, read from the session's folder
+(a file above that folder has its level), whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
 (see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
 and load as before in both cases. A `/sandbox` conversation works in the sandbox's own workspace,
 which does not take the decision yet.

@@ -23,7 +23,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import Session, folder_authority
+from pydantic_ai_pax.runtime.session import Session, authority_of_ancestor_file
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -634,19 +634,61 @@ async def test_concurrent_trust_lookups_and_updates_share_one_instance(tmp_path:
     assert child_resolved[0].trusted is False
 
 
-async def test_folder_authority_is_the_session_folder_s_trust_during_a_run(tmp_path: Path) -> None:
-    """`folder_authority` answers with the session folder's trust inside a run, and `'operator'` elsewhere."""
+@pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
+async def test_authority_of_ancestor_file_is_the_session_folder_s_trust_for_its_own_files(
+    tmp_path: Path, trusted: bool, expected: Authority
+) -> None:
+    """A file in the session's folder, or a folder inside it, has the folder's trust during a run.
+
+    Not a VCR test: no model request is involved, only the run's folder workspace.
+    """
     (tmp_path / 'sub').mkdir()
     seen: list[Authority] = []
 
     class FolderProbe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.extend([await folder_authority(tmp_path), await folder_authority(tmp_path / 'sub')])
+            seen.extend(
+                [
+                    await authority_of_ancestor_file(tmp_path / '.mcp.json'),
+                    await authority_of_ancestor_file(tmp_path / 'sub' / '.mcp.json'),
+                ]
+            )
 
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str)
     session = Session(agent, deps=None, plugins=[FolderProbe()], workspace=tmp_path)
-    session.trust = WorkspaceTrust(scope=trust_scope(tmp_path))
+    session.trust = WorkspaceTrust(scope=trust_scope(tmp_path), trusted=trusted)
     await session.prompt('go')
 
-    assert seen == ['none', 'operator']
-    assert await folder_authority(tmp_path) == 'operator'
+    assert seen == [expected, expected]
+
+
+@pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
+async def test_authority_of_ancestor_file_is_the_session_folder_s_trust_for_a_file_above_it(
+    tmp_path: Path, trusted: bool, expected: Authority
+) -> None:
+    """A file in a folder above the session's has the level of the session's folder, not that of a path outside it.
+
+    Not a VCR test: no model request is involved, only the run's folder workspace.
+    """
+    folder = tmp_path / 'packages' / 'app'
+    folder.mkdir(parents=True)
+    seen: list[Authority] = []
+
+    class AncestorProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await authority_of_ancestor_file(tmp_path / '.mcp.json'))
+
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str)
+    session = Session(agent, deps=None, plugins=[AncestorProbe()], workspace=folder)
+    session.trust = WorkspaceTrust(scope=trust_scope(folder), trusted=trusted)
+    await session.prompt('go')
+
+    assert seen == [expected]
+
+
+async def test_authority_of_ancestor_file_is_operator_outside_a_session_run(tmp_path: Path) -> None:
+    """With no session run in progress there is no folder to ask, so every file is the operator's.
+
+    Not a VCR test: no model request is involved.
+    """
+    assert await authority_of_ancestor_file(tmp_path / '.mcp.json') == 'operator'

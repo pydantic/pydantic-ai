@@ -4,8 +4,8 @@ Enabled servers are offered to every run, by default as the on-demand capability
 sees one catalog line until it loads it, and only then does a run connect the server and list its tools.
 A server with `"defer_loading": false` is eager instead: the first prompt (or `/mcp start`) connects it.
 A server has the `authority` it sets, capped by where it is configured: a project file's servers never have more than
-the session's folder trust gives the folder, so in an untrusted folder the capability is `'none'`, eager or on demand
-(see `MCPServers.authority`).
+the session's folder trust gives that file, which may sit in a folder above the session's, up to the repository root. So in
+an untrusted folder the capability is `'none'`, eager or on demand (see `MCPServers.authority`).
 A connected server holds the connection open between prompts, which the dashboard reports as `running`.
 A server that fails to connect is marked `error` and left out, so it cannot fail the prompt.
 `stop` releases the connection and disables the server.
@@ -42,7 +42,7 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
-from pydantic_ai_pax.runtime.session import folder_authority
+from pydantic_ai_pax.runtime.session import authority_of_ancestor_file
 
 if TYPE_CHECKING:
     from pydantic_ai.mcp import MCPToolset
@@ -263,13 +263,13 @@ class MCPServers:
         """The most authority the file that configures the server allows.
 
         Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
-        capped at the authority the session gives its folder's files (`folder_authority`), which folder trust sets, as
-        for the instruction files Pax reads from the folder and the folders above it. Accepting the file with
-        `/mcp trust` lets its servers run; it doesn't raise the ceiling.
+        capped at the authority the session's `LocalWorkspace` gives that file (`authority_of_ancestor_file`), which
+        folder trust sets, as for the instruction files Pax reads from the folder and the folders above it. Accepting the
+        file with `/mcp trust` lets its servers run; it doesn't raise the ceiling.
         """
-        if entry.source != 'project':
+        if entry.source != 'project' or entry.path is None:
             return 'operator'
-        return await folder_authority(self.store.workspace)
+        return await authority_of_ancestor_file(entry.path)
 
     async def authority(self, entry: ServerEntry) -> Authority:
         """The server's authority: its `authority` setting, else `'operator'`, never above its `ceiling`.
