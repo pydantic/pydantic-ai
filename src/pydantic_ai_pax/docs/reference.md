@@ -899,8 +899,10 @@ does the same, with a file list and the drafts to edit first. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
 by them, and Pax says so.
 
-On Windows, Pax finds `git.exe` and `gh.exe` only in absolute `PATH` directories
-outside its working directory. Install Git and the GitHub CLI there for these
+On Windows, Pax searches absolute `PATH` directories in order for `git.exe` and
+`gh.exe`, skipping relative entries and the working directory itself (including
+its resolved aliases). Absolute directories beneath the working directory remain
+eligible. Install Git and the GitHub CLI in such a `PATH` directory for these
 commands and the web UI's repository views.
 
 First select `openai-codex:gpt-6-astra` with `/model`, then open `/model settings openai-codex:gpt-6-astra`

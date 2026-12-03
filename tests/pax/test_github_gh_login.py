@@ -6,6 +6,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import anyio
@@ -212,7 +213,7 @@ def test_gh_host(url: str, host: str) -> None:
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable permission bits')
 def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PATH', str(tmp_path))
-    assert gh_command(windows=False) is None
+    assert gh_command() is None
     executable = tmp_path / 'gh'
     executable.touch()
     allowed = False
@@ -223,11 +224,11 @@ def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     access = Mock(side_effect=can_execute)
     monkeypatch.setattr(os, 'access', access)
-    assert gh_command(windows=False) is None
+    assert gh_command() is None
     access.assert_called_once_with(str(executable), os.F_OK | os.X_OK)
     access.reset_mock()
     allowed = True
-    assert gh_command(windows=False) == [str(executable)]
+    assert gh_command() == [str(executable)]
     access.assert_called_once_with(str(executable), os.F_OK | os.X_OK)
 
 
@@ -335,15 +336,17 @@ async def test_a_stalled_check_after_sign_in_is_reported(
 def test_windows_gh_command_uses_native_resolution(
     native_cli: Path, monkeypatch: pytest.MonkeyPatch, installed: bool
 ) -> None:
+    monkeypatch.setattr(gh_cli, 'os', SimpleNamespace(name='nt'))
     executable = native_cli / 'gh.exe'
     if not installed:
         executable.unlink()
-    assert gh_command(windows=True) == ([str(executable)] if installed else None)
+    assert gh_command() == ([str(executable)] if installed else None)
 
 
 @pytest.mark.parametrize('found', [None, '/installed tools/gh'])
 def test_posix_gh_command_preserves_which(found: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gh_cli, 'os', SimpleNamespace(name='posix'))
     which = Mock(return_value=found)
     monkeypatch.setattr(gh_cli.shutil, 'which', which)
-    assert gh_command(windows=False) == (None if found is None else [found])
+    assert gh_command() == (None if found is None else [found])
     which.assert_called_once_with('gh')

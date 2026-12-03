@@ -1138,8 +1138,9 @@ Three ways to install one:
    /plugins add git@github.com:your-org/my-plugin.git
    ```
 
-   Git must be installed and available on `PATH`. On Windows, Pax resolves
-   `git.exe` only from absolute `PATH` directories outside the working directory.
+   Git must be installed and available on `PATH`. On Windows, Pax searches
+   absolute `PATH` directories in order for `git.exe`, skipping the working
+   directory itself and its resolved aliases.
    The repository must have an `__init__.py` or `plugin.py`
    at its root that defines one public `Plugin` subclass. If both exist,
    `__init__.py` is used. Relative imports can load other files from the checkout.
@@ -2068,8 +2069,8 @@ token's own permissions still limit what any of these settings can reach.
 GitHub's hosted MCP server does not support dynamic client registration, so an
 MCP client can only use OAuth with an OAuth App registered to that client. Pax
 doesn't register one. Instead it uses the GitHub CLI (`gh`), which has its own.
-On Windows, `gh.exe` must be installed in an absolute `PATH` directory outside
-Pax's working directory, as with `git.exe`.
+On Windows, Pax searches absolute `PATH` directories in order for `gh.exe`,
+skipping the working directory itself and its resolved aliases, as with `git.exe`.
 Choosing **GitHub CLI (browser)** under Sign-in runs
 `gh auth login --hostname HOST --web --clipboard`. A waiting screen shows the
 one-time code (`gh` also copies it to your clipboard) and the link to

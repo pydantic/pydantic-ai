@@ -12,7 +12,7 @@ from typing import Literal
 
 
 def native_executable(program: Literal['git', 'gh'], *, windows: bool = os.name == 'nt') -> str:
-    """Resolve Windows' native executable from absolute PATH directories outside the working directory.
+    """Resolve Windows' native executable from absolute PATH directories, skipping the working directory itself.
 
     Bare executable names, and `shutil.which` before Python 3.12, search the working directory first.
     Keep POSIX's existing PATH lookup unchanged.
@@ -30,7 +30,9 @@ def native_executable(program: Literal['git', 'gh'], *, windows: bool = os.name 
         executable = path / f'{program}.exe'
         if executable.is_file():
             return str(executable)
-    raise FileNotFoundError(f'{program}.exe was not found in an absolute PATH directory outside the working directory.')
+    raise FileNotFoundError(
+        f'{program}.exe was not found in an absolute PATH directory after skipping the working directory itself.'
+    )
 
 
 def taskkill_path() -> str:

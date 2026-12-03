@@ -32,10 +32,10 @@ CODE_TIMEOUT = 30.0
 """Seconds `gh auth login` may take to show its one-time code."""
 
 
-def gh_command(*, windows: bool = os.name == 'nt') -> list[str] | None:
+def gh_command() -> list[str] | None:
     """How to run `gh`, or `None` when it is not installed."""
     try:
-        path = native_executable('gh', windows=True) if windows else shutil.which('gh')
+        path = native_executable('gh', windows=True) if os.name == 'nt' else shutil.which('gh')
     except FileNotFoundError:
         return None
     return None if path is None else [path]
