@@ -89,6 +89,22 @@ def test_sandboxes_check_owns_every_sandbox_backend(backend: str) -> None:
     assert select([_file(path)]) == {'sandboxes': [path]}
 
 
+@pytest.mark.parametrize(
+    'module',
+    ['logfire', 'logfire_destination', 'logfire_live', 'logfire_mcp', 'logfire_session', 'logfire_setup'],
+)
+def test_telemetry_check_owns_the_observability_plugin(module: str) -> None:
+    """The observability plugin sets `include_content` for every agent, so its modules get the telemetry review."""
+    path = f'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/{module}.py'
+    assert select([_file(path)]) == {'telemetry': [path]}
+
+
+def test_sandboxes_check_owns_the_host_workspace_backend() -> None:
+    """The base every workspace backend extends builds each command's environment and runs it under its timeout."""
+    path = 'pydantic_ai_slim/pydantic_ai/workspaces/_host.py'
+    assert select([_file(path)]) == {'sandboxes': [path]}
+
+
 def test_ui_check_owns_the_clai2_live_session_socket() -> None:
     """The same-UID control socket is a local input path, reviewed with Pax's other local control surface."""
     path = 'src/pydantic_ai_pax/pydantic_ai_pax/runtime/live_registry.py'
@@ -121,6 +137,11 @@ def test_rename_selects_by_previous_path() -> None:
         ('src/pydantic_ai_harness/pydantic_ai_harness/media/_x.py', "force_download='allow-local'", 'url-fetch'),
         ('pydantic_ai_slim/pydantic_ai/messages.py', '    def otel_events(self):', 'telemetry'),
         ('pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_x.py', 'span.set_attribute(k, v)', 'telemetry'),
+        (
+            'pydantic_evals/pydantic_evals/_otel_emit.py',
+            'if include_content and result.reason is not None:',
+            'telemetry',
+        ),
     ],
 )
 def test_diff_token_selects_a_file_outside_the_paths(path: str, line: str, check: str) -> None:
@@ -139,6 +160,7 @@ def test_token_selected_file_stays_with_the_general_check() -> None:
     [
         ('pydantic_ai_slim/pydantic_ai/models/google.py', 'unrelated = 1'),
         ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', 'span.set_attribute(k, v)'),
+        ('pydantic_evals/pydantic_evals/_otel_emit.py', 'unrelated = 1'),
         ('docs/input.md', 'download_item('),
     ],
 )

@@ -109,10 +109,11 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|capabilities/instrumentation'
             r'|models/instrumented|embeddings/instrumented|images/instrumented|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
+            r'|src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/logfire(_.*)?\.py'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/runtime/agent_instrumentation\.py'
         ),
         diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name'),
-        token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*)'),
+        token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*)|pydantic_evals/.*'),
         # The gh-aw provider-health controller exports its decisions as spans; the general check keeps owning it.
         joint_paths=re.compile(r'\.github/scripts/agent_provider_health\.py'),
     ),
@@ -125,7 +126,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'([^/]*_sandbox|docker_container|code_mode|dynamic_workflow|ipython_code_mode|ssh_workspace|shell|computer_use)/.*'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/_monty_(exec|turns)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/_smolvm_cli\.py'
-            r'|pydantic_ai_slim/pydantic_ai/(workspaces/windows|computer_use)\.py'
+            r'|pydantic_ai_slim/pydantic_ai/(workspaces/(windows|_host)|computer_use)\.py'
         ),
     ),
     SpecialistCheck(
