@@ -12,8 +12,9 @@ from typing import Any
 
 from pydantic_ai import ModelResponse, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
+from pydantic_ai.exceptions import RetryModelRequest
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo
 
 ANNOUNCEMENT = "I'll look that up."
@@ -28,6 +29,15 @@ async def announce_then_answer(messages: list[ModelMessage], info: AgentInfo) ->
 
 async def always_announce(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield ANNOUNCEMENT
+
+
+async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield ANSWER
+
+
+def is_announcement(response: ModelResponse) -> bool:
+    """A `fallback_on` response handler that moves on from a model that announced a lookup instead of answering."""
+    return response.text == ANNOUNCEMENT
 
 
 def reject_announcements(ctx: RunContext[Any], output: str) -> str:
@@ -59,4 +69,18 @@ class RetryAnnouncements(AbstractCapability[Any]):
         response = await handler(request_context)
         if response.text == ANNOUNCEMENT:
             raise ModelRetry(FEEDBACK)
+        return response
+
+
+@dataclass
+class ReattemptAnnouncements(AbstractCapability[Any]):
+    """Rejects the announcement from `after_model_request` for another attempt, at `model` when it's set."""
+
+    model: Model | str | None = None
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.text == ANNOUNCEMENT:
+            raise RetryModelRequest(self.model)
         return response

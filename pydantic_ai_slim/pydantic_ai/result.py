@@ -46,7 +46,7 @@ from .usage import RunUsage, UsageLimits
 from .workspaces import Workspace, WorkspaceRef
 
 if TYPE_CHECKING:
-    from ._agent_graph import GraphAgentState, ResponseRejection
+    from ._agent_graph import GraphAgentState, NextStreamedAttempt, ResponseRejection, StreamedAttempt
     from ._appended_messages import AppendedMessages
     from .capabilities.abstract import AbstractCapability
     from .run import AgentRunResult
@@ -97,6 +97,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _rejection: ResponseRejection | None = field(default=None, repr=False)
     """Awaited once the model stream has finished or been abandoned, with what it streamed and whether it was cut
     short, for the event reporting that its response was rejected, if it was."""
+    _next_attempt: NextStreamedAttempt | None = field(default=None, repr=False)
+    """Awaited once a rejection of the finished model stream's response was reported, for the stream of the attempt
+    the request step makes instead, which this stream then reads."""
 
     # Set by `_abandon_model_stream()`: awaited for the response that replaces the abandoned model stream.
     _replacement_response: Callable[[], Awaitable[_messages.ModelResponse | None]] | None = field(
@@ -587,6 +590,39 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
         return True
 
+    async def _pull_model_event(
+        self, events: AsyncIterator[ModelResponseStreamEvent]
+    ) -> ModelResponseStreamEvent | None:
+        """The model stream's next event, or `None` once it has finished or `_abandon_model_stream()` stopped the pull."""
+        event: ModelResponseStreamEvent | None = None
+        with anyio.CancelScope() as self._model_pull_scope:
+            async with self._model_pull_lock:
+                try:
+                    event = await anext(events)
+                except StopAsyncIteration:
+                    pass
+        return event
+
+    async def _next_streamed_attempt(self) -> StreamedAttempt | None:
+        """The stream of the attempt the request step makes instead of the rejected response, if it makes one."""
+        if self._next_attempt is None:
+            return None
+        return await self._next_attempt()
+
+    def _read_attempt(self, attempt: StreamedAttempt) -> None:
+        """Read `attempt`'s stream from here on, as the request step's response.
+
+        The rejected response's usage is already in the run's, so the usage snapshot is taken again.
+        """
+        self._raw_stream_response = attempt.stream
+        self._model_request_parameters = attempt.model_request_parameters
+        self._model_id = attempt.model_id
+        self._attempt = attempt.attempt
+        self._origin = None
+        self._model_stream_finished = False
+        self._response_usage_recorded = False
+        self._refresh_initial_run_ctx_usage()
+
     async def _rejected(
         self, streamed: _messages.ModelResponse, *, cut_short: bool
     ) -> _messages.ModelResponseRejectedEvent | None:
@@ -609,25 +645,24 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin.
 
         A rejection of the streamed response is reported between the two, or after the model stream's events
-        when nothing replaces them.
+        when nothing replaces them. When the request step makes another attempt instead of a rejected response, that
+        attempt's stream is read next, the same way.
         """
         events = aiter(self._raw_stream_response)
         while self._replacement_response is None:
-            event: ModelResponseStreamEvent | None = None
-            with anyio.CancelScope() as self._model_pull_scope:
-                async with self._model_pull_lock:
-                    try:
-                        event = await anext(events)
-                    except StopAsyncIteration:
-                        pass
+            if (event := await self._pull_model_event(events)) is not None:
+                yield self._with_origin(event)
+                continue
             if self._replacement_response is not None:
                 break
-            if event is None:
-                self._model_stream_finished = True
-                if rejected := await self._rejected(self.response, cut_short=False):
-                    yield rejected
+            self._model_stream_finished = True
+            if not (rejected := await self._rejected(self.response, cut_short=False)):
                 return
-            yield self._with_origin(event)
+            yield rejected
+            if (attempt := await self._next_streamed_attempt()) is None:
+                return
+            self._read_attempt(attempt)
+            events = aiter(self._raw_stream_response)
 
         streamed = self.response
         response = await self._replacement_response()

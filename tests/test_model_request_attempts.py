@@ -372,7 +372,9 @@ async def test_streamed_open_failure_raised_as_model_retry_retries_the_step():
     assert opened == [1, 2]
 
 
-async def test_streamed_request_cannot_be_retried_after_it_was_streamed():
+async def test_streamed_request_rejected_without_progress_stops_at_the_attempt_limit():
+    """A hook that rejects every streamed response is stopped at the attempt limit, as for a request that isn't streamed."""
+
     async def fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'hello'
 
@@ -383,7 +385,7 @@ async def test_streamed_request_cannot_be_retried_after_it_was_streamed():
             raise RetryModelRequest()
 
     agent = Agent(FunctionModel(stream_function=fn), deps_type=type(None), capabilities=[RejectAfterStreaming()])
-    with pytest.raises(UserError, match='cannot be raised from `after_model_request` on a streamed request'):
+    with pytest.raises(UserError, match='attempted more than the maximum of 100 times'):
         async with agent.run_stream('x') as stream:
             await stream.get_output()
 

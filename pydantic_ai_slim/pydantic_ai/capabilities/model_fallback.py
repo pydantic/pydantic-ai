@@ -150,11 +150,11 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 If the first parameter is hinted as `ModelResponse`, it's a response handler.
                 Otherwise (including untyped handlers and lambdas), it's an exception handler.
 
-                Response handlers only apply to non-streamed requests: a streamed response has
-                already reached the consumer by the time it could be judged, so it's accepted as
-                is, with a `UserWarning`. A stream that fails to open, or whose provider reports
-                an error before its first event, still falls back. A streamed refusal or cut-off response is
-                accepted too, without a warning: a stream's finish reason is only known once it was streamed.
+                Response handlers judge a streamed response once the consumer has read it to the end, and
+                the next model's response streams after the rejected one. A stream the consumer stopped
+                reading before it ended is accepted as is. A stream that fails to open, or whose provider
+                reports an error before its first event, still falls back. A streamed refusal or cut-off
+                response is accepted: only response handlers judge a streamed response.
             sticky: Whether a conversation that fell back keeps using the candidate that answered,
                 instead of starting each request step from the model selected for it. The agent records
                 the model that answered as the response's `model_id`, and the attempts that failed before
@@ -299,11 +299,11 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if request_context.streaming:
-            # A streamed response has already reached the consumer, so it's accepted without consulting
-            # the response handlers, with a warning when there are any, as `FallbackModel` does.
-            self._chain.warn_if_streamed_responses_unjudged()
-        if request_context.streaming or not await self._chain.falls_back(response):
+        if request_context.streaming and response.state == 'incomplete':
+            # The consumer stopped reading the stream before it ended, so no other attempt can be streamed to it.
+            return response
+        # A streamed response is judged once the consumer has read it, and the next model's response streams after it.
+        if not await self._chain.falls_back(response, streamed=request_context.streaming):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
             return response

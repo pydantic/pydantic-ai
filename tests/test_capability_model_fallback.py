@@ -83,6 +83,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import CompactionPart, ModelRequestAttempt, ModelResponsePart, ToolReturnPart
 from pydantic_ai.models import (
+    CompletedStreamedResponse,
     Model,
     ModelRequestContext,
     ModelRequestParameters,
@@ -1312,19 +1313,66 @@ async def test_a_wrapped_fallback_default_is_still_outranked():
     assert (await agent.run('x')).output == 'hello'
 
 
-async def test_response_handlers_are_not_consulted_for_a_streamed_response():
-    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'nope'
+async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'nope'
 
+
+def accept_every_response(response: ModelResponse) -> bool:
+    return False
+
+
+@pytest.mark.parametrize('rejects', [True, False], ids=['rejected', 'accepted'])
+async def test_response_handlers_judge_a_streamed_response(rejects: bool):
+    """A streamed response the handlers reject falls back to the next model, which streams after it, with no warning.
+
+    One they accept is the output, as without `ModelFallback`.
+    """
     agent = Agent(
-        FunctionModel(stream_function=nope_stream),
-        capabilities=[ModelFallback(FunctionModel(stream_function=success_stream), fallback_on=reject_nope)],
+        FunctionModel(stream_function=nope_stream, model_name='nope'),
+        capabilities=[
+            ModelFallback(
+                FunctionModel(stream_function=success_stream, model_name='success'),
+                fallback_on=reject_nope if rejects else accept_every_response,
+            )
+        ],
     )
-    with pytest.warns(
-        UserWarning, match='`ModelFallback` response handlers in `fallback_on` are not applied to streamed'
-    ):
-        async with agent.run_stream('x') as stream:
-            assert await stream.get_output() == 'nope'
+    async with agent.run_stream('x') as stream:
+        assert await stream.get_output() == ('hello' if rejects else 'nope')
+    assert [attempt.model_name for attempt in stream.response.failed_attempts or []] == (['nope'] if rejects else [])
+
+
+@dataclass(init=False)
+class _StreamedRefusalModel(FunctionModel):
+    """Streams a response its provider's content filter ended, which `FunctionModel`'s own streams can't."""
+
+    def __init__(self) -> None:
+        super().__init__(stream_function=nope_stream, model_name='refusing')
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        refusal = ModelResponse(
+            parts=[TextPart('I cannot help with that.')], finish_reason='content_filter', model_name='refusing'
+        )
+        yield CompletedStreamedResponse(refusal, model_request_parameters=model_request_parameters, replay_events=True)
+
+
+async def test_a_streamed_refusal_is_accepted():
+    """A streamed refusal doesn't fall back, though `ContentFilterError` is in the default `fallback_on`.
+
+    Only the response handlers judge a streamed response, so falling back on a streamed refusal stays a separate
+    decision (#13175).
+    """
+    agent = Agent(_StreamedRefusalModel(), capabilities=[ModelFallback(FunctionModel(stream_function=success_stream))])
+    async with agent.run_stream('x') as stream:
+        assert await stream.get_output() == 'I cannot help with that.'
+    assert stream.response.finish_reason == 'content_filter'
+    assert stream.response.failed_attempts is None
 
 
 async def failure_before_first_event_stream(

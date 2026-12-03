@@ -43,6 +43,7 @@ from pydantic_ai import (
     InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     ModelResponseOrigin,
     ModelResponseRejectedEvent,
@@ -211,6 +212,8 @@ from ..rejected_response_utils import (
     RetryAnnouncements,
     always_announce,
     announce_then_answer,
+    answer,
+    is_announcement,
     reject_announcements,
 )
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
@@ -1158,6 +1161,55 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert handled.count('model_response_rejected') == 1
     # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
     assert [event.event_kind for event in _rejection_events] == handled
+
+
+reattempt_stream_agent = Agent(
+    FunctionModel(stream_function=always_announce, model_name='announcing'),
+    name='reattempt_stream_agent',
+    capabilities=[
+        ModelFallback('answering', fallback_on=is_announcement),
+        DBOSDurability(
+            event_stream_handler=_collect_rejection_events,
+            models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+        ),
+    ],
+)
+
+
+async def test_dbos_streamed_response_rejected_for_another_attempt_is_reported_between_the_attempts(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """In a DBOS workflow, the rejected attempt's events, then `ModelResponseRejectedEvent`, then the next attempt's.
+
+    Each attempt streams in its own step, and `ModelFallback` judges the response in the workflow once the step's
+    stream has read it, so the rejection is dispatched between the two steps.
+    """
+    _rejection_events.clear()
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow()
+    async def run_reattempt_workflow() -> tuple[str, list[str]]:
+        result = await reattempt_stream_agent.run('When does the store open?')
+        return result.output, [attempt.model_name or '' for attempt in result.response.failed_attempts or []]
+
+    with SetWorkflowID(workflow_id):
+        assert await run_reattempt_workflow() == (ANSWER, ['announcing'])
+
+    assert [event.event_kind for event in _rejection_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+    rejected = next(event for event in _rejection_events if isinstance(event, ModelResponseRejectedEvent))
+    assert rejected.response.text == ANNOUNCEMENT
+    assert isinstance(rejected.reason, ModelRequestAttempt)
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == snapshot(
+        [
+            'reattempt_stream_agent__model.request_stream',
+            'DBOS.patch-pydantic_ai:rejected_event_dispatch',
+            'reattempt_stream_agent__event_stream_handler',
+            'reattempt_stream_agent__model.request_stream',
+        ]
+    )
 
 
 async def test_dbos_reports_a_rejection_that_ends_the_run_before_the_error(

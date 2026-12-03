@@ -36,6 +36,7 @@ from pydantic_ai import (
     FunctionToolset,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     ModelResponseRejectedEvent,
     ModelSettings,
@@ -67,6 +68,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     ImageGeneration,
     Instrumentation,
+    ModelFallback,
     ProcessHistory,
     durable_operation,
 )
@@ -222,7 +224,10 @@ with workflow.unsafe.imports_passed_through():
         ANNOUNCEMENT,
         ANSWER,
         RejectAnnouncements,
+        always_announce,
         announce_then_answer,
+        answer,
+        is_announcement,
         reject_announcements,
     )
     from ...workspace_fakes import FakeWorkspace
@@ -4963,6 +4968,69 @@ async def test_temporal_rejected_event_dispatch_is_gated_by_a_patch(
         workflow_runner=UnsandboxedWorkflowRunner(),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+_reattempt_durable_agent = Agent(
+    FunctionModel(stream_function=always_announce, model_name='announcing'),
+    name='durability_reattempt_agent',
+    capabilities=[
+        ModelFallback('answering', fallback_on=is_announcement),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            event_stream_handler=_durability_handler,
+            models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+        ),
+    ],
+)
+
+
+@workflow.defn
+class ReattemptDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, list[str]]:
+        result = await _reattempt_durable_agent.run(prompt)
+        return result.output, [attempt.model_name or '' for attempt in result.response.failed_attempts or []]
+
+
+async def test_temporal_streamed_response_rejected_for_another_attempt_is_reported_between_the_attempts(
+    client: Client,
+) -> None:
+    """Under Temporal, the rejected attempt's events, then `ModelResponseRejectedEvent`, then the next attempt's.
+
+    Each attempt streams inside its own request activity, and `ModelFallback` judges the response workflow-side once
+    the step's stream has read it, so the rejection is dispatched between the two activities.
+    """
+    _durability_handler_events.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ReattemptDurableAgentWorkflow],
+        plugins=[AgentPlugin(_reattempt_durable_agent)],
+    ):
+        handle = await client.start_workflow(
+            ReattemptDurableAgentWorkflow.run,
+            args=['When does the store open?'],
+            id=ReattemptDurableAgentWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == (ANSWER, ['announcing'])
+        history = await handle.fetch_history()
+
+    assert all(in_activity for _, in_activity in _durability_handler_events)
+    assert [event.event_kind for event, _ in _durability_handler_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+    rejected = next(event for event, _ in _durability_handler_events if isinstance(event, ModelResponseRejectedEvent))
+    assert rejected.response.text == ANNOUNCEMENT
+    assert isinstance(rejected.reason, ModelRequestAttempt)
+    assert rejected.reason.model_name == 'announcing'
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__durability_reattempt_agent__model_request_stream',
+            'agent__durability_reattempt_agent__event_stream_handler',
+            'agent__durability_reattempt_agent__model_request_stream',
+        ]
+    )
 
 
 async def test_temporal_event_stream_handler_rejects_enqueue(client: Client) -> None:
