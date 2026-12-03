@@ -2,10 +2,8 @@
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
-from functools import partial
-from typing import TypeVar
 
 from anyio import CancelScope
 from pydantic_core import to_json
@@ -26,8 +24,6 @@ from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
 
-DepsT = TypeVar('DepsT')
-
 
 @asynccontextmanager
 async def no_screen() -> AsyncGenerator[None]:
@@ -42,6 +38,18 @@ def _report_pending(project: ProjectSettings) -> None:
         print(project.pending_notice, file=sys.stderr)
 
 
+def _resume_warning(notice: str) -> str | None:
+    """The notice line that carries a warning (an interrupted restore or an automatic fork), else `None`.
+
+    `--fork-session` appends the fork notice on its own line, so check each line.
+    Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
+    """
+    for line in notice.splitlines():
+        if line.endswith(('No tools were replayed.', 'may still change files.')):
+            return line
+    return None
+
+
 async def run_headless(
     *,
     text: str,
@@ -50,10 +58,10 @@ async def run_headless(
     project: ProjectSettings,
     resume: str | None = None,
     resume_from: ImportSource | None = None,
-    agent: AbstractAgent[DepsT, object] | None = None,
-    deps: DepsT = None,
+    agent: AbstractAgent[None, object] | None = None,
     session_id: str | None = None,
     fork_session: bool = False,
+    only_plugins: Collection[str] | None = None,
     output_format: OutputFormat = 'text',
     launch_plugins: Sequence[str] = (),
 ) -> int:
@@ -61,8 +69,10 @@ async def run_headless(
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
-    A supplied `agent` runs with `deps` and with only the `launch_plugins` it names, none by default.
-    `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
+    A supplied `agent` runs with no plugins unless `launch_plugins` or `only_plugins` names them.
+    `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
+    `resume` needs an ID.
+    Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
     `'json'` prints `{"output": ...}` for any output.
@@ -72,45 +82,48 @@ async def run_headless(
         raise ValueError('A headless run needs an explicit `resume` (`--resume SESSION-ID`)')
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
     _report_pending(project)
-    stock = create_agent() if agent is None else None
-    if settings.model is None and (stock.model if stock is not None else agent and agent.model) is None:
+    own_agent = agent is not None
+    load_plugins = not own_agent or bool(launch_plugins) or only_plugins is not None
+    agent = create_agent() if agent is None else agent
+    if settings.model is None and agent.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
     reason: SessionEndReason = 'error'
     with open(os.devnull, 'w', encoding='utf-8') as sink:
-        create = partial(
-            create_shell,
+        shell = create_shell(
+            agent,
+            deps=None,
+            plugins=(),
             usage_limits=UsageLimits(request_limit=settings.request_limit),
             console=Console(file=sink, force_terminal=False),
             settings=settings,
             store=store,
-            builtin_plugins=STOCK_PLUGINS if agent is None else DEFAULT_PLUGINS,
+            builtin_plugins=DEFAULT_PLUGINS if own_agent else STOCK_PLUGINS,
             project=project,
             headless=True,
-            load_plugins=_loads_plugins(agent, launch_plugins),
+            load_plugins=load_plugins,
+            only_plugins=() if own_agent and launch_plugins and only_plugins is None else only_plugins,
             launch_plugins=launch_plugins,
-            only_launch_plugins=agent is not None,
         )
-        # Two calls, so each agent is typed with the deps it gets: the stock agent takes none.
-        if agent is not None:
-            shell = create(agent, deps=deps, plugins=())
-        else:
-            assert stock is not None
-            shell = create(stock, deps=None, plugins=())
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
         if (notice := undecided_notice(shell.session.trust)) is not None:
             print(notice, file=sys.stderr)
-        async with shell.agent:
+        async with agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
                     if resume is not None or session_id is not None:
-                        await shell.sessions.start(
-                            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                        notice = await shell.sessions.start(
+                            resume=resume,
+                            resume_from=resume_from,
+                            session_id=session_id,
+                            fork=fork_session,
+                            defer_notify=True,
                         )
+                        if warning := _resume_warning(notice):
+                            print(warning, file=sys.stderr)
                     await _load_plugins(shell.loader)
-                    if resume is not None:
-                        # Now that observability has subscribed, under the restored conversation.
-                        shell.session.record_resumed()
+                    # Now that observability has subscribed and plugins have loaded.
+                    await shell.sessions.finish_start()
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     try:
@@ -142,17 +155,11 @@ def _answer(output: object, output_format: OutputFormat) -> str:
     return output if isinstance(output, str) else to_json(output, fallback=str).decode()
 
 
-def _loads_plugins(agent: object, launch_plugins: Sequence[str]) -> bool:
-    """The stock agent loads plugins; one you bring loads only the `launch_plugins` it names."""
-    return agent is None or bool(launch_plugins)
-
-
-async def _load_plugins(loader: SessionPlugins[None] | SessionPlugins[DepsT]) -> None:
+async def _load_plugins(loader: SessionPlugins[None]) -> None:
     """Load every enabled or launched plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
-    wanted = loader.wanted_names()
     for entry in loader.entries():
-        if entry.name in wanted and entry.name != 'ask_user':
+        if loader.wanted(entry) and entry.name != 'ask_user':
             # Read afresh: a plugin loaded earlier in this loop may include this one.
             current = next(other for other in loader.entries() if other.name == entry.name)
             if current.included_in is None:

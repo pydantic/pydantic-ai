@@ -12,9 +12,10 @@ import hashlib
 import importlib
 import logging
 import os
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
@@ -113,6 +114,30 @@ def same_plugin(declaration: PluginSettings, shipped: PluginSettings | None) -> 
     if shipped is None:
         return False
     return declaration.model_copy(update={'enabled': True}) == shipped.model_copy(update={'enabled': True})
+
+
+@dataclass(kw_only=True)
+class DeclaredPlugin:
+    """One declared plugin with its path and origin, without loading it."""
+
+    declaration: PluginSettings
+    path: Path | None
+    builtin: bool = False
+    project: bool = False
+
+    @property
+    def name(self) -> str:
+        """The plugin id used by `/plugins` commands."""
+        return self.declaration.id
+
+    @property
+    def source(self) -> str:
+        """The file path for drop-in plugins, otherwise the import string."""
+        if self.path is not None:
+            return str(self.path)
+        if self.project:
+            return f'{self.declaration.factory} (project)'
+        return f'{self.declaration.factory} (built-in)' if self.builtin else self.declaration.factory
 
 
 class PromptInputs(Protocol):
@@ -378,20 +403,21 @@ class ProcessPlugins(Generic[DepsT]):
         *,
         store: SettingsStore,
         builtin: Sequence[PluginSettings] = (),
+        only: Collection[str] | None = None,
         launch: Iterable[str] = (),
-        only_launch: bool = False,
     ) -> None:
         """`builtin` ships with Pax; the store overrides it, as it does each session's project declarations.
 
-        `launch` names plugins every session loads at start even when disabled, as `pax -x NAME` asks for.
-        With `only_launch`, those are the only plugins any session loads, as `pax --agent MODULE:ATTR -x NAME` asks.
+        `only` names the plugins this launch loads (`pax --minimal`); the others count as disabled until the
+        process ends, and nothing is saved for them. `launch` names plugins every session loads at start even
+        when disabled, as `pax -x NAME` asks for; `only` never holds them off.
         """
         self.store = store
         self.builtin = canonical_plugin_declarations(builtin)
+        self.only: set[str] | None = None if only is None else {canonical_plugin_id(name) for name in only}
+        """The plugins this launch may load, or `None` for every enabled one; `allow` adds one enabled meanwhile."""
         self.launch: frozenset[str] = frozenset(canonical_plugin_id(name) for name in launch)
         """Plugins loaded at start for this launch only, enabled or not; nothing saved says they are enabled."""
-        self.only_launch = only_launch
-        """Whether `launch` is everything a session loads, enabled plugins included."""
         self.staged: dict[str, PluginSettings] = {}
         """A `/plugins add` declaration being tried before it is saved, so rejected settings never reach the store."""
         self.editing: set[str] = set()
@@ -431,12 +457,49 @@ class ProcessPlugins(Generic[DepsT]):
         for shipped in (project, self.builtin):
             for name in shipped.keys() - declared.keys():
                 declared[name] = shipped[name]
-        return declared
+        return self._held_off(declared)
+
+    def _held_off(self, declared: dict[str, PluginSettings]) -> dict[str, PluginSettings]:
+        """`declared`, with what a launch limited to `only` and `launch` leaves off as disabled: a copy, never saved."""
+        if self.only is None:
+            return declared
+        # `pax --minimal -x NAME` is minimal plus NAME. Passed through as is, `-x` still skips the project's own.
+        allowed = self.only | self.staged.keys() | self.launch
+        return {
+            name: declaration
+            if name in allowed or not declaration.enabled
+            else declaration.model_copy(update={'enabled': False})
+            for name, declaration in declared.items()
+        }
+
+    def allow(self, name: str) -> None:
+        """Let a launch limited to `only` load `name` too, once the user enables or adds it."""
+        if self.only is not None:
+            self.only.add(name)
+
+    def disallow(self, name: str) -> None:
+        """Take `name` out of a launch limited to `only`, once `/plugins remove` removes it for good."""
+        if self.only is not None:
+            self.only.discard(name)
+
+    def declared_entries(self, project: Mapping[str, PluginSettings], *, console: Console) -> list[DeclaredPlugin]:
+        """Every declaration a session with `project` sees, sorted by name, with its path and origin."""
+        declared = self.declared(project, console=console)
+        return [
+            DeclaredPlugin(
+                declaration=declaration,
+                path=Path(declaration.path) if declaration.path is not None else None,
+                builtin=same_plugin(declaration, self.builtin.get(name)),
+                project=same_plugin(declaration, project.get(name)),
+            )
+            for name, declaration in sorted(declared.items())
+        ]
 
     def check_launch(self, project: Mapping[str, PluginSettings], *, console: Console) -> None:
-        """Fail on a `launch` name that no declaration a session with `project` sees has, listing the ones it has.
+        """Fail on a `launch` or `only` name that no declaration a session with `project` sees has, listing them.
 
-        A declaration the project pins also fails: only `/plugins enable` approves one, so `launch` never loads it.
+        A declaration the project pins also fails for `launch`: only `/plugins enable` approves one, so `launch`
+        never loads it. `only` may name one, which still waits for that approval.
         """
         declared = self.declared(project, console=console)
         pinned = {name for name in self.launch & project.keys() if declared.get(name) is project[name]}
@@ -444,8 +507,9 @@ class ProcessPlugins(Generic[DepsT]):
             names = ', '.join(sorted(pinned))
             raise ValueError(f'{names}: declared by the project; approve it with /plugins enable first')
         available = sorted(name for name in declared if declared[name] is not project.get(name))
-        if unknown := sorted(self.launch - set(available)):
-            raise ValueError(f'Unknown plugin {", ".join(unknown)}; available: {", ".join(available)}')
+        unknown = (self.launch - set(available)) | ((self.only or set()) - declared.keys())
+        if unknown:
+            raise ValueError(f'Unknown plugin {", ".join(sorted(unknown))}; available: {", ".join(available)}')
 
     def upgrade(self, saved: PluginSettings) -> PluginSettings:
         """Resolve moved plugin paths and retired harness built-ins in stored declarations.
