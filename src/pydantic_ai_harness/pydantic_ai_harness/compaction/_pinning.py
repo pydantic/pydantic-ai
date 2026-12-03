@@ -14,6 +14,8 @@ from dataclasses import replace
 from itertools import groupby
 from typing import Literal, TypeVar
 
+from pydantic_core import PydanticSerializationError, to_json
+
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import (
@@ -119,7 +121,11 @@ def is_pinned_user_part(part: object) -> bool:
 
 
 def is_pinned(part: object) -> bool:
-    """Return True if *part* carries the pin metadata marker."""
+    """Return True if *part* carries the pin metadata marker.
+
+    A `ToolCallPart` or `ToolReturnPart` is only preserved by compaction when its matched
+    counterpart in the history also carries the marker.
+    """
     if is_pinned_user_part(part):
         return True
     if isinstance(part, ToolCallPart | ToolReturnPart):
@@ -146,20 +152,36 @@ def collect_pinned_pairs(messages: Sequence[ModelMessage]) -> list[ToolPair]:
     return [pair for pair in iter_tool_pairs(messages) if is_pinned_pair(pair)]
 
 
+def _bucket_key(value: object) -> bytes | None:
+    """Hashable serialization key for *value*, or `None` when it holds non-JSON data."""
+    try:
+        return to_json(value)
+    except PydanticSerializationError:
+        return None
+
+
+def _consume_from_bucket(bucket: list[object], target: object) -> bool:
+    for index in range(len(bucket) - 1, -1, -1):
+        if bucket[index] == target:
+            bucket.pop(index)
+            return True
+    return False
+
+
 def _missing_by_key(
     original: Sequence[_ItemT],
     surviving: Sequence[_ItemT],
     key: Callable[[_ItemT], object],
 ) -> list[_ItemT]:
-    remaining = [key(item) for item in surviving]
+    buckets: dict[bytes | None, list[object]] = {}
+    for item in surviving:
+        item_key = key(item)
+        buckets.setdefault(_bucket_key(item_key), []).append(item_key)
     missing: list[_ItemT] = []
     for item in original:
         item_key = key(item)
-        for index, candidate in enumerate(remaining):
-            if item_key == candidate:
-                del remaining[index]
-                break
-        else:
+        bucket = buckets.get(_bucket_key(item_key))
+        if bucket is None or not _consume_from_bucket(bucket, item_key):
             missing.append(item)
     return missing
 

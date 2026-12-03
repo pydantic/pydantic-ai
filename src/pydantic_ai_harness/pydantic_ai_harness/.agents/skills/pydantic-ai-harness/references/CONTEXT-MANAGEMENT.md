@@ -397,10 +397,14 @@ capability to see post-compaction usage, before it to see what triggered compact
 ## Pins, receipts, and manual compaction
 
 - `pin(text)` (from `pydantic_ai_harness.compaction`) returns a `UserPromptPart` to place in a
-  `ModelRequest` in history; `pin_tool_call(call, result)` returns a marked `(ToolCallPart, ToolReturnPart)`
-  pair whose `metadata` carries the pin marker. Every strategy preserves or re-injects both verbatim
-  (never splitting a pinned tool pair), and in-place strategies (`ClearToolResults`, `DeduplicateFileReads`,
-  `ClampOversizedMessages`, `PruneToolResults`, and `RelevanceCompaction` truncation) leave pinned pairs alone. `Planning` does not need pinning.
+  `ModelRequest` in history; `pin_tool_call(call, result)` returns marked `(ToolCallPart, ToolReturnPart)`
+  copies whose `metadata` carries the pin marker. Place a precomputed pair in
+  `[ModelResponse(parts=[call]), ModelRequest(parts=[result])]` in `message_history`, or swap both
+  returned copies back into `result.all_messages()` (or a history processor) to pin an earlier run's
+  pair; pinning only one side or leaving the originals unreplaced has no effect. Every strategy
+  preserves or re-injects both verbatim (never splitting a pinned tool pair), and in-place strategies
+  (`ClearToolResults`, `DeduplicateFileReads`, `ClampOversizedMessages`, `PruneToolResults`, and
+  `RelevanceCompaction` truncation) leave pinned pairs alone. `Planning` does not need pinning.
   Pass `source='tool'` or `source='model'` to `pin()` for content the user didn't write, so it reaches the
   model as `<pinned source="...">` data rather than as the user's words.
 - `SummarizingCompaction`, `SlidingWindowCompaction` and `RelevanceCompaction` keep on-demand capabilities

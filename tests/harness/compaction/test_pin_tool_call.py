@@ -923,3 +923,26 @@ class TestPinToolCall:
         assert after_summary[:2] == [_user('first'), real_summary]
         assert isinstance(after_summary[2], ModelResponse)
         assert isinstance(after_summary[3], ModelRequest)
+
+        # Non-JSON-serializable values in metadata fall back to equality matching cleanly.
+        sentinel_a, sentinel_b = object(), object()
+        non_json_call_a, non_json_ret_a = pin_tool_call(
+            ToolCallPart('fn', {'k': 1}, tool_call_id='nj1', metadata={'opaque': sentinel_a}),
+            ToolReturnPart('fn', 'v1', tool_call_id='nj1', metadata={'opaque': sentinel_a}),
+        )
+        non_json_call_b, non_json_ret_b = pin_tool_call(
+            ToolCallPart('fn', {'k': 2}, tool_call_id='nj2', metadata={'opaque': sentinel_b}),
+            ToolReturnPart('fn', 'v2', tool_call_id='nj2', metadata={'opaque': sentinel_b}),
+        )
+        non_json_orig: list[ModelMessage] = [
+            ModelResponse(parts=[non_json_call_a], timestamp=_T1),
+            ModelRequest(parts=[non_json_ret_a]),
+            ModelResponse(parts=[non_json_call_b], timestamp=_T2),
+            ModelRequest(parts=[non_json_ret_b]),
+        ]
+        assert reinject_pinned(non_json_orig, non_json_orig) is non_json_orig
+        restored_nj = reinject_pinned(
+            non_json_orig, [ModelResponse(parts=[non_json_call_b], timestamp=_T2), ModelRequest(parts=[non_json_ret_b])]
+        )
+        assert _all_calls(restored_nj) == [non_json_call_a, non_json_call_b]
+        assert _all_returns(restored_nj) == [non_json_ret_a, non_json_ret_b]

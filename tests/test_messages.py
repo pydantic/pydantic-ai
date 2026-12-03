@@ -15,6 +15,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
+import httpx2
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
@@ -4477,10 +4478,29 @@ async def test_tool_call_part_metadata():
 
 
 @pytest.mark.skipif(not openai_import_successful(), reason='openai not installed')
-async def test_tool_call_part_metadata_invisible_to_openai():
-    """Provider request serialization ignores `ToolCallPart.metadata`."""
+async def test_tool_call_part_metadata_invisible_to_openai(allow_model_requests: None):
+    """Outbound OpenAI request JSON ignores `ToolCallPart.metadata`.
+
+    Unit test with a mock HTTP transport rather than a VCR cassette because a recorded response
+    is frozen and would not catch a regression where `metadata` begins leaking onto the wire.
+    """
+    sent_bodies: list[bytes] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent_bodies.append(request.read())
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'chatcmpl-test',
+                'object': 'chat.completion',
+                'created': 1_700_000_000,
+                'model': 'gpt-4o',
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'done'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12},
+            },
+        )
+
     call = ToolCallPart('lookup', {'id': 1}, tool_call_id='c1', metadata={'pin': True, 'tag': 'v1'})
-    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
     t = datetime(2026, 1, 1, tzinfo=UTC)
     with_meta: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
@@ -4492,5 +4512,12 @@ async def test_tool_call_part_metadata_invisible_to_openai():
         ModelResponse(parts=[replace(call, metadata=None)], timestamp=t),
         ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
     ]
-    params = ModelRequestParameters()
-    assert await model._map_messages(with_meta, params) == await model._map_messages(without_meta, params)  # pyright: ignore[reportPrivateUsage]
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        agent = Agent(OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test', http_client=client)))
+        await agent.run('continue', message_history=with_meta)
+        await agent.run('continue', message_history=without_meta)
+
+    assert len(sent_bodies) == 2
+    assert sent_bodies[0] == sent_bodies[1]
+    assert b'metadata' not in sent_bodies[0]
+    assert b'lookup' in sent_bodies[0]
