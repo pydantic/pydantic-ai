@@ -309,8 +309,6 @@ class Job:
     """The process group to signal, or `None` when only the wrapper's PID is safe to signal."""
     combined: bool
     """Whether stdout and stderr share `output.log`, rather than `stdout.log` and `stderr.log`."""
-    identity: str | None = field(default=None, init=False, repr=False)
-    """Cached wrapper process identity (`identity` on POSIX, `wrapper.started` on Windows) for liveness checks."""
     _final_status: str | None = field(default=None, init=False, repr=False)
 
     @classmethod
@@ -484,38 +482,6 @@ class Job:
             return True, None
         return False, exit_code
 
-    async def alive(self, *, timeout: float = CONTROL_TIMEOUT) -> bool:
-        """Whether a process this job launched is still present, guarding against PID and PGID reuse."""
-        if self.workspace.platform == 'windows':
-            result = await self.workspace.run(
-                _powershell.alive_script(self.directory, pid=self.pid, started=self.identity or ''),
-                shell=True,
-                timeout=timeout,
-            )
-        else:
-            result = await self.workspace.run(
-                [
-                    'sh',
-                    '-c',
-                    _ALIVE_SCRIPT,
-                    'alive',
-                    str(self.pid),
-                    self._target,
-                    self.workspace.paths.join(self.directory, 'identity'),
-                    self.identity or '',
-                ],
-                timeout=timeout,
-            )
-        answer = result.stdout.strip()
-        if result.exit_code != 0 or answer not in ('alive', 'gone'):
-            raise WorkspaceError(result.stderr.strip() or f'Unable to check whether job {self.pid} is running.')
-        return answer == 'alive'
-
-    @property
-    def _target(self) -> str:
-        """The `kill` target: the process group when owned, else the wrapper PID."""
-        return f'-{self.pgid}' if self.pgid is not None else str(self.pid)
-
     async def size(self, path: str) -> int:
         try:
             size = (await self.workspace.stat(path)).size
@@ -604,8 +570,9 @@ class Job:
         reporting a job stopped that may still be running, unless `_ZOMBIE_GROUP_SCRIPT` finds
         the group holds only zombies.
         """
+        target = f'-{self.pgid}' if self.pgid is not None else str(self.pid)
         result = await self.workspace.run(
-            ['sh', '-c', _SIGNAL_SCRIPT, 'kill', name, self._target, self.workspace.paths.join(self.directory, 'stop')],
+            ['sh', '-c', _SIGNAL_SCRIPT, 'kill', name, target, self.workspace.paths.join(self.directory, 'stop')],
             timeout=CONTROL_TIMEOUT,
         )
         if result.exit_code == 0:
@@ -649,7 +616,9 @@ class CommandHandle:
     workspace: Workspace
     status_path: str
     _directory: str = field(init=False, repr=False, compare=False)
-    _job: Job | None = field(default=None, init=False, repr=False, compare=False)
+    _pid: int | None = field(default=None, init=False, repr=False, compare=False)
+    _pgid: int | None = field(default=None, init=False, repr=False, compare=False)
+    _identity: str | None = field(default=None, init=False, repr=False, compare=False)
     _identity_loaded: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -672,10 +641,11 @@ class CommandHandle:
         return self.workspace.paths.basename(self._directory)
 
     @property
-    def key(self) -> tuple[WorkspaceRef | int, str]:
-        """Deduplication key for this logical job across replays and reattachments."""
-        owner: WorkspaceRef | int = self.workspace.ref if self.workspace.ref is not None else id(self.workspace.backend)
-        return owner, self._directory
+    def key(self) -> tuple[WorkspaceRef, str] | None:
+        """Stable deduplication key `(workspace.ref, directory)`, or `None` when the workspace has no ref."""
+        if (ref := self.workspace.ref) is None:
+            return None
+        return ref, self._directory
 
     async def status(self, *, timeout: float = CONTROL_TIMEOUT) -> CommandStatus:
         """Probe the job and return `running`, `finished`, `lost`, or `unknown`.
@@ -694,7 +664,7 @@ class CommandHandle:
         if read_state == 'error':
             return CommandStatus(state='unknown')
 
-        attached = await self._ensure_job()
+        attached = await self._ensure_handle()
         if attached == 'error':
             return CommandStatus(state='unknown')
         if attached == 'missing':
@@ -705,9 +675,16 @@ class CommandHandle:
                 return CommandStatus(state='finished', exit_code=exit_code)
             return CommandStatus(state='unknown')
 
-        assert self._job is not None
+        assert self._pid is not None
         try:
-            if await self._job.alive(timeout=timeout):
+            if await _probe_alive(
+                self.workspace,
+                self._directory,
+                pid=self._pid,
+                pgid=self._pgid,
+                identity=self._identity,
+                timeout=timeout,
+            ):
                 return CommandStatus(state='running')
         except (WorkspaceError, OSError):
             return CommandStatus(state='unknown')
@@ -731,17 +708,16 @@ class CommandHandle:
             return exit_code, 'finished'
         return None, 'pending'
 
-    async def _ensure_job(self) -> Literal['ready', 'missing', 'error']:
-        if self._job is None:
-            attached = await self._attach_job()
+    async def _ensure_handle(self) -> Literal['ready', 'missing', 'error']:
+        if self._pid is None:
+            attached = await self._attach_handle()
             if attached != 'ready':
                 return attached
         if not self._identity_loaded:
-            assert self._job is not None
-            return await self._load_identity(self._job)
+            return await self._load_identity()
         return 'ready'
 
-    async def _attach_job(self) -> Literal['ready', 'missing', 'error']:
+    async def _attach_handle(self) -> Literal['ready', 'missing', 'error']:
         try:
             handle_path = self.workspace.paths.join(self._directory, 'handle')
             fields = (await self.workspace.read_bytes(handle_path)).decode(errors='replace').split()
@@ -749,15 +725,13 @@ class CommandHandle:
             return 'missing'
         except (WorkspaceError, OSError):
             return 'error'
-        if len(fields) != 2 or not fields[0].isdigit():
+        if len(fields) != 2 or not (fields[0].isascii() and fields[0].isdigit()):
             return 'error'
-        pgid = int(fields[1]) if fields[1].isdigit() else None
-        self._job = Job(
-            workspace=self.workspace, directory=self._directory, pid=int(fields[0]), pgid=pgid, combined=True
-        )
+        self._pid = int(fields[0])
+        self._pgid = int(fields[1]) if (fields[1].isascii() and fields[1].isdigit()) else None
         return 'ready'
 
-    async def _load_identity(self, job: Job) -> Literal['ready', 'error']:
+    async def _load_identity(self) -> Literal['ready', 'error']:
         name = 'wrapper.started' if self.workspace.platform == 'windows' else 'identity'
         try:
             raw = (await self.workspace.read_bytes(self.workspace.paths.join(self._directory, name))).decode(
@@ -768,9 +742,52 @@ class CommandHandle:
             return 'ready'
         except (WorkspaceError, OSError):
             return 'error'
-        job.identity = raw.rstrip('\r\n') or None
+        if self.workspace.platform == 'windows':
+            value = raw.strip()
+            if not value or not (value.isascii() and value.isdigit()):
+                return 'error'
+            self._identity = value
+        else:
+            self._identity = raw.rstrip('\r\n') or None
         self._identity_loaded = True
         return 'ready'
+
+
+async def _probe_alive(
+    workspace: Workspace,
+    directory: str,
+    *,
+    pid: int,
+    pgid: int | None,
+    identity: str | None,
+    timeout: float,
+) -> bool:
+    """Whether a process launched by the job in `directory` is still present."""
+    if workspace.platform == 'windows':
+        result = await workspace.run(
+            _powershell.alive_script(directory, pid=pid, started=identity or ''),
+            shell=True,
+            timeout=timeout,
+        )
+    else:
+        target = f'-{pgid}' if pgid is not None else str(pid)
+        result = await workspace.run(
+            [
+                'sh',
+                '-c',
+                _ALIVE_SCRIPT,
+                'alive',
+                str(pid),
+                target,
+                workspace.paths.join(directory, 'identity'),
+                identity or '',
+            ],
+            timeout=timeout,
+        )
+    answer = result.stdout.strip()
+    if result.exit_code != 0 or answer not in ('alive', 'gone'):
+        raise WorkspaceError(result.stderr.strip() or f'Unable to check whether job {pid} is running.')
+    return answer == 'alive'
 
 
 async def _read_status_text(workspace: Workspace, status_path: str) -> str | None:

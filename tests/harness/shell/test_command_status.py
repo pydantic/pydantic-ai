@@ -26,6 +26,7 @@ from pydantic_ai_harness.shell import (
     CommandFinishedEvent,
     CommandHandle,
     CommandStatus,
+    _powershell,
 )
 from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -132,7 +133,7 @@ class _FaultyWorkspace(LocalWorkspaceBackend):
 
 
 class _FakeWindowsBackend:
-    """Minimal Windows backend to exercise `Job.alive` and `CommandHandle` Windows branches on POSIX CI."""
+    """Minimal Windows backend to exercise `CommandHandle` Windows branches on POSIX CI."""
 
     workspace_platform = 'windows'
     ref = WorkspaceRef(provider='windows', id='C:\\work')
@@ -358,10 +359,10 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
             handle = CommandHandle.from_event(Workspace(backend), event)
             assert await handle.status(timeout=0.05) == CommandStatus(state='unknown')
 
-        # Workspace with ref=None keys by backend identity.
+        # Workspace with ref=None has no stable deduplication key.
         refless = _FaultyWorkspace(tmp_path, no_ref=True)
         refless_handle = CommandHandle.from_event(Workspace(refless), event)
-        assert refless_handle.key == (id(refless), refless_handle.directory)
+        assert refless_handle.key is None
     finally:
         await _kill_job_group(job)
 
@@ -422,3 +423,24 @@ async def test_windows_workspace_alive_probe() -> None:
     gone_backend = _FakeWindowsBackend(files, 'gone')
     gone_handle = CommandHandle(workspace=Workspace(gone_backend), status_path='C:\\work\\job\\status.json')
     assert await gone_handle.status() == CommandStatus(state='lost')
+
+    # Legacy Windows job without wrapper.started falls back to checking the wrapper PID.
+    legacy_files = {
+        'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": null}',
+        'C:\\work\\job\\handle': b'42 -',
+    }
+    legacy_backend = _FakeWindowsBackend(legacy_files, 'alive')
+    legacy_handle = CommandHandle(workspace=Workspace(legacy_backend), status_path='C:\\work\\job\\status.json')
+    assert await legacy_handle.status() == CommandStatus(state='running')
+    assert "$started = ''" in legacy_backend.scripts[0]
+
+    # Tampered or blank wrapper.started (including Unicode smart quotes) reports unknown without running PowerShell.
+    for bad_started in (b'\xe2\x80\x99; Write-Output injected; #', b'   \r\n'):
+        bad_files = {**legacy_files, 'C:\\work\\job\\wrapper.started': bad_started}
+        bad_backend = _FakeWindowsBackend(bad_files, 'alive')
+        bad_handle = CommandHandle(workspace=Workspace(bad_backend), status_path='C:\\work\\job\\status.json')
+        assert await bad_handle.status() == CommandStatus(state='unknown')
+        assert bad_backend.scripts == []
+
+    with pytest.raises(ValueError, match='Invalid Windows start time'):
+        _powershell.alive_script('C:\\work\\job', pid=42, started='\u2019; Write-Output injected; #')

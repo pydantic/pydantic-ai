@@ -82,6 +82,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
+    ConversationDeleted,
     InstallProgress,
     QueuedInput,
     Renderer,
@@ -649,7 +650,12 @@ def create_shell(
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
         on_switch=lambda: shell.background_commands.wake(),
     ).changed
-    session.on_delete = loader.fire
+
+    async def _on_delete(event: ConversationDeleted) -> None:
+        process.background_commands.drop(event.conversation_id)
+        await loader.fire(event)
+
+    session.on_delete = _on_delete
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
@@ -1853,12 +1859,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.turning = False
             self.live_session.changed()
-        if (
-            not self.background_commands.running
-            and self.background_commands.enabled()
-            and self.background_commands.has_active()
-        ):
-            await self.background_commands.refresh()
         return ended
 
     async def _run_turn(

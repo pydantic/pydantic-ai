@@ -25,6 +25,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceCommand,
     WorkspaceError,
+    WorkspaceRef,
 )
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, CommandStatus, Shell
@@ -36,7 +37,6 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.background_commands import (
-    _MAX_RETAINED_TERMINAL,  # pyright: ignore[reportPrivateUsage]
     BackgroundCommandObserver,
     BackgroundCommandStore,
 )
@@ -161,8 +161,13 @@ async def test_counts_unique_logical_jobs_for_background_and_foreground_timeouts
     )
     jobs: list[Job] = []
     try:
-        result = await shell.run_turn(TurnStart(text='run commands'))
+        # Headless `run_turn` outside `opened()` records surviving jobs without blocking on liveness probes.
+        result = await shell.run_turn(TurnStart(text='run commands'), headless=True)
         assert result.outcome == 'completed', result.error
+        assert shell.background_commands.counts() == BackgroundCommandCounts(running=0, unknown=2)
+        assert shell.status.text() == 'ready | bg cmds: 2?'
+
+        assert await shell.background_commands.refresh() == BackgroundCommandCounts(running=2)
         assert shell.status.text() == 'ready | bg cmds: 2'
         cid = shell.session.summary.id
         statuses = shell.process.background_commands.statuses(cid)
@@ -175,16 +180,16 @@ async def test_counts_unique_logical_jobs_for_background_and_foreground_timeouts
             assert attached is not None
             jobs.append(attached)
 
-        # Cleanly stop one job -> count drops to 1; abruptly SIGKILL the other -> count drops to 0 (hidden).
+        # Cleanly stop one job -> count drops to 1; abruptly SIGKILL the other -> count drops to 0 and entries are released.
         await jobs[0].kill()
         await shell.background_commands.refresh()
         assert shell.status.text() == 'ready | bg cmds: 1'
+        assert len(shell.process.background_commands.statuses(cid)) == 1
 
         await _kill_job_group(jobs[1])
         await shell.background_commands.refresh()
         assert shell.status.text() == 'ready'
-        updated = shell.process.background_commands.statuses(cid)
-        assert {status.state for status in updated.values()} == {'finished', 'lost'}
+        assert shell.process.background_commands.statuses(cid) == {}
     finally:
         for job in jobs:
             await _kill_job_group(job)
@@ -222,9 +227,9 @@ async def test_missing_exit_code_does_not_assume_liveness_and_failed_probe_stays
         # Failed probe on a running job must turn into unknown, never false zero or confirmed death.
         backend.fail_probe = True
         assert await observer.refresh() == BackgroundCommandCounts(running=0, unknown=1)
-        assert store.statuses('conv-1')[CommandHandle.from_event(workspace, event1).key] == CommandStatus(
-            state='unknown'
-        )
+        key1 = CommandHandle.from_event(workspace, event1).key
+        assert key1 is not None
+        assert store.statuses('conv-1')[key1] == CommandStatus(state='unknown')
 
         # Recovery restores running count; second job with failed probe yields mixed (running=1, unknown=1).
         backend.fail_probe = False
@@ -311,6 +316,7 @@ async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_
             shell_a.session.delegations = shell_a.tasks.owner
             result = await shell_a.run_turn(TurnStart(text='delegate'))
             assert result.outcome == 'completed', result.error
+        await shell_a.background_commands.refresh()
 
         # Owned descendant command is counted in shell_a, excluded from shell_b, and unrelated job is ignored by both.
         assert shell_a.status.text() == 'ready | bg cmds: 1'
@@ -322,15 +328,22 @@ async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_
             assert attached is not None
             child_jobs.append(attached)
         assert len(child_jobs) == 1
+        child_handle = CommandHandle(workspace=unrelated_workspace, status_path=child_jobs[0].status_path)
 
         # Conversation switch (/clear) hides conv_a's job without killing it; resuming conv_a restores it.
         await shell_a.session.clear()
         assert shell_a.status.text() == 'ready'
-        assert await child_jobs[0].alive() is True
+        assert await child_handle.status() == CommandStatus(state='running')
 
         await shell_a.session.resume(conv_a)
         assert await shell_a.background_commands.refresh() == BackgroundCommandCounts(running=1)
         assert shell_a.status.text() == 'ready | bg cmds: 1'
+
+        # Deleting conv_a drops its tracked entries and workspace handles without killing the detached job.
+        await shell_a.session.deleted(conv_a)
+        assert process.background_commands.statuses(conv_a) == {}
+        assert shell_a.status.text() == 'ready'
+        assert await child_handle.status() == CommandStatus(state='running')
     finally:
         shell_a.session.delegations = None
         await _kill_job_group(unrelated_job)
@@ -341,14 +354,21 @@ async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_
 
 
 async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_path: Path) -> None:
+    class _ReflessWorkspace(LocalWorkspaceBackend):
+        @property
+        def ref(self) -> WorkspaceRef | None:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return None
+
     backend = _ControllableWorkspace(tmp_path)
     workspace = Workspace(backend)
     store = BackgroundCommandStore()
     observer = BackgroundCommandObserver(store=store, conversation_id=lambda: 'conv-1')
     job, event = await _launch_detached(workspace, 'sleep 60')
+    job2, event2 = await _launch_detached(workspace, 'sleep 60')
     try:
-        # Without any workspace yet, fallback record returns False safely.
+        # Events without a workspace or from a workspace with no WorkspaceRef are skipped safely.
         assert store.record('conv-none', None, event) is False
+        assert store.record('conv-1', Workspace(_ReflessWorkspace(tmp_path)), event) is False
 
         # Recording the same logical job twice (same workspace, fresh workspace, and via TaskProgressEvent) deduplicates.
         store.record('conv-1', workspace, event)
@@ -356,8 +376,8 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         store.record('conv-1', workspace, event)
         fresh = Workspace(LocalWorkspaceBackend(tmp_path))
         store.record('conv-1', fresh, event)
-        # Descendant event with workspace=None uses the conversation's recorded workspace fallback.
-        store.record('conv-1', None, event)
+        # Even after a conversation recorded a workspace, workspace=None must never guess or attribute across workspaces.
+        assert store.record('conv-1', None, event) is False
         assert await observer.refresh() == BackgroundCommandCounts(running=1)
         assert len(store.statuses('conv-1')) == 1
 
@@ -373,7 +393,19 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         )
         assert len(store.statuses('conv-1')) == 1
 
-        # If CommandFinishedEvent(exit_code=0) arrives mid-probe, the stale probe result cannot overwrite `'finished'`.
+        # Finishing one of two jobs keeps the other tracked; finishing the last drops the conversation entry.
+        store.record('conv-1', workspace, event2)
+        finished2 = CommandFinishedEvent(
+            pid=job2.pid,
+            output_path=job2.output_path,
+            status_path=job2.status_path,
+            exit_code=0,
+            truncated=False,
+        )
+        assert store.record('conv-1', workspace, finished2) is False
+        assert len(store.statuses('conv-1')) == 1
+
+        # If CommandFinishedEvent(exit_code=0) arrives mid-probe, the stale probe result cannot resurrect the job.
         backend.probe_started = anyio.Event()
         backend.release_probe = anyio.Event()
         finished_event = CommandFinishedEvent(
@@ -392,9 +424,20 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
             assert observer.counts() == BackgroundCommandCounts(running=0, unknown=0)
             backend.release_probe.set()
         assert observer.counts() == BackgroundCommandCounts(running=0, unknown=0)
-        assert store.statuses('conv-1')[CommandHandle.from_event(workspace, event).key] == CommandStatus(
-            state='finished', exit_code=0
-        )
+        assert store.statuses('conv-1') == {}
+
+        # Dropping a conversation mid-probe also discards the stale probe result.
+        backend.probe_started = anyio.Event()
+        backend.release_probe = anyio.Event()
+        store.record('conv-1', workspace, event)
+        async with anyio.create_task_group() as group:
+            group.start_soon(observer.refresh)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await backend.probe_started.wait()
+            store.drop('conv-1')
+            store.drop('conv-missing')
+            backend.release_probe.set()
+        assert store.statuses('conv-1') == {}
 
         # Untracked finished events, empty lookups, idempotent join/close, and repeated finished replays are safe no-ops.
         assert store.statuses('conv-empty') == {}
@@ -402,29 +445,7 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
             BackgroundCommandCounts()
         )
         observer.join()
-        store.record('conv-1', workspace, finished_event)
-        for index in range(_MAX_RETAINED_TERMINAL + 5):
-            synthetic_dir = tmp_path / f'done-{index}'
-            synthetic = CommandFinishedEvent(
-                pid=index + 1,
-                output_path=str(synthetic_dir / 'output.log'),
-                status_path=str(synthetic_dir / 'status.json'),
-                exit_code=None,
-                truncated=False,
-            )
-            store.record('conv-cap', workspace, synthetic)
-            store.record(
-                'conv-cap',
-                workspace,
-                CommandFinishedEvent(
-                    pid=index + 1,
-                    output_path=str(synthetic_dir / 'output.log'),
-                    status_path=str(synthetic_dir / 'status.json'),
-                    exit_code=0,
-                    truncated=False,
-                ),
-            )
-        assert len(store.statuses('conv-cap')) <= _MAX_RETAINED_TERMINAL
+        assert store.record('conv-1', workspace, finished_event) is False
         assert (
             store.record(
                 'conv-untracked',
@@ -443,6 +464,7 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         observer.close()
         observer.close()
         await _kill_job_group(job)
+        await _kill_job_group(job2)
 
 
 async def test_background_observer_refreshes_outside_rendering_and_stops_without_killing_jobs(tmp_path: Path) -> None:
@@ -486,7 +508,7 @@ async def test_background_observer_refreshes_outside_rendering_and_stops_without
 
                 # Exit `opened()` while the job is STILL running: observation stops without killing the job!
             assert observer.running is False
-        assert await job.alive() is True
+        assert await CommandHandle.from_event(workspace, event).status() == CommandStatus(state='running')
 
         # Re-open observer with field enabled, kill job with SIGKILL, verify periodic poll detects abrupt loss.
         enabled[0] = True

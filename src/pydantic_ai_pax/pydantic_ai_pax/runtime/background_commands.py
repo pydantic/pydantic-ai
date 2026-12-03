@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Literal
 
 import anyio
 
 from pydantic_ai import AgentStreamEvent
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
-from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, CommandState, CommandStatus
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, CommandStatus
 from pydantic_ai_harness.sub_agents import TaskProgressEvent
 from pydantic_ai_pax.ui.rendering.status import BackgroundCommandCounts
 
@@ -20,10 +21,7 @@ DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_PROBE_TIMEOUT = 5.0
 """Deadline in seconds for one background liveness probe."""
 
-_MAX_RETAINED_TERMINAL = 256
-"""Cap on retained finished/lost entries per conversation so replay stays deduplicated without unbounded growth."""
-
-CommandKey = tuple[WorkspaceRef | int, str]
+CommandKey = tuple[WorkspaceRef, str]
 
 
 def shell_finished_event(event: AgentStreamEvent | None) -> CommandFinishedEvent | None:
@@ -36,9 +34,7 @@ def shell_finished_event(event: AgentStreamEvent | None) -> CommandFinishedEvent
 @dataclass(kw_only=True)
 class _TrackedCommand:
     handle: CommandHandle
-    state: CommandState = 'unknown'
-    exit_code: int | None = None
-    needs_probe: bool = True
+    state: Literal['running', 'unknown'] = 'unknown'
     generation: int = 0
 
 
@@ -47,11 +43,12 @@ class BackgroundCommandStore:
 
     Jobs are keyed per conversation by harness `CommandHandle.key`, isolating unrelated sessions sharing
     a working directory and deduplicating replays and reattachments without scanning the workspace.
+    Finished or lost jobs are dropped immediately, releasing their workspace handles, and conversations
+    are cleared on deletion.
     """
 
     def __init__(self) -> None:
         self._by_conversation: dict[str, dict[CommandKey, _TrackedCommand]] = {}
-        self._workspaces: dict[str, Workspace] = {}
         self._observers: list[BackgroundCommandObserver] = []
 
     def join(self, observer: BackgroundCommandObserver) -> None:
@@ -64,50 +61,48 @@ class BackgroundCommandStore:
         if observer in self._observers:
             self._observers.remove(observer)
 
+    def drop(self, conversation_id: str) -> None:
+        """Drop all tracked jobs for `conversation_id`, releasing their workspace handles."""
+        if self._by_conversation.pop(conversation_id, None) is not None:
+            self._notify(conversation_id, wake=True, changed=True)
+
     def record(self, conversation_id: str, workspace: Workspace | None, event: CommandFinishedEvent) -> bool:
         """Record a shell tool's `CommandFinishedEvent` under `conversation_id`.
 
-        Returns whether observation was scheduled (only when the command survived the tool's wait).
-        `exit_code=None` never assumes liveness: new entries start in `'unknown'` until probed.
+        Returns whether observation was scheduled (only when the command survived the tool's wait and its
+        workspace carries a stable `WorkspaceRef`). `exit_code=None` never assumes liveness: new entries
+        start in `'unknown'` until probed.
         """
-        if workspace is not None:
-            self._workspaces[conversation_id] = workspace
-        resolved = workspace if workspace is not None else self._workspaces.get(conversation_id)
-        if resolved is None:
+        if workspace is None:
             return False
 
-        handle = CommandHandle.from_event(resolved, event)
-        key = handle.key
+        handle = CommandHandle.from_event(workspace, event)
+        if (key := handle.key) is None:
+            return False
         if event.exit_code is not None:
-            return self._record_finished(conversation_id, key, event.exit_code)
+            return self._record_finished(conversation_id, key)
 
         jobs = self._by_conversation.setdefault(conversation_id, {})
-        before = self.counts(conversation_id)
         if (existing := jobs.get(key)) is not None:
-            if existing.handle.workspace is not resolved:
+            if existing.handle.workspace is not workspace:
                 existing.handle = handle
-            existing.needs_probe = True
             existing.generation += 1
+            changed = False
         else:
             jobs[key] = _TrackedCommand(handle=handle)
-            self._prune_terminal(jobs)
+            changed = True
 
-        changed = self.counts(conversation_id) != before
         self._notify(conversation_id, wake=True, changed=changed)
         return True
 
-    def _record_finished(self, conversation_id: str, key: CommandKey, exit_code: int) -> bool:
+    def _record_finished(self, conversation_id: str, key: CommandKey) -> bool:
         jobs = self._by_conversation.get(conversation_id)
-        if jobs is None or (existing := jobs.get(key)) is None:
+        if jobs is None or key not in jobs:
             return False
-        before = self.counts(conversation_id)
-        existing.state = 'finished'
-        existing.exit_code = exit_code
-        existing.needs_probe = False
-        existing.generation += 1
-        self._prune_terminal(jobs)
-        if self.counts(conversation_id) != before:
-            self._notify(conversation_id, wake=False, changed=True)
+        del jobs[key]
+        if not jobs:
+            del self._by_conversation[conversation_id]
+        self._notify(conversation_id, wake=False, changed=True)
         return False
 
     def counts(self, conversation_id: str) -> BackgroundCommandCounts:
@@ -120,38 +115,43 @@ class BackgroundCommandStore:
         return BackgroundCommandCounts(running=running, unknown=unknown)
 
     def statuses(self, conversation_id: str) -> dict[CommandKey, CommandStatus]:
-        """Current observed status of every tracked job in `conversation_id`."""
+        """Current observed status of every active tracked job in `conversation_id`."""
         jobs = self._by_conversation.get(conversation_id)
         if not jobs:
             return {}
-        return {key: CommandStatus(state=entry.state, exit_code=entry.exit_code) for key, entry in jobs.items()}
+        return {key: CommandStatus(state=entry.state) for key, entry in jobs.items()}
 
     def has_active(self, conversation_id: str) -> bool:
         """Whether `conversation_id` has any job needing initial or periodic liveness checks."""
-        jobs = self._by_conversation.get(conversation_id)
-        return bool(jobs) and any(entry.needs_probe or entry.state in ('running', 'unknown') for entry in jobs.values())
+        return bool(self._by_conversation.get(conversation_id))
 
-    def active(self, conversation_id: str) -> list[tuple[_TrackedCommand, int]]:
-        """Entries needing a probe in `conversation_id`, paired with their current generation."""
+    def active(self, conversation_id: str) -> list[tuple[CommandKey, _TrackedCommand, int]]:
+        """Entries needing a probe in `conversation_id`, paired with their key and current generation."""
         jobs = self._by_conversation.get(conversation_id)
         if not jobs:
             return []
-        return [
-            (entry, entry.generation)
-            for entry in jobs.values()
-            if entry.needs_probe or entry.state in ('running', 'unknown')
-        ]
+        return [(key, entry, entry.generation) for key, entry in jobs.items()]
 
-    def apply(self, conversation_id: str, entry: _TrackedCommand, generation: int, result: CommandStatus) -> bool:
+    def apply(
+        self,
+        conversation_id: str,
+        key: CommandKey,
+        entry: _TrackedCommand,
+        generation: int,
+        result: CommandStatus,
+    ) -> bool:
         """Apply `result` if no newer event superseded `generation`; returns whether counts changed."""
-        if entry.generation != generation:
+        jobs = self._by_conversation.get(conversation_id)
+        if jobs is None or jobs.get(key) is not entry or entry.generation != generation:
             return False
-        before = self.counts(conversation_id)
+        if result.state in ('finished', 'lost'):
+            del jobs[key]
+            if not jobs:
+                del self._by_conversation[conversation_id]
+            return True
+        changed = entry.state != result.state
         entry.state = result.state
-        entry.exit_code = result.exit_code
-        entry.needs_probe = False
-        self._prune_terminal(self._by_conversation[conversation_id])
-        return self.counts(conversation_id) != before
+        return changed
 
     def _notify(self, conversation_id: str, *, wake: bool, changed: bool) -> None:
         for observer in list(self._observers):
@@ -161,13 +161,6 @@ class BackgroundCommandStore:
                 observer.wake()
             if changed:
                 observer.notify_changed()
-
-    @staticmethod
-    def _prune_terminal(jobs: dict[CommandKey, _TrackedCommand]) -> None:
-        terminal = [key for key, entry in jobs.items() if not entry.needs_probe and entry.state in ('finished', 'lost')]
-        excess = len(terminal) - _MAX_RETAINED_TERMINAL
-        for key in terminal[: max(0, excess)]:
-            del jobs[key]
 
 
 @dataclass(kw_only=True)
@@ -237,11 +230,11 @@ class BackgroundCommandObserver:
                 return self.store.counts(cid)
             results: list[CommandStatus] = [CommandStatus(state='unknown')] * len(targets)
             async with anyio.create_task_group() as group:
-                for index, (entry, _) in enumerate(targets):
+                for index, (_, entry, _) in enumerate(targets):
                     group.start_soon(self._probe_into, results, index, entry)
             changed = False
-            for (entry, generation), result in zip(targets, results):
-                if self.store.apply(cid, entry, generation, result):
+            for (key, entry, generation), result in zip(targets, results):
+                if self.store.apply(cid, key, entry, generation, result):
                     changed = True
             if changed:
                 self.notify_changed()

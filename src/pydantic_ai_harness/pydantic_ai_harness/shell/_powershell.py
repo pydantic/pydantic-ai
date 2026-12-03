@@ -218,8 +218,10 @@ exit 0"""
 
 def alive_script(directory: str, *, pid: int, started: str = '') -> str:
     """PowerShell printing `alive` while wrapper `pid` still matches its recorded start time, else `gone`."""
+    if started and not (started.isascii() and started.isdigit()):
+        raise ValueError(f'Invalid Windows start time: {started!r}')
     return f"""$dir = {literal(directory)}
-$started = {literal(started)}
+$started = '{started}'
 if (-not $started) {{
   $path = Join-Path $dir 'wrapper.started'
   if (Test-Path -LiteralPath $path -PathType Leaf) {{ $started = [IO.File]::ReadAllText($path).Trim() }}
