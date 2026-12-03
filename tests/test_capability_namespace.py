@@ -792,9 +792,33 @@ class Listing(AbstractCapability):
 
 
 def test_a_policy_refuses_to_check_positional_only_arguments():
+    agent = Agent.from_spec(_spec({'Listing': 'a'}), custom_capability_types=[Listing])
+    assert [c.names for c in _loaded(agent) if isinstance(c, Listing)] == [('a',)]
+
     with pytest.raises(UserError, match='takes keyword arguments only'):
         Agent.from_spec(
-            _spec({'Listing': ['a']}),
+            _spec({'Listing': 'a'}),
             custom_capability_types=[Listing],
             capability_policy=CapabilityPolicy(config={'Listing': lambda arguments: arguments}),
         )
+
+
+def test_a_policy_leaves_an_unknown_name_to_the_usual_error():
+    """A name nothing provides still says so, rather than the policy failing to look it up."""
+    with pytest.raises(ValueError, match="Capability 'Missing' is not in the provided"):
+        Agent.from_spec(_spec('Missing'), capability_policy=CapabilityPolicy(allow=['*:*']))
+
+
+def test_from_file_applies_a_policy(write_module: ModuleWriter, tmp_path: Path):
+    module = write_module('ns_policy_file', _RAISES_ON_IMPORT)
+    spec_path = tmp_path / 'tenant.yaml'
+    AgentSpec.model_validate(_spec('Greeting')).to_file(spec_path)
+
+    with pytest.raises(UserError, match='which the capability policy does not allow'):
+        Agent.from_file(
+            spec_path,
+            capability_namespace=CapabilityNamespace(names={'Greeting': f'{module}:Greeting'}),
+            capability_policy=CapabilityPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+    assert module not in sys.modules
