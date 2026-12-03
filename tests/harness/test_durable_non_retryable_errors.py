@@ -1,4 +1,4 @@
-"""Every durable engine fails a unit that raised an error `is_non_retryable` counts once, without retrying it.
+"""Durable engines don't run a unit that raised an error `is_non_retryable` counts again, except as noted below.
 
 Each engine is driven in process: through its retry policy where the engine decides from one (Temporal; Prefect's
 is tested in `tests/durable_exec/test_prefect.py`), through a real in-process engine (DBOS on SQLite), or through the
@@ -8,6 +8,11 @@ capability as a deployed worker would.
 Absurd and pgtask have no in-process engine: their own tests need PostgreSQL. So this module adds a stand-in for one
 task attempt of each, journaling step checkpoints in a dict with a JSON round-trip, as the engine stores them.
 `_AbsurdTask` keeps the Absurd SDK's own `step()` and checkpoint naming and only replaces checkpoint storage.
+
+Absurd and pgtask retry the whole task, so the task still fails on every remaining attempt; a retried attempt replays
+the journaled failure rather than running the step again. An error that doesn't rebuild as its own class, like a
+`FallbackExceptionGroup`, `PydanticUserError` or `WorkspaceOutputLimitError`, isn't journaled, so on those two engines
+its step runs again (`test_error_not_rebuilt_from_its_message_runs_the_tool_again_on_retry`).
 """
 
 from __future__ import annotations
