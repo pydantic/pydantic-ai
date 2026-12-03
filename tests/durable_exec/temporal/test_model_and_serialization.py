@@ -64,10 +64,16 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
+    ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
@@ -113,6 +119,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
 from pydantic_ai.tools import ToolDefinition
 
@@ -3968,6 +3975,32 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     assert streamed_before_failing(rebuilt.value) == partial
 
 
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='without-output-mode'), pytest.param('tool', id='with-output-mode')],
+)
+def test_the_output_mode_of_a_failed_stream_crosses_with_its_error(output_mode: StructuredOutputMode | None):
+    """The output mode a failed `FallbackModel` stream's answering model resolved `'auto'` to reaches the workflow.
+
+    Through JSON, as the details of the activity's failure are stored, so the run replays the partial response
+    against that mode. An error without one, like one recorded before the mode was carried, still loads without it.
+    """
+    partial = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelAPIError('backup', 'stream broke')
+    mark_streamed_before_failing(error, partial)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    wire = _through_json(raised.value)
+    with pytest.raises(ModelAPIError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(wire)
+    assert streamed_before_failing(rebuilt.value) == partial
+    assert resolved_output_mode(rebuilt.value) == output_mode
+
+
 def test_the_timing_of_a_failed_model_request_crosses_with_its_error():
     """When the activity's model request started and how long it ran reach the workflow with the error it raised.
 
@@ -4166,6 +4199,11 @@ def test_the_application_error_keeps_the_type_temporal_retries_on():
             id='context-window',
         ),
         pytest.param(ModelTimeoutError('gpt-test', 'timed out', phase='read'), 'ModelAPIError', id='timeout'),
+        pytest.param(
+            ModelConnectionError('gpt-test', 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'),
+            'ModelAPIError',
+            id='aws-credentials',
+        ),
         pytest.param(
             ModelServerError('gpt-test', 'server_error: failed', in_stream=True), 'ModelAPIError', id='server'
         ),

@@ -2672,7 +2672,8 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/reload` | reload Pax's own Python modules for development and rebuild the shell without restarting the process |
 
 `/reload` takes no arguments. It uses `importlib.reload`, preserves the conversation,
-agent, selected model, and active settings, and reloads enabled plugins against
+agent, and the session's settings, applies settings saved since the session applied
+them as a restart would, and reloads enabled plugins against
 the refreshed shell types. Each loaded plugin receives `session_end` before reload
 and `session_start` when loaded again. Plugin hosts and their registrations are
 recreated, but installed module globals not overwritten by the new source can

@@ -177,13 +177,14 @@ def context_for_request(
     strategy driven from `before_model_request` has to see the model the request is going to
     rather than the one the run started with. Everything a strategy reads off the context
     follows: the window a fraction resolves against, the model a summarizing tier calls, and
-    the same for a `TieredCompaction` nested inside another one.
+    the same for a `TieredCompaction` nested inside another one. The request's model settings
+    follow too, both when they come with a replaced model and when a capability changed them.
 
-    Returns `ctx` itself when no capability replaced the model, which is the common case.
+    Returns `ctx` itself when no capability replaced the model or its settings, which is the common case.
     """
-    if request_context.model is ctx.model:
+    if request_context.model is ctx.model and request_context.model_settings is ctx.model_settings:
         return ctx
-    return replace(ctx, model=request_context.model)
+    return replace(ctx, model=request_context.model, model_settings=request_context.model_settings)
 
 
 def is_realtime_model(model: AbstractModel | str) -> bool:
