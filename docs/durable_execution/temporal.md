@@ -309,14 +309,13 @@ idempotent. Keep the write tools in the workflow: one moved into an activity, fo
 `SetToolMetadata(temporal=...)`, raises `UserError` rather than writing without asking listeners.
 
 **Delegation.** `Coder`'s delegate, `self`, runs in the workflow, so the child's model requests and tools
-become activities of the same agent. Any `SubAgents` with `include_self=True` does the same, also alongside
-other delegates or with a `models` menu: register a `Model` instance from the menu with
-`TemporalDurability(models=...)`, and delegations to other agents run in the `delegate` capability activity
-(which carries the parent run's model across). Without `include_self`, delegations run in a tool activity,
-where the parent run's model is unavailable, so each delegate needs a model of its own or a `models` option.
-Sub-agents read from `agent_folders` are not supported: reading the folders at run start adds a toolset at
-run time, which Temporal refuses, so pass `SubAgents(include_self=True, agent_folders=None)` when you compose
-`SubAgents` yourself.
+become activities of the same agent. Any `SubAgents` with `include_self=True` does the same, also with a
+`models` menu: register a `Model` instance from the menu with `TemporalDurability(models=...)`. Alongside
+`self`, delegations to other agents run in the `delegate` capability activity, which carries the parent run's
+model across. Without `include_self`, delegations run in a tool activity, where the parent run's model is
+unavailable, so each delegate needs a model of its own or a `models` option. Sub-agents read from
+`agent_folders` are not supported: reading the folders at run start adds a toolset at run time, which Temporal
+refuses, so pass `SubAgents(include_self=True, agent_folders=None)` when you compose `SubAgents` yourself.
 
 #### Command timeouts {#harness-command-timeouts}
 

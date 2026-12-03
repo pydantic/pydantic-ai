@@ -569,7 +569,7 @@ async def show_saved_tasks():
 
 ## Durable execution
 
-With `include_self=True`, `delegate_task` runs outside a durable unit on every engine: delegations to `self` run in the workflow or container so the child's model requests and tool calls are recorded as the parent's own durable units, and delegations to other agents run in the `delegate` capability operation's durable unit, so recovery reuses both. Without `include_self` (or `dynamic_agents` or `task_control`), `delegate_task` itself runs in a durable unit on engines that wrap function tools.
+With `include_self=True`, `delegate_task` runs outside a durable unit on every engine: delegations to `self` run in the workflow or container so the child's model requests and tool calls are recorded as the parent's own durable units, and delegations to other agents run in the `delegate` capability operation's durable unit, so recovery reuses both. Without `include_self`, `dynamic_agents`, or `task_control`, `delegate_task` itself runs in a durable unit on engines that wrap function tools.
 
 ### Delegates as child workflows
 
