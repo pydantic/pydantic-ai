@@ -14175,7 +14175,9 @@ async def test_rejected_response_answers_its_tool_calls():
     Otherwise a client like CopilotKit would run the frontend tool call once the run ends.
     https://github.com/pydantic/pydantic-ai/issues/13260
     """
-    agent = Agent(FunctionModel(stream_function=_call_tool_then_answer), capabilities=[_RejectToolCalls()])
+    agent = Agent(
+        FunctionModel(stream_function=_call_tool_then_answer), deps_type=type(None), capabilities=[_RejectToolCalls()]
+    )
     events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='Where is Paris?')))
 
     assert [event for event in events if event['type'] not in ('RUN_STARTED', 'RUN_FINISHED')] == snapshot(

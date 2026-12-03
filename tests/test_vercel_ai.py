@@ -16757,7 +16757,9 @@ async def test_rejected_response_answers_its_tool_calls():
 
     Otherwise a frontend would run the tool call once the run ends. https://github.com/pydantic/pydantic-ai/issues/13260
     """
-    agent = Agent(FunctionModel(stream_function=_call_tool_then_answer), capabilities=[_RejectToolCalls()])
+    agent = Agent(
+        FunctionModel(stream_function=_call_tool_then_answer), deps_type=type(None), capabilities=[_RejectToolCalls()]
+    )
     request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='go')])])
     adapter = VercelAIAdapter(agent, request)
     events: list[dict[str, Any]] = [
