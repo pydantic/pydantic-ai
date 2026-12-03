@@ -12,13 +12,23 @@ Import-light, as the entry point cannot wait for the agent and UI dependencies.
 """
 
 import os
+import re
 import sys
 from pathlib import Path
 
-from dotenv import dotenv_values, find_dotenv, load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
 """What `paths.py` reads, directly or through `Path.home()`, to locate Pax's config and state folders."""
+
+PREVIEW_BYTES = 64 * 1024
+"""How much of a `.env` the trust prompt reads to name its variables, as it runs before the folder is trusted.
+
+Reading is bounded, and the variables are found line by line without parsing values, so a crafted `.env` cannot stall
+startup before you can reject the folder.
+"""
+
+_NAME = re.compile(r'(?:export\s+)?([^\s=#\'"]+)')
 
 
 def untrusted_notice() -> str | None:
@@ -54,6 +64,22 @@ def _disabled() -> bool:
     return os.getenv('PYTHON_DOTENV_DISABLED', '').casefold() in {'1', 'true', 't', 'yes', 'y'}
 
 
+def _preview_names(path: str) -> tuple[list[str], bool]:
+    """The variable names in the first `PREVIEW_BYTES` of a `.env`, and whether the file goes on past them.
+
+    Only names are read, never values, so a name inside a multi-line value may be listed too.
+    """
+    with open(path, 'rb') as file:
+        data = file.read(PREVIEW_BYTES + 1)
+    truncated = len(data) > PREVIEW_BYTES
+    if truncated:
+        head, newline, _ = data[:PREVIEW_BYTES].rpartition(b'\n')
+        data = head if newline else data[:PREVIEW_BYTES]  # Drop the line the budget cut off, unless it is the only one.
+    text = data.decode(errors='ignore' if truncated else 'strict')
+    names = (match.group(1) for line in text.splitlines() if (match := _NAME.match(line.lstrip())))
+    return list(dict.fromkeys(names)), truncated
+
+
 def pending_variables(*, limit: int = 8) -> str | None:
     """Say which variables a Yes at the trust prompt would apply from the `.env`, by name and never by value.
 
@@ -68,14 +94,16 @@ def pending_variables(*, limit: int = 8) -> str | None:
             return None
         if trust_scope(Path(path).parent).key != trust_scope(Path.cwd()).key:
             return None
-        names = [name for name in dotenv_values(path, interpolate=False) if name not in PATH_VARIABLES]
+        found, truncated = _preview_names(path)
+        names = [name for name in found if name not in PATH_VARIABLES]
     except (OSError, UnicodeDecodeError):
         return None
     if not names:
         return None
     shown = ', '.join(terminal_text(name, keep='') for name in names[:limit])
     more = f' and {len(names) - limit} more' if len(names) > limit else ''
-    return f'`.env` sets {shown}{more}. Answering Yes applies {"it" if len(names) == 1 else "them"} to this session.'
+    incomplete = ' The list may be incomplete.' if truncated else ''
+    return f'`.env` sets {shown}{more}.{incomplete} Answering Yes applies {"it" if len(names) == 1 else "them"} to this session.'
 
 
 def load_project_dotenv() -> None:

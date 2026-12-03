@@ -8,8 +8,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 from rich.console import Console
 
+import pydantic_ai_pax.__main__ as entry_point
 import pydantic_ai_pax.cli.cli as cli
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
@@ -17,10 +19,11 @@ from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUs
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables
+from pydantic_ai_pax.dotenv_loading import PREVIEW_BYTES, load_project_dotenv, pending_variables
 from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
+from pydantic_ai_pax.ui.rendering.splash import Splash
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +52,18 @@ def test_loads_nearest_dotenv(
     load_project_dotenv()
     assert os.environ['CLAI_DOTENV_TEST'] == ('from dotenv' if existing is None else existing)
     assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
+
+
+def test_a_dotenv_does_not_decide_the_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The splash is decided before anything loads, so a `.env`'s `CLAI_NO_SPLASH` is not read."""
+    (tmp_path / '.env').write_text('CLAI_NO_SPLASH=1\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
+    monkeypatch.setattr(cli, 'run', lambda *, splash=None: None)
+    seen: list[str | None] = []
+    monkeypatch.setattr(Splash, 'start', lambda self: seen.append(os.getenv('CLAI_NO_SPLASH')))  # pyright: ignore[reportUnknownLambdaType]
+    entry_point.main()
+    assert seen == [None]
 
 
 def test_dotenv_above_the_repository_is_not_loaded(
@@ -288,6 +303,32 @@ def test_pending_variables_skips_what_would_not_load(tmp_path: Path, monkeypatch
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     (checkout / '.env').write_bytes(b'ONE=\xff\n')
     assert pending_variables() is None, 'an unreadable `.env` is reported when it loads, not at the prompt'
+
+
+def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    content = "# A=comment\nexport A=1\n  B = 'two words'\n\nC=\"3\" # note\nD='multi'\nE\nA=again\n"
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text(content)
+    monkeypatch.chdir(tmp_path)
+    expected = list(dotenv_values(tmp_path / '.env', interpolate=False))
+    assert expected == ['A', 'B', 'C', 'D', 'E']
+    assert pending_variables() == '`.env` sets A, B, C, D, E. Answering Yes applies them to this session.'
+
+
+def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-dotenv's value parser is quadratic in a long run of spaces, and this runs before the folder is trusted."""
+    (tmp_path / '.git').mkdir()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / '.env').write_text('V=x' + ' ' * 1_000_000)
+    assert pending_variables() == (
+        '`.env` sets V. The list may be incomplete. Answering Yes applies it to this session.'
+    ), 'a file that runs past the budget as one line still names its variable'
+    (tmp_path / '.env').write_text('FIRST=1\n' + 'X' * PREVIEW_BYTES + '=1\nLATE=1\n')
+    assert pending_variables() == (
+        '`.env` sets FIRST. The list may be incomplete. Answering Yes applies it to this session.'
+    ), 'what follows the budget is not read'
 
 
 async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
