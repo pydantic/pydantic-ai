@@ -36,6 +36,7 @@ from pydantic_ai import (
     RunCancelled,
     RunContext,
     RunUsage,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolDefinition,
@@ -333,16 +334,16 @@ async def test_record_summary_callable_and_structured_output():
     assert isinstance(part2.source, ModelSource)
     assert part2.content == 'Decision: True (safe)'
 
-    # Sequence[UserContent] prompt with `record_summary=True`
+    # Sequence[UserContent] prompt (strings and `TextContent` items) with `record_summary=True`
     res_seq = await agent.run_ephemeral(
-        ['Part A', 'Part B'],
+        ['Part A', TextContent('Part B'), BinaryContent(data=b'123', media_type='application/octet-stream')],
         model=TestModel(custom_output_text='seq-ok'),
         record_summary=True,
     )
     assert len(res_seq.new_messages()) == 1
     part4 = res_seq.new_messages()[0].parts[0]
     assert isinstance(part4, EphemeralTurnSummaryPart)
-    assert 'Part A' in part4.content and 'Part B' in part4.content
+    assert part4.content == 'Question: Part A Part B\nAnswer: seq-ok'
 
     # Sequence[UserContent] with only non-text content falls back to the answer text alone.
     res_bin = await agent.run_ephemeral(
@@ -496,23 +497,16 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
     assert seen[0] == (['load_capability', 'dangerous_write', 'guarded_write', 'external_exec'], [], 'none')
     assert len(seen) == 2
 
-    # `TestModel` honors `tool_choice='none'` and `[]` without attempting function tools, for text and structured output.
-    text_via_test = await agent.run_ephemeral('Plain test', model=TestModel(custom_output_text='plain-ok'))
-    assert text_via_test.output == 'plain-ok'
-    assert write_calls == []
-
-    empty_choice_agent = Agent(TestModel(call_tools=['dangerous_write'], custom_output_text='empty-choice-ok'))
-    empty_choice_agent.tool_plain(dangerous_write)
-    empty_choice = await empty_choice_agent.run(
-        'Empty choice test',
-        model_settings=lambda _ctx: {'tool_choice': []},
+    # `TestModel(call_tools=[])` works with `tools='none'` for both plain text and structured output.
+    text_via_test = await agent.run_ephemeral(
+        'Plain test', model=TestModel(call_tools=[], custom_output_text='plain-ok')
     )
-    assert empty_choice.output == 'empty-choice-ok'
+    assert text_via_test.output == 'plain-ok'
     assert write_calls == []
 
     structured = await agent.run_ephemeral(
         'Structured check',
-        model=TestModel(custom_output_args={'allowed': False, 'reason': 'blocked'}),
+        model=TestModel(call_tools=[], custom_output_args={'allowed': False, 'reason': 'blocked'}),
         output_type=Answer,
     )
     assert structured.output == Answer(allowed=False, reason='blocked')

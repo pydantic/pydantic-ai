@@ -148,7 +148,11 @@ def resolve_durable_conversation_id(grounding_conversation_id: str | None, *, ru
 def _prompt_text(user_prompt: str | Sequence[_messages.UserContent]) -> str | None:
     if isinstance(user_prompt, str):
         return user_prompt
-    text_parts = [item for item in user_prompt if isinstance(item, str)]
+    text_parts = [
+        item if isinstance(item, str) else item.content
+        for item in user_prompt
+        if isinstance(item, str | _messages.TextContent)
+    ]
     return ' '.join(text_parts) if text_parts else None
 
 

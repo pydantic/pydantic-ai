@@ -1592,7 +1592,7 @@ async def test_work_log_ignores_ephemeral_turns_and_keeps_tools(tmp_path: Path) 
     side_out = await agent.run_ephemeral(
         'Structured check',
         output_type=SideAnswer,
-        model=TestModel(custom_output_args={'answer': 'yes'}),
+        model=TestModel(call_tools=[], custom_output_args={'answer': 'yes'}),
     )
     assert side_out.output == SideAnswer(answer='yes')
     assert await mem_store.read('conv-wl') == entries_before

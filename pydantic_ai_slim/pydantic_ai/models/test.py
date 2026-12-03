@@ -68,9 +68,6 @@ class TestModel(InMemoryBatchModel):
     This will (by default) call all tools in the agent, then return a tool response if possible,
     otherwise a plain response.
 
-    Honors `model_settings={'tool_choice': 'none'}` (and `[]`) by skipping function tool calls while
-    still allowing structured output tools; other `tool_choice` forms are not enforced.
-
     How useful this model is will vary significantly.
 
     Apart from `__init__` derived by the `dataclass` decorator, all methods are private or match those
@@ -259,11 +256,7 @@ class TestModel(InMemoryBatchModel):
         if model_request_parameters.native_tools:
             raise UserError('TestModel does not support built-in tools')
 
-        tool_calls = (
-            []
-            if model_settings and model_settings.get('tool_choice') in ('none', [])
-            else self._get_tool_calls(model_request_parameters)
-        )
+        tool_calls = self._get_tool_calls(model_request_parameters)
         output_wrapper = self._get_output(model_request_parameters)
         output_tools = model_request_parameters.output_tools
 
