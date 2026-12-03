@@ -988,7 +988,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
         the durable units of the toolsets it adds, so it must be repeatable and free of side effects. Calls to tools in a
         toolset it adds are recorded only when the toolset has an explicit, stable `id`, which names its durable units;
-        any other tool it adds runs in the workflow or flow.
+        any other tool it adds runs in the workflow or flow. The recorded tools are those of the toolset added at
+        construction, so they can't depend on the toolset this wraps or on per-run state.
         """
         return None
 

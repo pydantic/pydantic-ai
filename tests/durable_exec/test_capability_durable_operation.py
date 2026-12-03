@@ -44,7 +44,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
     durable_operation,
 )
-from pydantic_ai.capabilities.abstract import AgentModel
+from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, leaf_capabilities
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import (
@@ -87,7 +87,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, Tool
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ExternalToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
@@ -3558,28 +3558,34 @@ async def test_prefect_file_understanding_text_downloads_share_one_total(
 # --- Leaf toolsets a capability's `get_wrapper_toolset` adds (#14508) ---
 
 
-def _where_wrapper_tool_ran() -> str:
+def _where_tool_ran() -> str:
     return 'unit' if in_durable_unit() else 'container'
 
 
-def _call_wrapper_and_agent_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
     if returns:
         return ModelResponse(parts=[TextPart(' '.join(f'{part.tool_name}={part.content}' for part in returns))])
-    return ModelResponse(parts=[ToolCallPart('wrapper_tool', {}), ToolCallPart('agent_tool', {})])
+    return ModelResponse(parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools])
 
 
 class AddsWrapperTool(AbstractCapability[Any]):
     """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
 
-    def __init__(self, toolset_id: str | None = 'wrapper-tool') -> None:
+    def __init__(self, toolset_id: str | None = 'wrapper-tool', tool_name: str = 'wrapper_tool') -> None:
         self.toolset_id = toolset_id
+        self.tool_name = tool_name
         self.wrapper_calls = 0
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
         self.wrapper_calls += 1
-        added = FunctionToolset([Tool(_where_wrapper_tool_ran, name='wrapper_tool')], id=self.toolset_id)
+        added = FunctionToolset([Tool(_where_tool_ran, name=self.tool_name)], id=self.toolset_id)
         return CombinedToolset([toolset, added])
+
+
+class OutermostAddsWrapperTool(AddsWrapperTool):
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
 
 
 class WrapperLeafRecordingDurability(RecordingDurability):
@@ -3592,13 +3598,31 @@ class TransparentWrapperLeafRecordingDurability(WrapperLeafRecordingDurability):
         return False
 
 
+class FunctionsInContainerDurability(WrapperLeafRecordingDurability):
+    """Wraps no function toolsets, like DBOS."""
+
+    engine_spec = DurabilityEngineSpec(
+        engine_name='recording',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+        wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+    )
+
+
 def _wrapper_tool_agent(*capabilities: AbstractCapability[Any]) -> Agent[None, str]:
     return Agent(
-        FunctionModel(_call_wrapper_and_agent_tools),
+        FunctionModel(_call_every_tool),
         name='wrapper_leaves',
-        toolsets=[FunctionToolset([Tool(_where_wrapper_tool_ran, name='agent_tool')], id='agent-tools')],
+        toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
         capabilities=list(capabilities),
     )
+
+
+def _units(agent: Agent[None, str], engine: type[RecordingDurability] = WrapperLeafRecordingDurability) -> list[str]:
+    durability = engine.from_agent(agent)
+    assert durability is not None
+    return [name for name, _ in durability.calls]
 
 
 async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
@@ -3610,94 +3634,123 @@ async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
 
     result = await agent.run('go')
 
-    assert result.output == snapshot('wrapper_tool=unit agent_tool=unit')
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
     assert adds.wrapper_calls == 2
-    durability = WrapperLeafRecordingDurability.from_agent(agent)
-    assert durability is not None
-    assert [name for name, _ in durability.calls] == snapshot(
+    assert _units(agent) == snapshot(
         [
             'wrapper_leaves__model.request',
-            'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool',
             'wrapper_leaves__function_toolset__agent-tools.call_tool:agent_tool',
+            'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool',
             'wrapper_leaves__model.request',
         ]
     )
 
 
-async def test_wrapper_toolset_leaf_without_an_id_keeps_running_in_the_container() -> None:
-    """A leaf without an `id` has no stable name for a durable unit, so it runs where it did before."""
-    adds = AddsWrapperTool(toolset_id=None)
-    agent = _wrapper_tool_agent(adds, WrapperLeafRecordingDurability())
+@pytest.mark.parametrize(
+    'adds',
+    [
+        pytest.param(lambda: [OutermostAddsWrapperTool()], id='outermost-before-the-engine'),
+        pytest.param(lambda: [CombinedCapability([AddsWrapperTool()]).prefix_tools('p')], id='wrapper-around-group'),
+        pytest.param(
+            lambda: [CombinedCapability([AddsWrapperTool()], id='group', description='Group.', defer_loading=True)],
+            id='deferred-group',
+        ),
+    ],
+)
+async def test_wrapper_toolset_leaf_of_a_nested_or_outermost_capability_runs_in_a_durable_unit(
+    adds: Callable[[], list[AbstractCapability[Any]]],
+) -> None:
+    """The hook is called once per branch of the agent's capabilities, and the swap happens outside every wrapper."""
+    capabilities = adds()
+    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
+    added = [
+        capability for capability in leaf_capabilities(agent.root_capability) if isinstance(capability, AddsWrapperTool)
+    ]
+    assert [capability.wrapper_calls for capability in added] == [1]
 
-    result = await agent.run('go')
+    await agent.run('go')
 
-    assert result.output == snapshot('wrapper_tool=container agent_tool=unit')
-    durability = WrapperLeafRecordingDurability.from_agent(agent)
-    assert durability is not None
-    assert durability._wrapper_toolset_leaf_ids == frozenset()  # pyright: ignore[reportPrivateUsage]
-
-
-async def test_wrapper_toolset_leaf_outside_the_durable_context_runs_directly() -> None:
-    adds = AddsWrapperTool()
-    agent = _wrapper_tool_agent(adds, TransparentWrapperLeafRecordingDurability())
-
-    result = await agent.run('go')
-
-    assert result.output == snapshot('wrapper_tool=container agent_tool=container')
-    durability = TransparentWrapperLeafRecordingDurability.from_agent(agent)
-    assert durability is not None
-    assert [name for name, _ in durability.calls] == []
-
-
-class AddsExternalTool(AbstractCapability[Any]):
-    def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
-        return CombinedToolset([toolset, ExternalToolset([], id='external')])
-
-
-class AddsWrapperToolUnder(AbstractCapability[Any]):
-    def __init__(self, toolset_id: str) -> None:
-        self.toolset_id = toolset_id
-
-    def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
-        return CombinedToolset([toolset, FunctionToolset([_where_wrapper_tool_ran], id=self.toolset_id)])
+    assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)
 
 
 @pytest.mark.parametrize(
-    'capabilities',
+    ('capabilities', 'engine', 'output'),
     [
-        pytest.param([AddsWrapperToolUnder('agent-tools')], id='agent-toolset-id'),
-        pytest.param([AddsWrapperToolUnder('shared'), AddsWrapperToolUnder('shared')], id='shared-by-two-leaves'),
-        pytest.param([AddsExternalTool()], id='kind-not-wrapped'),
+        pytest.param(
+            [AddsWrapperTool(toolset_id=None)],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='without-an-id',
+        ),
+        pytest.param(
+            [AddsWrapperTool(toolset_id='agent-tools')],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='under-an-agent-toolset-id',
+        ),
+        pytest.param(
+            [AddsWrapperTool(toolset_id='shared'), AddsWrapperTool(toolset_id='shared', tool_name='other_tool')],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit other_tool=container wrapper_tool=container'),
+            id='id-shared-by-two-leaves',
+        ),
+        pytest.param(
+            [AddsWrapperTool()],
+            FunctionsInContainerDurability,
+            snapshot('agent_tool=container wrapper_tool=container'),
+            id='kind-the-engine-does-not-wrap',
+        ),
+        pytest.param(
+            [AddsWrapperTool()],
+            RecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='engine-that-does-not-record-wrapper-leaves',
+        ),
     ],
 )
-def test_wrapper_toolset_leaves_that_are_not_registered(capabilities: list[AbstractCapability[Any]]) -> None:
-    """A leaf under an `id` that doesn't name it alone, or of a kind the engine doesn't wrap, isn't registered."""
-    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
-    durability = WrapperLeafRecordingDurability.from_agent(agent)
-    assert durability is not None
-    assert durability._wrapper_toolset_leaf_ids == frozenset()  # pyright: ignore[reportPrivateUsage]
-    assert set(durability._toolsets_by_id) == {'<agent>', 'agent-tools'}  # pyright: ignore[reportPrivateUsage]
+async def test_wrapper_toolset_leaves_that_keep_running_in_the_container(
+    capabilities: list[AbstractCapability[Any]], engine: type[RecordingDurability], output: str
+) -> None:
+    """A leaf without an `id` that names it alone, or one the engine doesn't wrap or record, runs where it did before."""
+    agent = _wrapper_tool_agent(*capabilities, engine())
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    assert not any(name.endswith((':wrapper_tool', ':other_tool')) for name in _units(agent, engine))
 
 
-def test_get_wrapper_toolset_is_not_called_at_setup_without_an_engine_that_records_wrapper_leaves() -> None:
-    """Only an engine that records wrapper leaves calls the hook at setup; a plain agent calls it per run only."""
+async def test_wrapper_toolset_leaf_outside_the_durable_context_runs_directly() -> None:
+    agent = _wrapper_tool_agent(AddsWrapperTool(), TransparentWrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=container')
+    assert _units(agent, TransparentWrapperLeafRecordingDurability) == []
+
+
+async def test_wrapped_engine_keeps_wrapper_toolset_leaf_in_the_container() -> None:
+    """An engine inside a wrapper capability can't have the companion that swaps the leaves in composed around it."""
+    agent = _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability().prefix_tools('p'))
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=container')
+
+
+async def test_get_wrapper_toolset_is_called_per_run_only_without_an_engine_that_records_wrapper_leaves() -> None:
     plain = AddsWrapperTool()
-    _wrapper_tool_agent(plain)
+    agent = _wrapper_tool_agent(plain)
     assert plain.wrapper_calls == 0
 
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=container')
+    assert plain.wrapper_calls == 1
+
     not_recording = AddsWrapperTool()
-    agent = _wrapper_tool_agent(not_recording, RecordingDurability())
+    _wrapper_tool_agent(not_recording, RecordingDurability())
     assert not_recording.wrapper_calls == 0
-    durability = RecordingDurability.from_agent(agent)
-    assert durability is not None
-    assert durability._wrapper_toolset_leaf_ids == frozenset()  # pyright: ignore[reportPrivateUsage]
-
-
-async def test_plain_agent_runs_wrapper_toolset_leaf_unchanged() -> None:
-    adds = AddsWrapperTool()
-    result = await _wrapper_tool_agent(adds).run('go')
-    assert result.output == snapshot('wrapper_tool=container agent_tool=container')
-    assert adds.wrapper_calls == 1
 
 
 @requires_prefect
@@ -3713,7 +3766,7 @@ async def test_prefect_wrapper_toolset_leaf_runs_in_a_task(prefect_test_server: 
             return CombinedToolset([toolset, FunctionToolset([Tool(where, name='wrapper_tool')], id='wrapper-tool')])
 
     agent = Agent(
-        FunctionModel(_call_wrapper_and_agent_tools),
+        FunctionModel(_call_every_tool),
         name='prefect_wrapper_leaves',
         toolsets=[FunctionToolset([Tool(where, name='agent_tool')], id='agent-tools')],
         capabilities=[AddsPrefectTool(), PrefectDurability()],
@@ -3723,16 +3776,4 @@ async def test_prefect_wrapper_toolset_leaf_runs_in_a_task(prefect_test_server: 
     async def run() -> str:
         return (await agent.run('go')).output
 
-    assert await run() == snapshot('wrapper_tool=task agent_tool=task')
-
-
-async def test_wrapped_engine_keeps_wrapper_toolset_leaf_in_the_container() -> None:
-    """An engine inside a wrapper capability can't have the companion that swaps the leaves in composed around it."""
-    agent = _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability().prefix_tools('p'))
-    durability = WrapperLeafRecordingDurability.from_agent(agent)
-    assert durability is not None
-    assert durability._wrapper_toolset_leaf_ids == frozenset()  # pyright: ignore[reportPrivateUsage]
-
-    result = await agent.run('go')
-
-    assert result.output == snapshot('wrapper_tool=container agent_tool=unit')
+    assert await run() == snapshot('agent_tool=task wrapper_tool=task')
