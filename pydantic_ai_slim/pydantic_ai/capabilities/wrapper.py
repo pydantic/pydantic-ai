@@ -321,7 +321,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             return await super()._collect_state(ctx)
         return [
             replace(source, authority=_lower_authority(source.authority, self._effective_authority))
-            for source in await self.wrapped._collect_state(ctx)  # pyright: ignore[reportPrivateUsage]
+            for source in await self.wrapped._collect_state(ctx)
         ]
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:

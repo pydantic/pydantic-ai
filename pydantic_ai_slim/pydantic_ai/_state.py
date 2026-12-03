@@ -148,7 +148,7 @@ def _same(a: Any, b: Any) -> bool:
         return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)  # pyright: ignore[reportUnknownVariableType]
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(map(_same, a, b))  # pyright: ignore[reportUnknownArgumentType]
-    return type(a) is type(b) and a == b
+    return type(a) is type(b) and a == b  # pyright: ignore[reportUnknownArgumentType]
 
 
 def _pointer(parent: str, token: str | int) -> str:

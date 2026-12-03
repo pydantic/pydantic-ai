@@ -367,7 +367,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
         merged: dict[str, Any] = {}
         for capability in self._dispatch:
-            if capability._states_now(ctx):  # pyright: ignore[reportPrivateUsage]
+            if capability._states_now(ctx):
                 merged.update(capability.get_state(ctx._attributed_to(capability)) or {})  # pyright: ignore[reportPrivateUsage]
         return merged or None
 
@@ -380,13 +380,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             # than any child has, as a wrapper's is.
             authority = self._effective_authority
             for capability in self._dispatch:
-                authority = _lower_authority(authority, capability._effective_authority)  # pyright: ignore[reportPrivateUsage]
+                authority = _lower_authority(authority, capability._effective_authority)
             return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, authority)]  # pyright: ignore[reportPrivateUsage]
         # The composition view, which keeps a nested container that took `get_state` over.
         return [
             source
             for capability in self._ordered_instruction_sources()
-            for source in await capability._collect_state(ctx)  # pyright: ignore[reportPrivateUsage]
+            for source in await capability._collect_state(ctx)
         ]
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:

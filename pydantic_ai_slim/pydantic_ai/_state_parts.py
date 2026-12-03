@@ -76,8 +76,9 @@ class StateStatement:
         return (self.template.kind, self.key) if self.template is not None else (_BASE_KIND, self.key)
 
 
-_BASE_KIND = StatePart._registered_kind  # pyright: ignore[reportPrivateUsage]
-assert _BASE_KIND is not None
+_registered_base_kind = StatePart._registered_kind  # pyright: ignore[reportPrivateUsage]
+assert _registered_base_kind is not None
+_BASE_KIND: str = _registered_base_kind
 
 
 def statement_content(value: Any) -> str | StructuredContent | None:

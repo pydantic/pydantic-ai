@@ -73,7 +73,7 @@ def apply_patch(document: Any, patch: str) -> Any:
             assert operation['op'] == 'replace'
             document = operation['value']
             continue
-        parent = document
+        parent: Any = document
         for token in tokens[:-1]:
             parent = parent[int(token)] if isinstance(parent, list) else parent[token]
         last = tokens[-1]
@@ -84,7 +84,8 @@ def apply_patch(document: Any, patch: str) -> Any:
                 parent[int(last) if isinstance(parent, list) else last] = operation['value']
             case 'add':
                 if isinstance(parent, list):
-                    parent.insert(int(last), operation['value'])
+                    items: list[Any] = parent
+                    items.insert(int(last), operation['value'])
                 else:
                     parent[last] = operation['value']
             case _:  # pragma: no cover
@@ -529,16 +530,16 @@ async def test_a_live_key_with_no_producer_survives_a_hook_compaction_in_the_sam
     from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 
     @dataclass
-    class CompactOnce(AbstractCapability[Deps]):
+    class CompactOnce(AbstractCapability[Any]):
         """Requests a compaction on the first step, and summarizes all but the latest exchange."""
 
         async def before_model_request(
-            self, ctx: RunContext[Deps], request_context: ModelRequestContext
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             ctx.request_compaction()
             return request_context
 
-        async def compact_history(self, ctx: RunContext[Deps], request: CompactionRequest) -> CompactionResult:
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
             part = CompactionPart(content='Summary.')
             return CompactionResult(
                 messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='summary'
@@ -708,7 +709,7 @@ async def test_state_enqueued_by_a_tool_is_recorded_and_deduplicated():
     agent = Agent(FunctionModel(model_fn, profile=INLINE))
 
     @agent.tool
-    def learn(ctx: RunContext[None]) -> str:
+    def learn(ctx: RunContext[Any]) -> str:
         ctx.enqueue(StatePart(key='doc', content=StructuredContent(value=dict(value)), source=UserSource()))
         value['n'] += 1 if len(received.messages) == 2 else 0
         return 'ok'
@@ -738,8 +739,8 @@ def test_a_state_key_is_checked():
 
 async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_lowest_authority():
     @dataclass
-    class Stated(AbstractCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class Stated(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return {'doc': 'The document.'}
 
     wrapped = WrapperCapability(wrapped=Stated(id='stated'))
@@ -762,8 +763,8 @@ async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_low
 
     # A wrapper that took `get_state` over decides what it says, at its own authority.
     @dataclass
-    class Overriding(WrapperCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class Overriding(WrapperCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return {'own': 1, **(super().get_state(ctx) or {})}
 
     received = Received()
@@ -783,8 +784,8 @@ async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_low
 
 async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authority():
     @dataclass
-    class PerKey(AbstractCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class PerKey(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return {
                 'own': 'operator text',
                 'client': StatePart(key='client', content='client text', source=UserSource()),
@@ -825,8 +826,8 @@ async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authorit
     assert by_key['client'] == UserSource()
 
     @dataclass
-    class WrongKey(AbstractCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class WrongKey(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return {'a': StatePart(key='b', content='x', source=UserSource())}
 
     with pytest.raises(UserError, match="has the key 'b'"):
@@ -890,8 +891,8 @@ async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_i
     calls: list[int] = []
 
     @dataclass
-    class Stated(AbstractCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class Stated(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             calls.append(len(ctx.messages))
             return {'doc': 'The document.'}
 
@@ -1037,20 +1038,20 @@ async def test_a_state_part_subclass_and_the_core_kind_have_their_own_ids_in_the
 
 async def test_a_combined_capability_that_overrides_get_state_says_what_it_states():
     @dataclass
-    class Stated(AbstractCapability[Deps]):
+    class Stated(AbstractCapability[Any]):
         authority = 'user'
 
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return {'doc': 'The document.'}
 
     @dataclass
-    class Deferred(AbstractCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class Deferred(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             raise AssertionError('Not loaded yet.')  # pragma: no cover
 
     @dataclass
-    class Overriding(CombinedCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+    class Overriding(CombinedCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             return {'own': 'Its own.', **(super().get_state(ctx) or {})}
 
     received = Received()
@@ -1102,7 +1103,7 @@ async def test_special_tokens_in_a_change_are_broken_on_a_route_that_may_tokeniz
 
 async def test_context_state_skips_empty_values_and_renders_with_a_custom_renderer():
     received = Received()
-    state = ContextState(
+    state = ContextState[Deps](
         key='cart',
         value=lambda ctx: ctx.deps.state,
         render=lambda value: StructuredContent(value=value, tag='cart'),
@@ -1116,7 +1117,7 @@ async def test_context_state_skips_empty_values_and_renders_with_a_custom_render
         deps_type=Deps,
         capabilities=[state],
     )
-    for empty in (None, '', {}, []):
+    for empty in (None, '', dict[str, Any](), list[Any]()):
         result = await agent.run('Hi', deps=Deps(empty))
         assert records(result.all_messages()) == []
     result = await agent.run('Hi', deps=Deps({'a': 1}))
@@ -1300,7 +1301,7 @@ def test_context_state_get_state_can_not_call_an_async_value():
 async def test_every_adapter_sends_state_statements_in_the_channel_of_their_authority(case: MapperCase):
     deps = Deps(cart())
     received = Received()
-    results = []
+    results: list[tuple[str, list[ModelMessage]]] = []
     for authority in ('operator', 'user', 'none'):
         agent = state_agent(received, authority=authority, key=f'{authority}_state')
         first = await agent.run('Hi', deps=deps)

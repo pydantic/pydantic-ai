@@ -5724,7 +5724,7 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     the key. Every statement stores the full value, so [`StatePart.current`][pydantic_ai.messages.StatePart.current]
     reads it back without applying anything, and a history processor that drops statements can't corrupt it.
 
-    A capability states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] (or
+    A capability states its state with its [state hook](../capabilities/custom.md#state) (or
     [`ContextState`][pydantic_ai.capabilities.ContextState]), and the framework records these parts: it leaves out a
     statement when nothing changed, sends a change as a JSON Patch or a diff when that's shorter than the full value,
     restates the full value now and then, and again after a compaction. Code that learns a value mid-step can enqueue one
