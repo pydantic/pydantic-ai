@@ -4049,6 +4049,25 @@ KEEPALIVE = ': keepalive\n\n'
 
 
 @pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_keepalive_is_on_by_default(anyio_backend: str):
+    """An event stream or adapter built without `keepalive_interval` sends keepalives every 15 seconds.
+
+    The source checks that the keepalive pump is running rather than waiting 15 seconds for a keepalive.
+    """
+
+    async def events() -> AsyncIterator[str]:
+        yield 'first'
+        assert any(task.get_name() == 'pydantic-ai-ui-keepalive-pump' for task in asyncio.all_tasks())
+        yield 'second'
+
+    stream = DummyUIEventStream()
+    adapter = DummyUIAdapter(Agent(TestModel()), DummyUIRunInput())
+    assert stream.keepalive_interval == adapter.keepalive_interval == 15
+    assert [chunk async for chunk in stream.encode_stream(events())] == ['first', 'second']
+    assert [chunk async for chunk in adapter.encode_stream(events())] == ['first', 'second']
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
 @pytest.mark.parametrize('stop_after', ['first', 'second'])
 async def test_encode_stream_sends_keepalive_while_source_is_quiet(anyio_backend: str, stop_after: str):
     """A quiet source gets keepalive comments without its pending pull being cancelled.
