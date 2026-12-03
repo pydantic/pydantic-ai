@@ -21,12 +21,7 @@ _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 
-_ENQUEUE_IN_STEP = Support(
-    'refused',
-    'a checkpointed step replays from its record without running the code again, so an enqueued message would be lost',
-    match=r'`ctx\.enqueue\(\)` is not supported inside a durable',
-    issue=7971,
-)
+_ENQUEUE_IN_STEP_MATCH = r'`ctx\.enqueue\(\)` is not supported inside a durable'
 _EVENT_LOST_IN_STEP = (
     "an event emitted in a step is not emitted again when recovery returns the step's checkpointed result"
 )
@@ -87,8 +82,18 @@ SUPPORT: Mapping[str, Support] = {
     'RunContext.emit_in_unit': Support(
         'broken', _EVENT_LOST_IN_STEP, match=r"recovery lost \['event:unit'\]", issue=7971
     ),
-    'RunContext.enqueue_from_tool': _ENQUEUE_IN_STEP,
-    'RunContext.enqueue_in_unit': _ENQUEUE_IN_STEP,
+    'RunContext.enqueue_from_tool': Support(
+        'refused',
+        'Absurd runs a function tool in a step, which refuses an enqueued message',
+        match=_ENQUEUE_IN_STEP_MATCH,
+        issue=7971,
+    ),
+    'RunContext.enqueue_in_unit': Support(
+        'refused',
+        'a checkpointed step replays from its record without running the code again, so an enqueued message would be lost',
+        match=_ENQUEUE_IN_STEP_MATCH,
+        issue=7971,
+    ),
     'WorkLog': Support(
         'broken',
         _RETRY_RERUNS,
