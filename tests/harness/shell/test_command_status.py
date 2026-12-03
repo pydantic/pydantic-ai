@@ -37,11 +37,9 @@ pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands a
 
 async def _kill_job_group(job: Job) -> None:
     """Force-kill `job` and wait for its wrapper PID to disappear."""
+    assert job.pgid is not None
     with contextlib.suppress(ProcessLookupError):
-        if job.pgid is not None:
-            os.killpg(job.pgid, signal.SIGKILL)
-        else:
-            os.kill(job.pid, signal.SIGKILL)
+        os.killpg(job.pgid, signal.SIGKILL)
     await wait_for_exit(job.pid)
 
 
@@ -49,7 +47,7 @@ class _RaceWorkspace(LocalWorkspaceBackend):
     """Completes the job and removes its wrapper during `alive()`, simulating a completion race."""
 
     def __init__(
-        self, working_dir: Path, *, finish_on_probe: Path, pid: int, pgid: int | None, fail_recheck: bool = False
+        self, working_dir: Path, *, finish_on_probe: Path, pid: int, pgid: int, fail_recheck: bool = False
     ) -> None:
         super().__init__(working_dir)
         self.finish_on_probe = finish_on_probe
@@ -77,10 +75,7 @@ class _RaceWorkspace(LocalWorkspaceBackend):
         if not self.fail_recheck:
             await self.write_bytes(str(self.finish_on_probe), json.dumps({'pid': self.pid, 'exit_code': 0}).encode())
         with contextlib.suppress(ProcessLookupError):
-            if self.pgid is not None:
-                os.killpg(self.pgid, signal.SIGKILL)
-            else:
-                os.kill(self.pid, signal.SIGKILL)
+            os.killpg(self.pgid, signal.SIGKILL)
         await wait_for_exit(self.pid)
         return await super().run(command, shell=shell, env=env, timeout=timeout)
 
@@ -126,9 +121,8 @@ class _FaultyWorkspace(LocalWorkspaceBackend):
             await anyio.sleep_forever()
         if isinstance(self.fail_run, Exception):
             raise self.fail_run
-        if isinstance(self.fail_run, CommandResult):
-            return self.fail_run
-        return await super().run(command, shell=shell, env=env, timeout=timeout)
+        assert isinstance(self.fail_run, CommandResult)
+        return self.fail_run
 
 
 class _FakeWindowsBackend:
@@ -143,7 +137,7 @@ class _FakeWindowsBackend:
         self.scripts: list[str] = []
 
     async def working_dir(self) -> str:
-        return 'C:\\work'
+        raise NotImplementedError
 
     async def read_bytes(self, path: str) -> bytes:
         if path not in self.files:
@@ -151,22 +145,22 @@ class _FakeWindowsBackend:
         return self.files[path]
 
     async def write_bytes(self, path: str, data: bytes) -> None:
-        self.files[path] = data
+        raise NotImplementedError
 
     async def stat(self, path: str) -> object:
         raise NotImplementedError
 
     async def list_dir(self, path: str) -> list[object]:
-        return []
+        raise NotImplementedError
 
     async def make_dir(self, path: str) -> None:
-        pass
+        raise NotImplementedError
 
     async def remove(self, path: str) -> None:
-        self.files.pop(path, None)
+        raise NotImplementedError
 
     async def exists(self, path: str) -> bool:
-        return path in self.files
+        raise NotImplementedError
 
     async def run(
         self,
@@ -321,7 +315,7 @@ async def test_completion_race_resolves_finished_and_recheck_error_reports_unkno
         event = recorder.finished
         base_workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         job = await Job.attach(base_workspace, str(Path(event.status_path).parent), combined=True)
-        assert job is not None
+        assert job is not None and job.pgid is not None
         try:
             race_workspace = Workspace(
                 _RaceWorkspace(

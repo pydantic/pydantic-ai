@@ -55,11 +55,9 @@ pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands a
 
 
 async def _kill_job_group(job: Job) -> None:
+    assert job.pgid is not None
     with contextlib.suppress(ProcessLookupError):
-        if job.pgid is not None:
-            os.killpg(job.pgid, signal.SIGKILL)
-        else:
-            os.kill(job.pid, signal.SIGKILL)
+        os.killpg(job.pgid, signal.SIGKILL)
     await wait_for_exit(job.pid)
 
 
@@ -106,8 +104,6 @@ class _ControllableWorkspace(LocalWorkspaceBackend):
             self.probe_started.set()
         if self.release_probe is not None:
             await self.release_probe.wait()
-        if self.fail_probe:
-            raise WorkspaceError('probe failed')
         return await super().run(command, shell=shell, env=env, timeout=timeout)
 
 
