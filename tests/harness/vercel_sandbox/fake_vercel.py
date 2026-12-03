@@ -25,10 +25,11 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, TypedDict
+from typing import BinaryIO
 
 import anyio
 import httpx2
+from typing_extensions import TypedDict
 from vercel.sandbox import SandboxApiError, SandboxResources, SandboxStatus, SandboxStreamError
 
 from tests._timeouts import READINESS_WAIT_TIMEOUT
