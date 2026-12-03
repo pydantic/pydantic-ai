@@ -610,6 +610,9 @@ async def test_prefix_tools_composition_and_plan_mode_guards(tmp_path: Path) -> 
     assert any(guard.is_active(ctx) for guard in plan_mode_guards([prefixed_plan])) is True
     inactive = PrefixTools(PlanMode[None](False, planning=False), prefix='pm')
     assert any(guard.is_active(ctx) for guard in plan_mode_guards([inactive])) is False
+    # Nested wrappers around a `CombinedCapability` return each guard once without revisiting subtrees.
+    nested_plan = PrefixTools(PrefixTools(PlanMode[None](planning=False), prefix='inner'), prefix='outer')
+    assert len(plan_mode_guards([nested_plan, nested_plan])) == 1
 
     # `SubAgents` nested inside a deferred `CombinedCapability` still resolves through the group's `capability_id`.
     (tmp_path / 'readme.txt').write_text('hello')
