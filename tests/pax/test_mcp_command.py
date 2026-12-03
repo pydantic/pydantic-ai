@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+import pydantic_ai_pax.mcp.form as mcp_form
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.mcp import (
     CLAUDE_MCP_FILE,
@@ -32,6 +34,7 @@ from pydantic_ai_pax.mcp import (
     run_form,
 )
 from pydantic_ai_pax.plugins import PluginHost, collect
+from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
@@ -302,7 +305,7 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
 ) -> None:
     """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
 
-    Simulated on POSIX: executable `edit.exe` scripts stand in for Windows programs, and `sys.platform` reads `win32`.
+    Simulated on POSIX: executable `edit.exe` scripts stand in for Windows programs.
     """
     workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
     for directory in (workspace, trusted):
@@ -312,7 +315,7 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
         program.chmod(0o755)
     monkeypatch.chdir(workspace)
     monkeypatch.setenv('VISUAL', 'edit --wait')
-    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     assert edit_in_editor('{}') == '{"from": "trusted"}', 'the arguments after the program are kept'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))

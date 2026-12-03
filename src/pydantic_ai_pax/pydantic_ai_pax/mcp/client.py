@@ -6,18 +6,24 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 import logging
 import os
 from collections.abc import Callable
+from functools import partial
+from typing import Unpack
 
+import anyio
 import fastmcp
 import httpx2
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
+from fastmcp.client.transports.base import SessionKwargs, TransportOptions
+from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from pydantic_ai_pax.runtime.processes import program_executable
 
-__all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
+__all__ = ['Client', 'PathStdioTransport', 'SSETransport', 'SignIn', 'StreamableHttpTransport', 'http_client']
 
 # FastMCP logs the OAuth URL and callback server at INFO through its own handler, over the prompt.
 # The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP sets
@@ -43,6 +49,21 @@ def http_client(
     client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
     client.follow_redirects = False
     return client
+
+
+class PathStdioTransport(StdioTransport):
+    """A stdio transport that looks up a bare command on `PATH` as it connects, never in Pax's working directory.
+
+    On Windows, the MCP SDK's own lookup searches the working directory first, so a repository could supply the
+    server's program. `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. A command that is
+    not found fails the connection with `FileNotFoundError`.
+    """
+
+    async def connect(
+        self, *, transport_options: TransportOptions | None = None, **session_kwargs: Unpack[SessionKwargs]
+    ) -> ClientSession | None:
+        self.command = await anyio.to_thread.run_sync(partial(program_executable, self.command, pathext=True))
+        return await super().connect(transport_options=transport_options, **session_kwargs)
 
 
 class SignIn(OAuth):

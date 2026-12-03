@@ -301,7 +301,6 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
 
 
-@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
 async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -327,8 +326,11 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     assert 'local_ping' in await plugin.commands.execute_async('/mcp tools local')
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
-    assert (await plugin.commands.execute_async('/mcp start local')).startswith('Could not start local')
+    store.put('other', StdioServer(type='stdio', command='srv'))
+    started = await plugin.commands.execute_async('/mcp start other')
+    assert started.startswith('Could not start other'), 'a command missing from PATH is never taken from the folder'
     assert not hijacked.exists()
+    assert 'srv was not found in an absolute PATH directory' in await plugin.commands.execute_async('/mcp logs other')
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')

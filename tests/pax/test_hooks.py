@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sys
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -17,6 +18,7 @@ from opentelemetry.trace import StatusCode
 from pydantic import JsonValue
 from rich.console import Console
 
+import pydantic_ai_pax.builtin_plugins.hooks as hooks_module
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -36,6 +38,7 @@ from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_s
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.processes import program_executable
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the hook commands here are POSIX shell commands')
 
@@ -247,7 +250,7 @@ async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_
 ) -> None:
     """Windows starts a bare program name from the current directory before `PATH`, so a repository could supply it.
 
-    Simulated on POSIX: executable `tool.exe` scripts stand in for Windows programs, and `sys.platform` reads `win32`.
+    Simulated on POSIX: executable `tool.exe` scripts stand in for Windows programs.
     """
     workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
     for directory in (workspace, trusted):
@@ -258,7 +261,7 @@ async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_
     monkeypatch.chdir(workspace)
     loaded = hooks_plugin(workspace, {}, io.StringIO()).plugin
     assert isinstance(loaded, HooksPlugin)
-    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(hooks_module, 'program_executable', partial(program_executable, windows=True))
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     done = await loaded.run('turn_end', HookCommand(command=[program]), {})
     assert done.outcome == 'ok' and (workspace / 'ran.txt').read_text() == 'trusted'

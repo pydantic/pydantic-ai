@@ -4,6 +4,8 @@ import subprocess
 import sys
 import webbrowser
 
+from pydantic_ai_pax.runtime.processes import program_executable
+
 
 def open_browser(url: str) -> bool:
     """Open `url` like `webbrowser.open`, but discard the output of a command-line opener.
@@ -31,7 +33,7 @@ def open_browser(url: str) -> bool:
     background = isinstance(browser, webbrowser.BackgroundBrowser)
     try:
         process = subprocess.Popen(
-            [browser.name, *(arg.replace('%s', url) for arg in browser.args)],
+            [program_executable(browser.name), *(arg.replace('%s', url) for arg in browser.args)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
