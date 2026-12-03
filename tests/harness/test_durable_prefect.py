@@ -11,6 +11,7 @@ and `tests/harness/test_durable_temporal_replay.py` under Temporal.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from uuid import UUID
@@ -34,9 +35,13 @@ from pydantic_ai.durable_exec.prefect import PrefectDurability
 
 pytestmark = [pytest.mark.xdist_group(name='prefect'), pytest.mark.usefixtures('prefect_test_server')]
 
-_FINAL_STATES: dict[UUID, list[tuple[str, State]]] = {}
-"""The final state of each task run, by flow run id, in the order they ended: Prefect records them on its server
-through the task-run recorder, which the session's test server turns off."""
+_FINAL_STATES: dict[UUID, list[tuple[int, str, State]]] = {}
+"""The final state of each task run, by flow run id, in the order they ended, with the order its task was called in:
+Prefect records them on its server through the task-run recorder, which the session's test server turns off."""
+
+_CALLED: dict[int, int] = {}
+"""The order each live task-run engine was created in, by its `id`: the order its task was called in, which, unlike
+the order the runs end in, a background task finishing before or after a concurrent model request doesn't change."""
 
 _RAN_AGAIN = ' (ran again)'
 """What a recovered run's unit is suffixed with when its task ran instead of returning its recorded result."""
@@ -48,18 +53,26 @@ continues the same run. Like the run's model requests, they're left out of what 
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_final_states() -> Iterator[None]:
+    post_init = AsyncTaskRunEngine.__post_init__
     set_state = AsyncTaskRunEngine[..., object].set_state
+    called = itertools.count()
+
+    def numbering(self: AsyncTaskRunEngine[..., object]) -> None:
+        post_init(self)
+        _CALLED[id(self)] = next(called)
 
     async def recording(self: AsyncTaskRunEngine[..., object], state: State, force: bool = False) -> State:
         new = await set_state(self, state, force)
         if new.is_final() and self.task_run is not None and self.task_run.flow_run_id is not None:
-            _FINAL_STATES.setdefault(self.task_run.flow_run_id, []).append((self.task.name, new))
+            _FINAL_STATES.setdefault(self.task_run.flow_run_id, []).append((_CALLED[id(self)], self.task.name, new))
         return new
 
     with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(AsyncTaskRunEngine, '__post_init__', numbering)
         monkeypatch.setattr(AsyncTaskRunEngine, 'set_state', recording)
         yield
     _FINAL_STATES.clear()
+    _CALLED.clear()
 
 
 class _Recover(Exception):
@@ -141,19 +154,19 @@ class PrefectEngine:
         self.flows.clear()
 
     async def _units(self, flow_run_id: UUID, started: _Flow) -> tuple[list[str], list[str]]:
-        """The tasks the latest attempt recorded a result for, and the ones that failed, in the order they ended.
+        """The tasks the latest attempt recorded a result for, and the ones that failed, in the order they were called.
 
         In a retry, a task that ran again instead of returning its recorded result is suffixed `(ran again)`.
         """
         ended = _FINAL_STATES.get(flow_run_id, [])
-        new, started.seen = ended[started.seen :], len(ended)
+        new, started.seen = sorted(ended[started.seen :], key=lambda ended: ended[0]), len(ended)
         retry = started.seen > len(new)
         units = [
             name + (_RAN_AGAIN if retry and state.name != 'Cached' else '')
-            for name, state in new
+            for _, name, state in new
             if state.is_completed() and not name.endswith(_RUN_BOOKKEEPING)
         ]
-        failed = [name for name, state in new if state.is_failed()]
+        failed = [name for _, name, state in new if state.is_failed()]
         return units, failed
 
 
