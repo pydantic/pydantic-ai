@@ -23,6 +23,7 @@ import httpx
 import pytest
 from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
@@ -1245,6 +1246,33 @@ _patched_event_dispatch_agent = Agent(
 _event_dispatch_agent: AbstractAgent[None, str] = _patched_event_dispatch_agent
 
 
+class _DispatchedEvent(TypedDict):
+    event_kind: str
+
+
+class _EventHandlerActivityInput(TypedDict):
+    event: _DispatchedEvent | list[_DispatchedEvent]
+
+
+_event_handler_activity_input_ta = TypeAdapter(_EventHandlerActivityInput)
+
+
+def _recorded_call_event_units(history: WorkflowHistory) -> list[int]:
+    """How many tool call events each event-handler activity in the history carries, for those that carry any."""
+    units: list[int] = []
+    for event in history.events:
+        if not event.HasField('activity_task_scheduled_event_attributes'):
+            continue
+        scheduled = event.activity_task_scheduled_event_attributes
+        if not scheduled.activity_type.name.endswith('__event_stream_handler'):
+            continue
+        payload = _event_handler_activity_input_ta.validate_json(scheduled.input.payloads[0].data)['event']
+        events = payload if isinstance(payload, list) else [payload]
+        if calls := sum(event['event_kind'] == 'function_tool_call' for event in events):
+            units.append(calls)
+    return units
+
+
 @workflow.defn
 class EventDispatchPatchReplayWorkflow:
     @workflow.run
@@ -1260,8 +1288,6 @@ async def test_event_dispatch_patch_replays_patched_and_unpatched_histories(
 
     recorded_agent = _patched_event_dispatch_agent if record_patched else _unpatched_event_dispatch_agent
     _event_dispatch_agent = recorded_agent
-    durability = TemporalDurability.from_agent(recorded_agent)
-    assert durability is not None
     workflow_id = f'{EventDispatchPatchReplayWorkflow.__name__}-{record_patched}-{uuid.uuid4()}'
     try:
         async with Worker(
@@ -1280,6 +1306,8 @@ async def test_event_dispatch_patch_replays_patched_and_unpatched_histories(
             history = await client.get_workflow_handle(workflow_id).fetch_history()
 
         assert output == 'replayed'
+        # The unpatched recording dispatches one activity per call; the patched one sends both calls as one burst.
+        assert _recorded_call_event_units(history) == ([2] if record_patched else [1, 1])
 
         _event_dispatch_agent = _patched_event_dispatch_agent
         await Replayer(
