@@ -40,7 +40,11 @@ COUNT_SCHEMA: dict[str, Any] = {
 
 
 def call_with_invalid_args_once(tool_name: str) -> FunctionModel:
-    """A model that calls `tool_name` with arguments that break `COUNT_SCHEMA`, then with valid ones, then answers."""
+    """A model that calls `tool_name` once with arguments that break `COUNT_SCHEMA`, then answers.
+
+    The rejected call comes back as a retry, which ends the run here: tests built on it check that the arguments were
+    rejected before the tool or server was called, not that a corrected call then runs.
+    """
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         returned = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
