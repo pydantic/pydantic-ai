@@ -523,6 +523,10 @@ def test_rubric_construction_is_checked():
     with pytest.raises(UserError, match=re.escape('without gaps, but got [0, 2].')):
         Rubric({0: 'Low.', 2: 'High.'})
 
+    # A wide gap is rejected from the endpoints, without building the levels in between.
+    with pytest.raises(UserError, match=re.escape('without gaps, but got [0, 1000000000000].')):
+        Rubric({0: 'Low.', 10**12: 'High.'})
+
     with pytest.raises(UserError, match=re.escape('numbered with whole numbers, but got [True, False].')):
         Rubric({True: 'Yes.', False: 'No.'})  # pyright: ignore[reportArgumentType]
 

@@ -290,6 +290,8 @@ async def test_judge_g_eval_without_text_support():
                             {'const': 3, 'description': '4: an intermediate score between the worst and best.'},
                             {'const': 4, 'description': '5: the best score according to the evaluation criteria.'},
                         ],
+                        'minimum': 0,
+                        'maximum': 4,
                     }
                 },
                 'required': ['score'],

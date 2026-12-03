@@ -2220,7 +2220,7 @@ def _rubric(name: str, prop: dict[str, Any], options: dict[Any, str | None], lim
     if not _marked_rubric(prop, options):
         return _inferred_rubric(options, limits)
     levels = sorted(options)
-    if levels != list(range(levels[0], levels[-1] + 1)):
+    if levels[-1] - levels[0] + 1 != len(levels):
         raise UserError(
             f'Output field {name!r} is a rubric, but its levels {levels} have a gap: a rubric is whole numbers '
             'with none missing between the lowest and the highest.'

@@ -680,6 +680,9 @@ def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
                 'score': {
                     'description': 'What score does the output earn according to the criteria and evaluation steps?',
                     'anyOf': levels,
+                    # The bounds mark the levels as an ordered rubric rather than a pick-one.
+                    'minimum': 0,
+                    'maximum': maximum - minimum,
                 }
             },
             'required': ['score'],

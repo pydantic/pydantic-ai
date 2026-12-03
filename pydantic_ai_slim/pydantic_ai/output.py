@@ -731,7 +731,7 @@ def Rubric(
     if len(described) < 2:
         raise exceptions.UserError('`Rubric` requires at least two levels, as a scale needs a low end and a high end.')
     numbers = sorted(described)
-    if numbers != list(range(numbers[0], numbers[-1] + 1)):
+    if numbers[-1] - numbers[0] + 1 != len(numbers):
         raise exceptions.UserError(
             f'`Rubric` levels are numbered without gaps, but got {numbers!r}. '
             'For options that are not on one scale, use `Choices`.'
