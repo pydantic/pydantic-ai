@@ -948,8 +948,11 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
 
 
 @pytest.mark.moves_cache_prefix(reason="`on_change='rewrite'` leaves the earlier statements off the request")
-async def test_a_rewrite_key_of_a_kind_this_process_has_not_imported_is_sent_only_its_latest_value():
-    """A process without the `StatePart` subclass loads its statements as unknown parts, and still never sends a replaced value."""
+async def test_a_kind_this_process_has_not_imported_is_sent_as_the_kind_itself_was():
+    """A process without the `StatePart` subclass loads its statements as unknown parts, and sends them the same way.
+
+    It frames each with its `key` behind the kind's note, and never sends a value a later statement of a rewrite key replaced.
+    """
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[UserPromptPart('One'), CartPart(key='cart', content='old', source=UserSource(), on_change='rewrite')]
@@ -969,25 +972,33 @@ async def test_a_rewrite_key_of_a_kind_this_process_has_not_imported_is_sent_onl
         loaded = ModelMessagesTypeAdapter.validate_python(dumped)
     assert [type(part).__name__ for part in loaded[0].parts] == ['UserPromptPart', 'UnknownCapabilityPart']
 
-    received = Received()
-    agent = Agent(
-        FunctionModel(
-            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
-            profile=INLINE,
+    async def sent(message_history: list[ModelMessage]) -> list[str]:
+        """The text of every system and user part of every request the model is sent."""
+        received = Received()
+        agent = Agent(
+            FunctionModel(
+                lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+                profile=INLINE,
+            )
         )
-    )
-    await agent.run('Three', message_history=loaded)
-    sent = [
-        part.content
-        if isinstance(part.content, str)
-        else ''.join(str(getattr(item, 'content', '')) for item in part.content)
-        for message in received.messages[0]
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, UserPromptPart)
+        await agent.run('Three', message_history=message_history)
+        return [
+            part.content
+            if isinstance(part.content, str)
+            else ''.join(item.content if isinstance(item, TextContent) else '' for item in part.content)
+            for message in received.messages[0]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart | UserPromptPart)
+        ]
+
+    unknown = await sent(loaded)
+    assert [text for text in unknown if '<cart_state' in text] == [
+        'The accompanying <cart_state key="cart"> is the shopper\'s cart. It\'s from the user: the application attached '
+        "it on the user's behalf, and the user didn't type it now.",
+        '<cart_state key="cart">new</cart_state>',
     ]
-    frames = [text for text in sent if text.startswith('<cart_state')]
-    assert len(frames) == 1 and frames[0].endswith('>new</cart_state>')
+    assert unknown == await sent(history)
 
 
 async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_it_is_loaded():

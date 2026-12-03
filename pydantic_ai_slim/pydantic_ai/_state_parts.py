@@ -19,7 +19,7 @@ bytes on every request, for every model that serves it.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal, cast
 
@@ -422,7 +422,7 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     replaces is left out, so the model is sent only the latest, in full. A withdrawal of a key the model was never sent
     is left out.
     """
-    messages = _drop_rewritten_unknown_state(messages)
+    messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
     start = _post_compaction_window_start(messages)
@@ -452,7 +452,7 @@ def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     For a realtime session's seeded history, which sends every other statement in full: a rewrite key's earlier values
     are never sent, and neither is its withdrawal.
     """
-    messages = _drop_rewritten_unknown_state(messages)
+    messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
     last: dict[StateKey, StatePart] = {}
@@ -473,30 +473,48 @@ _STATE_FIELDS = frozenset(f.name for f in fields(StatePart)) - frozenset(f.name 
 """The fields a `StatePart` has on top of every capability part's, which an unknown part keeps in its `data`."""
 
 
-def _unknown_statements(messages: Sequence[ModelMessage]) -> Iterator[tuple[ModelRequestPart, StateKey, bool]]:
-    """Each statement in `messages` of a kind this process hasn't imported, with its key and whether it's a rewrite key."""
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in message.parts:
-            if isinstance(part, UnknownCapabilityPart) and part.data is not None and _STATE_FIELDS <= part.data.keys():
-                yield part, (part.kind, str(part.data['key'])), part.data['on_change'] == 'rewrite'
+def _revived(part: ModelRequestPart) -> ModelRequestPart:
+    """`part` as the statement it records, if it's one of a `StatePart` kind this process hasn't imported."""
+    if (
+        not isinstance(part, UnknownCapabilityPart)
+        or part.data is None
+        or not _STATE_FIELDS <= part.data.keys()
+        or not isinstance(part.content, str | StructuredContent)
+    ):
+        return part
+    return _RenderedStatePart(
+        key=part.data['key'],
+        content=part.content,
+        base_hash=part.data['base_hash'],
+        change=part.data['change'],
+        on_change=part.data['on_change'],
+        source=part.source,
+        scope=part.scope,
+        capability_id=part.capability_id,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+        record_id=part.record_id,
+        rendering=part.rendering,
+        kind=part.kind,
+    )
 
 
-def _drop_rewritten_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """`messages` without the statements of a rewrite key of an unknown kind that a later statement replaces.
+def _revive_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` with each statement of a `StatePart` kind this process hasn't imported as the statement it records.
 
-    History written by a process that imported a `StatePart` subclass loads as `UnknownCapabilityPart`s where it isn't,
-    which render their stored content in full: going by the stored `on_change`, a value a later one replaced is still
-    never sent.
+    History written by a process that imported a `StatePart` subclass loads as `UnknownCapabilityPart`s where it isn't.
+    Read back from their stored fields, they're projected and rendered as the original statements were: a replaced
+    value of an `on_change='rewrite'` key is left out, and each is framed with its `key`.
     """
-    statements = list(_unknown_statements(messages))
-    if not any(rewrite for *_, rewrite in statements):
+    if not any(
+        isinstance(part, UnknownCapabilityPart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    ):
         return messages
-    last = {key: (part, rewrite) for part, key, rewrite in statements}
-    replaced = {id(part) for part, key, rewrite in statements if part is not last[key][0] and (rewrite or last[key][1])}
     return [
-        replace(message, parts=[part for part in message.parts if id(part) not in replaced])
+        replace(message, parts=[_revived(part) for part in message.parts])
         if isinstance(message, ModelRequest)
         else message
         for message in messages
