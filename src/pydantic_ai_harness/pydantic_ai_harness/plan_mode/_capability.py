@@ -6,12 +6,13 @@ import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability, WrapperCapability
+from pydantic_ai._utils import is_str_dict
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ToolCallPart
 from pydantic_ai.tools import (
@@ -25,6 +26,7 @@ from pydantic_ai.tools import (
     ToolDenied,
 )
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._plan_mode_kinds import (
@@ -373,22 +375,6 @@ def _plan_approval_required(args: dict[str, Any]) -> ApprovalRequired:
     return ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
 
 
-def _sub_agents_in(capability: AbstractCapability[Any] | None) -> tuple[SubAgents[Any], ...]:
-    """Every `SubAgents` inside `capability`, walking both `CombinedCapability` and `WrapperCapability` layers."""
-    if capability is None:
-        return ()
-    found: list[SubAgents[Any]] = []
-
-    def visit(leaf: AbstractCapability[Any]) -> None:
-        if isinstance(leaf, SubAgents):
-            found.append(leaf)
-        elif isinstance(leaf, WrapperCapability):
-            leaf.wrapped.apply(visit)
-
-    capability.apply(visit)
-    return tuple(found)
-
-
 def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
     """Whether `agent_name` resolves to a delegate marked `read_only=True`."""
     tasks = DelegationTasks.current()
@@ -453,14 +439,12 @@ def _denied_action(
             'Plan mode is active: IPython code execution is disabled until the user approves the plan. '
             'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
         )
-    for owner in _sub_agents_in(ctx.capabilities.get(tool_def.capability_id or '')):
-        if (denied := _denied_delegation(owner, tool_def, args)) is not None:
-            return denied
+    owner = ctx.capabilities.get(tool_def.capability_id or '')
+    if owner is not None:
+        for sub_agents in capabilities_of_type((owner,), SubAgents):
+            if (denied := _denied_delegation(sub_agents, tool_def, args)) is not None:
+                return denied
     return None
-
-
-def _is_str_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
 
 
 def _record_approval(history: list[ModelMessage], run_id: str | None) -> None:
@@ -471,7 +455,7 @@ def _record_approval(history: list[ModelMessage], run_id: str | None) -> None:
     assert isinstance(message, ModelRequest)
     metadata = message.metadata or {}
     existing: Any = metadata.get(_FRAMEWORK_METADATA_KEY)
-    framework: dict[str, Any] = dict(existing) if _is_str_dict(existing) else {}
+    framework: dict[str, Any] = dict(existing) if is_str_dict(existing) else {}
     framework[_APPROVED_KEY] = _PlanApproved(run_id=run_id).model_dump()
     history[index] = replace(message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: framework})
 
@@ -480,7 +464,7 @@ def _approval_from(message: ModelMessage) -> _PlanApproved | None:
     if not isinstance(message, ModelRequest) or not message.metadata:
         return None
     framework: Any = message.metadata.get(_FRAMEWORK_METADATA_KEY)
-    if not _is_str_dict(framework) or _APPROVED_KEY not in framework:
+    if not is_str_dict(framework) or _APPROVED_KEY not in framework:
         return None
     try:
         return _PlanApproved.model_validate(framework[_APPROVED_KEY])
@@ -511,17 +495,7 @@ def _trace(
 
 def plan_mode_guards(capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> tuple[PlanModeGuard[AgentDepsT], ...]:
     """Every `PlanModeGuard` inside `capabilities`, walking `CombinedCapability` and `WrapperCapability` layers."""
-    found: list[PlanModeGuard[AgentDepsT]] = []
-
-    def visit(capability: AbstractCapability[AgentDepsT]) -> None:
-        if isinstance(capability, PlanModeGuard):
-            found.append(capability)
-        elif isinstance(capability, WrapperCapability):
-            capability.wrapped.apply(visit)
-
-    for capability in capabilities:
-        capability.apply(visit)
-    return tuple(found)
+    return tuple(capabilities_of_type(capabilities, PlanModeGuard))
 
 
 def plan_approval_requests(requests: DeferredToolRequests) -> list[PlanApprovalRequest]:

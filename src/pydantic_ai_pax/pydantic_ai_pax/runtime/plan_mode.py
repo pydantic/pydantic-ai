@@ -14,7 +14,8 @@ from typing import Generic, TypeVar
 from rich.console import RenderableType
 
 from pydantic_ai import AgentStreamEvent, FunctionToolResultEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, plan_mode_guards
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, PlanStore, SqlitePlanStore
@@ -82,21 +83,6 @@ def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:
     return PlanApprovalDecision(approved=picked == APPROVE)
 
 
-def flatten_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
-    """Every `AbstractCapability` inside `capabilities`, flattening `CombinedCapability` and `WrapperCapability`."""
-    leaves: list[AbstractCapability[DepsT]] = []
-
-    def visit(capability: AbstractCapability[DepsT]) -> None:
-        leaves.append(capability)
-        if isinstance(capability, WrapperCapability):
-            capability.wrapped.apply(visit)
-
-    for capability in capabilities:
-        if is_capability(capability):
-            capability.apply(visit)
-    return leaves
-
-
 def has_plan_mode_guard(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
     """Whether `capabilities` already binds harness `PlanMode` (e.g. via `pax --agent`)."""
     return bool(plan_mode_guards([capability for capability in capabilities if is_capability(capability)]))
@@ -104,12 +90,12 @@ def has_plan_mode_guard(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
 
 def has_planning_capability(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
     """Whether `capabilities` already binds harness `Planning`."""
-    return any(isinstance(leaf, Planning) for leaf in flatten_capabilities(capabilities))
+    return bool(capabilities_of_type((cap for cap in capabilities if is_capability(cap)), Planning))
 
 
 def has_plan_panels(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
     """Whether `capabilities` already binds `PlanPanels` (from the `planning` built-in plugin)."""
-    return any(isinstance(leaf, PlanPanels) for leaf in flatten_capabilities(capabilities))
+    return bool(capabilities_of_type((cap for cap in capabilities if is_capability(cap)), PlanPanels))
 
 
 class SessionPlanMode(Generic[DepsT]):
