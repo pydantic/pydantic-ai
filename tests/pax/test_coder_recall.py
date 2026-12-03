@@ -932,19 +932,17 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
         ),
     )
     try:
-        backfill_calls: list[int] = []
 
-        def spy_backfill(entries: Sequence[ConversationSummary], *, client: object) -> None:
-            backfill_calls.append(len(entries))
+        def fail_backfill(entries: Sequence[ConversationSummary], *, client: object) -> None:
+            raise AssertionError('recall must not trigger namer.backfill')  # pragma: no cover
 
-        monkeypatch.setattr(sessions.namer, 'backfill', spy_backfill)
+        monkeypatch.setattr(sessions.namer, 'backfill', fail_backfill)
 
         host = _coder_host(workspace=repo, conversation_id=session.conversation_id, steps=steps, sessions=sessions)
         output, _ = await _run_search(host=host, query='beryl')
 
         assert 'beryl-real-sessions' in output
         assert 'beryl-other-repo' not in output
-        assert backfill_calls == []
     finally:
         sessions.close()
 
