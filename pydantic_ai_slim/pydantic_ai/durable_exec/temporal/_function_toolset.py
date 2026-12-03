@@ -120,8 +120,8 @@ def temporalize_function_toolset(
                 args=[
                     CallToolParams(
                         name=name,
-                        # `PydanticAIPayloadConverter` dumps with `to_json`'s defaults.
-                        tool_args=dump_json_function_args(toolset, tool, tool_args, by_alias=None),
+                        # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+                        tool_args=dump_json_function_args(toolset, tool, tool_args, by_alias=True),
                         serialized_run_context=run_context_type.serialize_run_context(ctx),
                         tool_def=tool.tool_def,
                         # A `prepare` function can expose a tool under a different name than the toolset
