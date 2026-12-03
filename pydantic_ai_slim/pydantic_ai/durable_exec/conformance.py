@@ -46,6 +46,7 @@ from ..messages import (
     UserPromptPart,
 )
 from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from ..profiles import ModelProfile
 from ..run import AgentRunResult
 from ..tools import RunContext
 from ..toolsets import AbstractToolset
@@ -110,14 +111,14 @@ class DurableEngine(Protocol):
         ...
 
 
-def _scripted_model(made: Sequence[ToolCall]) -> FunctionModel:
+def _scripted_model(made: Sequence[ToolCall], profile: ModelProfile | None) -> FunctionModel:
     """A model that makes the calls in `made`, one per response, then answers `ANSWER`; call `i` has the ID `call_{i}`.
 
     Every request past the calls, such as one a call's follow-up causes, gets the answer. It streams when the run
     does, as it does when a capability listens for events.
 
     A request whose first message isn't the run's `PROMPT` is a capability's own run on the run's model: it gets the
-    answer and is counted, as recovery must not make it again.
+    answer and is counted, as recovery must not make it again. `profile` is the model's profile.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -139,7 +140,7 @@ def _scripted_model(made: Sequence[ToolCall]) -> FunctionModel:
                 assert isinstance(part, ToolCallPart)
                 yield {0: DeltaToolCall(part.tool_name, json.dumps(part.args), tool_call_id=part.tool_call_id)}
 
-    return FunctionModel(respond, stream_function=stream_response)
+    return FunctionModel(respond, stream_function=stream_response, profile=profile)
 
 
 def _prompts(messages: Sequence[ModelMessage]) -> list[str]:
@@ -325,7 +326,7 @@ class DurableEngineSuite:
             # A capability that refuses the engine may already refuse when it's built, which the cell's level judges
             # like any refusal.
             built = await _build(name, calls, directory)
-            agent = _agent(agent_name, calls.made, built, engine.durability(), observer=observer)
+            agent = _agent(agent_name, calls, built, engine.durability(), observer=observer)
         except UserError as error:
             run = EngineRun('', error)
         else:
@@ -501,18 +502,18 @@ def _missing_module(error: BaseException) -> str | None:
 
 def _agent(
     name: str,
-    made: Sequence[ToolCall],
+    calls: Calls,
     built: Sequence[AbstractCapability[None] | AbstractToolset[None]],
     durability: BaseDurabilityCapability[None],
     *,
     observer: str | None,
 ) -> Agent[None, str]:
-    """The agent that makes the calls in `made` against `built`, under `durability`.
+    """The agent that makes the calls of `calls` against `built`, under `durability`.
 
     With an `observer`, it streams, and records what it observes under that name.
     """
     return Agent(
-        _scripted_model(made),
+        _scripted_model(calls.made, calls.model_profile),
         name=name,
         deps_type=type(None),
         toolsets=[part for part in built if isinstance(part, AbstractToolset)],

@@ -21,11 +21,6 @@ _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 
-_ENQUEUE_IN_STEP_MATCH = r'`ctx\.enqueue\(\)` is not supported inside a durable'
-_EVENT_LOST_IN_STEP = (
-    "an event emitted in a step is not emitted again when recovery returns the step's checkpointed result"
-)
-
 RECOVERY = Recovery()
 """pgtask recovers a task by retrying it, which runs its handler again from the checkpoints stored in PostgreSQL."""
 
@@ -42,7 +37,7 @@ SUPPORT: Mapping[str, Support] = {
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
-        match='`IPythonCodeMode` is not supported under durable execution',
+        match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
     ),
     'ModelFallback': Support(
@@ -52,28 +47,10 @@ SUPPORT: Mapping[str, Support] = {
         issue=15912,
     ),
     'PydanticAIDocs': Support(
-        'refused',
-        'its toolset has no id, which pgtask names the steps of a function tool after',
-        match='need to have a unique `id` in order to be used with pgtask',
-        issue=9233,
-    ),
-    'RunContext.emit_from_tool': Support(
-        'broken', _EVENT_LOST_IN_STEP, match=r"recovery lost \['event:tool'\]", issue=7971
-    ),
-    'RunContext.emit_in_unit': Support(
-        'broken', _EVENT_LOST_IN_STEP, match=r"recovery lost \['event:unit'\]", issue=7971
-    ),
-    'RunContext.enqueue_from_tool': Support(
-        'refused',
-        'pgtask runs a function tool in a step, which refuses an enqueued message',
-        match=_ENQUEUE_IN_STEP_MATCH,
-        issue=7971,
-    ),
-    'RunContext.enqueue_in_unit': Support(
-        'refused',
-        'a checkpointed step replays from its record without running the code again, so an enqueued message would be lost',
-        match=_ENQUEUE_IN_STEP_MATCH,
-        issue=7971,
+        'broken',
+        'its `for_run` copy builds a new toolset, which pgtask refuses as one added at run time',
+        match='cannot be added at runtime with pgtask',
+        issue=14403,
     ),
 }
 """The cells that aren't `supported`, by case or scenario name."""
