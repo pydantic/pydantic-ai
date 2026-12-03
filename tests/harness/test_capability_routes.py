@@ -216,11 +216,18 @@ _UI_COMPACTS = (
     f'first run to compare, and {_RESCRIPTS_AFTER_COMPACTION}'
 )
 
+_FALLBACK_IN_SANDBOX = (
+    "`ModelFallback`'s stand-in fallback model makes the call itself, to the one function tool it's offered, which on "
+    'this route is `run_code` rather than `echo`'
+)
+
 INAPPLICABLE: dict[tuple[str, Route], str] = {
     ('ModelFallback', 'tool_bridge'): (
         "`ModelFallback`'s stand-in fallback model makes the call itself, to the `echo` tool it's offered, so it can't "
         'make it through the bridge, which offers only its dispatchers'
     ),
+    ('ModelFallback', 'code_mode'): _FALLBACK_IN_SANDBOX,
+    ('ModelFallback', 'ipython_code_mode'): _FALLBACK_IN_SANDBOX,
     ('SummarizingCompaction', 'background_tools'): (
         "the background result's request, past the calls, has enough history for the case's small `max_messages` to "
         f'compact, which no native request has, and {_RESCRIPTS_AFTER_COMPACTION}'
