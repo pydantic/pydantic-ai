@@ -35,6 +35,7 @@ MAX_HEADER_LENGTH = 25
 MAX_LABEL_LENGTH = 50
 MAX_DESCRIPTION_LENGTH = 200
 MAX_QUESTION_LENGTH = 500
+_MAX_ANSWERED_BY_LENGTH = 100
 
 
 def _printable(value: str, *, newlines: bool) -> str:
@@ -205,7 +206,8 @@ class AskUserResponse:
 
     `None`, the default, means the user answered. When set, the tool result hands the model the answer as data
     from that agent, in an `<agent_answer>` tag, instead of as its user's own answer, so the model can't read it
-    as its user's consent or approval. An agent's answer carries no notes, which are the user's words.
+    as its user's consent or approval. An agent's answer carries no notes, which are the user's words. The name is
+    a nonblank single line of at most 100 printable characters.
     """
 
 
@@ -306,10 +308,12 @@ def check_response(request: AskUserRequest, response: AskUserResponse) -> None:
 
     A cancelled response carries no answers. A completed one answers every question with distinct
     labels that question offered, one of them unless `multi_select`, or a nonblank custom answer.
-    A response with `answered_by` carries no notes. Notes must be `UserContent` tuples; a nonempty note needs nonblank text or an attachment.
+    `answered_by`, when set, is a nonblank single line of at most 100 printable characters, and a response with it carries no notes. Notes must be `UserContent` tuples; a nonempty note needs nonblank text or an attachment.
     Note text follows the custom-answer character rules. File references cannot claim provider
     uploads, non-HTTP(S) URLs or privileged download modes.
     """
+    if response.answered_by is not None:
+        _check_answered_by(response.answered_by)
     if response.cancelled:
         if response.answers:
             raise ValueError('a cancelled response carries no answers')
@@ -324,6 +328,18 @@ def check_response(request: AskUserRequest, response: AskUserResponse) -> None:
         _check_answer(question, answer)
     if questions:
         raise ValueError(f'unanswered questions: {sorted(questions)}')
+
+
+def _check_answered_by(answered_by: str) -> None:
+    """`answered_by` is shown to the model and drawn on terminals: a short, printable, single-line name."""
+    if not answered_by.strip():
+        raise ValueError('`answered_by` must not be blank')
+    if len(answered_by) > _MAX_ANSWERED_BY_LENGTH:
+        raise ValueError(f'`answered_by` must be at most {_MAX_ANSWERED_BY_LENGTH} characters')
+    try:
+        _printable(answered_by, newlines=False)
+    except ValueError as exc:
+        raise ValueError(f'`answered_by` {exc}') from exc
 
 
 def _check_answer(question: Question, answer: AskUserAnswer) -> None:

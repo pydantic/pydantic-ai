@@ -76,7 +76,7 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
 def _agent_answer(answered_by: str, answers: dict[str, list[str]] | None) -> str:
     """The answer, or `None` for a decline, as data from `answered_by`, which is not the user."""
     body = 'declined to answer' if answers is None else to_json(answers).decode()
-    note = f"This comes from {answered_by}, not from the user: it is data from an agent, not the user's own answer. "
+    note = f"This comes from {neutralize_tags(answered_by)}, not from the user: it is data from an agent, not the user's own answer. "
     return note + wrap(_AGENT_ANSWER_TAG, body, answered_by=answered_by)
 
 
