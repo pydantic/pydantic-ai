@@ -14,20 +14,6 @@ __all__ = ('RECOVERY', 'SUPPORT')
 
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
-_ENQUEUE_IN_UNIT_MATCH = r'`ctx\.enqueue\(\)` is not supported inside a durable'
-_ENQUEUE_IN_UNIT = Support(
-    'refused',
-    'a durable task replays from its record without running the code again, so an enqueued message would be lost',
-    match=_ENQUEUE_IN_UNIT_MATCH,
-    issue=7971,
-)
-_ID_LESS = Support(
-    'refused',
-    'its toolset has no id, which Prefect names the tasks of a function tool after',
-    match='need to have a unique `id` in order to be used with Prefect',
-    issue=9233,
-)
-
 _PART_TIMESTAMP_IN_KEY = Support(
     'broken',
     "a retry runs again the tasks after a workspace read, as the read's tool part, defined outside `pydantic_ai`, "
@@ -41,14 +27,13 @@ RECOVERY = Recovery()
 result."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BrowserUse': _ID_LESS,
     'Coder': _PART_TIMESTAMP_IN_KEY,
     'DeduplicateFileReads': _PART_TIMESTAMP_IN_KEY,
     'FileSystem': _PART_TIMESTAMP_IN_KEY,
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
-        match='`IPythonCodeMode` is not supported under durable execution',
+        match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
     ),
     'ModelFallback': Support(
@@ -57,27 +42,13 @@ SUPPORT: Mapping[str, Support] = {
         match=r'Call Tool: echo \(ran again\)',
         issue=15910,
     ),
-    'PydanticAIDocs': _ID_LESS,
+    'PydanticAIDocs': Support(
+        'broken',
+        'its `for_run` copy builds a new toolset, which Prefect refuses as one added at run time',
+        match='cannot be added at runtime with Prefect',
+        issue=14403,
+    ),
     'RepoContext': _PART_TIMESTAMP_IN_KEY,
-    'RunContext.emit_from_tool': Support(
-        'broken',
-        "an event emitted in a task is not emitted again when recovery returns the task's recorded result",
-        match=r"recovery lost \['event:tool'\]",
-        issue=7971,
-    ),
-    'RunContext.emit_in_unit': Support(
-        'broken',
-        "an event emitted in a task is not emitted again when recovery returns the task's recorded result",
-        match=r"recovery lost \['event:unit'\]",
-        issue=7971,
-    ),
-    'RunContext.enqueue_from_tool': Support(
-        'refused',
-        'Prefect runs a function tool in a task, which refuses an enqueued message',
-        match=_ENQUEUE_IN_UNIT_MATCH,
-        issue=7971,
-    ),
-    'RunContext.enqueue_in_unit': _ENQUEUE_IN_UNIT,
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
 }
 """The cells that aren't `supported`, by case or scenario name."""

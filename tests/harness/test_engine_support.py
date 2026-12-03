@@ -31,7 +31,6 @@ from ..capability_cases import (
     ENGINE_CAPABILITIES,
     ENGINE_SUPPORT_MODULES,
     ENGINES,
-    ID_LESS_TOOLSETS,
     PENDING_ENGINES,
     SCENARIOS,
     UNTESTED_ISSUE,
@@ -135,11 +134,11 @@ def test_measured_cells_only_go_up() -> None:
     counts = {engine: measured if engine in SUITES else 0 for engine in ENGINES}
     assert counts == snapshot(
         {
-            'dbos': 57,
-            'temporal': 57,
-            'prefect': 57,
-            'aws_lambda': 57,
-            'absurd': 57,
+            'dbos': 58,
+            'temporal': 58,
+            'prefect': 58,
+            'aws_lambda': 58,
+            'absurd': 58,
             'pgtask': 0,
             'azure_durable_task': 0,
             'render': 0,
@@ -184,16 +183,6 @@ def test_every_cell_names_a_real_case_or_scenario(engine: Engine) -> None:
         assert CASES[name].calls is not None, f'{engine} names {name}, which has no `calls` to run'
 
 
-def test_temporal_refuses_the_id_less_toolsets() -> None:
-    """Temporal refuses exactly the cases whose toolset has no id.
-
-    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
-    """
-    cells = _table('temporal').support
-    refused = {name for name, cell in cells.items() if cell.issue == 9233}
-    assert refused == set(ID_LESS_TOOLSETS)
-
-
 def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
     """D1's exemptions are the cases an engine's table refuses or breaks, and no others.
 
@@ -210,9 +199,13 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
-    assert DURABLE_TEMPORAL.exempt['Planning'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
+    assert DURABLE_TEMPORAL.exempt['PydanticAIDocs'].reason.endswith(
+        'https://github.com/pydantic/pydantic-ai/issues/14403'
+    )
     assert DURABLE_PREFECT.exempt['FileSystem'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/15909')
-    assert DURABLE_AWS_LAMBDA.exempt['Coder'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
+    assert DURABLE_AWS_LAMBDA.exempt['PydanticAIDocs'].reason.endswith(
+        'https://github.com/pydantic/pydantic-ai/issues/14403'
+    )
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731

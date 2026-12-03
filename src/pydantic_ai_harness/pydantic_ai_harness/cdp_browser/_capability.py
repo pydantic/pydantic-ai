@@ -8,10 +8,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
@@ -19,7 +18,7 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AbstractAgent
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 
 @dataclass
@@ -56,8 +55,6 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     or worker restart, so combining both on one agent, or wrapping the agent in a deprecated wrapper agent such as
     `TemporalAgent`, raises `UserError` at construction.
     """
-
-    _durable_unsupported_reason: ClassVar[str | None] = 'a live Chrome cannot survive activity replay or worker restart'
 
     _: KW_ONLY
 
@@ -130,24 +127,12 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Two under one `id` are one browser stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
 
-    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
-        """Refuse to bind to a durable-execution agent.
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: a live Chrome cannot be checkpointed across durable units or worker restarts.
 
-        Durable execution replays tool calls as activities, and a live Chrome cannot be checkpointed across activity
-        boundaries or worker restarts; without this guard the composition fails inside the first tool call instead.
-        Detection matches `BaseDurabilityCapability`, the shared base of the bundled Temporal, DBOS and Prefect
-        integrations, as `PlaywrightBrowser.for_agent` does. The deprecated wrapper agents add no durability
-        capability, so they refuse the browser themselves, from `_durable_unsupported_reason`.
+        Without this, the composition fails inside the first tool call instead.
         """
-        siblings: list[AbstractCapability[AgentDepsT]] = []
-        agent.root_capability.apply(siblings.append)
-        if any(isinstance(sibling, BaseDurabilityCapability) for sibling in siblings):
-            raise UserError(
-                'CDPBrowser does not support durable execution (e.g. TemporalDurability): '
-                f'{self._durable_unsupported_reason}. '
-                'Run the browser agent outside the durable agent, or remove the durability capability.'
-            )
-        return self
+        return f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart'
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
         """Provide the `browser_cdp` tool."""

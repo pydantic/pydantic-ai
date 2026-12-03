@@ -122,7 +122,8 @@ def client_error_text(part: BaseToolReturnPart[Any]) -> str:
 def custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
     """The identifier `load_messages` could not compute again from the file's content, if any.
 
-    `_identifier` alone doesn't say: `BinaryContent.narrow_type` and a reload from JSON store the computed hash there.
+    `_identifier` alone doesn't say for a `FileUrl`, which keeps the computed hash there after a reload from JSON.
+    `BinaryContent` clears a hash-equal identifier itself, so for it the comparison only confirms a custom one.
     """
     identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
     if not identifier:
