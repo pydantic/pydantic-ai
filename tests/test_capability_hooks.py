@@ -2809,6 +2809,43 @@ class TestModelRequestErrorHooks:
         result = await agent.run('hello')
         assert result.output == 'recovered response'
 
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_on_model_request_error_returning_none_raises_user_error(self, streaming: bool):
+        """A hook that neither returns a `ModelResponse` nor raises fails the run with an error naming the hook."""
+
+        @dataclass
+        class ReturnsNoneCap(AbstractCapability[None]):
+            async def on_model_request_error(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        async def failing_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            raise RuntimeError('model exploded')
+            yield  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(failing_model, stream_function=failing_stream),
+            deps_type=NoneType,
+            capabilities=[ReturnsNoneCap()],
+        )
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()  # pragma: lax no cover
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == snapshot(
+            'An `on_model_request_error` hook returned None instead of a `ModelResponse`. '
+            'Return a `ModelResponse` to recover from the error, or raise to let it propagate.'
+        )
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == 'model exploded'
+
     async def test_recovered_response_rejected_with_model_retry_counts_its_usage(self):
         """A recovered response `after_model_request` rejects stays in history for context, and its usage counts."""
         calls = 0
