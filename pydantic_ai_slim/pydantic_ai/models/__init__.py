@@ -120,6 +120,7 @@ from .._special_tokens import (
     restore_special_tokens_in_response,
     restore_special_tokens_in_stream,
 )
+from .._ssrf import DownloadTooLargeError as _DownloadTooLargeError, safe_download as safe_download
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
     DEPRECATED_MODEL_WARNING_SUPPRESSED,
@@ -227,7 +228,6 @@ if TYPE_CHECKING:
     from google.genai import Client
     from httpx import AsyncClient
 
-    from .._ssrf import safe_download as safe_download
     from ..agent.abstract import AbstractAgent
     from ..usage import RunUsage, UsageLimits
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
@@ -4254,8 +4254,6 @@ class DownloadedItem(TypedDict, Generic[DataT]):
 
 async def _download_within_request_budget(url: str, *, allow_local: bool) -> httpx2.Response:
     """Download `url` within the per-file limit and what is left of the current model request's total."""
-    from .._ssrf import DownloadTooLargeError, safe_download
-
     budget = _request_download_budget.get()
     if budget is None:
         return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
@@ -4270,7 +4268,7 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
     try:
         response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
         downloaded = len(response.content)
-    except DownloadTooLargeError as e:
+    except _DownloadTooLargeError as e:
         if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
             raise
         raise ValueError(
@@ -6495,12 +6493,4 @@ _REMOVED_IN_V2 = {
 
 # Kept from type checkers, which would otherwise accept any name on this module.
 if not TYPE_CHECKING:  # pragma: no branch
-    _removed_name = removed_names_getattr(__name__, _REMOVED_IN_V2)
-
-    def __getattr__(name: str) -> object:
-        # Exported on first use, so importing `pydantic_ai.models` doesn't load the downloader.
-        if name == 'safe_download':
-            from .._ssrf import safe_download
-
-            return safe_download
-        return _removed_name(name)
+    __getattr__ = removed_names_getattr(__name__, _REMOVED_IN_V2)
