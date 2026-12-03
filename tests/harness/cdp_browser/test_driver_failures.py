@@ -191,6 +191,16 @@ class TestDriveFailures:
         assert 'Navigation to https://example.com/out failed: net::ERR_BLOCKED_BY_CLIENT' in report
         assert 'Navigated to' not in report
 
+    async def test_a_driver_op_the_page_never_answers_ends_the_drive(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(driver_module, 'OP_TIMEOUT_SECONDS', 0)
+        chrome.driver_op_handler = _page()
+        chrome.unanswered_methods.add('Runtime.callFunctionOn')
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+        assert 'status: error' in report
+        assert "Browser error: Driver JS op 'snapshot' did not answer within 0s" in report
+
     async def test_a_page_that_never_handles_a_click_is_stopped_and_reported(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -307,6 +317,37 @@ class TestDriveBudget:
             if m in drive_commands or m == 'Page.navigate'
         ]
         assert order == ['drive'] * 4 + ['browser_cdp']
+
+    async def test_a_dialog_a_driver_op_opens_is_decided_by_the_model(self, chrome: FakeChrome) -> None:
+        # A `select` whose `onchange` calls `confirm()`: Chrome holds the op until the dialog is answered, and the
+        # model's answer goes back while the op is still waiting.
+        chrome.driver_op_handler = _page()
+        chrome.op_dialogs = {'select': 'confirm'}
+        picks = choice_responses(['select_3_0', 'done'])
+
+        def picks_and_accepts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if 'dialog opened' in (info.instructions or ''):
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': True})])
+            return picks(messages, info)
+
+        report = await _drive(CDPBrowser(driver=CDPDriver(FunctionModel(picks_and_accepts))))
+        assert chrome.dialog_answers == [True]
+        assert 'Selected "Medium" in "Size"' in report
+        assert 'status: done' in report
+
+    async def test_a_dialog_a_navigation_opens_is_decided_without_a_deadline_to_pause(self, chrome: FakeChrome) -> None:
+        # Leaving the start page asks `beforeunload`; navigation has no command deadline of its own to pause.
+        chrome.driver_op_handler = _page()
+        chrome.op_dialogs = {'Page.navigate': 'beforeunload'}
+        agent = Agent(
+            outer_agent_model('Open it', url='https://example.com/'),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))],
+        )
+        # The decision model here only answers with action picks, which aren't a valid dialog answer, so the drive
+        # falls back to leaving, as it does for any page that asks to be left.
+        report = drive_report(await agent.run('go'))
+        assert chrome.dialog_answers == [True]
+        assert 'Navigated to https://example.com/' in report
 
     async def test_a_user_error_deciding_a_dialog_answers_it_then_fails_the_run(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()

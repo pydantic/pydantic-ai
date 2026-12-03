@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import math
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TypeVar
 
@@ -120,7 +121,7 @@ class PageDriver:
         self._repeats = 0
         self._instrument = host_instrumentation(ctx)
         self._trace_context = otel_context.get_current()
-        self._input_scope = anyio.CancelScope()
+        self._waiting: anyio.CancelScope | None = None
         self._dialog_decisions = 0
         self._dialog_error: Exception | None = None
 
@@ -183,8 +184,8 @@ class PageDriver:
     async def _decide_dialog(self, dialog_type: str, message: str) -> bool:
         """Ask the decision model; without it, leave a page that asks to be left and stay on any other.
 
-        The input event that opened the dialog is held until it is answered, so its deadline is paused while the model
-        decides and resumes with the time it had left. Each decision is bounded by `DIALOG_DECISION_SECONDS`, and a
+        The command that opened the dialog, an input event or a driver op, is held until it is answered, so its
+        deadline is paused while the model decides and resumes with the time it had left. A navigation has none. Each decision is bounded by `DIALOG_DECISION_SECONDS`, and a
         drive asks about at most `MAX_DIALOG_DECISIONS` dialogs, so a page opening them in a loop cannot hold the tab.
         """
         fallback = dialog_type == 'beforeunload'
@@ -203,15 +204,18 @@ class PageDriver:
         state = StructuredContent(
             value={'goal': self.goal, 'dialog_type': dialog_type, 'message': message, 'history': self._history[-5:]}
         )
-        remaining = self._input_scope.deadline - anyio.current_time()
-        self._input_scope.deadline = math.inf
+        waiting = self._waiting
+        remaining = waiting.deadline - anyio.current_time() if waiting is not None else math.inf
+        if waiting is not None:
+            waiting.deadline = math.inf
         try:
             with anyio.move_on_after(DIALOG_DECISION_SECONDS):
                 return (await self._run_nested(agent, [state])).output
         except MODEL_ERRORS:
             pass
         finally:
-            self._input_scope.deadline = anyio.current_time() + remaining
+            if waiting is not None:
+                waiting.deadline = anyio.current_time() + remaining
         return fallback
 
     async def _resolve_context_id(self) -> int:
@@ -243,17 +247,33 @@ class PageDriver:
             },
         )
 
+    @contextmanager
+    def _deadline(self, seconds: float) -> Generator[anyio.CancelScope]:
+        """A deadline for one command to the page, which a dialog the command opens pauses while it is decided.
+
+        A page can open a dialog from an input event or from a driver op (a `select` firing `onchange`, a `focus()`),
+        and Chrome holds that command until the dialog is answered.
+        """
+        with anyio.CancelScope(deadline=anyio.current_time() + seconds) as scope:
+            self._waiting = scope
+            try:
+                yield scope
+            finally:
+                self._waiting = None
+
     async def _call_js(
         self, op: str, answer: type[_AnswerT], arg: int | None = None, value: str | None = None
     ) -> _AnswerT:
         """Run one `_driver.js` op in the isolated world and validate its answer."""
-        with anyio.fail_after(OP_TIMEOUT_SECONDS):
+        with self._deadline(OP_TIMEOUT_SECONDS) as scope:
             try:
                 call_res = await self._call_function(op, arg, value)
             except CDPError:
                 # A navigation destroys the isolated world, so retry once in a fresh one.
                 self._context_id = None
                 call_res = await self._call_function(op, arg, value)
+        if scope.cancelled_caught:
+            raise TimeoutError(f'Driver JS op {op!r} did not answer within {OP_TIMEOUT_SECONDS:g}s')
         if 'exceptionDetails' in call_res:
             raise CDPError(f'Driver JS error in {op!r}: {call_res["exceptionDetails"]!r}')
         result_obj = call_res.get('result')
@@ -299,9 +319,9 @@ class PageDriver:
         A page whose handler never returns would hold the tab, and `drive`, forever, so the page script is stopped
         after `INPUT_TIMEOUT_SECONDS`, as `browser_cdp` does.
         """
-        with anyio.CancelScope(deadline=anyio.current_time() + INPUT_TIMEOUT_SECONDS) as self._input_scope:
+        with self._deadline(INPUT_TIMEOUT_SECONDS) as scope:
             await self.tab.send(method, params)
-        if self._input_scope.cancelled_caught:
+        if scope.cancelled_caught:
             await self.tab.stop_script(OP_TIMEOUT_SECONDS)
             raise CDPError(f'{method} did not answer within {INPUT_TIMEOUT_SECONDS:g}s, so the page script was stopped')
 

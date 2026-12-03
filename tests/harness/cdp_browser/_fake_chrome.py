@@ -115,7 +115,9 @@ class FakeChrome:
     mouse_dialog: str | None = None
     """Dialog type `FakeChrome` opens on the first `mousePressed`, or `None` to open none."""
     dialog_answers: list[bool] = field(default_factory=list[bool])
-    """How each dialog opened by `mouse_dialog` was answered."""
+    """How each dialog opened by `mouse_dialog` or `op_dialogs` was answered."""
+    op_dialogs: dict[str, str] = field(default_factory=dict[str, str])
+    """Dialog type to open once during a driver JS op or `Page.navigate`, keyed by the op or method, held until answered."""
     overlay_ops: list[str] = field(default_factory=list[str])
     """Every call into the page's overlay, by op."""
     overlay_reports: list[dict[str, object]] = field(
@@ -258,6 +260,7 @@ class FakeChrome:
             decided.set()
             await self._reply(message, {})
         elif method == 'Page.navigate':
+            await self._open_op_dialog('Page.navigate', session_id)
             url = str(params['url'])
             outcome = await self._pause(
                 {'url': url, 'resourceType': 'Document', 'frameId': PAGE_TARGET_ID, 'sessionId': PAGE_SESSION}
@@ -283,7 +286,7 @@ class FakeChrome:
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
         elif method == 'Runtime.callFunctionOn':
-            await self._call_function_on(message, params)
+            await self._call_function_on(message, params, session_id)
         elif method == 'Page.handleJavaScriptDialog':
             assert self._dialog_answer is not None
             answered, accepted = self._dialog_answer
@@ -312,7 +315,18 @@ class FakeChrome:
         else:
             await self._reply(message, {})
 
-    async def _call_function_on(self, message: dict[str, object], params: dict[str, object]) -> None:
+    async def _open_op_dialog(self, trigger: str, session_id: str | None) -> None:
+        """Open the dialog `op_dialogs` names for `trigger`, once, and hold the command until it is answered."""
+        dialog_type = self.op_dialogs.pop(trigger, None)
+        if dialog_type is None:
+            return
+        answered, _ = self._dialog_answer = (anyio.Event(), self.dialog_answers)
+        await self._event('Page.javascriptDialogOpening', {'type': dialog_type, 'message': 'Sure?'}, session_id)
+        await answered.wait()
+
+    async def _call_function_on(
+        self, message: dict[str, object], params: dict[str, object], session_id: str | None
+    ) -> None:
         if self.stale_contexts:
             self.stale_contexts -= 1
             await self.send_raw(
@@ -327,6 +341,7 @@ class FakeChrome:
         assert isinstance(op, str)
         assert element_id is None or isinstance(element_id, int)
         assert value is None or isinstance(value, str)
+        await self._open_op_dialog(op, session_id)
         if op in self.throwing_ops:
             await self._reply(message, {'exceptionDetails': {'text': f'{op} threw'}})
             return
