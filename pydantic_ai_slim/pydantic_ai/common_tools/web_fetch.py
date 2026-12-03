@@ -181,7 +181,7 @@ class WebFetchLocalTool:
         # The server picks the charset, and decoding costs time proportional to the body, or
         # worse for some codecs, so run it in a worker thread rather than on the event loop.
         try:
-            text = await run_in_executor(_decode_text, response)
+            text = await run_in_executor(_decode_text, response, media_type)
         except (UnicodeError, LookupError) as e:
             # Not every registered codec can decode a document (`idna`, say), and some aren't
             # text encodings at all (`rot_13`), so don't let a bad label take the run down.
@@ -221,8 +221,11 @@ class WebFetchLocalTool:
         return WebFetchResult(url=url, title=title, content=content)
 
 
-def _decode_text(response: httpx2.Response) -> str:
-    """Decode with the HTTP charset, then the HTML-declared charset, or UTF-8.
+_HTML_MEDIA_TYPES = frozenset({'', 'text/html', 'application/xhtml+xml'})
+
+
+def _decode_text(response: httpx2.Response, media_type: str) -> str:
+    """Decode with the HTTP charset, then, for HTML, the charset the page declares, or UTF-8.
 
     This goes through `bytes.decode` rather than `response.text` so that a label naming a
     registered codec that isn't a text encoding (`rot_13`, `base64_codec`) raises `LookupError`
@@ -230,8 +233,26 @@ def _decode_text(response: httpx2.Response) -> str:
     """
     charset = response.charset_encoding
     if charset is None:
-        charset = EncodingDetector.find_declared_encoding(response.content, is_html=True) or 'utf-8'
-    return response.content.decode(charset, errors='replace')
+        charset = _declared_charset(response.content) if media_type in _HTML_MEDIA_TYPES else None
+    return response.content.decode(charset or 'utf-8', errors='replace')
+
+
+def _declared_charset(content: bytes) -> str | None:
+    """The text encoding an HTML page declares with `<meta charset>` or `http-equiv`, if Python has it.
+
+    The page's own declaration is a hint, unlike the server's header: one naming an unknown codec, or one that isn't
+    a text encoding (`rot_13`), is ignored rather than failing the fetch.
+    """
+    declared = EncodingDetector.find_declared_encoding(content, is_html=True)
+    if declared is None:
+        return None
+    try:
+        # Encoding refuses both an unknown name and a codec that isn't a text encoding with `LookupError`. Empty input
+        # would skip the lookup, so this encodes one character.
+        'a'.encode(declared)
+    except LookupError:
+        return None
+    return declared
 
 
 def _format_json(text: str, max_length: int | None) -> str:
