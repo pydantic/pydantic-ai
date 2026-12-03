@@ -3952,8 +3952,9 @@ def _user_prompts(messages: list[ModelMessage]) -> list[str]:
 async def test_dbos_dynamic_tool_enqueue_in_workflow_reaches_the_model(dbos: DBOS) -> None:
     """`ctx.enqueue()` inside a step-wrapped dynamic tool is carried in the step's recorded result.
 
-    The workflow queues the message when the step returns, so recovery, which replays the recorded
-    step output without re-executing the tool, delivers it too. Outside a workflow the step
+    The workflow queues the message when the step returns. Recovery, which replays the recorded step
+    output without re-executing the tool, should deliver it too, but that isn't pinned here, since a
+    real DBOS recovery would need the process killed mid-workflow. Outside a workflow the step
     degrades to a plain call and the message is queued directly.
     """
 

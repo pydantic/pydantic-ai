@@ -5893,9 +5893,9 @@ def _user_prompts(messages: list[ModelMessage]) -> list[str]:
 async def test_prefect_task_wrapped_tool_enqueue_reaches_the_model() -> None:
     """`ctx.enqueue()` inside a task-wrapped tool is carried in the task's recorded result.
 
-    The flow queues the message when the task returns, so a cache hit, which replays the recorded
-    result without re-running the tool, delivers it too. Outside a flow the tool runs inline and
-    the message is queued directly.
+    The flow queues the message when the task returns. Delivery on a cache hit, which replays the
+    recorded result without re-running the tool, isn't pinned here; `test_prefect_task_wrapped_tool_emit_is_replayed`
+    pins it for an event. Outside a flow the tool runs inline and the message is queued directly.
     """
 
     async def enqueue(ctx: RunContext[object]) -> str:

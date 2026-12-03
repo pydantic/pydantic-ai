@@ -16,13 +16,8 @@ from typing import Any
 import anyio
 import pytest
 
-from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext
-from pydantic_ai._enqueue import (
-    EnqueueGuard,
-    PendingMessage,
-    PendingMessageQueue,
-    recording_unit_side_effects,
-)
+from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
+from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
@@ -682,14 +677,30 @@ async def test_carried_and_hook_messages_queue_in_call_order_on_first_run_and_re
     assert queued(replayed.all_messages()) == durable_order
 
 
-def test_closed_queue_refuses_carried_content():
-    """A message a unit carried can't be queued once the run's queue has closed at its end."""
-    queue = PendingMessageQueue()
-    queue.drain_at_end()  # Nothing was pending, so the queue closes with the run.
-    pending = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart('late')])])
+async def test_enqueue_in_call_order_after_the_run_ended_raises():
+    """A message queued in call order, as in a durable run's tool call, can't be queued once the run has ended.
 
+    A `durable=False` tool runs in the durable run's own context, where `ctx.enqueue()` queues in the order of the
+    tool calls; that context, kept past the run's end, finds the queue closed.
+    """
+    kept: list[RunContext[None]] = []
+
+    async def remember(ctx: RunContext[None]) -> str:
+        kept.append(ctx)
+        return 'remembered'
+
+    agent = Agent(
+        TestModel(),
+        name='late',
+        deps_type=type(None),
+        tools=[Tool(remember, durable=False)],
+        capabilities=[JournalDurability({})],
+    )
+    await agent.run('Remember')
+
+    [ctx] = kept
     with pytest.raises(UserError, match='the agent run has ended'):
-        queue.append_in_call_order(pending, (1, 0))
+        ctx.enqueue('late')
 
 
 async def test_carried_message_for_a_call_not_in_history_is_queued_in_arrival_order():
