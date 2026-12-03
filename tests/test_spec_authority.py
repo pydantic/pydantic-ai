@@ -4,9 +4,10 @@ Below `'operator'`, the spec's instructions and its capabilities' instructions g
 (see `test_lowered_instructions.py`): framed data at that authority, never in the application's voice. The default
 `'operator'` leaves every existing caller as it was.
 
-These tests run the agent against a `FunctionModel` and map the history through the message mappings offline: the claim
-is about which channel the text goes out on and the `authority` of the recorded `InstructionDeltaPart`, which a
-cassette's request matcher doesn't check.
+These tests run the agent against a `FunctionModel` and read the history it records, not a recording: the claim is
+about which channel the text goes out on and the `authority` of the recorded `InstructionDeltaPart`, which a cassette's
+request matcher doesn't check. How each model's message mapping sends lowered instructions is pinned once for every
+adapter in `test_lowered_instructions.py`; a spec's lowered text takes the same path.
 """
 
 from __future__ import annotations as _annotations
