@@ -95,7 +95,11 @@ class TestInstallRelay:
             'allowed_origins': [EXTENSION_ORIGIN],
         }
         assert capsys.readouterr().out == snapshot(f"""\
-Relay registered with {profile}.
+Relay installed. Wrote:
+  {state_dir / 'cdp_relay.py'}
+  {wrapper}
+  {state_dir / 'dev.pydantic.browser_cdp.json'}
+  {profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'}
 Install the Pydantic AI Browser Control extension in the browser if it is not there yet,
 then click the extension's toolbar button to check that it is connected.
 """)
@@ -107,10 +111,23 @@ then click the extension's toolbar button to check that it is connected.
         assert cli(['install-relay', '--browser-dir', str(profile), '--python', 'bin/python']) == 0
         assert f'exec {shlex.quote(str(Path("bin/python").absolute()))} -S' in wrapper.read_text()
 
+        capsys.readouterr()
         assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
         assert not (profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').exists()
         assert sorted(path.name for path in state_dir.iterdir()) == []
-        assert 'Relay uninstalled' in capsys.readouterr().out
+        assert capsys.readouterr().out == snapshot(f"""\
+Relay uninstalled. Removed:
+  {state_dir / 'cdp_relay.py'}
+  {wrapper}
+  {state_dir / 'dev.pydantic.browser_cdp.json'}
+  {profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'}
+Remove the extension itself at chrome://extensions.
+""")
+        assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
+        assert capsys.readouterr().out == snapshot("""\
+No relay was installed.
+Remove the extension itself at chrome://extensions.
+""")
 
     @pytest.mark.parametrize(
         ('platform', 'browser'), [('darwin', 'Library/Application Support/Google/Chrome'), ('linux', 'cfg/chromium')]

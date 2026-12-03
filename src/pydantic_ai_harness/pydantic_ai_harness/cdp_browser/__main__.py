@@ -42,17 +42,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     browser_dirs: list[Path] = args.browser_dir
 
     if args.command == 'uninstall-relay':
-        uninstall(browser_dirs)
-        print('Relay uninstalled. Remove the extension itself at chrome://extensions.')
+        removed = uninstall(browser_dirs)
+        print(
+            '\n'.join(['Relay uninstalled. Removed:', *(f'  {path}' for path in removed)])
+            if removed
+            else 'No relay was installed.'
+        )
+        print('Remove the extension itself at chrome://extensions.')
         return 0
     python: str | None = args.python
     try:
-        browsers = install(browser_dirs, python)
+        written = install(browser_dirs, python)
     except (ExtensionError, OSError) as e:
         # An `OSError` is a file or directory that could not be written.
         print(f'Not installed: {e}', file=sys.stderr)
         return 1
-    print(f'Relay registered with {", ".join(browsers)}.')
+    print('\n'.join(['Relay installed. Wrote:', *(f'  {path}' for path in written)]))
     print('Install the Pydantic AI Browser Control extension in the browser if it is not there yet,')
     print("then click the extension's toolbar button to check that it is connected.")
     return 0

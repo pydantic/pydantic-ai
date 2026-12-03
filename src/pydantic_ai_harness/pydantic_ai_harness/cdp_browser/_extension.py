@@ -142,7 +142,7 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> lis
     browser this does not know, or one started with `--user-data-dir`. `python` runs the relay, instead of the
     one `find_python` picks.
 
-    Returns the browsers the relay was registered with.
+    Returns what it wrote: the relay's files, then each browser's manifest, or its registry key on Windows.
     """
     if sys.platform == 'win32' and browser_dirs:  # pragma: no cover
         raise ExtensionError('--browser-dir is not available on Windows, where browsers read the registry.')
@@ -153,7 +153,8 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> lis
         python = str(Path(found or python).absolute())
     directory = state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    shutil.copy(RELAY_SOURCE, directory / 'cdp_relay.py')
+    relay = directory / 'cdp_relay.py'
+    shutil.copy(RELAY_SOURCE, relay)
     wrapper = write_wrapper(directory, python)
     try:
         checked = subprocess.run([str(wrapper), '--check'], check=False).returncode
@@ -171,28 +172,34 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> lis
     }
     manifest_path = directory / f'{HOST}.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+    written = [str(relay), str(wrapper), str(manifest_path)]
     if sys.platform == 'win32':  # pragma: no cover
-        return register_windows(manifest_path)
-    targets = {str(d): d for d in browser_dirs} if browser_dirs else found_browsers()
-    for data_dir in targets.values():
+        return written + register_windows(manifest_path)
+    data_dirs = list(browser_dirs or found_browsers().values())
+    if not data_dirs:
+        raise ExtensionError('No Chromium browser found. Pass its user data directory with --browser-dir.')
+    for data_dir in data_dirs:
         hosts = data_dir / 'NativeMessagingHosts'
         hosts.mkdir(parents=True, exist_ok=True)
         shutil.copy(manifest_path, hosts / manifest_path.name)
-    if not targets:
-        raise ExtensionError('No Chromium browser found. Pass its user data directory with --browser-dir.')
-    return list(targets)
+        written.append(str(hosts / manifest_path.name))
+    return written
 
 
-def uninstall(browser_dirs: Sequence[Path] = ()) -> None:
-    """Remove what `install` wrote."""
+def uninstall(browser_dirs: Sequence[Path] = ()) -> list[str]:
+    """Remove what `install` wrote, and return what was there to remove."""
+    removed: list[str] = []
+    paths = [state_dir() / name for name in ('cdp_relay.py', 'cdp-relay.sh', 'cdp-relay.bat', f'{HOST}.json')]
     if sys.platform == 'win32' and not browser_dirs:  # pragma: no cover
-        unregister_windows()
+        removed += unregister_windows()
     else:
-        for data_dir in browser_dirs or found_browsers().values():
-            (data_dir / 'NativeMessagingHosts' / f'{HOST}.json').unlink(missing_ok=True)
-    directory = state_dir()
-    for name in ('cdp_relay.py', 'cdp-relay.sh', 'cdp-relay.bat', f'{HOST}.json'):
-        (directory / name).unlink(missing_ok=True)
+        data_dirs = browser_dirs or found_browsers().values()
+        paths += [data_dir / 'NativeMessagingHosts' / f'{HOST}.json' for data_dir in data_dirs]
+    for path in paths:
+        if path.exists():
+            path.unlink()
+            removed.append(str(path))
+    return removed
 
 
 def found_browsers() -> dict[str, Path]:
@@ -238,19 +245,24 @@ def register_windows(manifest_path: Path) -> list[str]:  # pragma: no cover
     assert sys.platform == 'win32'
     import winreg
 
-    for key in WINDOWS_BROWSERS.values():
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf'{key}\NativeMessagingHosts\{HOST}') as k:
+    keys = [rf'{key}\NativeMessagingHosts\{HOST}' for key in WINDOWS_BROWSERS.values()]
+    for key in keys:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
             winreg.SetValue(k, '', winreg.REG_SZ, str(manifest_path))
-    return list(WINDOWS_BROWSERS)
+    return [rf'HKEY_CURRENT_USER\{key}' for key in keys]
 
 
-def unregister_windows() -> None:  # pragma: no cover
-    """Delete the registry keys `register_windows` wrote."""
+def unregister_windows() -> list[str]:  # pragma: no cover
+    """Delete the registry keys `register_windows` wrote, and return the ones that were there."""
     assert sys.platform == 'win32'
     import winreg
 
-    for key in WINDOWS_BROWSERS.values():
+    removed: list[str] = []
+    for browser in WINDOWS_BROWSERS.values():
+        key = rf'{browser}\NativeMessagingHosts\{HOST}'
         try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf'{key}\NativeMessagingHosts\{HOST}')
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
         except FileNotFoundError:
-            pass
+            continue
+        removed.append(rf'HKEY_CURRENT_USER\{key}')
+    return removed
