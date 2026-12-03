@@ -31,6 +31,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
     sign_in_now,
+    sign_in_subcommands,
     sign_out_now,
     status as sign_in_status,
     warn_if_signed_out,
@@ -104,7 +105,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
             Command.subcommands(
                 'notion',
                 'Sign in to Notion in the browser, sign out, or show how it connects (/notion login|logout|status).',
-                {'login': lambda: sign_in_now(SIGN_IN), 'logout': self._logout, 'status': self._status},
+                {**sign_in_subcommands(SIGN_IN), 'logout': self._logout, 'status': self._status},
                 default='status',
                 usage='Usage: /notion [login | logout | status] (settings and the key: /plugins configure notion)',
             ),

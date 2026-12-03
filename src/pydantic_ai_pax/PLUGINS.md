@@ -3738,8 +3738,9 @@ menu or a command, and runs use only what is already stored.
   URL on its own line. URLs over 2,048 characters, or with control characters, stay
   plain text.
 - `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
-  `run_subcommand(method, args)` handles the same words inside a command that has
-  more of its own.
+  `sign_in_subcommands(method)` returns that handler dict (accepting a `SignInMethod`
+  or a zero-argument callable returning one) for merging into `Command.subcommands`
+  when a command adds or overrides subcommands of its own.
 - In `on_session_start`, `await warn_if_signed_out(method, host.console)` prints
   how to sign in. Return `method.for_run(build)` (or a per-run capability factory
   that returns `None` while `await is_signed_in(method)` is false) from

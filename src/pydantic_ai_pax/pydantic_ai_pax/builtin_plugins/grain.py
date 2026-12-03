@@ -29,6 +29,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
     sign_in_now,
+    sign_in_subcommands,
     sign_out_now,
     status as sign_in_status,
     warn_if_signed_out,
@@ -156,7 +157,7 @@ class GrainPlugin(Plugin[GrainSettings]):
             'Configure Grain (/grain), or /grain status | key | login | logout.',
             {
                 'key': partial(_grain_key, plugin=self),
-                'login': lambda: sign_in_now(SIGN_IN),
+                **sign_in_subcommands(SIGN_IN),
                 'logout': partial(_grain_logout, plugin=self),
                 'status': partial(_grain_status, plugin=self),
             },

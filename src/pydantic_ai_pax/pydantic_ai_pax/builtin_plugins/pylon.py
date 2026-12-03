@@ -34,7 +34,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, sign_out_now, status, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, sign_in_subcommands, status, warn_if_signed_out
 from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
@@ -200,8 +200,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
                 '(/pylon key, /pylon login|logout, /pylon status).',
                 {
                     'key': self._key_command,
-                    'login': lambda: sign_in_now(SIGN_IN),
-                    'logout': lambda: sign_out_now(SIGN_IN),
+                    **sign_in_subcommands(SIGN_IN),
                     'status': lambda: anyio.to_thread.run_sync(_status, self.config, abandon_on_cancel=True),
                 },
                 default=self.configure,

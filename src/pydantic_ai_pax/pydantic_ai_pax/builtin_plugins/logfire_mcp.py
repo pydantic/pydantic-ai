@@ -41,7 +41,7 @@ from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, status as sign_in_status, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_subcommands, warn_if_signed_out
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 KEY_NAME = 'LOGFIRE_API_KEY'
@@ -92,12 +92,7 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
         return (self._for_run,)
 
     def get_commands(self) -> Sequence[Command]:
-        method = _sign_in(self.settings)
-        handlers = {
-            'login': lambda: sign_in_now(method),
-            'logout': _logout,
-            'status': lambda: anyio.to_thread.run_sync(sign_in_status, method, abandon_on_cancel=True),
-        }
+        handlers = {**sign_in_subcommands(_sign_in(self.settings)), 'logout': _logout}
         usage = 'Usage: /logfire [login | logout | status] (settings and keys: /plugins configure logfire_mcp)'
         command = Command.subcommands(
             'logfire',

@@ -42,7 +42,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
     sign_in_now,
-    sign_out_now,
+    sign_in_subcommands,
     status as sign_in_status,
     warn_if_signed_out,
 )
@@ -195,8 +195,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
                 'posthog',
                 'Show how PostHog connects, or sign in or out in the browser (/posthog login|logout).',
                 {
-                    'login': lambda: sign_in_now(browser(self.host.settings(PostHogSettings))),
-                    'logout': lambda: sign_out_now(browser(self.host.settings(PostHogSettings))),
+                    **sign_in_subcommands(lambda: browser(self.host.settings(PostHogSettings))),
                     'status': lambda: anyio.to_thread.run_sync(
                         _status, self.host.settings(PostHogSettings), abandon_on_cancel=True
                     ),

@@ -24,7 +24,7 @@ from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins import sign_in
 from pydantic_ai_pax.plugins.sign_in import (
@@ -198,6 +198,20 @@ async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await run_subcommand(service, ['key']) is None
     with pytest.raises(ValueError, match=r'Usage: /example \[login \| logout \| status\]'):
         await commands.execute_async('/example key')
+
+    # `sign_in_subcommands` accepts a dynamic callable and merges with custom subcommands.
+    current = [Service(state=False)]
+    merged = Command.subcommands(
+        'dyn',
+        'Dynamic sign-in',
+        {'extra': lambda: 'extra-ok', **sign_in.sign_in_subcommands(lambda: current[0])},
+        default='status',
+    )
+    assert await merged.run(['extra']) == 'extra-ok'
+    assert await merged.run(['status']) == 'Not signed in to Example. Run /example login to sign in.'
+    current[0] = Service(state=True)
+    assert await merged.run(['status']) == 'Signed in to Example.'
+    assert await merged.run(['logout']) == 'Signed out of Example. Run /example login to sign in again.'
 
 
 @pytest.fixture

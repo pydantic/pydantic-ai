@@ -17,7 +17,7 @@ from anyio import to_thread
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.commands import Command, SubcommandHandler
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
@@ -33,6 +33,7 @@ __all__ = (
     'run_subcommand',
     'sign_in_command',
     'sign_in_now',
+    'sign_in_subcommands',
     'sign_out_now',
     'status',
     'wait_for_sign_in',
@@ -160,16 +161,25 @@ async def run_subcommand(method: SignInMethod, args: list[str], dialogs: Dialogs
             return None
 
 
+def sign_in_subcommands(method: SignInMethod | Callable[[], SignInMethod]) -> dict[str, SubcommandHandler]:
+    """Standard `login`, `logout`, and `status` handlers for `Command.subcommands`.
+
+    Pass a zero-argument callable when the `SignInMethod` depends on current plugin settings.
+    """
+    resolve = method if callable(method) else lambda: method
+    return {
+        'login': lambda: sign_in_now(resolve()),
+        'logout': lambda: sign_out_now(resolve()),
+        'status': lambda: to_thread.run_sync(status, resolve(), abandon_on_cancel=True),
+    }
+
+
 def sign_in_command(name: str, method: SignInMethod) -> Command:
     """`/NAME [login | logout | status]`, for a plugin whose command does nothing else."""
     return Command.subcommands(
         name,
         f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
-        {
-            'login': lambda: sign_in_now(method),
-            'logout': lambda: sign_out_now(method),
-            'status': lambda: to_thread.run_sync(status, method, abandon_on_cancel=True),
-        },
+        sign_in_subcommands(method),
         default='status',
     )
 
