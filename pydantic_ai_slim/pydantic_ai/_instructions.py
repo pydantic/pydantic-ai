@@ -171,7 +171,8 @@ async def resolve_instruction_function(
     """Run the instruction function `sourced` was registered as, returning the part it contributes, if any.
 
     An append-mode part is kept when empty so its withdrawal can be recorded. So is an empty part with an id that
-    the function returned itself, which removes its block without a withdrawal (see `update_instruction_history`).
+    the function returned itself, which removes its block without a withdrawal: see
+    `resolve_sourced_instructions_and_removals`.
     """
     result = await _system_prompt.SystemPromptRunner[AgentDepsT, str | InstructionPart](function).run(run_context)
     if isinstance(result, InstructionPart):
@@ -228,7 +229,21 @@ async def resolve_sourced_instructions(
     cache treatment applies only to its own text, while callable instructions are resolved lazily
     against the current `RunContext`.
     """
+    parts, _ = await resolve_sourced_instructions_and_removals(instructions, run_context)
+    return parts
+
+
+async def resolve_sourced_instructions_and_removals(
+    instructions: Sequence[SourcedInstruction[AgentDepsT]], run_context: RunContext[AgentDepsT]
+) -> tuple[list[InstructionPart], frozenset[InstructionId]]:
+    """Resolve authored instructions like `resolve_sourced_instructions`, with the ids of the blocks they remove.
+
+    An instruction function that returns an empty rewrite-mode part with an id removes its block (see
+    `update_instruction_history`). The part itself is left out, as any empty rewrite-mode part is, so hooks and models
+    only ever see parts with content or append-mode ones.
+    """
     context = _ResolveInstructionsContext()
+    removed: set[InstructionId] = set()
     for sourced in instructions:
         instruction = sourced.instruction
         if isinstance(instruction, InstructionPart):
@@ -243,12 +258,15 @@ async def resolve_sourced_instructions(
                 run_context if sourced.owner is None else run_context._attributed_to(sourced.owner),  # pyright: ignore[reportPrivateUsage]
             )
         ) is not None:
+            if part.id is not None and part.on_change != 'append' and not part.content:
+                removed.add(part.id)
+                continue
             if context.group:
                 context.pending_parts.append(part)
             else:
                 context.parts.append(part)
     _flush_instruction_group(context)
-    return context.parts
+    return context.parts, frozenset(removed)
 
 
 @dataclass
@@ -928,6 +946,7 @@ def update_instruction_history(
     instructions: list[InstructionPart] | None,
     targets: Sequence[ModelRequest],
     *,
+    removed: Collection[InstructionId] = (),
     rewrites_outside_prefix: bool = False,
 ) -> list[InstructionPart] | None:
     """Preserve the instruction prefix and append changed instruction blocks to the outgoing request.
@@ -941,9 +960,13 @@ def update_instruction_history(
 
     With `rewrites_outside_prefix`, for a model that reads the dynamic rewrite-mode blocks outside the cached
     prefix, a change to one of them doesn't move the prefix, so the window continues.
+
+    `removed` are the ids of the blocks taken out of the instructions rather than withdrawn, as
+    `resolve_sourced_instructions_and_removals` returns them: the model reads what a fresh run would send it rather
+    than the block's earlier text and a withdrawal. `ModelInstructions` removes its block for a model it has no text
+    for. A block that's left out without being removed is withdrawn instead.
     """
-    removed, kept = _split_removed_blocks(instructions or [])
-    normalized = _normalize_append_parts(kept)
+    normalized = _normalize_append_parts(instructions or [])
     baseline = instruction_window(messages)
 
     recorded = _recorded_instruction_values(messages, baseline) if baseline is not None else None
@@ -982,23 +1005,6 @@ def update_instruction_history(
     return prefix
 
 
-def _split_removed_blocks(parts: Sequence[InstructionPart]) -> tuple[set[InstructionId], list[InstructionPart]]:
-    """The ids of the blocks `parts` remove, and the other parts.
-
-    An empty rewrite-mode part with an id takes its block out of the instructions, so the model reads what a fresh
-    run would send it rather than the block's earlier text and a withdrawal: `ModelInstructions` returns one for a
-    model it has no text for. A block that's left out is withdrawn instead.
-    """
-    removed: set[InstructionId] = set()
-    kept: list[InstructionPart] = []
-    for part in parts:
-        if part.id is not None and part.on_change != 'append' and not part.content:
-            removed.add(part.id)
-        else:
-            kept.append(part)
-    return removed, kept
-
-
 def _stays_in_window(
     baseline: InstructionBaselinePart,
     normalized: Sequence[InstructionPart],
@@ -1015,7 +1021,8 @@ def _stays_in_window(
     A block a loaded capability holds that the prefix now carries, because the capability is eager, changes owner
     at a new window's baseline, so its changes from then on are the prefix's.
     """
-    if any(recorded.get(instruction_id) is not None for instruction_id in removed):
+    present = {part.id for part in normalized}
+    if any(recorded.get(block_id) is not None for block_id in removed if block_id not in present):
         return False
     takes_over = any(
         part.on_change == 'append' and _loaded_block_capability_id(part.id) in loaded for part in normalized

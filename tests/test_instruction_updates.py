@@ -945,6 +945,27 @@ async def test_instruction_updates_empty_rewrite_part_never_sent_keeps_the_windo
     assert request.instructions == 'Base\n\nMonday'
 
 
+async def test_instruction_updates_empty_rewrite_part_is_not_an_instruction_part():
+    """An empty rewrite-mode part with an id is left out of the parts hooks and models get, as any empty part is."""
+    seen: list[list[InstructionPart] | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_request_parameters.instruction_parts)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None))
+
+    @agent.instructions(name='state')
+    def state() -> InstructionPart:
+        return InstructionPart(content='', on_change='rewrite')
+
+    result = await agent.run('Hi')
+    assert seen == [None]
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions is None
+
+
 async def test_instruction_updates_empty_baseline_keeps_other_block_positions():
     agent = Agent(
         TestModel(custom_output_text='ok'),

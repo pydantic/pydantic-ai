@@ -301,6 +301,31 @@ def test_a_switch_to_no_text_rewrites_the_block_away() -> None:
     assert switch_models(start='gpt-6-luna', to='gemini-3-pro') == snapshot((None, []))
 
 
+@pytest.mark.moves_cache_prefix(reason='a model with no text gets the instructions a fresh run on it would')
+def test_a_removed_block_is_not_an_instruction_part() -> None:
+    """The removal is recorded in history, but hooks and the model never see an empty part for the removed block."""
+    spy = InstructionSpy()
+    agent = Agent(
+        deps_type=type(None),
+        instructions='Be brief.',
+        capabilities=[ModelInstructions[None]({'gpt-6*': 'GPT-6'}), spy],
+    )
+    first = agent.run_sync('Hi', model=FunctionModel(Recorder(), model_name='gpt-6-luna'))
+    recorder = Recorder()
+    second = agent.run_sync(
+        'Again', message_history=first.all_messages(), model=FunctionModel(recorder, model_name='gemini-3-pro')
+    )
+
+    assert spy.seen == snapshot(
+        [[('agent', 'Be brief.'), ('capability:model_instructions:text', 'GPT-6')], [('agent', 'Be brief.')]]
+    )
+    assert recorder.texts == [['Be brief.']]
+    request = second.new_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert not any(isinstance(part, InstructionDeltaPart) for part in request.parts)
+    assert request.instructions == 'Be brief.'
+
+
 def test_a_switch_from_no_text_to_some_text() -> None:
     """A model that matches after one that didn't gets its text."""
     assert switch_models(start='gemini-3-pro', to='claude-opus-5-5') == snapshot(('Claude', []))
