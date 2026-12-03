@@ -2,9 +2,8 @@
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
 construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
-doesn't replay the way it ran. Every case's toolsets now carry an `id`, so an id-less toolset, which Temporal
-refuses when the agent is built, would fail the module-scoped fixture and so every case in this module, not just
-its own. Each case in
+doesn't replay the way it ran. Any case that Temporal refuses at construction (`UserError`) is recorded per case
+and checked against `DURABLE_TEMPORAL.exempt` via `assert_holds`. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
@@ -25,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, UserError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -55,6 +54,8 @@ _RUNNER = UnsandboxedWorkflowRunner()
 
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, which the workflow runs by case name; `temporal` builds them."""
+_BUILD_ERRORS: dict[str, str] = {}
+"""Agent construction refusals (`UserError`) recorded per case so `assert_holds` verifies exemptions."""
 
 
 @workflow.defn(failure_exception_types=[Exception])
@@ -86,15 +87,18 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
         if not (DURABLE_TEMPORAL.applies(name, case) and installed(name)):
             continue
         assert case.calls is not None
-        _AGENTS[name] = Agent(
-            one_call_per_response(case.calls.made, case.calls.model_profile),
-            name=f'{name}_agent',
-            deps_type=type(None),
-            capabilities=[
-                *build_case(name, tmp_path_factory.mktemp(name)),
-                TemporalDurability[None](activity_config=_activity_config()),
-            ],
-        )
+        try:
+            _AGENTS[name] = Agent(
+                one_call_per_response(case.calls.made, case.calls.model_profile),
+                name=f'{name}_agent',
+                deps_type=type(None),
+                capabilities=[
+                    *build_case(name, tmp_path_factory.mktemp(name)),
+                    TemporalDurability[None](activity_config=_activity_config()),
+                ],
+            )
+        except UserError as error:
+            _BUILD_ERRORS[name] = str(error)
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
         async with Worker(
@@ -106,10 +110,13 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
         ):
             yield _Temporal(client)
     _AGENTS.clear()
+    _BUILD_ERRORS.clear()
 
 
 async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], Counter[str]]) -> list[str]:
     """How the case of `name` breaks `DURABLE_TEMPORAL`."""
+    if name in _BUILD_ERRORS:
+        return [f'agent construction refused: {_BUILD_ERRORS[name]}']
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = f'{name}-{uuid.uuid4()}'
