@@ -129,7 +129,10 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
     def _docs_toolset(self) -> PydanticAIDocsToolset[AgentDepsT]:
         if self._toolset is None:
             self._toolset = _CapabilityDocsToolset[AgentDepsT](
-                run_cache=self._run_cache, local_docs_path=self._resolved_local_path, remote_ref=self.remote_ref
+                run_cache=self._run_cache,
+                local_docs_path=self._resolved_local_path,
+                remote_ref=self.remote_ref,
+                id=self.id,
             )
         return self._toolset
 
@@ -157,8 +160,9 @@ class _CapabilityDocsToolset(PydanticAIDocsToolset[AgentDepsT]):
         run_cache: Callable[[RunContext[AgentDepsT]], dict[PydanticAIDocsTopic, str] | None],
         local_docs_path: Callable[[], Path | None],
         remote_ref: str | None,
+        id: str | None,
     ) -> None:
-        super().__init__(local_docs_path=None, cache=None, remote_ref=remote_ref)
+        super().__init__(local_docs_path=None, cache=None, remote_ref=remote_ref, id=id)
         self._get_run_cache = run_cache
         self._get_local_docs_path = local_docs_path
 
