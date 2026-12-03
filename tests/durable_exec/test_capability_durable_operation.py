@@ -3996,7 +3996,7 @@ async def test_wrapper_toolset_leaf_of_methods_of_a_per_run_instance_is_refused(
     assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
 
 
-def _schema_tool(**kwargs: Any) -> str:
+def _schema_tool(**kwargs: str) -> str:
     return 'schema'  # pragma: no cover
 
 

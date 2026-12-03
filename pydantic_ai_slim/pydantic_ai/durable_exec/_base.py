@@ -254,12 +254,15 @@ def _same_wrapper_leaf(run_leaf: AbstractToolset[Any], registered: AbstractTools
     """
     if run_leaf is registered:
         return True
-    if type(run_leaf) is not type(registered) or not isinstance(run_leaf, FunctionToolset):
+    if (
+        type(run_leaf) is not type(registered)
+        or not isinstance(run_leaf, FunctionToolset)
+        or not isinstance(registered, FunctionToolset)
+    ):
         return False
-    registered_function_toolset = cast(FunctionToolset[Any], registered)
-    run_tools, registered_tools = run_leaf.tools, registered_function_toolset.tools
+    run_tools, registered_tools = run_leaf.tools, registered.tools
     return (
-        _same_attributes(vars(run_leaf), vars(registered_function_toolset), exclude=_COMPARED_SEPARATELY)
+        _same_attributes(vars(run_leaf), vars(registered), exclude=_COMPARED_SEPARATELY)
         and run_tools.keys() == registered_tools.keys()
         and all(_same_tool(tool, registered_tools[name]) for name, tool in run_tools.items())
     )
@@ -298,11 +301,11 @@ def _same_tool(tool: Tool[Any], registered: Tool[Any]) -> bool:
     )
 
 
-def _field_values(tool: Tool[Any]) -> dict[str, Any]:
+def _field_values(tool: Tool[Any]) -> dict[str, object]:
     return {field.name: getattr(tool, field.name) for field in fields(tool)}
 
 
-def _same_attributes(values: dict[str, Any], registered: dict[str, Any], *, exclude: frozenset[str]) -> bool:
+def _same_attributes(values: dict[str, object], registered: dict[str, object], *, exclude: frozenset[str]) -> bool:
     """Whether the values compare equal: a function only to itself, a method to one of the same object and function."""
     names = values.keys() - exclude
     return names == registered.keys() - exclude and all(values[name] == registered[name] for name in names)
