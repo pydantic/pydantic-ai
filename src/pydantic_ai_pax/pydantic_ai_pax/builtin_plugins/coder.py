@@ -25,20 +25,34 @@ from pydantic import (
 )
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityOrdering,
+    CombinedCapability,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import (
+    FallbackCompaction,
+    RelevanceCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
@@ -112,6 +126,10 @@ def _expand_home(value: str, *, home: Path) -> str:
     return (home / value[2:]).as_posix() if value.startswith('~/') else value
 
 
+def _is_clean_name(value: str) -> bool:
+    return bool(value) and value == value.strip() and value.isprintable()
+
+
 class CoderSettings(BaseModel):
     """Validated coding preferences, including explicitly selected agent folders."""
 
@@ -132,7 +150,10 @@ class CoderSettings(BaseModel):
     )
     delegate_models: dict[str, DelegateModel] = Field(
         default_factory=dict,
-        description='With Sub-agents enabled, offer named models or saved chains to delegate_task.',
+        description=(
+            'With Sub-agents enabled, offer named models or saved chains to delegate_task, '
+            'in place of the saved /model list.'
+        ),
     )
     review_agent: bool = Field(
         default=False,
@@ -173,7 +194,7 @@ class CoderSettings(BaseModel):
     @classmethod
     def valid_skill_names(cls, values: list[str]) -> list[str]:
         for value in values:
-            if not value or value != value.strip() or not value.isprintable():
+            if not _is_clean_name(value):
                 raise ValueError('Skill names must be nonempty, without surrounding whitespace or control characters.')
         # Harness compares skill names after NFKC normalization, so a name typed another way still matches.
         return [unicodedata.normalize('NFKC', value) for value in values]
@@ -182,7 +203,7 @@ class CoderSettings(BaseModel):
     @classmethod
     def valid_delegate_keys(cls, values: dict[str, DelegateModel]) -> dict[str, DelegateModel]:
         for key in values:
-            if not key or key != key.strip() or not key.isprintable():
+            if not _is_clean_name(key):
                 raise ValueError('Delegate model keys must be nonempty, without surrounding whitespace or controls.')
         return values
 
@@ -382,6 +403,21 @@ class _ProjectSkills(WrapperCapability[DepsT]):
         return await super().for_run(ctx)
 
 
+@dataclass
+class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
+    """Order `WrapUpAtLimits` after history compaction so summary requests count before it decides.
+
+    The `WrapUpAtLimits` sits in a group rather than a subclass, so core still sees a plain
+    `WrapUpAtLimits` and combines it with another `WrapUpAtLimits` bound on the agent instead of
+    rejecting a class-crossing `id`.
+    """
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(
+            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
+        )
+
+
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -403,13 +439,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
+        self._saved_models: tuple[str, ...] = ()
 
     async def prepare(self) -> None:
-        """Read the skill folders once, for the `/skill-name` commands and the notices shown at load.
+        """Read the saved models and the skill folders once, for the delegate menu, the `/skill-name` commands, and load notices.
 
         The model's catalog is read again at the start of every run, so it lists a skill added since;
         its command arrives when the plugin loads again.
         """
+        self._saved_models = await self._offered_models()
         directory = self.host.workspace
         # The session's directory itself stays relative, resolved by the workspace as before.
         _, *parents = await anyio.to_thread.run_sync(repository_directories, directory)
@@ -442,42 +480,51 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         # the skill folders, so naming them at every launch would be a warning nobody can act on.
         self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
 
-    def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+    async def _offered_models(self) -> tuple[str, ...]:
+        """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
+
+        Empty when `delegate_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
+        `/reload` or a new session reads them.
+        """
+        database = self.host.settings_database
+        if self.settings.delegate_models or not self.settings.sub_agents or database is None:
+            return ()
+        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
+        names = [name for name in names if _is_clean_name(name)]
+        try:
+            configured = self.host.setting('model')
+        except KeyError:
+            configured = None
+        active = configured if isinstance(configured, str) else await self.host.default_model_name()
+        return tuple(names) if any(name != active for name in names) else ()
+
+    def _sub_agents(self) -> bool | SubAgents[DepsT]:
         settings = self.settings
-        custom_delegation = bool(settings.delegate_models) or settings.review_agent
-        coder = Coder[DepsT](
-            instructions=settings.instructions,
-            unrestricted_filesystem=settings.unrestricted_filesystem,
-            workspace=settings.workspace,
-            repo_context=settings.repo_context,
-            sub_agents=settings.sub_agents and not custom_delegation,
-            agent_folders=settings.folders(home=Path.home()) or None,
-            task_control=TaskControl()
-            if settings.sub_agents and settings.task_control and not custom_delegation
-            else None,
-        )
-        capabilities: list[AgentCapability[DepsT]] = [coder]
-        if settings.sub_agents and custom_delegation:
+        if not settings.sub_agents or not (settings.delegate_models or self._saved_models or settings.review_agent):
+            return settings.sub_agents
+        agents: list[SubAgent[object]] = []
+        if settings.review_agent:
+            reviewer = Agent(
+                deps_type=object,
+                name=REVIEW_AGENT_NAME,
+                description='Review code and proposed changes with read-only file tools.',
+                instructions=(
+                    'Read the repository instructions in your workspace. '
+                    'Review the code or changes described in the task. '
+                    'Return actionable findings with file paths.'
+                ),
+                capabilities=[
+                    FileSystem[object](read_only=True),
+                    RepoContext[object](walk_up='repo_root'),
+                    NON_STRICT_SCHEMAS,
+                ],
+            )
+            agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
+        if settings.delegate_models:
+            # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
-            agents: list[SubAgent[object]] = []
-            if settings.review_agent:
-                reviewer = Agent(
-                    deps_type=object,
-                    name=REVIEW_AGENT_NAME,
-                    description='Review code and proposed changes with read-only file tools.',
-                    instructions=(
-                        'Read the repository instructions in your workspace. '
-                        'Review the code or changes described in the task. '
-                        'Return actionable findings with file paths.'
-                    ),
-                    capabilities=[
-                        FileSystem[object](read_only=True),
-                        RepoContext[object](walk_up='repo_root'),
-                        NON_STRICT_SCHEMAS,
-                    ],
-                )
-                agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
             models: dict[str, ModelOption] = {
                 key: ModelOption(
                     option.model,
@@ -486,20 +533,39 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 )
                 for key, option in settings.delegate_models.items()
             }
-            capabilities.append(
-                SubAgents[DepsT](
-                    agents=agents,
-                    models=models,
-                    include_self=True,
-                    agent_folders=settings.folders(home=Path.home()) or None,
-                    task_control=TaskControl() if settings.task_control else None,
-                    workspace_resolver=review_workspace if settings.review_agent else None,
-                    shared_capabilities=[
-                        SessionModels[DepsT](self._resolve_delegate_model),
-                        ModelDefaults[DepsT](self.host.model_settings),
-                    ],
-                )
-            )
+        else:
+            models = {name: ModelOption(name) for name in self._saved_models}
+        return SubAgents[DepsT](
+            agents=agents,
+            models=models,
+            include_self=True,
+            agent_folders=settings.folders(home=Path.home()) or None,
+            task_control=TaskControl() if settings.task_control else None,
+            workspace_resolver=review_workspace if settings.review_agent else None,
+            shared_capabilities=[
+                SessionModels[DepsT](self._resolve_delegate_model),
+                ModelDefaults[DepsT](self.host.model_settings),
+            ],
+        )
+
+    def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        settings = self.settings
+        sub_agents = self._sub_agents()
+        coder = Coder[DepsT](
+            instructions=settings.instructions,
+            unrestricted_filesystem=settings.unrestricted_filesystem,
+            workspace=settings.workspace,
+            repo_context=settings.repo_context,
+            sub_agents=sub_agents,
+            agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
+            task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+            detect_loops=False,
+            wrap_up_at_limits=False,
+        )
+        capabilities: list[AgentCapability[DepsT]] = [
+            coder,
+            _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
+        ]
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)

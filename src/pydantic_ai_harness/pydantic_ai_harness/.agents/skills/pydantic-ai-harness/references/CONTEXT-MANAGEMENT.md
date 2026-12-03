@@ -5,9 +5,10 @@ the compaction family (edit history before each request, including `ResetCompact
 down to the task and points the model at a `WorkLog`), `ToolOutputLimits` (shrink or spill big
 tool returns when they are produced), `ToolBridge` (a fixed tool list in front of many tools),
 `WarnOnCacheBusts` (observe cache collapses), `LabelCrossModelHistory` (label turns another model
-wrote), and the media stores `StepPersistence` uses. None needs an extra, except `MongoMediaStore`,
-which needs `pydantic-ai-harness[mongodb]` (`PostgresMediaStore` takes your own `asyncpg` pool and
-needs no harness extra). All compaction strategies keep tool-call / tool-return pairs intact, and
+wrote), `ConvertFiles` (convert images the serving model rejects into JPEG or PNG), and the media
+stores `StepPersistence` uses. None needs an extra, except `ConvertFiles`
+(`pydantic-ai-harness[convert-files]`) and `MongoMediaStore` (`pydantic-ai-harness[mongodb]`;
+`PostgresMediaStore` takes your own `asyncpg` pool and needs no harness extra). All compaction strategies keep tool-call / tool-return pairs intact, and
 their edits persist into the run's message history.
 Across runs, `result.conversation` holds the uncompacted history (so a `ConversationStore` keeps every
 message) and is compacted again on the next run, an extra summarizer call for LLM-backed strategies;
@@ -33,6 +34,7 @@ message) and is compacted again on the next run, an extra summarizer call for LL
 | Cache hit rate drops / costs jump with no error | `WarnOnCacheBusts` |
 | Many or changing tools (several MCP servers) bust the cached tool list | `ToolBridge` |
 | The model switched mid-conversation and treats the old model's answers as its own | `LabelCrossModelHistory` |
+| The model rejects images in prompts or tool results (HEIC, AVIF, BMP, TIFF) | `ConvertFiles` |
 | OpenAI Responses or Anthropic only, server-side compaction is fine | core `OpenAICompaction` / `AnthropicCompaction` |
 | Need exact details compaction dropped | `ConversationSearch` (see KNOWLEDGE-AND-MEMORY.md) |
 
@@ -174,7 +176,7 @@ message is dropped: an oversized message has its tool output cut instead. The sp
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `incremental=True` (update the previous summary rather than
-re-summarize), `keep_user_messages=False`, `tool_return_max_chars=500`, `summary_prompt` (must
+re-summarize), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
 contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
 and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
@@ -195,7 +197,7 @@ catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai
 
 ### `RelevanceCompaction`
 
-`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, id='relevance_compaction')`:
+`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, judge_capabilities=(), id='relevance_compaction')`:
 `model`, the judge, is required: a decision model (`'system-one:<model>'`, `'typesafe:jev-latest'`) or any
 model with structured output, or a `FallbackModel` of both. Each older step (a response and the
 requests answering it) gets one judge request with two questions, `needed_verbatim` and
@@ -203,9 +205,11 @@ requests answering it) gets one judge request with two questions, `needed_verbat
 trigger), the rest are reduced by `still_matters` rank (summarized when `summarizer` is a
 `SummarizingCompaction`, whose trigger is ignored and can be omitted; otherwise tool
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
-are never dropped. All judge requests of one compaction count as one request; judgements are cached
-per instance by task and step. Judge errors propagate: wrap in `FallbackCompaction`. As a
-`TieredCompaction` tier, set `target_tokens` explicitly.
+are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
+capabilities do not run on judge requests; built once at construction, rebuilt by `with_focus`). All
+judge requests of one compaction count as one request; judgements are cached per instance by task and
+step. Judge errors propagate: wrap in `FallbackCompaction`. As a `TieredCompaction` tier, set
+`target_tokens` explicitly.
 
 ### `ClampOversizedMessages`
 
@@ -576,6 +580,32 @@ all count as the current model, but history a `FallbackModel` wrote carries its 
 candidate continuing it on its own is told; under `ModelFallback` the notice is decided again for each candidate
 tried.
 
+## ConvertFiles
+
+Converts each image in a user prompt or tool result whose media type the serving model's profile leaves out of
+`supported_image_media_types`: HEIC, HEIF and AVIF to JPEG, anything else to PNG, or to whichever of the two the
+profile lists (a profile listing neither leaves the image as it is). Runs in `prepare_model_request`, per attempt,
+so `ModelFallback` candidates are judged on their own profile; a `FallbackModel` is skipped, as is a profile with no
+`supported_image_media_types` or `supports_image_input=False`. The request carries the copy; history keeps the
+original. A corrupt file, a format outside the raster allowlist (HEIF, AVIF, BMP, TIFF, GIF, JPEG, PNG, WebP) or an image over `max_pixels` (default 25 million) is sent as it was. URLs, audio, video and resizing are out of scope. Needs the
+`convert-files` extra (Pillow and `pillow-heif`): `uv add "pydantic-ai-harness[convert-files]"`.
+
+```python {test="skip"}
+from pydantic_ai.capabilities import FileUnderstanding
+
+from pydantic_ai_harness import ConvertFiles
+
+capabilities = [
+    ConvertFiles(max_cached=128, max_cached_bytes=64 << 20, max_pixels=25_000_000),
+    FileUnderstanding(fallback_subagent_model='openai:gpt-6.1-sol'),
+]
+```
+
+`ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
+images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
+conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+
 ## Media externalization (not a capability)
 
 `pydantic_ai_harness.media` holds content-addressed stores (`FileMediaStore`, `SqliteMediaStore`,
@@ -600,5 +630,6 @@ Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabil
 - https://pydantic.dev/docs/ai/harness/tool-bridge/
 - https://pydantic.dev/docs/ai/harness/warn-on-cache-busts/
 - https://pydantic.dev/docs/ai/harness/label-cross-model-history/
+- https://pydantic.dev/docs/ai/harness/convert-files/
 - https://pydantic.dev/docs/ai/harness/media/
 - https://pydantic.dev/docs/ai/capabilities/compaction/

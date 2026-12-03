@@ -23,6 +23,8 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.step_persistence import conversations as conversations_store
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -585,3 +587,62 @@ async def test_exit_cancels_running_forks(tmp_path: Path, monkeypatch: pytest.Mo
         store=SettingsStore(tmp_path / 'config.db'),
     )
     assert 'fork #1 cancelled after' in output.getvalue()
+
+
+async def test_fork_retries_a_locked_end_of_turn_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `/fork` whose end-of-turn save is locked out retries it before finishing, saving the full turn."""
+    monkeypatch.setattr(conversations_store, '_BUSY_TIMEOUT_SECONDS', 0.01)
+    output = io.StringIO()
+    other: sqlite3.Connection | None = None
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        assert other is not None
+        # Hold the database lock as the fork's turn ends; release it once that save fails so the retry saves.
+        await anyio.to_thread.run_sync(other.execute, 'BEGIN IMMEDIATE')
+        yield 'forked answer'
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    conversations = shell.session.conversations
+    assert conversations is not None
+    other = sqlite3.connect(conversations.database, isolation_level=None, check_same_thread=False)
+    real_save = conversations.save
+    locked_once = False
+
+    async def save_then_unlock(
+        *, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        nonlocal locked_once
+        try:
+            return await real_save(summary=summary, messages=messages)
+        except sqlite3.OperationalError:
+            locked_once = True
+            await anyio.to_thread.run_sync(other.execute, 'COMMIT')
+            raise
+
+    monkeypatch.setattr(conversations, 'save', save_then_unlock)
+    try:
+        await shell.commands.execute_async('/fork check this')
+        (record,) = shell.forks.records
+        await record.task
+    finally:
+        other.close()
+        await shell.close('exit')
+
+    assert locked_once
+    assert record.status == 'done'
+    assert record.session_id is not None
+    saved = await conversations.get(conversation_id=record.session_id)
+    assert saved.summary.outcome == 'completed'
+    assert len(saved.messages) == 2
+    assert 'forked answer' in output.getvalue()
