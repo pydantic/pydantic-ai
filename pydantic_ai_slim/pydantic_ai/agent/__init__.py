@@ -191,7 +191,7 @@ from .abstract import (
 from .spec import (
     AgentSpec,
     CapabilityNamespace,
-    CapabilityPolicy,
+    SpecPolicy,
     get_capability_registry as get_capability_registry,  # re-exported, as it always was
 )
 from .wrapper import WrapperAgent
@@ -1316,7 +1316,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1344,7 +1344,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1371,7 +1371,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1400,7 +1400,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1428,7 +1428,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1464,9 +1464,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             capability_namespace: Where the spec's capability names resolve to classes, beyond the
                 built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
                 See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
-            capability_policy: Which capabilities the spec may load, and with which arguments, for a
+            spec_policy: Which capabilities the spec may load, and with which arguments, for a
                 spec from someone you trust less than your own code. `None` allows everything the
-                namespace resolves. See [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy].
+                namespace resolves. See [`SpecPolicy`][pydantic_ai.agent.SpecPolicy].
             model: Override the model from the spec.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
@@ -1507,7 +1507,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         all_capabilities: list[AgentCapability[Any]] = list(
             _capabilities_from_spec(
-                validated_spec, custom_capability_types, template_context, capability_namespace, capability_policy
+                validated_spec, custom_capability_types, template_context, capability_namespace, spec_policy
             )
         )
         if capabilities:
@@ -1549,7 +1549,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1578,7 +1578,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1606,7 +1606,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1636,7 +1636,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1665,7 +1665,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
-        capability_policy: CapabilityPolicy | None = None,
+        spec_policy: SpecPolicy | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1700,7 +1700,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
             capability_namespace=capability_namespace,
-            capability_policy=capability_policy,
+            spec_policy=spec_policy,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -6332,7 +6332,7 @@ def _capabilities_from_spec(
     custom_capability_types: Sequence[type[AbstractCapability[Any]]],
     template_context: dict[str, Any],
     capability_namespace: CapabilityNamespace | None,
-    capability_policy: CapabilityPolicy | None,
+    spec_policy: SpecPolicy | None,
 ) -> list[AbstractCapability[Any]]:
     """Instantiate capabilities from an AgentSpec using the capability registry.
 
@@ -6351,7 +6351,7 @@ def _capabilities_from_spec(
         return cap_cls.from_spec(*args, **kwargs)
 
     # Set context so nested from_spec calls (e.g. PrefixTools) can reuse the registry
-    ctx = _agent_spec.CapabilitySpecContext(registry=registry, instantiate=_instantiate_cap, policy=capability_policy)
+    ctx = _agent_spec.CapabilitySpecContext(registry=registry, instantiate=_instantiate_cap, policy=spec_policy)
     token = _agent_spec.capability_spec_context.set(ctx)
     try:
         return [ctx.load(cap_spec) for cap_spec in spec.capabilities]

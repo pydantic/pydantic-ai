@@ -80,7 +80,7 @@ For more control over spec loading, use [`AgentSpec.from_file`][pydantic_ai.agen
 
 A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on.
 
-Load specs only from sources you trust. A spec from anywhere else isn't safe to pass to `Agent.from_spec` or `Agent.from_file` as it is: check every entry in its `capabilities`, name and arguments, such as an `MCP` server URL, or pass a [capability policy](#limiting-what-a-spec-may-load) that excludes the capabilities that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call or run commands, as `CapabilityPolicy.strict()` does. A policy covers capabilities only; the model, instructions and other fields of the spec are still yours to check.
+Load specs only from sources you trust. A spec from anywhere else isn't safe to pass to `Agent.from_spec` or `Agent.from_file` as it is: check every entry in its `capabilities`, name and arguments, such as an `MCP` server URL, or pass a [spec policy](#limiting-what-a-spec-may-load) that excludes the capabilities that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call or run commands, as `SpecPolicy.strict()` does. A policy covers capabilities only; the model, instructions and other fields of the spec are still yours to check. It's a configuration aid that narrows what a spec can load, not a security boundary.
 
 ## Template strings
 
@@ -156,26 +156,26 @@ A namespace decides which classes a spec can name, not which arguments it can gi
 
 ### Limiting what a spec may load
 
-A namespace says what each name means; a [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy] in `capability_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `CapabilityPolicy.strict()` allows the built-in capabilities that only shape the model's requests, such as `Thinking`, `Caching` and `PrefixTools`. It leaves out the ones that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call (`ModelFallback`, `FileUnderstanding`, `ImageGeneration`, `XSearch`), run commands on this machine (`LocalWorkspace`, `WindowsWorkspace`) or decide where traces go (`Instrumentation`):
+A namespace says what each name means; a [`SpecPolicy`][pydantic_ai.agent.SpecPolicy] in `spec_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `SpecPolicy.strict()` allows the built-in capabilities that only shape the model's requests, such as `Thinking`, `Caching` and `PrefixTools`. It leaves out the ones that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call (`ModelFallback`, `FileUnderstanding`, `ImageGeneration`, `XSearch`), run commands on this machine (`LocalWorkspace`, `WindowsWorkspace`) or decide where traces go (`Instrumentation`):
 
-```python {title="capability_policy_strict.py"}
-from pydantic_ai import Agent, CapabilityPolicy
+```python {title="spec_policy_strict.py"}
+from pydantic_ai import Agent, SpecPolicy
 
 agent = Agent.from_spec(
     {
         'model': '{{ openai:medium }}',
         'capabilities': [{'Thinking': {'effort': 'high'}}],
     },
-    capability_policy=CapabilityPolicy.strict(),
+    spec_policy=SpecPolicy.strict(),
 )
 ```
 
 To allow more, pass `allow` patterns for the `module:attribute` targets that names may resolve to, and `config` checks for each capability's arguments by name. For example, to allow `MCP` on top of the strict built-ins, but only for the servers you trust:
 
-```python {title="capability_policy.py"}
+```python {title="spec_policy.py"}
 from typing import Any
 
-from pydantic_ai import Agent, CapabilityPolicy
+from pydantic_ai import Agent, SpecPolicy
 
 
 def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -184,7 +184,7 @@ def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
-policy = CapabilityPolicy.strict(
+policy = SpecPolicy.strict(
     allow=['pydantic_ai.capabilities:MCP'],
     config={'MCP': corporate_mcp_only},
 )
@@ -194,11 +194,11 @@ agent = Agent.from_spec(
         'model': '{{ openai:medium }}',
         'capabilities': [{'MCP': {'url': 'https://mcp.corp.example/search'}}],
     },
-    capability_policy=policy,
+    spec_policy=policy,
 )
 ```
 
-In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A pattern that covers a whole package, like `pydantic_ai.capabilities:*` or `pydantic_ai_harness.**:*`, allows everything in it, including capabilities that reach the network or run commands, so start a narrow policy from `CapabilityPolicy.strict()` and add only what you've checked. To start from nothing instead, construct `CapabilityPolicy(allow=[...], config={...})` directly. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
+In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A pattern that covers a whole package, like `pydantic_ai.capabilities:*` or `pydantic_ai_harness.**:*`, allows everything in it, including capabilities that reach the network or run commands, so start a narrow policy from `SpecPolicy.strict()` and add only what you've checked. To start from nothing instead, construct `SpecPolicy(allow=[...], config={...})` directly. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
 
 A `config` check can be a function, which gets the arguments as a dict and returns the ones to use, or raises a `ValueError` or `TypeError` to refuse them. Or it can be a Pydantic model, which validates them: all of its fields, defaults included, are what the capability gets, so a field defaulting to `None` passes `None`. A positional argument reaches the check under its parameter name. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP` whichever target it's loaded from. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
 

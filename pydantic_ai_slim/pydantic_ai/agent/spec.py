@@ -35,7 +35,7 @@ from pydantic_ai.template import TemplateStr
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
-__all__ = ['CapabilityNamespace', 'CapabilityPolicy', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
+__all__ = ['CapabilityNamespace', 'SpecPolicy', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
 
 DEFAULT_SCHEMA_PATH_TEMPLATE = './{stem}_schema.json'
 """Default template for schema file paths, where {stem} is replaced with the spec filename stem."""
@@ -320,16 +320,16 @@ class CapabilityNamespace:
 
 
 CapabilityArgumentCheck: TypeAlias = 'type[BaseModel] | Callable[[dict[str, Any]], dict[str, Any]]'
-"""What a `CapabilityPolicy` checks a capability's spec arguments with: see `CapabilityPolicy.config`."""
+"""What a `SpecPolicy` checks a capability's spec arguments with: see `SpecPolicy.config`."""
 
 
 @dataclass(frozen=True, kw_only=True)
-class CapabilityPolicy:
+class SpecPolicy:
     """Which capabilities an agent spec may load, and with which arguments, for the code loading it.
 
     A [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace] decides what each capability name in
     a spec means; a policy decides what the caller allows, so one process can load specs from callers it
-    trusts differently. Pass it as `capability_policy` to
+    trusts differently. Pass it as `spec_policy` to
     [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or
     [`Agent.from_file`][pydantic_ai.agent.Agent.from_file]. It applies to every capability in the spec,
     including ones nested in another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools]
@@ -364,7 +364,7 @@ class CapabilityPolicy:
     @classmethod
     def strict(
         cls, *, allow: Sequence[str] = (), config: Mapping[str, CapabilityArgumentCheck] | None = None
-    ) -> CapabilityPolicy:
+    ) -> SpecPolicy:
         """A policy that allows only the built-in capabilities that shape the model's requests.
 
         It allows the built-ins that can't pick a model, a network endpoint or a way onto this machine, and
@@ -377,7 +377,7 @@ class CapabilityPolicy:
             allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
                 together with a `config` check of the servers you trust.
             config: Checks for the arguments of capabilities, as in
-                [`config`][pydantic_ai.agent.CapabilityPolicy.config].
+                [`config`][pydantic_ai.agent.SpecPolicy.config].
         """
         return cls(
             allow=[*(f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS), *allow],
@@ -385,16 +385,16 @@ class CapabilityPolicy:
         )
 
 
-def _admit(policy: CapabilityPolicy, name: str, target: str) -> None:
+def _admit(policy: SpecPolicy, name: str, target: str) -> None:
     if policy.allow is not None and not any(_target_pattern(pattern).fullmatch(target) for pattern in policy.allow):
         raise UserError(
-            f'Capability {name!r} resolves to `{target}`, which the capability policy does not allow.'
+            f'Capability {name!r} resolves to `{target}`, which the spec policy does not allow.'
             f' Allowed: {list(policy.allow)}.'
         )
 
 
 def _checked_arguments(
-    policy: CapabilityPolicy, name: str, cls: type[AbstractCapability[Any]], spec: CapabilitySpec
+    policy: SpecPolicy, name: str, cls: type[AbstractCapability[Any]], spec: CapabilitySpec
 ) -> CapabilitySpec:
     check = policy.config.get(name)
     if check is None:
@@ -417,7 +417,7 @@ def _checked_arguments(
         else:
             checked = check(arguments)
     except (ValueError, TypeError) as e:
-        raise UserError(f'The capability policy does not allow the arguments of capability {name!r}: {e}') from e
+        raise UserError(f'The spec policy does not allow the arguments of capability {name!r}: {e}') from e
     # Checked again as the capability will get it: a check can turn bytes or another value into a template.
     if _has_template(checked):
         raise UserError(
@@ -441,7 +441,7 @@ _STRICT_BUILT_INS = (
     'ToolSearch',
     'WebSearch',
 )
-"""The built-in capabilities `CapabilityPolicy.strict()` allows."""
+"""The built-in capabilities `SpecPolicy.strict()` allows."""
 
 
 def _keyword_arguments(target: Callable[..., Any], spec: CapabilitySpec) -> dict[str, Any]:
@@ -730,7 +730,7 @@ class CapabilitySpecContext:
         instantiate: Callable[
             [type[AbstractCapability[Any]], tuple[Any, ...], dict[str, Any]], AbstractCapability[Any]
         ],
-        policy: CapabilityPolicy | None = None,
+        policy: SpecPolicy | None = None,
     ) -> None:
         self.registry = registry
         self.instantiate = instantiate

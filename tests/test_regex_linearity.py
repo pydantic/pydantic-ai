@@ -57,7 +57,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'agent/spec.py::_target_pattern': (
-        "an `allow` pattern of the application's `CapabilityPolicy`, escaped except for its wildcards, full-matched"
+        "an `allow` pattern of the application's `SpecPolicy`, escaped except for its wildcards, full-matched"
         ' against a `module:attribute` target',
     ),
     '_framing.py::_lookalike_pattern': (
