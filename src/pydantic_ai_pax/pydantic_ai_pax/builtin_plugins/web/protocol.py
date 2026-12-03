@@ -10,9 +10,9 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Annotated, Literal, assert_never
+from typing import Literal, assert_never
 
-from pydantic import Field, JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai import (
@@ -164,8 +164,8 @@ class Questions:
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
     """Details for a call held by Permissions. Other held calls set `tool_approval` instead."""
-    tool_approval: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
-    """Server-set marker for a held tool call without `ApprovalInfo`. Omitted on the wire when false."""
+    tool_approval: bool = False
+    """Server-set marker for a held tool call without `ApprovalInfo`."""
 
 
 @dataclass(kw_only=True)

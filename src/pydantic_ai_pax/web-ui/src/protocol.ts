@@ -100,8 +100,8 @@ export interface Questions {
   asker: string | null
   /** Details for a call held by Permissions. Other held calls set tool_approval instead. */
   approval: ApprovalInfo | null
-  /** Server-set marker for a held tool call without ApprovalInfo. Absent when false. */
-  tool_approval?: boolean
+  /** Server-set marker for a held tool call without ApprovalInfo. */
+  tool_approval: boolean
 }
 
 export interface SessionInfo {
