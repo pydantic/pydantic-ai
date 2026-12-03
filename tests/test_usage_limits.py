@@ -92,7 +92,7 @@ def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> N
     parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))
 
     @parent_agent.tool
-    async def delegate(ctx: RunContext[None]) -> str:
+    async def delegate(ctx: RunContext[object]) -> str:
         await delegate_agent.run('go', usage=ctx.usage)
         return 'delegated'
 
