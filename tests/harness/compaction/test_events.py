@@ -6,6 +6,7 @@ A2), core emits the events by construction and the same assertions hold.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -347,6 +348,28 @@ async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
     [span] = compact_spans(spans)
     assert span.attributes is not None and span.attributes['compaction.strategy'] == strategy
     assert returns(second.all_messages()) != returns(tool_history())
+
+
+class CopyingDrop:
+    """A strategy that drops the oldest message and copies the rest, as a history loaded from storage would be."""
+
+    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
+        return copy.deepcopy(messages[1:])
+
+
+async def test_a_copied_summary_is_not_a_new_one() -> None:
+    """A summary the history already held is not reported as a compaction, even as an equal copy."""
+    recorder = Recorder()
+    earlier = history()
+    # After the first exchange; the strategy drops only the oldest message.
+    earlier.insert(2, ModelRequest(parts=[CompactionPart(content='an earlier summary')]))
+
+    result = await agent(TieredCompaction[None](tiers=[CopyingDrop()], target_tokens=1), recorder).run(
+        'next', message_history=earlier
+    )
+
+    assert recorder.kinds == ['compaction_start'], 'no end event: the copied summary is not new'
+    assert summaries(result.all_messages()) == ['an earlier summary']
 
 
 async def test_compact_now_emits_no_events() -> None:
