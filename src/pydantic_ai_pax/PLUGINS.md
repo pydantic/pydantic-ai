@@ -3603,9 +3603,13 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins.menus`) has:
   `ModelFieldSource(self.host, MySettings, title='My Plugin', rows=...)` reads and
   saves through `host.settings` and `host.save_settings`, formats `current`, validates
   typed text in `problem`, coerces `bool` and JSON fields from the model's field types,
-  and implements `apply` and `reset`. Pass `rows` as a sequence or a zero-argument
-  callable, or subclass `ModelFieldSource[MySettings]` and override `rows`, `current`,
-  `parse`, `updated`, `apply`, `reset`, or `save` for custom rows.
+  and implements `apply` and `reset`. In `current`, an unset (`None`) value shows the
+  row's `default` when the model field defaults to `None` and `(not set)` otherwise; a
+  non-`None` value on a `secret=True` row shows `(hidden)`; non-string values are
+  formatted as JSON (for example, `tags` shows as `["a", "b"]`). Pass `rows` as a
+  sequence or a zero-argument callable, or subclass `ModelFieldSource[MySettings]` and
+  override `rows`, `current`, `parse`, `updated`, `apply`, `reset`, or `save` for custom
+  rows.
 - `actions`, for rows that need more than one value typed or picked, such as
   choosing a `/keys` entry or signing in: the row's key maps to an async function
   that takes a `Dialogs`, asks through it, saves, and returns the lines to show.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from typing import Annotated, Literal
 
+import pytest
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -65,6 +66,15 @@ class _SparseSettings(BaseModel):
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
         dumped: dict[str, JsonValue] = handler(self)
         return {key: value for key, value in dumped.items() if key in self.model_fields_set}
+
+
+class _AliasedStrict(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    api_url: str = Field(default='https://default.example', alias='apiUrl')
+
+
+class _AliasedDefault(BaseModel):
+    api_url: str = Field(default='https://default.example', alias='apiUrl')
 
 
 def _host(settings: dict[str, JsonValue] | None = None) -> tuple[PluginHost[None], list[dict[str, JsonValue]]]:
@@ -242,24 +252,16 @@ def test_subclass_hooks_and_plain_value_error() -> None:
     assert source.problem(name_row, 'allowed') is None
 
 
-def test_aliased_fields_apply_and_reset() -> None:
-    class _AliasedStrict(BaseModel):
-        model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-        api_url: str = Field(default='https://default.example', alias='apiUrl')
-
-    class _AliasedDefault(BaseModel):
-        api_url: str = Field(default='https://default.example', alias='apiUrl')
-
+@pytest.mark.parametrize('model', [_AliasedStrict, _AliasedDefault])
+def test_aliased_fields_apply_and_reset(model: type[_AliasedStrict | _AliasedDefault]) -> None:
     row = FieldRow(key='api_url', label='URL', description='API URL.', default='https://default.example')
-
-    for model in (_AliasedStrict, _AliasedDefault):
-        host, saved = _host({'apiUrl': 'https://initial.example'})
-        source = ModelFieldSource(host, model, title='Aliased', rows=(row,))
-        assert source.current(row) == 'https://initial.example'
-        assert source.problem(row, 'https://next.example') is None
-        assert source.apply(row, 'https://next.example') == 'Saved URL.'
-        assert source.settings.api_url == 'https://next.example'
-        assert saved[-1] == {'apiUrl': 'https://next.example'}
-        assert source.reset(row) == 'Reset URL.'
-        assert source.settings.api_url == 'https://default.example'
-        assert saved[-1] == {'apiUrl': 'https://default.example'}
+    host, saved = _host({'apiUrl': 'https://initial.example'})
+    source = ModelFieldSource(host, model, title='Aliased', rows=(row,))
+    assert source.current(row) == 'https://initial.example'
+    assert source.problem(row, 'https://next.example') is None
+    assert source.apply(row, 'https://next.example') == 'Saved URL.'
+    assert source.settings.api_url == 'https://next.example'
+    assert saved[-1] == {'apiUrl': 'https://next.example'}
+    assert source.reset(row) == 'Reset URL.'
+    assert source.settings.api_url == 'https://default.example'
+    assert saved[-1] == {'apiUrl': 'https://default.example'}

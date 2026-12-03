@@ -19,6 +19,9 @@ _SettingsT = TypeVar('_SettingsT', bound=BaseModel)
 _ModelT = TypeVar('_ModelT', bound=BaseModel)
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
+NOT_SET = '(not set)'
+"""Placeholder displayed for a field whose value is not set; the typed editor starts empty instead."""
+
 
 class _SettingsHost(Protocol):
     """The `PluginHost` surface `ModelFieldSource` reads and writes settings through."""
@@ -90,6 +93,11 @@ class FieldSource(Protocol):
         ...
 
 
+def first_error(exc: ValueError) -> str:
+    """The first validation message, which is all a one-line hint has room for."""
+    return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
+
+
 def _leaf_types(annotation: object) -> tuple[object, ...]:
     """Flatten `Annotated`, unions, and `Literal` values into their runtime leaf types."""
     origin = get_origin(annotation)
@@ -141,11 +149,15 @@ class ModelFieldSource(Generic[_SettingsT]):
         return self._rows() if callable(self._rows) else self._rows
 
     def current(self, row: FieldRow) -> str:
-        """The active value as the user would type it, or `(hidden)` for a set secret row."""
+        """The active value as the user would type it.
+
+        Returns `row.default` for `None` when the model field defaults to `None` (otherwise `NOT_SET`),
+        `(hidden)` for a non-`None` `secret=True` row, strings as-is, and all other values as JSON.
+        """
         value: object = getattr(self.settings, row.key)
         if value is None:
             field_info = self._model.model_fields.get(row.key)
-            return row.default if field_info is not None and field_info.default is None else '(not set)'
+            return row.default if field_info is not None and field_info.default is None else NOT_SET
         if row.secret:
             return '(hidden)'
         if isinstance(value, str):
@@ -179,7 +191,7 @@ class ModelFieldSource(Generic[_SettingsT]):
         try:
             self.updated(row, text)
         except ValueError as exc:
-            return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
+            return first_error(exc)
         return None
 
     def apply(self, row: FieldRow, raw: str) -> str:
