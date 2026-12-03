@@ -1307,7 +1307,10 @@ async def test_tool_result_media_the_backend_cannot_read_is_refused(item: UserCo
 
 
 async def test_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The images of one tool result (here ones sent as downloaded data, rather than by URL) share one download total."""
+    """The images of one tool result (here ones sent as downloaded data, rather than by URL) share one download total.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
     mock_downloads(
         monkeypatch,
         lambda request: httpx2.Response(

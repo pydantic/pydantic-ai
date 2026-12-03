@@ -258,7 +258,10 @@ async def test_download_item_outside_a_model_request_has_no_total(monkeypatch: p
 
 
 async def test_internal_download_requires_a_download_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The library's own download path refuses to run outside a per-request budget, and runs inside one."""
+    """The library's own download path refuses to run outside a per-request budget, and runs inside one.
+
+    Not a VCR test: the guard is internal and no model request is sent.
+    """
     _serve_text_files(monkeypatch, 16)
     item = DocumentUrl(url='https://93.184.215.14/doc0.txt')
 
@@ -270,7 +273,10 @@ async def test_internal_download_requires_a_download_budget(monkeypatch: pytest.
 
 
 async def test_image_generation_downloads_share_one_total_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each `ImageGenerationModel.generate` call has a download total of its own, with no per-model code."""
+    """Each `ImageGenerationModel.generate` call has a download total of its own, with no per-model code.
+
+    Not a VCR test: the files are served locally at sizes set against the total, and the test model sends no request.
+    """
     _serve_text_files(monkeypatch, 1024)
 
     class DownloadingImageModel(ImageGenerationModel):

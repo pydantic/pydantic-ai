@@ -19,7 +19,6 @@ from unittest.mock import patch
 
 import anyio
 import httpx
-import httpx2
 import pytest
 from inline_snapshot import snapshot
 
@@ -92,7 +91,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
-from ..models.conftest import mock_downloads
+from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
 
 with try_import() as imports_successful:
@@ -146,17 +145,6 @@ def _connect(
         model_settings=model_settings,
         model_request_parameters=ModelRequestParameters(),
     )
-
-
-def _serve_images(monkeypatch: pytest.MonkeyPatch) -> list[ImageUrl]:
-    """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
-    mock_downloads(
-        monkeypatch,
-        lambda request: httpx2.Response(
-            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
-        ),
-    )
-    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png') for i in range(3)]
 
 
 class _RecordingWebSocket:
@@ -1703,8 +1691,11 @@ async def test_send_tool_result_image_url_is_not_downloaded_where_images_are_uns
 
 
 async def test_send_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The images of one tool result share one download total."""
-    images = _serve_images(monkeypatch)
+    """The images of one tool result share one download total.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    images = serve_images(monkeypatch)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -1718,8 +1709,11 @@ async def test_send_tool_result_downloads_share_one_total(monkeypatch: pytest.Mo
 
 
 async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The images seeded from `message_history` share one download total for the whole seed, across turns."""
-    first, second, third = _serve_images(monkeypatch)
+    """The images seeded from `message_history` share one download total for the whole seed, across turns.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    first, second, third = serve_images(monkeypatch)
     # Each turn stays under the total on its own; only a total shared by the whole seed is exceeded.
     history = [
         ModelRequest(parts=[UserPromptPart(content=[first, second, 'describe these'])]),
