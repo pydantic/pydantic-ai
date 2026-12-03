@@ -46,7 +46,7 @@ def assert_holds(contract: Contract, name: str, breaks: Sequence[str]) -> None:
 def assert_cell_holds(engine: Engine, contract: Contract, name: str, breaks: Sequence[str]) -> None:
     """`assert_holds` for a durable contract, which also checks a `refused` cell still raises what it names."""
     cell = engine_support(name, engine)
-    if cell.raises is not None:  # pragma: lax no cover - no D1 cell is `refused` until #14536 adds `IPythonCodeMode`
+    if cell.raises is not None:
         assert any(re.search(cell.raises, line) for line in breaks), (
             f'{name} no longer raises {cell.raises!r} under {engine}: update its `ENGINE_SUPPORT` cell ({breaks})'
         )
