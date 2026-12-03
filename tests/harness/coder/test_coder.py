@@ -284,12 +284,18 @@ async def test_a_run_level_shell_replaces_coders_whole(tmp_path: Path) -> None:
 
 
 def test_combining_keeps_the_lowest_authority() -> None:
+    """The combined leaf keeps the lowest authority either one was lowered to.
+
+    `with_authority` only ever lowers, so it leaves a capability already at that authority equal to itself, and
+    changes one above it: neither leaf enqueues anything a run would show the authority on.
+    """
     agent = Agent(TestModel(), deps_type=type(None), capabilities=[Coder[None](), Shell().with_authority('none')])
     [shell] = [leaf for leaf in leaf_capabilities(agent.root_capability) if isinstance(leaf, Shell)]
-    assert shell._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]
+    assert shell.with_authority('none') == shell
     agent = Agent(TestModel(), deps_type=type(None), capabilities=[FileSystem().with_authority('user'), Coder[None]()])
     [files] = [leaf for leaf in leaf_capabilities(agent.root_capability) if isinstance(leaf, FileSystem)]
-    assert files._effective_authority == 'user'  # pyright: ignore[reportPrivateUsage]
+    assert files.with_authority('user') == files
+    assert files.with_authority('none') != files
 
 
 async def test_a_file_system_beside_coder_restricts_coders_file_tools(tmp_path: Path) -> None:
