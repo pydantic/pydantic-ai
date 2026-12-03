@@ -100,7 +100,7 @@ class _Decision(NamedTuple):
     action: PermissionAction | None = None
     """What a denied call would have done, `None` for a call that runs no command and writes no file."""
     managed: bool = False
-    """Whether one of `managed_rules` decided the call, so only a person may approve it."""
+    """Whether the managed layer (`managed_rules` or `max_mode`) decided the call."""
 
     @property
     def person_only(self) -> bool:
@@ -480,14 +480,15 @@ class Permissions(AbstractCapability[AgentDepsT]):
             ceiling, tool_def=tool_def, args=args, command=command, allowed=managed is not None, ceiling=True
         )
         if held is not None:
-            return _Decision('ask', 'mode', held, held.reason)
+            return _Decision('ask', 'mode', held, held.reason, managed=True)
         if rule is not None and rule.verdict == 'ask':
             return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
         asked = self._mode_asks(person, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
             return _Decision('ask', 'mode', asked, asked.reason)
-        allowing = rule or managed
-        return _Decision('allow', 'mode') if allowing is None else _Decision('allow', 'rule', reason=allowing.reason)
+        if (allowing := managed or rule) is not None:
+            return _Decision('allow', 'rule', reason=allowing.reason, managed=managed is not None)
+        return _Decision('allow', 'mode')
 
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
@@ -634,7 +635,12 @@ def _trace(ctx: RunContext[AgentDepsT], mode: PermissionMode, decision: _Decisio
     if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
         return
     span.set_attributes(
-        {'permissions.decision': decision.verdict, 'permissions.source': decision.source, 'permissions.mode': mode}
+        {
+            'permissions.decision': decision.verdict,
+            'permissions.source': decision.source,
+            'permissions.mode': mode,
+            'permissions.managed': decision.managed,
+        }
     )
     if decision.reason is not None and ctx.trace_include_content:
         span.set_attribute('permissions.reason', decision.reason)
