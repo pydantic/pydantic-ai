@@ -72,21 +72,21 @@ ROLE_SITES: dict[Site, str] = {
         'wording about the frame (`_note`), naming the author by an id the operator configured'
     ),
     (CORE + '_capability_parts.py', 'render_capability_part#2', SYSTEM_PART): (
-        "the framework's fixed note about the frame (`_note`) that precedes a capability part rendered below "
-        "'operator'; it names the author by an id the operator configured, and the part's own text is the framed user "
-        'body'
+        "the note (`_note`) before a capability part rendered below 'operator': fixed framework sentences, the "
+        "part class's own `note`, and the author named from its source; it qualifies the content and never vouches "
+        'for it, and the content itself stays in the framed user body'
     ),
     (CORE + '_capability_parts.py', 'lowered_instruction_statement', SYSTEM_PART): (
         "the framework's fixed 'no longer applies' note naming the capability by its configured id; the lowered "
         "block's own text goes out as a capability part at its authority, framed user text"
     ),
     (CORE + 'models/__init__.py', '_project_instruction_state', SYSTEM_PART): (
-        "restates an operator-authority instruction block mid-conversation; a block below 'operator' is "
-        'handled before it, by `is_lowered_statement` and `_project_lowered_statement`'
+        "restates a loaded capability's instruction block until the compaction that ends the load; a block below "
+        "'operator' is handled before it, by `is_lowered_statement` and `_project_lowered_statement`"
     ),
     (CORE + 'models/__init__.py', '_project_instruction_state#2', SYSTEM_PART): (
-        'restates an instruction change written by a newer version of the same operator-authority instruction '
-        "state (an `InstructionDeltaPart`); a part below 'operator' is handled earlier, by `is_lowered_statement`"
+        'restates an instruction change (an `InstructionDeltaPart`) in the current window; a change below '
+        "'operator' is handled before it, by `is_lowered_statement`"
     ),
     (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
         'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
