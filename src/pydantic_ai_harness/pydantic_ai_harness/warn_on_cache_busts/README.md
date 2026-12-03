@@ -156,6 +156,10 @@ that does).
   established prefix by at least this many tokens, which keeps small partial misses
   on small prefixes out. Lower both to catch smaller regressions, such as in a test
   with a small prompt.
+- `warn` (default `True`): emit `CacheBustWarning` and `CacheNotEnabledWarning` via
+  `warnings.warn`. Set `False` in host applications (such as terminal UIs) that
+  consume `CacheBustDetectedEvent` from the run's event stream instead of printing
+  Python warnings to stderr.
 - `collapse_ratio`: deprecated, with a `HarnessDeprecationWarning`. It warned when a
   request read back less than this fraction of the established prefix, and is still
   honored as `min_missed_ratio=1 - collapse_ratio`; pass that instead.
@@ -166,6 +170,15 @@ that does).
   The retention window now comes from the model, as described above; remove the
   argument. To classify against a longer window, request it through the model's
   settings (such as `anthropic_cache='1h'`) or a `CachePoint(ttl='1h')`.
+
+## Events
+
+Whenever a collapse alerts (`unexpected` or `unknown`), `WarnOnCacheBusts` emits a
+`CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`, exported from
+`pydantic_ai_harness.warn_on_cache_busts`) into the run's event stream with `step`,
+`reason`, `established_tokens`, `cache_read_tokens`, `missed_tokens`, `earlier_run`,
+`idle_seconds`, `retention_seconds`, `provider_name`, and `model_name`. It emits even
+when `warn=False`.
 
 ## Silencing and escalation
 

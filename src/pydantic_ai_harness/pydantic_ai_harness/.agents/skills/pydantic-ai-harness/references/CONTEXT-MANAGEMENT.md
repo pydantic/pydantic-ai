@@ -530,7 +530,9 @@ warnings.filterwarnings('error', category=CacheBustWarning)  # fail CI on busts
 
 Gotchas: reuse one instance across runs (marks are per `conversation_id`, held in process memory);
 it only fires when the provider reports cache tokens; route to Logfire with
-`logging.captureWarnings(True)`. On a provider with no published retention window (`unknown`)
+`logging.captureWarnings(True)`. It also emits a `CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`)
+into the run's event stream on every alerting collapse; pass `warn=False` to suppress `warnings.warn` when
+a host surfaces busts through the event stream instead. On a provider with no published retention window (`unknown`)
 it can't tell a moved prefix from an expired cache.
 
 ## ToolBridge

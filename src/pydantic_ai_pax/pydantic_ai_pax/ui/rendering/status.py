@@ -100,6 +100,8 @@ class Status:
     """Whether omitted response usage makes the retained-history cost a lower bound."""
     streamed_chars: int = 0
     activity: str = 'ready'
+    cache_notice: str = ''
+    """Latest prompt-cache miss notice for this conversation; hidden while empty."""
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
@@ -116,6 +118,7 @@ class Status:
         ('hide', 'updates'),
         ('hide', 'live'),
         ('hide', 'workspace'),
+        ('hide', 'cache'),
         ('hide', 'plugins'),
         ('hide', 'permissions'),
         ('shorten', 'context'),
@@ -138,6 +141,7 @@ class Status:
         self.cost = None
         self.cost_is_lower_bound = False
         self.streamed_chars = 0
+        self.cache_notice = ''
         self.last_text_at = None
         self._text_response = None
         self._streamed_text = False
@@ -220,7 +224,7 @@ class Status:
         """
         shown = self.subagent() or self
         estimated = '~' if shown.context_estimated else ''
-        context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
+        context = f'{estimated}{compact_tokens(shown.context_tokens)}/{compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
         output_label = 'streamed tokens'
         if shown.output_tokens is not None:
@@ -258,6 +262,7 @@ class Status:
             'output': [(theme.LITHIUM, output), (theme.MUTED, f' {output_label}')],
             'cost': [(theme.MUTED, cost)],
             'activity': activity,
+            'cache': [(theme.MUTED, self.cache_notice)],
             'plugins': self._plugin_fragments(),
             'updates': [(theme.MUTED, self.updates())],
             'live': [(theme.MUTED, self.live())],
@@ -433,7 +438,7 @@ def _join(fields: dict[FooterField, list[tuple[str, str]]], order: Sequence[Foot
     return painted
 
 
-def _compact_tokens(count: int | None) -> str:
+def compact_tokens(count: int | None) -> str:
     """Round to whole thousands or tenths of a million without trailing `.0`."""
     if count is None:
         return '?'

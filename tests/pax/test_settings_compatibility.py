@@ -457,6 +457,7 @@ def test_footer_layout_survives_a_build_without_it(
         'output',
         'cost',
         'activity',
+        'cache',
         'plugins',
         'updates',
         'live',
@@ -1739,6 +1740,58 @@ async def test_saved_require_verification_loads_in_builds_with_and_without_the_f
         None
         if supported
         else 'coder: ignored saved require_verification (needs coder-require-verification); using defaults.'
+    )
+    assert store.plugins() == saved
+    await second.close('exit')
+
+
+@pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-cache-notices'])
+async def test_saved_cache_notices_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supported: bool
+) -> None:
+    """A `coder` saved before `cache_notices` existed has it on; a menu save tags it for older builds."""
+    from pydantic_ai_pax.builtin_plugins.coder import CoderSource
+
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'coder',
+                '{"id": "coder", "factory": "pydantic_clai2.builtin_plugins.coder", "enabled": true, '
+                '"settings": {"repo_context": false, "skill_folders": []}}',
+            ),
+        )
+
+    def loader() -> PluginLoader[None]:
+        return PluginLoader(
+            store=store,
+            console=Console(file=io.StringIO(), width=200),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        )
+
+    first = loader()
+    await first.load_all()
+    [entry] = [entry for entry in first.entries() if entry.name == 'coder']
+    assert entry.loaded is not None
+    assert entry.loaded.plugin.host.settings(CoderSettings).cache_notices is True
+    source = CoderSource(entry.loaded.plugin.host)
+    source.apply(next(row for row in source.rows() if row.key == 'cache_notices'), 'false')
+    await first.close('exit')
+    requirements = store.plugin_requirements('coder')
+    assert isinstance(requirements, dict) and requirements['cache_notices'] == ['coder-cache-notices']
+
+    if not supported:
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-cache-notices'})
+    saved = store.plugins()
+    second = loader()
+    await second.load_all()
+    [entry] = [entry for entry in second.entries() if entry.name == 'coder']
+    assert entry.loaded is not None
+    assert entry.loaded.plugin.host.settings(CoderSettings).cache_notices is (not supported)
+    assert entry.ignored == (
+        None if supported else 'coder: ignored saved cache_notices (needs coder-cache-notices); using defaults.'
     )
     assert store.plugins() == saved
     await second.close('exit')

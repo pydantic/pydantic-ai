@@ -17,8 +17,9 @@ from __future__ import annotations
 import copy
 import pickle
 import warnings
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Generator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -27,21 +28,23 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import TypeAdapter
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai import Agent, AgentStreamEvent
+from pydantic_ai.capabilities import AbstractCapability, Hooks, Instrumentation
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelResponse,
+    ModelResponseStreamEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     TextPart,
     ToolCallPart,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -52,6 +55,8 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.warn_on_cache_busts import (
+    WARN_ON_CACHE_BUSTS_EVENTS,
+    CacheBustDetectedEvent,
     CacheBustWarning,
     CacheNotEnabledWarning,
     WarnOnCacheBusts,
@@ -399,21 +404,118 @@ async def test_run_without_conversation_id_is_judged_alone() -> None:
         )
 
 
+@dataclass
+class _PresetStream(StreamedResponse):
+    """Stream a preset `ModelResponse` with its exact usage and model/provider identity."""
+
+    response: ModelResponse
+
+    def __post_init__(self) -> None:
+        self._usage = self.response.usage
+
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        for index, part in enumerate(self.response.parts):
+            if isinstance(part, TextPart):
+                for event in self._parts_manager.handle_text_delta(vendor_part_id=index, content=part.content):
+                    yield event
+            else:
+                assert isinstance(part, ToolCallPart)
+                maybe = self._parts_manager.handle_tool_call_delta(
+                    vendor_part_id=index,
+                    tool_name=part.tool_name,
+                    args=part.args_as_json_str(),
+                    tool_call_id=part.tool_call_id,
+                )
+                assert maybe is not None
+                yield maybe
+
+    @property
+    def model_name(self) -> str:
+        return self.response.model_name or 'replay'
+
+    @property
+    def provider_name(self) -> str | None:
+        return self.response.provider_name
+
+    @property
+    def provider_url(self) -> str | None:
+        return self.response.provider_url
+
+    @property
+    def timestamp(self) -> datetime:
+        return self.response.timestamp
+
+
+class _ReplayModel(Model):
+    """Model replaying preset `ModelResponse`s for both request and streaming paths."""
+
+    def __init__(self, responses: list[ModelResponse], *, profile: ModelProfile | None = None) -> None:
+        super().__init__(profile=profile)
+        self._responses = list(responses)
+
+    @property
+    def model_name(self) -> str:
+        return 'replay'
+
+    @property
+    def system(self) -> str:
+        return 'test'
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        raise NotImplementedError
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        yield _PresetStream(model_request_parameters=model_request_parameters, response=self._responses.pop(0))
+
+
 async def test_hook_on_an_unbound_instance_uses_private_marks() -> None:
     """A hook called on the instance the agent was built with, rather than a `for_run` copy, still judges."""
     monitor = WarnOnCacheBusts[None]()
-    ctx = _run_context(run_id='run-1', conversation_id='conversation')
-    await monitor.after_model_request(
-        ctx,
-        request_context=_request_context(),
-        response=ModelResponse(parts=[TextPart('done')], usage=_usage(read=0, write=8000)),
+
+    class _UnboundForwarder(AbstractCapability[None]):
+        async def after_model_request(
+            self,
+            ctx: RunContext[None],
+            *,
+            request_context: ModelRequestContext,
+            response: ModelResponse,
+        ) -> ModelResponse:
+            return await monitor.after_model_request(ctx, request_context=request_context, response=response)
+
+    responses = [
+        ModelResponse(parts=[ToolCallPart('noop', {})], usage=_usage(read=0, write=8000)),
+        ModelResponse(parts=[TextPart('done')], usage=_usage(read=100)),
+    ]
+
+    def noop() -> str:
+        return 'ok'
+
+    events: list[CacheBustDetectedEvent] = []
+    hooks = Hooks[None]()
+
+    @hooks.on.event(CacheBustDetectedEvent)
+    async def record(ctx: RunContext[None], event: CacheBustDetectedEvent) -> None:
+        events.append(event)
+
+    agent = Agent(
+        _ReplayModel(responses), deps_type=type(None), capabilities=[_UnboundForwarder(), hooks], tools=[noop]
     )
     with pytest.warns(CacheBustWarning, match='request 2: .* a prior request established ~8000'):
-        await monitor.after_model_request(
-            ctx,
-            request_context=_request_context(),
-            response=ModelResponse(parts=[TextPart('done')], usage=_usage(read=100)),
-        )
+        await agent.run('hi')
+    assert len(events) == 1
+    assert (events[0].step, events[0].established_tokens, events[0].cache_read_tokens) == (2, 8000, 100)
 
 
 async def test_model_failover_does_not_warn() -> None:
@@ -982,3 +1084,111 @@ def test_no_not_enabled_warning_when_caching_is_left_off_on_purpose():
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         agent.run_sync('prompt')
+
+
+async def test_warn_false_emits_event_without_python_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`warn=False` suppresses both Python warnings while still emitting `CacheBustDetectedEvent`."""
+    clock = _Clock(monkeypatch)
+    events: list[CacheBustDetectedEvent] = []
+    hooks = Hooks[None]()
+
+    @hooks.on.event(CacheBustDetectedEvent)
+    async def record(ctx: RunContext[None], event: CacheBustDetectedEvent) -> None:
+        events.append(event)
+
+    responses = [
+        ModelResponse(
+            parts=[TextPart('first')],
+            usage=_usage(read=0, write=8000),
+            provider_name='anthropic',
+            model_name='claude-sonnet-4-5',
+        ),
+        ModelResponse(
+            parts=[ToolCallPart('noop', {})],
+            usage=_usage(read=100, write=8000),
+            provider_name='anthropic',
+            model_name='claude-sonnet-4-5',
+        ),
+        ModelResponse(
+            parts=[ToolCallPart('noop', {})],
+            usage=_usage(read=8100, write=200),
+            provider_name='anthropic',
+            model_name='claude-sonnet-4-5',
+        ),
+        ModelResponse(
+            parts=[TextPart('done')],
+            usage=_usage(read=0, write=8500),
+            provider_name='anthropic',
+            model_name='claude-sonnet-4-5',
+        ),
+    ]
+
+    def noop() -> str:
+        return 'ok'
+
+    agent = Agent(
+        _ReplayModel(responses, profile=_profile(timedelta(minutes=5))),
+        deps_type=type(None),
+        capabilities=[WarnOnCacheBusts[None](warn=False, id='cache_monitor'), hooks],
+        tools=[noop],
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        first = await agent.run('first')
+        clock.now = T0 + timedelta(minutes=2)
+        await agent.run('second', message_history=first.all_messages())
+
+    assert events == snapshot(
+        [
+            CacheBustDetectedEvent(
+                capability_id='cache_monitor',
+                step=1,
+                reason='unexpected',
+                established_tokens=8000,
+                cache_read_tokens=100,
+                missed_tokens=7900,
+                earlier_run=True,
+                idle_seconds=120.0,
+                retention_seconds=300.0,
+                provider_name='anthropic',
+                model_name='claude-sonnet-4-5',
+            ),
+            CacheBustDetectedEvent(
+                capability_id='cache_monitor',
+                step=3,
+                reason='unexpected',
+                established_tokens=8300,
+                cache_read_tokens=0,
+                missed_tokens=8300,
+                earlier_run=False,
+                idle_seconds=0.0,
+                retention_seconds=300.0,
+                provider_name='anthropic',
+                model_name='claude-sonnet-4-5',
+            ),
+        ]
+    )
+
+    uncached = _uncached_agent({}, WarnOnCacheBusts(warn=False))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await uncached.run('prompt')
+
+
+def test_cache_bust_event_serializes_and_roundtrips() -> None:
+    event = CacheBustDetectedEvent(
+        step=2,
+        reason='unknown',
+        established_tokens=166_000,
+        cache_read_tokens=0,
+        missed_tokens=166_000,
+        earlier_run=False,
+        idle_seconds=12.5,
+        retention_seconds=None,
+        provider_name='anthropic',
+        model_name='claude-sonnet-4-5',
+    )
+    assert event.kind == f'{WARN_ON_CACHE_BUSTS_EVENTS}.cache_bust_detected'
+    adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    payload = adapter.dump_python(event, mode='json')
+    assert adapter.validate_python(payload) == event

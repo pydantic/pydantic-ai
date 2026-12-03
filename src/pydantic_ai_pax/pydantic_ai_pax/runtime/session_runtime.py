@@ -42,6 +42,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
@@ -143,6 +144,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.cache_notice import cache_footer_label
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
@@ -1097,6 +1099,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             send_input=self.send_input,
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
+            on_cache_bust=self._set_cache_notice,
         )
         self.status.subagent = self.tasks.focused
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
@@ -1119,6 +1122,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def refresh_cost(self) -> None:
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
+
+    def _set_cache_notice(self, notice: str) -> None:
+        self.status.cache_notice = notice
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
@@ -1595,11 +1601,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         assert self.editor is not None
         with self._handling_input():
             async with self.forks.busy(), self._released():
+                before = len(self.session.messages)
                 try:
                     notice = await rewind(self.session, self.editor)
                 except Exception as exc:  # noqa: BLE001 -- a failed save must not end the shell.
                     self.console.print(f'Rewind failed: {exc}', style=theme.color(theme.WARNING), markup=False)
                 else:
+                    if len(self.session.messages) != before:
+                        self.status.cache_notice = ''
                     self.status.restore_text_age(self.session.messages, keep_live=False)
                     self.console.print(notice, markup=False)
 
@@ -2018,41 +2027,9 @@ def _run_events(
     return observe_run
 
 
-async def _run_prompt(
-    session: Session[DepsT, OutputT],
-    text: str | None,
-    *,
-    console: Console,
-    settings: Settings,
-    status: Status,
-    renderers: Sequence[Renderer],
-    screen: Screen,
-    spinner: Callable[[], Spinner],
-    images: Sequence[BinaryContent] = (),
-    tasks: Tasks | None = None,
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
-) -> TurnEnd:
-    # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
-    renderer = _stream_renderer(
-        console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
-    )
-    status.streamed_chars = 0
-    status.output_tokens = None
-    status.activity = 'waiting'
-
-    render_lock = Lock()
-
-    async def observe(event: AgentStreamEvent) -> None:
-        async with render_lock:
-            status.observe(event)
-            await renderer.on_stream_event(event)
-
-    async def echo_steering(text: str) -> None:
-        async with render_lock:
-            await renderer.echo_prompt(text)
-
-    if tasks is not None:
-        tasks.sink = observe
+@contextmanager
+def _bind_status_usage(session: Session[DepsT, OutputT], status: Status) -> Generator[None]:
+    """Wire live context-usage, window, and cost callbacks onto `session` for one prompt run."""
 
     def context_usage(tokens: int) -> None:
         status.context_tokens = tokens
@@ -2075,6 +2052,59 @@ async def _run_prompt(
     session.on_usage = usage
     session.on_usage_changed = lambda: usage(active_messages)
     session.on_context_window = context_window
+    try:
+        yield
+    finally:
+        usage(session.messages)
+        session.on_context_usage = None
+        session.on_usage = None
+        session.on_usage_changed = previous_usage_changed
+        session.on_context_window = None
+
+
+async def _run_prompt(
+    session: Session[DepsT, OutputT],
+    text: str | None,
+    *,
+    console: Console,
+    settings: Settings,
+    status: Status,
+    renderers: Sequence[Renderer],
+    screen: Screen,
+    spinner: Callable[[], Spinner],
+    images: Sequence[BinaryContent] = (),
+    tasks: Tasks | None = None,
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
+) -> TurnEnd:
+    # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
+    renderer = _stream_renderer(
+        console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
+    )
+    status.streamed_chars = 0
+    status.output_tokens = None
+    status.activity = 'waiting'
+    if text is not None:
+        status.cache_notice = ''
+
+    render_lock = Lock()
+
+    async def observe(event: AgentStreamEvent) -> None:
+        async with render_lock:
+            status.observe(event)
+            if isinstance(event, CacheBustDetectedEvent):
+                status.cache_notice = cache_footer_label(event)
+            await renderer.on_stream_event(event)
+
+    async def observe_task(event: AgentStreamEvent) -> None:
+        async with render_lock:
+            await renderer.on_stream_event(event)
+
+    async def echo_steering(text: str) -> None:
+        async with render_lock:
+            await renderer.echo_prompt(text)
+
+    if tasks is not None:
+        tasks.sink = observe_task
 
     session.on_stream_event = _run_events(observe, tasks)
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
@@ -2087,40 +2117,36 @@ async def _run_prompt(
         async with status_line.paused():
             yield
 
-    try:
-        with screen.bound(take_screen):
-            async with status_line:
-                result = await _prompt_with_steering(session, text, images, steering, echo_steering)
-                await renderer.finish()
-        status.output_tokens = result.usage.output_tokens
-        for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
-            if isinstance(message, ModelResponse):
-                status.context_tokens = context_tokens(message) or None
-                status.context_estimated = False
-                break
-        if not renderer.rendered_text or not isinstance(result.output, str):
-            console.print(str(result.output), markup=False)
+    with _bind_status_usage(session, status):
+        try:
+            with screen.bound(take_screen):
+                async with status_line:
+                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                    await renderer.finish()
+            status.output_tokens = result.usage.output_tokens
+            for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
+                if isinstance(message, ModelResponse):
+                    status.context_tokens = context_tokens(message) or None
+                    status.context_estimated = False
+                    break
+            if not renderer.rendered_text or not isinstance(result.output, str):
+                console.print(str(result.output), markup=False)
+                console.print()
+            return TurnEnd(text=text or '', outcome='completed', result=result)
+        except asyncio.CancelledError:
+            await renderer.abort()
+            raise
+        except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
+            await renderer.finish()
+            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            console.print(
+                'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
+                style=theme.color(theme.MUTED),
+            )
             console.print()
-        return TurnEnd(text=text or '', outcome='completed', result=result)
-    except asyncio.CancelledError:
-        await renderer.abort()
-        raise
-    except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
-        await renderer.finish()
-        console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
-        console.print(
-            'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
-            style=theme.color(theme.MUTED),
-        )
-        console.print()
-        return TurnEnd(text=text or '', outcome='failed', error=exc)
-    finally:
-        if tasks is not None:
-            tasks.sink = None
-        status.activity = 'ready'
-        usage(session.messages)
-        session.on_context_usage = None
-        session.on_usage = None
-        session.on_usage_changed = previous_usage_changed
-        session.on_context_window = None
-        await renderer.finish()
+            return TurnEnd(text=text or '', outcome='failed', error=exc)
+        finally:
+            if tasks is not None:
+                tasks.sink = None
+            status.activity = 'ready'
+            await renderer.finish()

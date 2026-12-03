@@ -85,9 +85,14 @@ Models such as Anthropic's (including on the Bedrock and Vertex AI SDK clients),
 
 - `min_missed_ratio` (default `0.05`): only warn when a request falls short of the established prefix by more than this fraction of it. The default only keeps provider rounding out. It must be at least `0.0` and less than `1.0`, since a request can't miss more than the whole prefix.
 - `min_missed_tokens` (default `2000`): only warn when a request falls short of the established prefix by at least this many tokens, which keeps small partial misses on small prefixes out. Lower both to catch smaller regressions, such as in a test with a small prompt.
+- `warn` (default `True`): emit `CacheBustWarning` and `CacheNotEnabledWarning` via `warnings.warn`. Set `False` in host applications (such as terminal UIs) that consume `CacheBustDetectedEvent` from the run's event stream instead of printing Python warnings to stderr.
 - `collapse_ratio`: deprecated, with a `HarnessDeprecationWarning`. It warned when a request read back less than this fraction of the established prefix, and is still honored as `min_missed_ratio=1 - collapse_ratio`; pass that instead.
 - `min_prefix_tokens`: deprecated, with a `HarnessDeprecationWarning`, and still honored as a floor on the established prefix. `min_missed_tokens` implies a prefix at least that large; pass it instead.
 - `cache_ttl_seconds`: deprecated and ignored, with a `HarnessDeprecationWarning`. The retention window now comes from the model, as described above; remove the argument. To classify against a longer window, request it through the model's settings (such as `anthropic_cache='1h'`) or a `CachePoint(ttl='1h')`.
+
+## Events
+
+Whenever a collapse alerts (`unexpected` or `unknown`), `WarnOnCacheBusts` emits a `CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`, exported from `pydantic_ai_harness.warn_on_cache_busts`) into the run's event stream with `step`, `reason`, `established_tokens`, `cache_read_tokens`, `missed_tokens`, `earlier_run`, `idle_seconds`, `retention_seconds`, `provider_name`, and `model_name`. It emits even when `warn=False`.
 
 ## Silencing and escalation
 
@@ -140,9 +145,11 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 - [Pydantic AI capabilities](../capabilities/overview.md)
 - [Pydantic AI hooks](../hooks.md)
 
-The public module exports `WarnOnCacheBusts`, `CacheBustWarning`, and `CacheNotEnabledWarning`. Import them from `pydantic_ai_harness.warn_on_cache_busts`.
+The public module exports `WarnOnCacheBusts`, `CacheBustDetectedEvent`, `WARN_ON_CACHE_BUSTS_EVENTS`, `CacheBustWarning`, and `CacheNotEnabledWarning`. Import them from `pydantic_ai_harness.warn_on_cache_busts`.
 
 ::: pydantic_ai_harness.warn_on_cache_busts.WarnOnCacheBusts
+
+::: pydantic_ai_harness.warn_on_cache_busts.CacheBustDetectedEvent
 
 ::: pydantic_ai_harness.warn_on_cache_busts.CacheBustWarning
 

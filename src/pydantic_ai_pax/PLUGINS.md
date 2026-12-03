@@ -1354,6 +1354,15 @@ the requests are unchanged. The setting is tagged `coder-require-verification`, 
 ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
 counts as an edit and a check, and the instruction the model gets.
 
+`cache_notices=true` (the default) adds harness `WarnOnCacheBusts(warn=False)` beside `Coder` and
+shares it with sub-agents, so Pax shows a muted footer field (`cache miss 0/166k`,
+`cache drop 41k/166k`, or `sub-agent cache ...`) and a muted transcript note whenever a request
+misses an established prompt cache. While it is on, a separate harness `WarnOnCacheBusts` plugin
+stays off (`included in coder`). Set `cache_notices=false` to turn both off, or hide the `cache`
+field in `display.footer_fields` to keep only the transcript note. The setting is tagged
+`coder-cache-notices`, so older builds ignore it without deleting it. See
+[Prompt cache notices](docs/reference.md#prompt-cache-notices).
+
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
 `.claude/<name>`, and `.codex/<name>` in the project, then your home directory;
