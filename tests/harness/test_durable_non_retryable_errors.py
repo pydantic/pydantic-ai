@@ -36,7 +36,6 @@ from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.workspaces import WorkspaceOutputLimitError
-from pydantic_ai_harness._non_retryable import recorded_failure
 
 from ..conftest import try_import
 from ..durable_exec.test_non_retryable_errors import ERRORS, LISTED_ERRORS
@@ -283,12 +282,25 @@ class TestAbsurd:
         assert calls == ['act', 'act']
 
     async def test_tool_returning_a_recorded_failure_shape_replays_it_as_a_value(self) -> None:
-        shaped = recorded_failure(UserError('not an error'))
+        """A tool that returns what the engine journals for a failed tool replays it as its value, not as the error."""
+        failing_agent, failing_calls = failing_tool_agent('a', AbsurdDurability(), lambda: UserError('not an error'))
+        journal: dict[str, absurd_sdk.JsonValue] = {}
+        for attempt in (1, 2):
+            token = absurd_sdk._current_task_context.set(_AbsurdTask(journal, attempt))  # pyright: ignore[reportPrivateUsage]
+            try:
+                with pytest.raises(UserError, match=r'^not an error$'):
+                    await failing_agent.run('go')
+            finally:
+                absurd_sdk._current_task_context.reset(token)  # pyright: ignore[reportPrivateUsage]
+        # The retried task raised the error from the journal, so the tool step's checkpoint is the recorded failure.
+        assert failing_calls == ['act']
+        [shaped] = [value for name, value in journal.items() if name.endswith('.call_tool:act')]
+
         calls: list[str] = []
         agent = Agent(FunctionModel(tool_then_text), name='a', capabilities=[AbsurdDurability()])
 
         @agent.tool_plain
-        def act() -> dict[str, object]:
+        def act() -> object:
             calls.append('act')
             return shaped
 
