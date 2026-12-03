@@ -151,8 +151,11 @@ what a same-repository run may trust:
 
 A privileged job holds a secret, a write or `id-token` permission, or has no `permissions:` block
 at the job or workflow level. On every event, it runs scripts and local actions only from the
-default branch. A job with only a read-only token and no secret, such as the test and check jobs of
-`ci.yml`, runs the PR's own scripts and local actions. That job exists to test them.
+default branch. On a `pull_request` event, a job with only a read-only token and no secret, such as
+the test and check jobs of `ci.yml`, runs the PR's own scripts and local actions. That job exists to
+test them, and the caches it saves stay in the PR's own scope. A read-only job on `workflow_run` or
+`issue_comment` saves its caches to the default branch's scope, which runs on every branch can
+restore, so it runs scripts and local actions only from the default branch.
 
 In a privileged job, give every `actions/checkout` step
 `ref: ${{ github.event.repository.default_branch }}`, except one that checks out the head as data.
