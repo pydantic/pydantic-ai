@@ -140,9 +140,8 @@ Leave all three at their defaults when container code runs on an ordinary asynci
 engine doesn't need replays to repeat the recorded path.
 
 Define every field whose engine behavior differs from the defaults. The spec validates non-empty
-nouns, requires a lifecycle for every wrapped toolset kind, and rejects `accepts_cancellation_token`
-on a thread-wakeable loop when it is constructed, so an invalid engine declaration fails while its
-class is being defined. Lifecycle choices must ensure toolset
+nouns and requires a lifecycle for every wrapped toolset kind when it is constructed, so an invalid
+engine declaration fails while its class is being defined. Lifecycle choices must ensure toolset
 resources close on success, errors, and cancellation.
 
 ## Serialization and configuration

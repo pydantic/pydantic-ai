@@ -145,7 +145,8 @@ class DurabilityEngineSpec:
     whether to call that work through a blocking portal instead: a helper thread with an ordinary loop,
     while the container's thread waits for each call. An engine that sets
     [`accepts_cancellation_token`][pydantic_ai.durable_exec.DurabilityEngineSpec.accepts_cancellation_token]
-    has such a loop, so it sets this to `False`.
+    has such a loop, so it sets this to `False`. This isn't checked: an engine spec written before this
+    field existed keeps its default of `True`.
     """
 
     bounds_blocking_orchestrator_code: bool = False
@@ -171,7 +172,5 @@ class DurabilityEngineSpec:
         missing_lifecycles = self.wrapped_toolset_kinds - self.toolset_lifecycles.keys()
         if missing_lifecycles:
             errors.append(f'missing toolset lifecycles for: {sorted(missing_lifecycles)!r}')
-        if self.accepts_cancellation_token and self.thread_wakeable_loop:
-            errors.append('`accepts_cancellation_token=True` requires `thread_wakeable_loop=False`')
         if errors:
             raise UserError(f'Invalid {self.engine_name} durability engine spec: {"; ".join(errors)}.')
