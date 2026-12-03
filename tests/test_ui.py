@@ -4141,6 +4141,27 @@ async def test_adapter_keepalive_interval_reaches_the_event_stream(anyio_backend
     assert [chunk async for chunk in disabled.encode_stream(events())] == ['first', 'second']
 
 
+async def test_request_entry_points_forward_keepalive_interval():
+    """`from_request()` sets `keepalive_interval` on the adapter, and `dispatch_request()` gets it to the event stream.
+
+    The stream rejects `0` before it sends anything, so no model request is made and there is nothing to record.
+    """
+    body = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]).model_dump_json().encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    agent = Agent(TestModel())
+    adapter = await DummyUIAdapter.from_request(request, agent=agent, keepalive_interval=None)
+    assert adapter.keepalive_interval is None
+    with pytest.raises(UserError, match='`keepalive_interval` must be positive or `None`, got 0'):
+        await DummyUIAdapter.dispatch_request(request, agent=agent, keepalive_interval=0)
+
+
 @pytest.mark.parametrize('anyio_backend', ['asyncio'])
 async def test_encode_stream_sends_no_keepalive_for_non_sse_content(anyio_backend: str):
     class ProtobufEventStream(DummyUIEventStream[None, str]):
