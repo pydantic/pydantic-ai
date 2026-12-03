@@ -3,7 +3,7 @@ import json
 import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import json_repair
 import pytest
@@ -360,7 +360,6 @@ class TestRepairToolArguments:
             ('group', 'not json'),
             ('group', '[1]'),
             ('group', '"{}"'),
-            ('group', '[' * (sys.getrecursionlimit() + 1)),
             ('numbers', '{"a": 1}'),
         ],
     )
@@ -400,6 +399,41 @@ class TestRepairToolArguments:
         )
         assert retried == (field in ('group', 'numbers'))
         assert seen == [arguments]
+
+    async def test_nesting_too_deep_to_parse_is_left_to_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """`json.loads` raises `RecursionError` at a depth that varies by Python version, so it is simulated for one string."""
+        deep = '[[[[]]]]'
+        real_loads = json.loads
+
+        def loads(s: str | bytes, **kwargs: Any) -> object:
+            if s == deep:
+                raise RecursionError
+            return real_loads(s, **kwargs)
+
+        monkeypatch.setattr(json, 'loads', loads)
+        seen: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'name': 'x', 'numbers': deep})])
+            seen.extend(
+                part.args_as_dict() for message in messages for part in message.parts if isinstance(part, ToolCallPart)
+            )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(name: str, numbers: list[int]) -> str:
+            return 'ok'  # pragma: no cover - `deep` never validates
+
+        result = await agent.run('Go')
+        assert any(
+            isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+            for message in result.all_messages()
+            for part in message.parts
+        )
+        assert seen == [{'name': 'x', 'numbers': deep}]
 
     @pytest.mark.parametrize('ref', ['#/$defs/Missing', '#/$defs/Loop', 'https://example.com/schema'])
     async def test_unresolvable_refs_are_left_alone(self, ref: str) -> None:
