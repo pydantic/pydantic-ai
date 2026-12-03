@@ -21,6 +21,8 @@ from pydantic_ai_harness.sprites_sandbox import SpritesSandboxBackend
 
 from .fake_sprites import SpriteTransport
 
+_DELETION_NOT_HONORED = 'Sprites keeps a command running after a disconnect or a deletion since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
+
 
 def _attach(ref: WorkspaceRef) -> WorkspaceBackend:
     return SpritesSandboxBackend(ref=ref)
@@ -67,6 +69,14 @@ class TestFakeSpritesSandboxBackend(WorkspaceBackendSuite):
 @pytest.mark.sprites_live
 @pytest.mark.usefixtures('sprites_token')
 class TestLiveSpritesSandboxBackend(WorkspaceBackendSuite):  # pragma: no cover - live tier runs without coverage
+    @pytest.mark.skip(reason=_DELETION_NOT_HONORED)
+    async def test_destroying_environment_during_command_raises_unavailable(
+        self,
+        destructive_backend: Callable[[], WorkspaceBackend] | None,
+        destroy_environment: Callable[[WorkspaceBackend], Awaitable[None]] | None,
+        has_real_posix_shell: bool,
+    ) -> None: ...
+
     # One event loop for the class: the backend's `AsyncSpritesClient` holds an `httpx.AsyncClient`
     # whose pooled connections are bound to the loop they were opened on. A class-scoped async
     # fixture is what holds that loop open between tests.

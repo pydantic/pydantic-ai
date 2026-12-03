@@ -48,6 +48,8 @@ from ..computer_use.display_fakes import full_display
 
 pytestmark = [pytest.mark.sprites_live]
 
+_KILLS_NOT_HONORED = 'Sprites keeps a command running after a disconnect or a deletion since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
+
 
 def _unique(prefix: str) -> str:
     return f'{prefix}-{uuid.uuid4().hex}'
@@ -172,6 +174,7 @@ async def test_large_output_and_files_arrive_whole(client: AsyncSpritesClient) -
             assert (await backend.run(['seq', '1', '150000'], timeout=60)).stdout == expected
 
 
+@pytest.mark.skip(reason=_KILLS_NOT_HONORED)
 async def test_a_timed_out_command_is_killed(client: AsyncSpritesClient) -> None:
     """Validates the fake-encoded assumptions that exec output streams before the command ends and
     that closing the exec WebSocket, opened with `max_run_after_disconnect=1s`, stops the command.
