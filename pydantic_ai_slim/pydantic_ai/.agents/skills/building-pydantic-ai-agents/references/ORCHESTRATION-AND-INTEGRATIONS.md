@@ -4,6 +4,8 @@ Read this file when the user wants multi-agent coordination, graphs, direct mode
 
 ## Coordinate Multiple Agents
 
+Before splitting work across agents, check [Choosing How Many Agents](./ARCHITECTURE.md#choosing-how-many-agents): several agents reading the same input usually belong in one agent with a combined `output_type`.
+
 Use agent delegation when one agent should call another and return the result.
 
 ```python
@@ -22,10 +24,53 @@ async def research(ctx: RunContext, topic: str) -> str:
 Delegating tools and output functions must be `async def` and use `await delegate.run(...)`; never call
 `run_sync()` or `run_stream_sync()` inside them. The parent may still use `run_sync()` at the application boundary.
 
+Under durable execution, `usage=ctx.usage` doesn't reliably charge the delegate's usage to the parent run; see [Use Durable Execution](#use-durable-execution).
+
 Good split:
 
 - delegation via tools when the parent keeps control
 - output functions or programmatic hand-off when control should move elsewhere
+
+In a programmatic hand-off, the first agent returns a typed result, application code makes the decision, and the next agent gets the decision as data, not the first agent's raw text:
+
+```python
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+
+
+class Triage(BaseModel):
+    category: Literal['refund', 'bug', 'question']
+    order_id: str | None = Field(default=None, min_length=1)
+    amount: float | None = Field(default=None, gt=0)
+
+
+triage_agent = Agent('openai:gpt-5.2', name='triage_agent', output_type=Triage)
+reply_agent = Agent(
+    'openai:gpt-5.2',
+    name='reply_agent',
+    instructions='Write the reply to the customer. Follow the decision you are given; never promise more.',
+)
+
+
+async def handle(message: str) -> str:
+    triage = (await triage_agent.run(message)).output
+    # the decision is code, not a model call; a missing amount or order goes to a person
+    approved = (
+        triage.category == 'refund'
+        and triage.order_id is not None
+        and triage.amount is not None
+        and triage.amount <= 50
+    )
+    decision = 'approved' if approved else 'sent to a person for review'
+    order = f' for order {triage.order_id}' if triage.order_id else ''
+    prompt = f'Decision: the {triage.category} request{order} was {decision}.\n\nCustomer message:\n{message}'
+    return (await reply_agent.run(prompt)).output
+```
+
+The per-request data goes in the prompt, so the instructions stay the same on every run (see [Configure Prompt Caching Across Providers](./CAPABILITIES-AND-HOOKS.md#configure-prompt-caching-across-providers)). Pass `message_history=` to the next agent only when it should see the first agent's exchange too.
 
 ## Build Multi-Step Workflows with Graphs
 
@@ -105,6 +150,8 @@ For runs long enough to approach Temporal's history limit, pass `TemporalDurabil
 
 To delegate to a nested durable agent under Temporal, run the delegating async function tool as a child workflow with `metadata={'temporal': {'child_workflow': ChildWorkflowConfig(...)}}` (or the same metadata through `SetToolMetadata`). The nested agent's model requests and tool calls then become activities in the child's own history instead of the parent's. List the nested agent in `__pydantic_ai_agents__` too, and register the worker through `PydanticAIPlugin` or `AgentPlugin`: `TemporalDurability.temporal_activities` raises when a tool uses a child workflow, because it would leave the child workflow definition unregistered. On a worker that only runs activities, use `AgentPlugin(agent, register_workflows=False)` so it doesn't also register the child workflow. The metadata must be in place when the worker is configured; tools added with `@agent.tool` count. An exception in the tool body fails the child workflow, like a failed activity. Child workflows aren't supported for sync, dynamic, or MCP tools.
 
+Delegate usage is not reliably carried back to the parent run under durable execution ([#6886](https://github.com/pydantic/pydantic-ai/issues/6886), open). On Temporal a tool's `RunContext` is a copy rebuilt inside the activity, so a delegate run with `usage=ctx.usage` never reaches the parent's `result.usage` or `UsageLimits`. DBOS and Prefect pass the live context, so it accrues only while the step or task body runs, not when its recorded result is replayed or cached. Until that lands, return the delegate's `result.usage` from the tool, or write it to an external store your `deps` holds a client for (not to `deps` itself, which is also a copy inside a Temporal activity), and add it to the parent's total yourself, rather than relying on `usage=ctx.usage`. The parent's `UsageLimits` still won't count that usage after the fact, so enforce a budget with `usage_limits` on the nested run. See [Temporal: agent run context and dependencies](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#agent-run-context-and-dependencies).
+
 Under DBOS, use `metadata={'dbos': {'child_workflow': ChildWorkflowConfig(...)}}` (from `pydantic_ai.durable_exec.dbos`, or through `SetToolMetadata`) on an async tool in a `FunctionToolset` with a unique `id`, set before the agent is constructed (not with a later `@agent.tool`). The child's inputs (tool arguments, serialized run context, `deps`) must be serializable.
 
 When a durable engine owns model request retries, set `model_settings={'max_retries': 0}` so the provider SDK doesn't retry inside the durable unit. A model error's `retry_after` (a provider's `Retry-After`) is then waited durably before the engine's next attempt, capped: on Temporal by the retry policy's `maximum_interval`, on DBOS (with `model_step_config` retries) by the step's backoff or a minute, whichever is longer; on Hatchet (with model request task `retries`, engine v0.111.0 or later) by a minute. Prefect applies `retry_delay_seconds` whatever the provider asked for.
@@ -146,13 +193,15 @@ that fails transiently is retried at the next poll, and a history whose batch th
 
 Capability hooks that must behave differently in deterministic workflow code check `ctx.in_durable_context`: `True` inside the durable workflow or flow, `False` in Temporal activities and DBOS steps (where tools run) and outside durable execution. Prefect tasks inherit their flow's context, so it is `True` there. Don't detect the engine by module or class name.
 
+A capability that can't survive durable replay at all (a live browser, connection or process) overrides `durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None` instead of raising from `for_agent` or `before_run`: return a clause saying why, decided from the capability's options and the spec's fields (never `spec.engine_name`), or `None` (the default). The agent raises a `UserError` naming the capability and engine when an agent is built with a durability capability or a run or `override(capabilities=...)` adds one, before anything binds (deferred capabilities included), and when a run inside the workflow or flow adds it via `run(capabilities=...)`, `override(capabilities=...)`, a capability function or a `DynamicCapability`. The deprecated wrapper agents refuse it the same way.
+
 Pass every executing toolset that needs durable wrapping to the agent constructor. In particular, construct a `DynamicToolset` with an explicit `id` and pass it to `Agent(toolsets=[...])`; the `@agent.toolset` decorator registers after the engine's durable units were created. Toolsets that arrive later — via the decorator, `run(toolsets=...)`, `override(toolsets=...)`, or a per-run capability — are never wrapped for durable execution. Inside a workflow or flow, Temporal and Prefect reject runtime `MCPToolset` and `DynamicToolset` leaves, plus `FunctionToolset` leaves unless every async tool opts out of durable wrapping with `durable=False` (or the engine's own `metadata={'temporal': False}` / `metadata={'prefect': False}`, which takes precedence when set on the tool); DBOS accepts a `FunctionToolset`, whose tools it runs inline either way, but rejects `MCPToolset` and `DynamicToolset`. A custom executing `AbstractToolset` leaf is not recognized by this guard and runs unwrapped, so do not add one at run time. The deprecated wrapper agents don't run this check — inside a workflow or flow they run the toolset list frozen at wrap time, so a toolset registered that late is silently left out. A toolset added at run time also cannot reuse a construction-time toolset's `id`.
 
 Only `MCPToolset` and dynamic toolsets have both their listing and their calls wrapped on all three engines; a `FunctionToolset`'s tool calls are wrapped by Temporal and Prefect, while DBOS runs function tools in workflow code unless they are decorated with `@DBOS.step`. A custom `AbstractToolset` runs its `get_tools`/`call_tool` in workflow/flow code: fine when pure, but if it does I/O, move that I/O into function tools on a `FunctionToolset` (never into an overridden `get_tools`, which no engine wraps; an overridden `call_tool` is wrapped on Temporal and Prefect, which call the toolset's own `call_tool` inside the activity or task, but not on DBOS), or return the toolset from a dynamic toolset or `DynamicCapability`, whose listing and calls are both wrapped by Temporal, DBOS and Prefect.
 
 Temporal and DBOS register durable units before their workers start, so attach capabilities at agent construction time. Passing `run(capabilities=[...])` inside one of their workflows raises a `UserError` unless the capability is the observer-only `Instrumentation`; broader support for observer-only capabilities is tracked in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477), where users can share their use cases. Prefect creates tasks per call, so it has no such registration boundary and accepts a per-run capability that contributes no executing toolset; one that does is still rejected by the runtime-toolset guard.
 
-`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow.
+`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow. Inside a workflow or flow, the deprecated wrapper agents also refuse a `run(capabilities=[...])` capability that can't run durably at all, such as the harness's `PlaywrightBrowser`, `CDPBrowser`, `Peers` or `IPythonCodeMode`, which they also refuse on the agent they wrap.
 
 A run-time `model=` inside a workflow must be a model-name string or an instance registered in the durability capability's `models=`. An unregistered `Model` instance raises a `UserError`: it can't be serialized into the activity/step/task, and rebuilding it from its `model_id` would build a different model. To build a specific instance inside the durable unit (e.g. per-user credentials from `deps`), pass a string and use a `ResolveModelId` capability.
 
