@@ -10,7 +10,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
-- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Background forks: /fork](#background-forks-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
+- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
 - [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
@@ -49,7 +49,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
-| `/fork [@MODEL] PROMPT` | Run a copy of the conversation in the background; `/fork cancel N` stops one |
+| `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
@@ -3410,12 +3410,22 @@ erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. There is no whole-session TTL or media
 garbage collection.
 
-### Background forks: `/fork`
+### Forking a conversation: `/fork`
 
-`/fork` runs a copy of the current conversation in the background, so you can
+`/fork` with no arguments opens a searchable picker listing each turn in the current
+conversation so you can branch into a new independent saved session from any chosen point.
+Pick the current turn to copy the full history, or an earlier turn to copy history up to
+the end of that turn. Pax saves the copy under a new session ID titled with `(fork)`,
+switches into it (replaying the kept history when branching from an earlier turn), and
+leaves the original session untouched and resumable with `/resume`. As with rewind, turns
+that predate compacted or rewritten context are disabled, and files or tool side effects
+are not undone.
+
+`/fork PROMPT` runs a copy of the current conversation in the background, so you can
 keep working while it answers. It follows Code Puppy's `/fork`.
 
 ```text
+/fork                                   pick a turn and switch into a new forked session
 /fork write tests for the parser        fork with the current model
 /fork @openai:gpt-5 review this         fork with another model
 /fork cancel 2                          stop fork #2
