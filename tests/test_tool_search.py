@@ -9088,7 +9088,7 @@ async def _keyword_matches(
 
 
 _FORECAST_RU = ('forecast', 'Получить прогноз погоды для города.')
-_METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить прогноз погоды.')]
+_METEO_CORPUS: list[tuple[str, str | None]] = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить прогноз погоды.')]
 
 
 @pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
@@ -9126,7 +9126,7 @@ async def test_keyword_search_matches_non_ascii_words(
 
     `hindi` matches only because the query and the description split at the same combining marks (#16005).
     `chinese-with-digit` also finds `unrelated`, as on main: digits go with Latin words, so `1` stays an
-    ASCII token of its own.
+    ASCII token of its own. Unit test, not VCR: keyword search runs locally and sends no model request.
     """
     assert await _keyword_matches(path, corpus, [query]) == expected
 
@@ -9152,7 +9152,10 @@ async def test_keyword_search_matches_non_ascii_words(
 async def test_keyword_search_latin_word_next_to_another_script(
     path: _KeywordSearchPath, query: str, description: str
 ) -> None:
-    """A Latin word or number written against another script with no space between still matches on its own."""
+    """A Latin word or number written against another script with no space between still matches on its own.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
     assert await _keyword_matches(path, [('tool', description)], [query]) == ['tool']
 
 
@@ -9188,7 +9191,10 @@ _ASCII_QUERIES: list[list[str]] = [
 
 
 async def test_keyword_search_ascii_ranking_control() -> None:
-    """ASCII-only searches keep their exact matches and order, on both keyword search paths."""
+    """ASCII-only searches keep their exact matches and order, on both keyword search paths.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
     results = {
         path: [await _keyword_matches(path, _ASCII_CORPUS, queries) for queries in _ASCII_QUERIES]
         for path in _KEYWORD_SEARCH_PATHS
