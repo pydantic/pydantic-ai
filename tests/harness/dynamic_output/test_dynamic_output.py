@@ -677,8 +677,13 @@ class TestDynamicOutput:
         b_deactivated = anyio.Event()
         started_count = 0
 
-        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        def mark_started() -> None:
             nonlocal started_count
+            started_count += 1
+            if started_count == 2:
+                both_started.set()
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             first_part = messages[0].parts[0]
             assert isinstance(first_part, UserPromptPart)
             prompt = str(first_part.content)
@@ -686,36 +691,28 @@ class TestDynamicOutput:
             if prompt == 'run_a':
                 if step == 0:
                     assert info.output_tools == []
-                    started_count += 1
-                    if started_count == 2:
-                        both_started.set()
+                    mark_started()
                     await both_started.wait()
                     return ModelResponse(
                         parts=[
                             ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': _GRADING_SCHEMA})
                         ]
                     )
-                if step == 1:
-                    a_authored.set()
-                    await b_deactivated.wait()
-                    # Run B deactivated Grading on disk, but Run A's own in-flight slot stays active.
-                    assert [t.name for t in info.output_tools] == ['final_result']
-                    return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Alice', 'grade': 9})])
-            else:
-                if step == 0:
-                    assert info.output_tools == []
-                    started_count += 1
-                    if started_count == 2:
-                        both_started.set()
-                    await both_started.wait()
-                    await a_authored.wait()
-                    return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
-                if step == 1:
-                    # Run A authored Grading on disk, but Run B's in-flight placeholder stays hidden.
-                    assert info.output_tools == []
-                    b_deactivated.set()
-                    return ModelResponse(parts=[TextPart('B stayed isolated.')])
-            raise AssertionError(f'Unexpected step {step} for {prompt}')  # pragma: no cover
+                a_authored.set()
+                await b_deactivated.wait()
+                # Run B deactivated Grading on disk, but Run A's own in-flight slot stays active.
+                assert [t.name for t in info.output_tools] == ['final_result']
+                return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Alice', 'grade': 9})])
+            if step == 0:
+                assert info.output_tools == []
+                mark_started()
+                await both_started.wait()
+                await a_authored.wait()
+                return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
+            # Run A authored Grading on disk, but Run B's in-flight placeholder stays hidden.
+            assert info.output_tools == []
+            b_deactivated.set()
+            return ModelResponse(parts=[TextPart('B stayed isolated.')])
 
         shared_cap = DynamicOutput(directory=store_dir)
         agent = Agent(
@@ -734,7 +731,7 @@ class TestDynamicOutput:
             tg.start_soon(run_one, 'run_b')
 
         assert isinstance(results['run_a'], BaseModel)
-        assert type(results['run_a']).__name__ == 'Grading'
+        assert set(type(results['run_a']).model_fields) == {'student_name', 'grade'}
         assert results['run_a'].model_dump() == {'student_name': 'Alice', 'grade': 9}
         assert results['run_b'] == 'B stayed isolated.'
 
@@ -815,8 +812,9 @@ class TestDynamicOutput:
         )
 
         result = await agent.run('Grade Alice')
-        assert isinstance(result.output, BaseModel)
-        assert type(result.output).__name__ == 'Grading'
+        authored_cls = await dynamic_output.active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert authored_cls is not None
+        assert isinstance(result.output, authored_cls)
         assert result.output.model_dump() == {'student_name': 'Alice', 'grade': 9}
 
         # Schema exposed to the model uses by_alias=False snake_case field names.
@@ -992,19 +990,24 @@ class TestDynamicOutput:
             assert by_name['dynamic_result'].description == 'Return structured output matching `Answer`.'
             return ModelResponse(parts=[ToolCallPart('dynamic_result', {'answer': '42'})])
 
+        dynamic_cap = DynamicOutput[object](directory=store_dir)
         dynamic_agent = Agent(
             FunctionModel(use_dynamic_after_author),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
+            capabilities=[LocalWorkspace(tmp_path), dynamic_cap],
             output_type=[_FixedModel, DynamicOutput.placeholder_output_type(name='dynamic_result')],
         )
         dynamic_res = await dynamic_agent.run('Use dynamic')
-        assert isinstance(dynamic_res.output, BaseModel)
-        assert type(dynamic_res.output).__name__ == 'Answer'
+        answer_cls = await dynamic_cap.active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert answer_cls is not None
+        assert isinstance(dynamic_res.output, answer_cls)
         assert dynamic_res.output.model_dump() == {'answer': '42'}
 
     async def test_companion_output_hooks_run_with_authored_model(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        cap = DynamicOutput[object](directory=store_dir)
+        authored_cls = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert authored_cls is not None
         events: list[str] = []
 
         class _Observer(AbstractCapability[object]):
@@ -1017,8 +1020,7 @@ class TestDynamicOutput:
             async def after_output_validate(
                 self, ctx: RunContext[object], *, output_context: OutputContext, output: object
             ) -> object:
-                assert isinstance(output, BaseModel)
-                assert type(output).__name__ == 'Grading'
+                assert isinstance(output, authored_cls)
                 events.append(f'after_validate:{output.model_dump()["grade"]}')
                 if output.model_dump()['grade'] < 5:
                     raise ModelRetry('Grade must be at least 5.')
@@ -1027,7 +1029,7 @@ class TestDynamicOutput:
             async def after_output_process(
                 self, ctx: RunContext[object], *, output_context: OutputContext, output: object
             ) -> object:
-                assert isinstance(output, BaseModel) and type(output).__name__ == 'Grading'
+                assert isinstance(output, authored_cls)
                 events.append('after_process')
                 return output
 
@@ -1038,15 +1040,13 @@ class TestDynamicOutput:
                 parts=[ToolCallPart(info.output_tools[0].name, {'student_name': 'Fay', 'grade': grade})]
             )
 
-        # Put _Observer AFTER DynamicOutput to also verify CapabilityOrdering(position='innermost') runs
-        # DynamicOutput's after_output_validate first so _Observer always sees the authored BaseModel.
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _Observer()],
+            capabilities=[LocalWorkspace(tmp_path), cap, _Observer()],
             output_type=DynamicOutput.placeholder_output_type(),
         )
         result = await agent.run('Grade Fay')
-        assert isinstance(result.output, BaseModel)
+        assert isinstance(result.output, authored_cls)
         assert result.output.model_dump() == {'student_name': 'Fay', 'grade': 8}
         assert events == ['before_validate', 'after_validate:3', 'before_validate', 'after_validate:8', 'after_process']
 
@@ -1112,16 +1112,18 @@ class TestDynamicOutput:
     async def test_streaming_validates_into_authored_model(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        cap = DynamicOutput[object](directory=store_dir)
+        authored_cls = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert authored_cls is not None
 
         agent = Agent(
             TestModel(call_tools=[], custom_output_args={'student_name': 'Gina', 'grade': 10}),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
+            capabilities=[LocalWorkspace(tmp_path), cap],
             output_type=DynamicOutput.placeholder_output_type(),
         )
         async with agent.run_stream('Stream grade') as streamed:
             output = await streamed.get_output()
-        assert isinstance(output, BaseModel)
-        assert type(output).__name__ == 'Grading'
+        assert isinstance(output, authored_cls)
         assert output.model_dump() == {'student_name': 'Gina', 'grade': 10}
 
     async def test_guidance_and_serialization_and_tool_approval(self, tmp_path: Path) -> None:
@@ -1402,14 +1404,18 @@ class TestDynamicOutput:
 
         store_dir = tmp_path / 'models_loaded'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        cap = DynamicOutput[object](directory=store_dir)
+        authored_cls = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert authored_cls is not None
         agent_corrupt = Agent(
             TestModel(call_tools=[], custom_output_args={'student_name': 'Ada', 'grade': 9}),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _CorruptDynamicTarget()],
+            capabilities=[LocalWorkspace(tmp_path), cap, _CorruptDynamicTarget()],
             output_type=DynamicOutput.placeholder_output_type(),
         )
         result_corrupt = await agent_corrupt.run('submit placeholder with overwritten metadata')
         assert isinstance(result_corrupt.output, BaseModel)
-        assert type(result_corrupt.output).__name__ == 'DynamicOutputPlaceholder'
+        assert not isinstance(result_corrupt.output, authored_cls)
+        assert result_corrupt.output.model_dump() == {'student_name': 'Ada', 'grade': 9}
 
         # An earlier capability dropping all output tools passes an empty list to prepare_output_tools.
         class _DropOutputTools(AbstractCapability[object]):

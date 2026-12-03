@@ -37,12 +37,18 @@ if (
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.dynamic_output import DynamicOutput
+from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal'),
+    ignore_source_reads_left_open,
+]
 
 TEMPORAL_PORT = 7274  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-dynamic-output-queue'
@@ -50,7 +56,7 @@ BASE_ACTIVITY_CONFIG = ActivityConfig(
     start_to_close_timeout=timedelta(seconds=60),
     retry_policy=RetryPolicy(maximum_attempts=1),
 )
-# See tests/spend/test_temporal.py for why these modules pass through.
+# See tests/harness/spend_limits/test_temporal.py for why these modules pass through.
 _RESTRICTIONS = SandboxRestrictions.default.with_passthrough_modules('coverage', 'annotated_types')
 
 _GRADING_SCHEMA: dict[str, object] = {
@@ -76,10 +82,6 @@ def _author_and_submit(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
     return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'student_name': 'Ada', 'grade': 9})])
 
 
-def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('ran')])
-
-
 _STORE_DIR = Path('.dynamic_output_temporal_test')
 
 author_and_output_agent = Agent(
@@ -95,7 +97,7 @@ author_and_output_agent = Agent(
 )
 
 lower_authority_agent = Agent(
-    FunctionModel(_answer),
+    TestModel(),
     name='dynamic_output_lower_authority',
     deps_type=type(None),
     capabilities=[
