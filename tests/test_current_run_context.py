@@ -87,12 +87,12 @@ class Recorder(AbstractCapability[None]):
         return result
 
 
-def build_agent(recorder: Recorder, **kwargs: Any) -> Agent[None, str]:
+def build_agent(recorder: Recorder) -> Agent[None, str]:
     def processor(messages: list[ModelMessage]) -> list[ModelMessage]:
         recorder.record('history_processor')
         return messages
 
-    agent = Agent(TestModel(), capabilities=[recorder, ProcessHistory(processor)], **kwargs)
+    agent = Agent(TestModel(), capabilities=[recorder, ProcessHistory(processor)])
 
     @agent.tool_plain
     async def tool() -> str:

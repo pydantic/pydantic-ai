@@ -25,6 +25,7 @@ from pydantic_ai import (
     ExternalToolset,
     FunctionToolset,
     ImageUrl,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -2873,3 +2874,97 @@ async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client
 
     run_id, *tool_returns = returned
     assert tool_returns == [run_id, run_id]
+
+
+# The run IDs the remaining activity sites saw as the current run context, by site.
+ambient_sites: dict[str, list[str]] = {}
+
+
+def _record_ambient(site: str) -> None:
+    ctx = get_current_run_context()
+    ambient_sites.setdefault(site, []).append(
+        ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
+    )
+
+
+ambient_mcp_server = FastMCP('ambient', instructions='Ambient instructions.')
+
+
+@ambient_mcp_server.tool
+def ambient_mcp_tool() -> str:
+    return 'mcp'
+
+
+class AmbientRecordingMCPToolset(MCPToolset[None]):
+    """Records the current run context in each method a `TemporalMCPToolset` activity calls."""
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        _record_ambient('mcp get_tools')
+        return await super().get_tools(ctx)
+
+    async def get_instructions(self, ctx: RunContext[None]) -> InstructionPart | None:
+        _record_ambient('mcp get_instructions')
+        return await super().get_instructions(ctx)
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]
+    ) -> Any:
+        _record_ambient('mcp call_tool')
+        return await super().call_tool(name, tool_args, ctx, tool)
+
+
+async def _ambient_event_stream_handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    _record_ambient('event_stream_handler')
+    async for _ in stream:
+        pass
+
+
+ambient_legacy_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(
+        TestModel(call_tools=['ambient_run_id', 'ambient_mcp_tool']),
+        deps_type=type(None),
+        name='ambient_run_context_legacy',
+        tools=[ambient_run_id],
+        toolsets=[AmbientRecordingMCPToolset(ambient_mcp_server, id='ambient_mcp', include_instructions=True)],
+    ),
+    activity_config=BASE_ACTIVITY_CONFIG,
+    event_stream_handler=_ambient_event_stream_handler,
+)
+
+
+@workflow.defn
+class AmbientRunContextLegacyWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        result = await ambient_legacy_agent.run(prompt)
+        return [str(result.run_id)] + [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'ambient_run_id'
+        ]
+
+
+async def test_every_activity_of_a_temporal_agent_sees_the_current_run_context(client: Client):
+    """The deprecated `TemporalAgent`'s tool, MCP and event stream handler activities install the run context too."""
+    ambient_sites.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AmbientRunContextLegacyWorkflow],
+        plugins=[AgentPlugin(ambient_legacy_agent)],
+    ):
+        run_id, *tool_returns = await client.execute_workflow(
+            AmbientRunContextLegacyWorkflow.run,
+            args=['hi'],
+            id=f'ambient-run-context-legacy-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert tool_returns == [run_id]
+    assert {site: set(run_ids) for site, run_ids in ambient_sites.items()} == {
+        'mcp get_tools': {run_id},
+        'mcp get_instructions': {run_id},
+        'mcp call_tool': {run_id},
+        'event_stream_handler': {run_id},
+    }
