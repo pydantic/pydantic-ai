@@ -112,11 +112,16 @@ def _lowest(levels: Sequence[Authority]) -> Authority:
 
 
 def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
-    """The trust of the folders the conversation's sandbox runs were made from, as the history recorded it."""
+    """The trust of the folders the conversation's sandbox runs were made from, as the history recorded it.
+
+    A value that isn't an authority level, as in a hand-edited saved session, is skipped: it can't raise the trust.
+    """
     return [
-        message.metadata[SANDBOX_AUTHORITY]
+        level
         for message in messages
-        if isinstance(message, ModelResponse) and message.metadata and SANDBOX_AUTHORITY in message.metadata
+        if isinstance(message, ModelResponse)
+        and message.metadata
+        and (level := message.metadata.get(SANDBOX_AUTHORITY)) in _RANK
     ]
 
 
