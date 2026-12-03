@@ -13,7 +13,6 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    Capability,
     CapabilityOrdering,
     ValidatedToolArgs,
     WrapToolExecuteHandler,
@@ -144,12 +143,6 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         # result before it is reduced.
         return CapabilityOrdering(wrapped_by=[ToolOutputLimits])
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        """Skip work-log recording for ephemeral side turns."""
-        if ctx.ephemeral:
-            return Capability(id=self.id)
-        return self
-
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail the run at its start when the log belongs in the run's workspace and none is attached."""
         store = self.store
@@ -178,7 +171,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Record a tool's result as the model sees it, before an outer capability reduces it."""
-        if tool_def.tool_kind not in _OWN_KINDS:
+        if not ctx.ephemeral and tool_def.tool_kind not in _OWN_KINDS:
             await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(result)))
         return result
 
@@ -196,6 +189,8 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         Failures skip `after_tool_execute`, so they are recorded here. A deferral or a skipped call
         has no result yet; its later execution is recorded.
         """
+        if ctx.ephemeral:
+            return await handler(args)
         try:
             return await handler(args)
         except (CallDeferred, ApprovalRequired, SkipToolExecution):
@@ -222,6 +217,8 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         """Record the response's native tool calls with their results, its text, and its thinking when `record_thinking` is set."""
+        if ctx.ephemeral:
+            return response
         native_calls = {part.tool_call_id: part for part in response.parts if isinstance(part, NativeToolCallPart)}
         for index, part in enumerate(response.parts):
             key = f'{ctx.run_id}:{ctx.run_step}:response:{index}'
@@ -258,7 +255,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         Not `output`: an output function's return value goes to the application, never to the model, so it stays out
         of a log the model can read.
         """
-        if (call := output_context.tool_call) is not None and not ctx.partial_output:
+        if not ctx.ephemeral and (call := output_context.tool_call) is not None and not ctx.partial_output:
             await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(call.args_as_dict())))
         return output
 
@@ -267,6 +264,15 @@ class WorkLog(AbstractCapability[AgentDepsT]):
     def _target(self, ctx: RunContext[AgentDepsT]) -> tuple[WorkLogStore, str]:
         """The store, bound to the run's workspace when it keeps logs there, and this conversation's log id."""
         log_id = ctx.conversation_id
+        if ctx.ephemeral:
+            log_id = next(
+                (
+                    msg.conversation_id
+                    for msg in reversed(ctx.messages)
+                    if msg.conversation_id is not None and msg.conversation_id != ctx.conversation_id
+                ),
+                log_id,
+            )
         assert log_id is not None, 'every run resolves a conversation id at its start'
         store = self.store
         return (store.bind(ctx.workspace) if isinstance(store, WorkspaceWorkLogStore) else store), log_id

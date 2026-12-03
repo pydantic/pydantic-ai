@@ -5354,7 +5354,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
 
     def _run_cancelled(self, message: str, *, timed_out: bool = False) -> exceptions.RunCancelled:
         cancelled = _agent_graph.run_cancelled_snapshot(message, self.state, self.graph_deps, timed_out=timed_out)
-        cancelled._pydantic_ai_conversation = failed_run_conversation(self.state, self.graph_deps)  # pyright: ignore[reportPrivateUsage]
+        cancelled._pydantic_ai_conversation = (  # pyright: ignore[reportPrivateUsage]
+            None if self.graph_deps.ephemeral else failed_run_conversation(self.state, self.graph_deps)
+        )
         return cancelled
 
     @asynccontextmanager
@@ -5578,16 +5580,16 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
 
 def _capture_failed_conversation(
     state: _agent_graph.GraphAgentState, graph_deps: _agent_graph.GraphAgentDeps[Any, Any]
-) -> Callable[[], Conversation | None] | None:
+) -> Callable[[], Conversation] | None:
     if graph_deps.ephemeral:
         return None
     build = functools.partial(failed_run_conversation, state, graph_deps)
-    capture_conversation_of(cast(Callable[[], Conversation], build))
+    capture_conversation_of(build)
     return build
 
 
 @contextmanager
-def _carrying_conversation(build: Callable[[], Conversation | None] | None) -> Generator[None]:
+def _carrying_conversation(build: Callable[[], Conversation] | None) -> Generator[None]:
     """Give an `AgentRunError` the run raises the run's conversation, so a store can record the failed turn.
 
     A nested run's error is stamped again with this run's conversation, so its caller gets the one it can store.
@@ -5605,7 +5607,7 @@ def _carrying_conversation(build: Callable[[], Conversation | None] | None) -> G
         error._pydantic_ai_conversation = build()  # pyright: ignore[reportPrivateUsage]
         raise
     finally:
-        end_captured_run(cast(Callable[[], Conversation], build))
+        end_captured_run(build)
 
 
 def _merge_metadata(base: dict[str, object] | None, additional: dict[str, object] | None) -> dict[str, object] | None:

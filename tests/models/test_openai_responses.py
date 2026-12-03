@@ -6624,6 +6624,26 @@ async def test_openai_conversation_id_conflicts_with_previous_response_id(
         )
 
 
+async def test_openai_conversation_id_rejected_during_run_ephemeral(allow_model_requests: None, openai_api_key: str):
+    model = OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(
+        model=model,
+        model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_parent'),
+    )
+
+    with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
+        await agent.run_ephemeral('Side question')
+
+    model_default = OpenAIResponsesModel(
+        'gpt-4.1',
+        provider=OpenAIProvider(api_key=openai_api_key),
+        settings=OpenAIResponsesModelSettings(openai_conversation_id='auto'),
+    )
+    agent_default = Agent(model=model_default)
+    with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
+        await agent_default.run_ephemeral('Side question')
+
+
 async def test_openai_conversation_id_streaming_provider_details(allow_model_requests: None, openai_api_key: str):
     async with _openai_conversation(openai_api_key) as (async_client, conversation_id):
         model = OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(openai_client=async_client))

@@ -43,6 +43,7 @@ from pydantic_ai.messages import (
     CapabilitySource,
     CompactionPart,
     DataCapabilityPart,
+    EphemeralTurnSummaryPart,
     FilePart,
     ImageUrl,
     InstructionBaselinePart,
@@ -6965,3 +6966,47 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     without = estimate_token_count([ModelRequest(parts=[UserPromptPart('')]), compacted, window_opener])
 
     assert with_loaded == without
+
+
+async def test_ephemeral_record_summary_with_summarizing_compaction():
+    """A recorded host note enters compaction as framed data, while raw side-turn messages never do."""
+    summarizer_inputs: list[str] = []
+
+    def summarizer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summarizer_inputs.append(str(messages))
+        return ModelResponse(parts=[TextPart('Compact summary.')])
+
+    agent = Agent(
+        TestModel(call_tools=[], custom_output_text='Answer.'),
+        capabilities=[
+            SummarizingCompaction(
+                model=FunctionModel(summarizer_model),
+                max_messages=2,
+                keep_messages=1,
+                keep_user_messages=False,
+            )
+        ],
+    )
+
+    turn1 = await agent.run('Main task prompt')
+
+    side_discarded = await agent.run_ephemeral('Secret side question', conversation=turn1.conversation)
+    summarizer_inputs.clear()
+    await agent.run('Next main turn', conversation=side_discarded.conversation)
+    assert len(summarizer_inputs) == 1
+    assert 'Main task prompt' in summarizer_inputs[0]
+    assert 'Secret side question' not in summarizer_inputs[0]
+
+    side_noted = await agent.run_ephemeral(
+        'Noted side question',
+        conversation=turn1.conversation,
+        record_summary='Schema forbids unknown fields.',
+    )
+    assert isinstance(side_noted.all_messages()[-1], ModelRequest)
+    assert isinstance(side_noted.all_messages()[-1].parts[0], EphemeralTurnSummaryPart)
+
+    summarizer_inputs.clear()
+    await agent.run('Next main turn after note', conversation=side_noted.conversation)
+    assert len(summarizer_inputs) == 1
+    assert 'Schema forbids unknown fields.' in summarizer_inputs[0]
+    assert 'Noted side question' not in summarizer_inputs[0]

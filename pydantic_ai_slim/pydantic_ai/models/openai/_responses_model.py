@@ -56,6 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
+from ..._ephemeral import in_ephemeral_run
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
@@ -2839,6 +2840,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         if conversation_id_setting is not None:
+            if in_ephemeral_run():
+                raise UserError(
+                    '`openai_conversation_id` cannot be used during `run_ephemeral()`: provider-side durable '
+                    'conversations automatically record every turn. Run without `openai_conversation_id` '
+                    'for ephemeral side turns.'
+                )
             conversation_id, messages = await self._resolve_conversation_id(
                 conversation_id_setting, messages, model_settings
             )

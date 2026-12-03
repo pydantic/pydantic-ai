@@ -299,7 +299,9 @@ class AgentRunEvents(
             agent_run.ctx.state,
             agent_run.ctx.deps,
         )
-        cancelled._pydantic_ai_conversation = failed_run_conversation(agent_run.ctx.state, agent_run.ctx.deps)  # pyright: ignore[reportPrivateUsage]
+        cancelled._pydantic_ai_conversation = (  # pyright: ignore[reportPrivateUsage]
+            None if agent_run.ctx.deps.ephemeral else failed_run_conversation(agent_run.ctx.state, agent_run.ctx.deps)
+        )
         cancelled._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
 
     async def aclose(self) -> None:
@@ -1269,6 +1271,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             run_result.output,
             _inner=run_result,
             _prior_messages=prepared.prior_messages,
+            _durable_conversation_id=prepared.durable_conversation_id,
             _source_conversation=conversation,
             _note=note,
         )

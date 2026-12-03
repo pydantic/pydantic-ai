@@ -121,7 +121,6 @@ from ._deferred_capabilities import (
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
-from ._ephemeral import clear_ephemeral_provider_conversation
 from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
@@ -4873,10 +4872,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         model = request_context.model
         messages = request_context.messages
-        model_settings = clear_ephemeral_provider_conversation(
-            ctx.deps.ephemeral, request_context.model_settings, model.settings
-        )
-        request_context.model_settings = model_settings
+        model_settings = request_context.model_settings
         self._inferred_output_params = _inferred_output_params(request_context.model_request_parameters)
         # Per attempt, since the default output mode a request keeps is that of the model serving it.
         model_request_parameters = models._with_framing_announcement(  # pyright: ignore[reportPrivateUsage]

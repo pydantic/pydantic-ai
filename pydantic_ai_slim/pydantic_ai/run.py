@@ -1520,6 +1520,7 @@ class EphemeralRunResult(Generic[OutputDataT]):
 
     _inner: AgentRunResult[OutputDataT] = dataclasses.field(repr=False)
     _prior_messages: list[_messages.ModelMessage] = dataclasses.field(repr=False)
+    _durable_conversation_id: str = dataclasses.field(repr=False)
     _source_conversation: Conversation | None = dataclasses.field(repr=False, default=None)
     _note: _messages.ModelRequest | None = dataclasses.field(repr=False, default=None)
 
@@ -1582,11 +1583,11 @@ class EphemeralRunResult(Generic[OutputDataT]):
             elif source.new_message_index is not None:
                 conv.new_message_index = source.new_message_index
             return conv
-        durable_cid = next(
-            (msg.conversation_id for msg in reversed(self._prior_messages) if msg.conversation_id is not None),
-            self._inner.conversation_id,
+        return Conversation(
+            messages=messages,
+            usage=_usage.RunUsage(),
+            conversation_id=self._durable_conversation_id,
         )
-        return Conversation(messages=messages, usage=_usage.RunUsage(), conversation_id=durable_cid)
 
     @property
     def response(self) -> _messages.ModelResponse:

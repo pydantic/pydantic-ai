@@ -58,7 +58,6 @@ from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
@@ -416,6 +415,23 @@ async def test_ephemeral_conversation_boundary_variants():
     assert side_raw.note.conversation_id == turn1.conversation.conversation_id
     assert side_raw.conversation.conversation_id == turn1.conversation.conversation_id
 
+    # 4. Hand-built message_history with NO conversation_id mints a fresh durable ID distinct from side's ID.
+    history_without_cid: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Prior prompt'),
+        ModelResponse(parts=[TextPart('Prior answer')]),
+    ]
+    side_no_cid = await agent.run_ephemeral(
+        'Side',
+        message_history=history_without_cid,
+        conversation_id='side-1',
+        record_summary='Host note.',
+    )
+    assert side_no_cid.conversation_id == 'side-1'
+    assert side_no_cid.note is not None
+    assert side_no_cid.conversation.conversation_id != 'side-1'
+    assert side_no_cid.note.conversation_id == side_no_cid.conversation.conversation_id
+    assert side_no_cid.conversation.conversation_id == side_no_cid.conversation.conversation_id
+
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
@@ -757,37 +773,6 @@ async def test_ephemeral_inherits_from_ambient_durable_run_context():
     seen.clear()
     await nested.run('outside worker')
     assert seen == [False]
-
-
-async def test_ephemeral_clears_provider_side_openai_conversation_id():
-    """Ephemeral runs strip `openai_conversation_id` from agent, call, and model-default settings."""
-    seen_settings: list[ModelSettings | None] = []
-
-    def capture_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen_settings.append(info.model_settings)
-        return ModelResponse(parts=[TextPart('ok')])
-
-    # 1. Inherited from agent `model_settings` (and explicit call-level `model_settings`): stripped.
-    agent = Agent(
-        FunctionModel(capture_settings),
-        model_settings={'openai_conversation_id': 'conv_parent', 'temperature': 0.2},  # type: ignore[typeddict-unknown-key]
-    )
-    await agent.run('normal turn')
-    assert seen_settings[-1] == {'openai_conversation_id': 'conv_parent', 'temperature': 0.2}
-
-    await agent.run_ephemeral('side turn')
-    assert seen_settings[-1] == {'temperature': 0.2}
-
-    # 2. Inherited from model-level default `model.settings`: overridden to None so merged settings clear it.
-    model_with_default = FunctionModel(
-        capture_settings,
-        settings={'openai_conversation_id': 'conv_model_default'},  # type: ignore[typeddict-unknown-key]
-    )
-    agent2 = Agent(model_with_default)
-    await agent2.run_ephemeral('side turn on model default')
-    effective = merge_model_settings(model_with_default.settings, seen_settings[-1])
-    assert effective is not None
-    assert effective.get('openai_conversation_id') is None
 
 
 async def test_ephemeral_failure_exports_do_not_expose_side_turn_conversation():

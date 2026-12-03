@@ -7,15 +7,15 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
 from pydantic_core import to_json
 
 from . import messages as _messages
 from ._run_context import get_current_run_context
 from ._utils import now_utc
+from ._uuid import uuid7
 from .exceptions import UserError
-from .settings import ModelSettings
 from .tools import AgentDepsT, ToolSelector
 
 if TYPE_CHECKING:
@@ -30,7 +30,6 @@ __all__ = (
     'PreparedEphemeralInputs',
     'build_ephemeral_note',
     'claim_ephemeral_run',
-    'clear_ephemeral_provider_conversation',
     'ephemeral_run',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
@@ -61,26 +60,6 @@ def restricts_ephemeral_tools(tools: EphemeralTools[Any] | None) -> bool:
 def filter_ephemeral_native_tools(native_tools: list[_T], ephemeral_tools: EphemeralTools[Any] | None) -> list[_T]:
     """Drop native tools whenever an ephemeral run restricts its tool policy."""
     return [] if restricts_ephemeral_tools(ephemeral_tools) else native_tools
-
-
-def clear_ephemeral_provider_conversation(
-    ephemeral: bool,
-    model_settings: ModelSettings | None,
-    default_model_settings: ModelSettings | None,
-) -> ModelSettings | None:
-    """Clear provider-side durable conversation settings (`openai_conversation_id`) during ephemeral side turns."""
-    if not ephemeral:
-        return model_settings
-    default_has_conv = bool(default_model_settings and default_model_settings.get('openai_conversation_id') is not None)
-    step_has_conv = bool(model_settings and model_settings.get('openai_conversation_id') is not None)
-    if not default_has_conv and not step_has_conv:
-        return model_settings
-    cleaned: dict[str, Any] = dict(model_settings) if model_settings else {}
-    if default_has_conv:
-        cleaned['openai_conversation_id'] = None
-    else:
-        cleaned.pop('openai_conversation_id', None)
-    return cast(ModelSettings, cleaned) or None
 
 
 def validate_ephemeral_tools(tools: EphemeralTools[Any]) -> None:
@@ -122,7 +101,7 @@ class PreparedEphemeralInputs:
     prior_messages: list[_messages.ModelMessage]
     grounding_history: list[_messages.ModelMessage] | None
     side_conversation_id: str
-    durable_conversation_id: str | None
+    durable_conversation_id: str
 
 
 def prepare_ephemeral_inputs(
@@ -152,7 +131,10 @@ def prepare_ephemeral_inputs(
     durable_conversation_id = (
         conversation.conversation_id
         if conversation is not None
-        else next((msg.conversation_id for msg in reversed(prior_messages) if msg.conversation_id is not None), None)
+        else next(
+            (msg.conversation_id for msg in reversed(prior_messages) if msg.conversation_id is not None),
+            str(uuid7()),
+        )
     )
     return PreparedEphemeralInputs(
         prior_messages=prior_messages,

@@ -2761,3 +2761,57 @@ class TestAtomicFileWrites:
 
         assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [0, 1]
         assert (tmp_path / 'r1' / 'snapshots' / '1.json').exists()
+
+
+async def test_step_persistence_ignores_ephemeral_turns_and_nested_runs() -> None:
+    """`StepPersistence` writes zero runs, events, snapshots, or tool effects for ephemeral turns."""
+    step_store = InMemoryStepStore()
+    nested_agent = Agent(
+        TestModel(custom_output_text='nested-ok'),
+        capabilities=[StepPersistence(store=step_store, agent_name='nested', capture_frontier=True)],
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(t.name == 'call_nested' for t in info.function_tools) and len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('call_nested', {}, tool_call_id='tc-nested')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[StepPersistence(store=step_store, agent_name='main', capture_frontier=True)],
+    )
+
+    @agent.tool
+    async def call_nested(ctx: RunContext[object]) -> str:
+        res = await nested_agent.run('sub check')
+        return res.output
+
+    turn1 = await agent.run(
+        'Initial task',
+        conversation_id='conv-1',
+        model=TestModel(call_tools=[], custom_output_text='turn1-done'),
+    )
+    runs_before = await step_store.list_runs()
+    assert len(runs_before) == 1
+    main_store_run_id = runs_before[0].run_id
+    events_before = await step_store.list_events(run_id=main_store_run_id)
+    snap_before = await step_store.latest_snapshot(run_id=main_store_run_id)
+    assert snap_before is not None
+
+    side_no_tools = await agent.run_ephemeral('Quick clarification', conversation=turn1.conversation)
+    assert side_no_tools.output == 'done'
+
+    side_with_tools = await agent.run_ephemeral('Nested check', conversation=turn1.conversation, tools='all')
+    assert side_with_tools.output == 'done'
+
+    def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('side failure')
+
+    with pytest.raises(RuntimeError, match='side failure'):
+        await agent.run_ephemeral('Will fail', conversation=turn1.conversation, model=FunctionModel(boom))
+
+    assert await step_store.list_runs() == runs_before
+    assert await step_store.list_events(run_id=main_store_run_id) == events_before
+    assert await step_store.latest_snapshot(run_id=main_store_run_id) == snap_before
+    assert await continue_run(step_store, run_id=main_store_run_id) == snap_before.messages
+    assert await fork_run(step_store, run_id=main_store_run_id) == snap_before.messages
