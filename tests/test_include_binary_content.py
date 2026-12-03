@@ -338,11 +338,13 @@ CASES = [
                             'timestamp': IsStr(),
                             'outcome': 'success',
                             'retry': None,
+                            'complete': None,
                             'part_kind': 'tool-return',
                             'content_file_digests': [],
                         }
                     }
                 },
+                'complete': None,
                 'tools': None,
                 'kind': 'tool-return',
             }
