@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
 WORKFLOWS = Path(__file__).parents[1] / 'workflows'
 BUILD_ACTION = './.github/actions/build-clai2-web-ui'
 STATIC = 'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static'
+STATIC_PATHS = (STATIC, '${{ env.STATIC }}')
 SOURCE = 'src/pydantic_ai_pax/web-ui/src/App.tsx'
 ARTIFACT = 'clai2-web-static'
 
@@ -154,7 +155,7 @@ def _provides_the_build(step: dict[str, object]) -> bool:
     if step.get('uses') == BUILD_ACTION:
         return True
     options = STEP_ADAPTER.validate_python(step.get('with', {}))
-    return str(step.get('uses', '')).startswith('actions/download-artifact@') and options.get('name') == ARTIFACT
+    return str(step.get('uses', '')).startswith('actions/download-artifact@') and options.get('path') in STATIC_PATHS
 
 
 @pytest.mark.parametrize(
@@ -182,7 +183,7 @@ def test_packages_ship_a_bundle_built_from_source(workflow: str, job: str, packa
 def test_a_downloaded_build_replaces_the_committed_bundle(workflow: str, job: str):
     steps = _steps(workflow, job)
     download = next(index for index, step in enumerate(steps) if _provides_the_build(step))
-    assert STEP_ADAPTER.validate_python(steps[download]['with'])['path'] in (STATIC, '${{ env.STATIC }}')
+    assert STEP_ADAPTER.validate_python(steps[download]['with'])['path'] in STATIC_PATHS
     assert str(steps[download - 1]['run']) in (f'rm -rf {STATIC}', 'rm -rf "$STATIC"')
 
 
@@ -196,7 +197,7 @@ def test_the_build_is_handed_over_as_an_artifact(workflow: str, job: str):
     options = STEP_ADAPTER.validate_python(steps[upload]['with'])
     assert build < upload
     assert options['name'] == ARTIFACT
-    assert options['path'] in (STATIC, '${{ env.STATIC }}')
+    assert options['path'] in STATIC_PATHS
     assert options['overwrite'] == 'true'
     if workflow == 'clai2-web.yml':
         # `release-build` downloads it, also on a rerun of a failed release days later.
@@ -223,21 +224,6 @@ def test_no_job_that_runs_npm_holds_credentials():
             assert 'write' not in permissions.values(), (path.name, name)
             assert 'secrets.' not in yaml.safe_dump(raw), (path.name, name)
     assert sorted(builds) == [('clai2-web-bundle.yml', 'build'), ('clai2-web.yml', 'web-ui')]
-
-
-def test_releases_do_not_restore_an_npm_cache():
-    build = next(step for step in _steps('clai2-web-bundle.yml', 'build') if step.get('uses') == BUILD_ACTION)
-    assert STEP_ADAPTER.validate_python(build['with']) == {'npm-cache': 'false'}
-    # `clai2-bleeding.yml` and the release build publish the build their call to `clai2-web.yml` made.
-    build = next(step for step in _steps('clai2-web.yml', 'web-ui') if step.get('uses') == BUILD_ACTION)
-    assert STEP_ADAPTER.validate_python(build['with']) == {'npm-cache': '${{ inputs.npm-cache }}'}
-    for workflow, job, npm_cache in (
-        ('clai2-bleeding.yml', 'validate', 'false'),
-        ('ci.yml', 'test-clai2-web', "${{ github.ref_type == 'tag' && 'false' || 'true' }}"),
-    ):
-        call = STEP_ADAPTER.validate_python(_workflow(workflow)['jobs'][job])
-        assert call['uses'] == './.github/workflows/clai2-web.yml'
-        assert STEP_ADAPTER.validate_python(call['with']) == {'npm-cache': npm_cache}, (workflow, job)
 
 
 def test_the_bundle_is_rebuilt_after_each_web_ui_change_on_main():

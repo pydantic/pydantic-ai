@@ -271,6 +271,7 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
         ([('src/pydantic_ai_pax/pydantic_ai_pax/ui/prompt/image_input.py', '')], 'true'),
         ([('tests/pax/test_image_input.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
+        ([('.github/actions/setup-uv/action.yml', '')], 'true'),
         ([('.github/workflows/clai2-web.yml', '')], 'false'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
         ([('.github/scripts/test_agentic_workflow_guard.py', '')], 'false'),
@@ -295,6 +296,7 @@ def test_clai2_clipboard_runs_only_for_clai2_changes(
         ([('.github/workflows/ci.yml', '')], 'true'),
         ([('.github/workflows/clai2-web.yml', '')], 'true'),
         ([('.github/actions/build-clai2-web-ui/action.yml', '')], 'true'),
+        ([('.github/actions/setup-uv/action.yml', '')], 'true'),
         ([('pyproject.toml', '')], 'true'),
         ([('uv.lock', '')], 'true'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
@@ -729,6 +731,16 @@ def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
     for name, job in jobs.items():
         needs = DEPENDENT_JOB_ADAPTER.validate_python(job).get('needs', [])
         assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
+
+
+def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
+    direct = {
+        (path.name, name)
+        for path in (WORKFLOW, WORKFLOW.with_name('clai2-web.yml'))
+        for name, job in _workflow(path)['jobs'].items()
+        if 'astral-sh/setup-uv@' in json.dumps(job)
+    }
+    assert direct == {('ci.yml', 'release-build'), ('ci.yml', 'gh-aw-engine-pin')}
 
 
 def _services(job: object) -> dict[str, dict[str, object]]:
