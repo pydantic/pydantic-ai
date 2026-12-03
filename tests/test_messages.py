@@ -1586,9 +1586,7 @@ def test_binary_content_from_path(tmp_path: Path):
     test_jpg_file = tmp_path / 'test.jpg'
     test_jpg_file.write_bytes(b'\xff\xd8\xff\xe0' + b'0' * 100)  # minimal JPEG header + padding
     binary_content = BinaryContent.from_path(test_jpg_file)
-    assert binary_content == snapshot(
-        BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg', _identifier='bc8d49')
-    )
+    assert binary_content == snapshot(BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg'))
 
     # test yaml file
     test_yaml_file = tmp_path / 'config.yaml'
@@ -1607,6 +1605,57 @@ def test_binary_content_from_path(tmp_path: Path):
     test_toml_file.write_text('[project]\nname = "test"', encoding='utf-8')
     binary_content = BinaryContent.from_path(test_toml_file)
     assert binary_content == snapshot(BinaryContent(data=b'[project]\nname = "test"', media_type='application/toml'))
+
+
+# The identifier tests below are unit tests: they cover dataclass construction, `replace()` and JSON round trips,
+# which send no model request a VCR test could record.
+@pytest.mark.parametrize(
+    ('cls', 'media_type'),
+    [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
+)
+def test_binary_content_identifier_by_field_name(cls: type[BinaryContent], media_type: str):
+    """`dataclasses.replace` passes the `_identifier` field name, so it must be honored like the `identifier` alias."""
+    assert cls(data=b'abc', media_type=media_type, _identifier='by-name').identifier == 'by-name'
+    item = cls(data=b'abc', media_type=media_type, identifier='original')
+    assert replace(item, vendor_metadata={'detail': 'high'}).identifier == 'original'
+    assert replace(item, _identifier='replaced').identifier == 'replaced'
+    assert replace(item, identifier='replaced').identifier == 'replaced'
+    assert replace(cls(data=b'abc', media_type=media_type), data=b'xyz').identifier == snapshot('66b274')
+    hash_shaped = cls(data=b'abc', media_type=media_type, identifier='abc123')
+    assert replace(hash_shaped, data=b'xyz').identifier == 'abc123'
+
+
+@pytest.mark.parametrize(
+    ('cls', 'media_type'),
+    [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
+)
+def test_binary_content_identifier_loaded_from_json(cls: type[BinaryContent], media_type: str):
+    """A loaded identifier equal to the content hash is recomputed after `replace(data=...)`; a custom one is kept."""
+    adapter = TypeAdapter(cls)
+    original_computed = cls(data=b'abc', media_type=media_type)
+    computed = adapter.validate_json(adapter.dump_json(original_computed))
+    assert computed == original_computed
+    assert computed.identifier == snapshot('a9993e')
+    assert replace(computed, data=b'xyz').identifier == snapshot('66b274')
+    original_custom = cls(data=b'abc', media_type=media_type, identifier='custom')
+    custom = adapter.validate_json(adapter.dump_json(original_custom))
+    assert custom == original_custom
+    assert custom.identifier == 'custom'
+    assert replace(custom, data=b'xyz').identifier == 'custom'
+
+
+def test_binary_content_narrow_type_keeps_computed_identifier():
+    """Narrowing to `BinaryImage` must not store the content hash as an identifier of its own."""
+    narrowed = BinaryContent.from_data_uri('data:image/png;base64,YWJj')
+    assert isinstance(narrowed, BinaryImage)
+    assert replace(narrowed, data=b'xyz').identifier == snapshot('66b274')
+    custom = BinaryContent(data=b'abc', media_type='image/png', identifier='custom')
+    assert BinaryContent.narrow_type(custom).identifier == 'custom'
+
+
+def test_binary_content_identifier_alias_precedence():
+    binary_content = BinaryContent(data=b'abc', media_type='text/plain', identifier='alias-id', _identifier='name-id')
+    assert binary_content.identifier == 'alias-id'
 
 
 def test_uploaded_file_identifier_property():

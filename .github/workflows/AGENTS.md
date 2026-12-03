@@ -151,8 +151,11 @@ what a same-repository run may trust:
 
 A privileged job holds a secret, a write or `id-token` permission, or has no `permissions:` block
 at the job or workflow level. On every event, it runs scripts and local actions only from the
-default branch. A job with only a read-only token and no secret, such as the test and check jobs of
-`ci.yml`, runs the PR's own scripts and local actions. That job exists to test them.
+default branch. On a `pull_request` event, a job with only a read-only token and no secret, such as
+the test and check jobs of `ci.yml`, runs the PR's own scripts and local actions. That job exists to
+test them, and the caches it saves stay in the PR's own scope. A read-only job on `workflow_run` or
+`issue_comment` saves its caches to the default branch's scope, which runs on every branch can
+restore, so it runs scripts and local actions only from the default branch.
 
 In a privileged job, give every `actions/checkout` step
 `ref: ${{ github.event.repository.default_branch }}`, except one that checks out the head as data.
@@ -170,8 +173,13 @@ when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise.
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
-`CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
-use, and the inputs that turn their caches off.
+`CACHE_INPUTS` in `.github/scripts/workflow_caches.py` lists the actions such a job may use, and the
+inputs that turn their caches off.
+
+On a run that ships something, a job on the release path restores no cache, and downloads an
+artifact only by `artifact-ids`, with the `|| 'none'` fallback.
+`.github/scripts/test_release_path_caches.py` enforces this: `SHIPPING_JOBS` lists the jobs that ship
+something, and the same `CACHE_INPUTS` lists the actions a job on the path may use.
 
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
@@ -346,23 +354,25 @@ reflects them only from the next wake-up.
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
 review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
-`PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion, outside merge groups. These
+`PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
-wake-up to the unique open PR GitHub reports for its exact head SHA and repository. A review or
+pull request wake-up to the unique open PR GitHub reports for its exact head SHA and repository. A review or
 inline-comment run reports the base repository as its head repository, even for a fork PR, so that
 wake-up binds to the unique open PR at its exact head SHA and branch, from any repository. It ignores
 titles and artifacts, and a stale or ambiguous event cannot write statuses to another head. Fork
-observers may need contributor approval.
+observers may need contributor approval. A completed `PR Review Checks` run on one of `main`'s merge
+groups, whatever its conclusion, reports the merge group's statuses on that run's head SHA. The
+`merge_group` trigger reports them too.
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
-Publication is serialized per PR and marks the `Gate:` statuses pending before setup. API errors or
+Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. API errors or
 incomplete data fail closed. After the requirements are met, a new evaluation replaces the previous
 failure through GitHub's latest-per-context commit statuses. Rerun an existing current-head,
 default-branch `PR Review Gates` run to recover from an API failure or delayed observer; do not add
 branch-selectable dispatch to this privileged workflow. Do not rerun a run whose `Resolve review gate target` job
-was skipped. That run woke on a cancelled run, a merge group, or a skipped `PR Review Checks` run, and its rerun
+was skipped. That run woke on a cancelled run or a skipped `PR Review Checks` run, outside merge groups, and its rerun
 skips again.
 Workflows and scripts remain owned in `.github/CODEOWNERS`.
 

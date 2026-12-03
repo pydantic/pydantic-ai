@@ -251,6 +251,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     if isinstance(obj, ToolReturnPart) and obj.complete is None:
         # Likewise left out while unset; a tool's `complete=False` changes what the model sees, so it stays in the key.
         excluded_fields |= {'complete'}
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'annotations'}
     return excluded_fields
 
 
