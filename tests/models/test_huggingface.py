@@ -238,8 +238,13 @@ Hello! 👋 How can I help you today?\
 
 
 @pytest.mark.vcr()
-@pytest.mark.parametrize('stream', [pytest.param(False, id='run'), pytest.param(True, id='stream')])
-async def test_default_route_reports_the_router(allow_model_requests: None, huggingface_api_key: str, stream: bool):
+@pytest.mark.parametrize(
+    ('stream', 'expected_output'),
+    [pytest.param(False, snapshot('Paris'), id='run'), pytest.param(True, snapshot('Paris'), id='stream')],
+)
+async def test_default_route_reports_the_router(
+    allow_model_requests: None, huggingface_api_key: str, stream: bool, expected_output: str
+):
     """Without `provider_name`, the router picks the provider, and the response reports the router as its URL."""
     agent = Agent(
         HuggingFaceModel('meta-llama/Llama-3.1-8B-Instruct', provider=HuggingFaceProvider(api_key=huggingface_api_key))
@@ -254,7 +259,7 @@ async def test_default_route_reports_the_router(allow_model_requests: None, hugg
         output = run_result.output
         response = run_result.response
 
-    assert output == snapshot('Paris')
+    assert output == expected_output
     assert response.provider_url == 'https://router.huggingface.co'
 
 
