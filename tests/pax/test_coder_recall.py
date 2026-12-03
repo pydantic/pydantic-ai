@@ -82,6 +82,7 @@ class _StoreCatalog:
 
     def __init__(self, store: SqliteSessionStore) -> None:
         self._store = store
+        self.saved_calls: list[str] = []
 
     @property
     def follows_workspace(self) -> bool:
@@ -94,10 +95,12 @@ class _StoreCatalog:
         limit: int = 200,
         archived: bool | None = False,
         order_by: ConversationOrder = 'updated_at',
+        backfill_names: bool = True,
     ) -> list[ConversationSummary]:
         return await self._store.listing(query=query, limit=limit, archived=archived, order_by=order_by)
 
     async def saved(self, conversation_id: str) -> SavedConversation:
+        self.saved_calls.append(conversation_id)
         return await self._store.get(conversation_id=conversation_id)
 
     async def rename(self, conversation_id: str, title: str) -> None:
@@ -204,7 +207,7 @@ def _coder_host(
 
 
 async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_path: Path) -> None:
-    """Repo recall includes main, subdir, verified worktrees, verified removed checkouts, and archived sessions; excludes other/nested/forged repos."""
+    """Repo recall includes main, subdir, verified worktrees, submodules, verified removed checkouts, and archived sessions; excludes other/nested/forged repos."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     catalog = _StoreCatalog(store)
@@ -232,6 +235,14 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     weird_wt = repo / '.git' / 'worktrees' / 'weird-wt'
     weird_wt.mkdir()
     (weird_wt / 'gitdir').write_text(f'{tmp_path / "not-a-dot-git"}\n', encoding='utf-8')
+
+    # A submodule whose `.git` is a file pointing to `repo/.git/modules/sub` (so `_common_git_dir` is `None`).
+    submodule_gitdir = repo / '.git' / 'modules' / 'sub'
+    submodule_gitdir.mkdir(parents=True)
+    submodule = (repo / 'libs' / 'sub').resolve()
+    submodule.mkdir(parents=True)
+    (submodule / '.git').write_text(f'gitdir: {submodule_gitdir}\n', encoding='utf-8')
+    submodule_gone = submodule / 'deleted-sub'
 
     other_repo = _init_repo(tmp_path / 'other-repo')
     nested_repo = _init_repo(repo / 'vendor' / 'nested')
@@ -289,6 +300,22 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
             GitCheckout(repository=str(repo / '.git'), name='repo', root=str(repo), branch='main'),
             'run-removed-subdir',
             'alpha-removed-subdir-token',
+            False,
+        ),
+        (
+            'conv-submodule',
+            str(submodule),
+            GitCheckout(repository=str(submodule_gitdir), name='sub', root=str(submodule), branch='main'),
+            'run-submodule',
+            'alpha-submodule-token',
+            False,
+        ),
+        (
+            'conv-submodule-gone',
+            str(submodule_gone),
+            GitCheckout(repository=str(submodule_gitdir), name='sub', root=str(submodule), branch='main'),
+            'run-submodule-gone',
+            'alpha-submodule-gone-token',
             False,
         ),
         (
@@ -373,6 +400,8 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     ):
         assert expected in output
     for forbidden in (
+        'alpha-submodule-token',
+        'alpha-submodule-gone-token',
         'alpha-other-repo-token',
         'alpha-nested-repo-token',
         'alpha-nested-stripped-token',
@@ -387,6 +416,14 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
         'alpha-task-token',
     ):
         assert forbidden not in output
+
+    # A session inside a submodule (`.git` file, `common_git is None`) recalls its own live sessions,
+    # fails closed on removed paths, and stays isolated from the parent repo.
+    sub_host = _coder_host(workspace=submodule, conversation_id='conv-sub-live', steps=steps, sessions=catalog)
+    sub_out, _ = await _run_search(host=sub_host, query='alpha')
+    assert 'alpha-submodule-token' in sub_out
+    assert 'alpha-submodule-gone-token' not in sub_out
+    assert 'alpha-main-token' not in sub_out
 
     # Requesting an out-of-repo run_id explicitly fails closed.
     blocked, _ = await _run_search(host=host, query='alpha-other-repo-token', run_id='run-other')
@@ -457,8 +494,10 @@ async def test_outside_git_matches_exact_directory_only_and_handles_missing_dir(
     assert 'zebra-bare' in bare_output
 
 
-async def test_falls_back_to_saved_sessions_without_usable_snapshots_and_strips_summaries(tmp_path: Path) -> None:
-    """Saved sessions with no step runs, 0 snapshots, or summary-only snapshots fall back to `sessions.saved()`."""
+async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_and_strips_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saved sessions without step runs, with 0/summary-only snapshots, or with dropped later checkpoints stay searchable."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     catalog = _StoreCatalog(store)
@@ -490,20 +529,29 @@ async def test_falls_back_to_saved_sessions_without_usable_snapshots_and_strips_
         summary=ConversationSummary(id='conv-summary-only-snap', workspace=str(repo)),
         messages=_exchange('Remember quartz-compacted-only', 'Noted quartz-compacted-only'),
     )
+    # Turn 1 was captured in step store, but turn 2's final checkpoint write was dropped while `store.save()` kept it.
+    turn1 = _exchange('Remember quartz-early-turn', 'Noted quartz-early-turn')
+    turn2 = _exchange('Follow up on turn 2', 'Final answer quartz-dropped-checkpoint')
+    await store.save(
+        summary=ConversationSummary(id='conv-partial-snaps', workspace=str(repo)),
+        messages=[*turn1, *turn2],
+    )
     await store.save(summary=ConversationSummary(id='conv-empty', workspace=str(repo)), messages=[])
 
-    # Register a step run with zero snapshots and one whose only snapshot is a summary artifact.
+    # Register step runs: empty, summary-only, and partial (turn 1 only, missing turn 2).
     await steps.register_run(RunRecord(run_id='run-empty', conversation_id='conv-no-snapshots'))
     await _record_step_run(
         steps, run_id='run-summary-only', conversation_id='conv-summary-only-snap', messages=summary_only
     )
+    await _record_step_run(steps, run_id='run-partial-1', conversation_id='conv-partial-snaps', messages=turn1)
 
-    # With step_store attached, conversations whose registered runs yielded no messages still fall back to saved messages.
     with_steps_host = _coder_host(workspace=repo, conversation_id='conv-now', steps=steps, sessions=catalog)
     with_steps_out, _ = await _run_search(host=with_steps_host, query='quartz')
     assert 'quartz-fallback-detail' in with_steps_out
     assert 'quartz-zero-snap' in with_steps_out
     assert 'quartz-compacted-only' in with_steps_out
+    assert 'quartz-early-turn' in with_steps_out
+    assert 'quartz-dropped-checkpoint' in with_steps_out
 
     # `step_store=None` exercises the pure SessionCatalog path as well.
     host = _coder_host(workspace=repo, conversation_id='conv-now', steps=None, sessions=catalog)
@@ -514,7 +562,7 @@ async def test_falls_back_to_saved_sessions_without_usable_snapshots_and_strips_
     summary_search, _ = await _run_search(host=host, query='summary-artifact-secret')
     assert 'No matches' in summary_search
 
-    # Direct `RepoHistorySource` checks: fail-closed on unauthorized run_id and graceful LookupError on deleted session.
+    # Direct `RepoHistorySource` checks: fail-closed on unauthorized run_id and graceful LookupError on concurrent delete.
     source = RepoHistorySource(
         step_store=None,
         sessions=catalog,
@@ -526,46 +574,84 @@ async def test_falls_back_to_saved_sessions_without_usable_snapshots_and_strips_
         'session:conv-imported',
         'session:conv-no-snapshots',
         'session:conv-summary-only-snap',
+        'session:conv-partial-snaps',
     }
     assert await source.run_history(run_id='session:unauthorized') == []
 
-    saved_conv = await store.get(conversation_id='conv-imported')
-    await store.delete(source=saved_conv.summary)
-    assert await source.run_history(run_id='session:conv-imported') == []
+    # Simulate a conversation deleted between `listing()` and `saved()`.
+    original_saved = catalog.saved
+
+    async def vanished(conversation_id: str) -> SavedConversation:
+        if conversation_id == 'conv-imported':
+            raise LookupError(conversation_id)
+        return await original_saved(conversation_id)
+
+    monkeypatch.setattr(catalog, 'saved', vanished)
+    fresh_source = RepoHistorySource(
+        step_store=None,
+        sessions=catalog,
+        workspace=lambda: repo,
+        conversation_id=lambda: 'conv-now',
+    )
+    after_vanish = await fresh_source.list_runs()
+    assert 'session:conv-imported' not in {run.run_id for run in after_vanish}
 
 
-async def test_caches_idle_step_runs_invalidates_on_update_and_refreshes_live_runs(
+async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes_active_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Idle earlier step runs are cached across searches, invalidated on revision bump, pruned on delete, and live runs stay fresh."""
+    """Finished runs of the current conversation and idle earlier sessions stay cached; active runs refresh live."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = InMemoryStepStore()
     catalog = _StoreCatalog(store)
     repo = _init_repo(tmp_path / 'repo')
 
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    idle_msgs = _exchange('v1-idle-note', 'ok')
     idle_summary = await store.save(
         summary=ConversationSummary(id='conv-idle', workspace=str(repo), outcome='completed'),
-        messages=_exchange('v1-idle-note', 'ok'),
+        messages=idle_msgs,
     )
-    await _record_step_run(
-        steps, run_id='run-idle', conversation_id='conv-idle', messages=_exchange('v1-idle-note', 'ok')
-    )
+    await _record_step_run(steps, run_id='run-idle', conversation_id='conv-idle', messages=idle_msgs, started_at=t0)
+    running_msgs = _exchange('live-other', 'ok')
     await store.save(
         summary=ConversationSummary(id='conv-running', workspace=str(repo), outcome='running'),
-        messages=_exchange('live-other', 'ok'),
+        messages=running_msgs,
     )
     await _record_step_run(
-        steps, run_id='run-running', conversation_id='conv-running', messages=_exchange('live-other', 'ok')
+        steps,
+        run_id='run-running',
+        conversation_id='conv-running',
+        messages=running_msgs,
+        started_at=t0 + timedelta(minutes=1),
+    )
+    # Current conversation has a finished earlier turn (`run-current-1`) and an active turn (`run-current-2`).
+    turn1 = _exchange('current-turn-1', 'ok')
+    turn2 = [*turn1, *_exchange('current-turn-2', 'working')]
+    await store.save(
+        summary=ConversationSummary(id='conv-now', workspace=str(repo), outcome='running', run_id='run-current-2'),
+        messages=turn2,
     )
     await _record_step_run(
-        steps, run_id='run-current', conversation_id='conv-now', messages=_exchange('current-step', 'ok')
+        steps,
+        run_id='run-current-1',
+        conversation_id='conv-now',
+        messages=turn1,
+        started_at=t0 + timedelta(minutes=2),
+    )
+    await _record_step_run(
+        steps,
+        run_id='run-current-2',
+        conversation_id='conv-now',
+        messages=turn2,
+        started_at=t0 + timedelta(minutes=3),
     )
 
-    calls: list[str] = []
+    step_calls: list[str] = []
     original_run_history = SnapshotHistorySource.run_history
 
     async def tracked_run_history(self: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
-        calls.append(run_id)
+        step_calls.append(run_id)
         return await original_run_history(self, run_id=run_id)
 
     monkeypatch.setattr(SnapshotHistorySource, 'run_history', tracked_run_history)
@@ -577,31 +663,40 @@ async def test_caches_idle_step_runs_invalidates_on_update_and_refreshes_live_ru
         conversation_id=lambda: 'conv-now',
     )
 
-    # First search populates the cache for `run-idle` and reads live runs fresh.
+    # First search populates caches for `run-idle`, `conv-idle` saved history, and finished `run-current-1`.
     await source.list_runs()
-    assert calls == ['run-idle', 'run-running', 'run-current']
+    assert step_calls == ['run-idle', 'run-running', 'run-current-1', 'run-current-2']
+    assert 'conv-idle' in catalog.saved_calls
 
-    # Second search hits cache for `run-idle`, only refreshing `run-running` and `run-current`.
-    calls.clear()
+    # Second search hits cache for `run-idle`, `conv-idle`, and `run-current-1`; only active runs refresh.
+    step_calls.clear()
+    catalog.saved_calls.clear()
     await source.list_runs()
-    assert calls == ['run-running', 'run-current']
+    assert step_calls == ['run-running', 'run-current-2']
+    assert 'conv-idle' not in catalog.saved_calls
     assert 'v1-idle-note' in str(await source.run_history(run_id='run-idle'))
+    assert 'current-turn-1' in str(await source.run_history(run_id='run-current-1'))
 
-    # Updating `conv-idle` bumps its revision and invalidates its cached history.
+    # Updating `conv-idle` bumps its revision and invalidates both its step cache and saved-session cache.
     updated_msgs = _exchange('v2-idle-note', 'ok')
     updated_summary = await store.save(summary=replace(idle_summary, outcome='completed'), messages=updated_msgs)
     await steps.save_snapshot(
         ContinuableSnapshot(run_id='run-idle', conversation_id='conv-idle', step_index=1, messages=updated_msgs)
     )
-    calls.clear()
+    step_calls.clear()
+    catalog.saved_calls.clear()
     await source.list_runs()
-    assert calls == ['run-idle', 'run-running', 'run-current']
+    assert step_calls == ['run-idle', 'run-running', 'run-current-2']
+    assert 'conv-idle' in catalog.saved_calls
     assert 'v2-idle-note' in str(await source.run_history(run_id='run-idle'))
 
-    # Deleting `conv-idle` removes it from scope and prunes its stale cache entry.
+    # Deleting `conv-idle` removes it from scope and prunes both stale cache entries.
     await store.delete(source=updated_summary)
     await source.list_runs()
     assert await source.run_history(run_id='run-idle') == []
+    assert 'run-idle' not in source._step_cache  # pyright: ignore[reportPrivateUsage]
+    assert 'conv-idle' not in source._saved_cache  # pyright: ignore[reportPrivateUsage]
+    assert 'run-current-1' in source._step_cache  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
@@ -686,16 +781,17 @@ async def test_session_cap_keeps_current_conversation_and_handles_naive_timestam
         summary=ConversationSummary(id='conv-new-1', workspace=str(repo)),
         messages=_exchange('new-1', 'ok'),
     )
+    naive_msgs = _exchange('naive-ts', 'ok')
     await store.save(
         summary=ConversationSummary(id='conv-new-2', workspace=str(repo)),
-        messages=_exchange('new-2', 'ok'),
+        messages=naive_msgs,
     )
     # Naive timestamp on the kept repo session verifies UTC normalization during sorting against aware timestamps.
     await _record_step_run(
         steps,
         run_id='run-naive',
         conversation_id='conv-new-2',
-        messages=_exchange('naive-ts', 'ok'),
+        messages=naive_msgs,
         started_at=datetime(2026, 5, 1, 10, 0),
     )
 
@@ -713,13 +809,13 @@ async def test_session_cap_keeps_current_conversation_and_handles_naive_timestam
 async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Driving recall against a real `Sessions` catalog reads `sessions.store` directly without calling `namer.backfill`."""
+    """Driving recall against a real `Sessions` catalog lists with `backfill_names=False`, skipping `namer.backfill`."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     repo = _init_repo(tmp_path / 'repo')
     other = _init_repo(tmp_path / 'other')
 
-    # Untitled conversations in both repos that `Sessions.listing()` would queue for naming.
+    # Untitled conversations in both repos that default `Sessions.listing()` would queue for naming.
     await store.save(
         summary=ConversationSummary(id='conv-repo-untitled', workspace=str(repo), title_source='fallback'),
         messages=_exchange('Remember beryl-real-sessions', 'Noted beryl-real-sessions'),
@@ -760,7 +856,9 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
         assert 'beryl-other-repo' not in output
         assert backfill_calls == []
 
-        # Sanity check: calling `sessions.listing()` directly DOES invoke `namer.backfill`.
+        # Default `listing()` still backfills untitled entries; `backfill_names=False` skips it.
+        await sessions.listing(archived=None, backfill_names=False)
+        assert backfill_calls == []
         await sessions.listing(archived=None)
         assert len(backfill_calls) == 1
         monkeypatch.setattr(sessions.namer, 'backfill', original_backfill)

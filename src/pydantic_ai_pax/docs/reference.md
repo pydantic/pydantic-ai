@@ -3942,7 +3942,7 @@ plugin, [described in Compacting the conversation](#compacting-the-conversation)
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
 The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/refine` has the model review its last answer and give it again, revised, as a turn of its own. Add words to say what to look at, such as `/refine check the error handling`. To have every answer reviewed without asking, add harness [Refine Output](../../../docs/harness/refine-output.md): `/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows the first answer followed by the revised one.
-- `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`.
+- `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a

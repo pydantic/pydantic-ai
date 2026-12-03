@@ -316,13 +316,16 @@ class Sessions(Generic[DepsT, OutputT]):
         limit: int = 200,
         archived: bool | None = False,
         order_by: ConversationOrder = 'updated_at',
+        backfill_names: bool = True,
     ) -> list[ConversationSummary]:
-        """Saved conversations from every directory, newest first, as `/resume` lists them, queueing untitled ones for naming.
+        """Saved conversations from every directory, newest first, as `/resume` lists them.
 
-        `order_by='created_at'` pages by creation instead of activity, as the web sidebar lists them.
+        Queues untitled ones for naming unless `backfill_names=False`. `order_by='created_at'` pages by
+        creation instead of activity, as the web sidebar lists them.
         """
         entries = await self.store.listing(query=query, limit=limit, archived=archived, order_by=order_by)
-        self.namer.backfill(entries, client=self.naming)
+        if backfill_names:
+            self.namer.backfill(entries, client=self.naming)
         return entries
 
     async def saved(self, conversation_id: str) -> SavedConversation:

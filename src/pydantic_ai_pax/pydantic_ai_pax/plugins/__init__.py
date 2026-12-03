@@ -143,14 +143,16 @@ class SessionCatalog(Protocol):
         limit: int = 200,
         archived: bool | None = False,
         order_by: ConversationOrder = 'updated_at',
+        backfill_names: bool = True,
     ) -> list[ConversationSummary]:
         """Saved conversations from every directory, newest first, matching `query` when it is not empty.
 
         Newest means most recently active, or with `order_by='created_at'` most recently created, so the
         conversations listed do not change as older ones are used again.
         Archived ones are left out unless `archived` is `True`, which lists only them, or `None`, which lists both.
-        As when `/resume` opens, the newest untitled ones are queued for background naming, which
-        calls the naming model when `sessions.naming` is on, so poll it no more often than a person would look.
+        When `backfill_names` is `True` (the default), the newest untitled ones are queued for background
+        naming as when `/resume` opens, calling the naming model when `sessions.naming` is on (pass
+        `backfill_names=False` for background reads that do not display titles).
         Without `sessions.naming_model` or a saved `sessions.naming true`, only those held with the current model
         are named.
         """

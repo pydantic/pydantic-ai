@@ -96,17 +96,18 @@ async def test_reflect_adds_the_focus_as_typed() -> None:
     assert submitted == [f'{REFLECT_INSTRUCTIONS}\n\nFocus on: the "flaky" test']
 
 
-async def test_reflect_needs_an_answer() -> None:
+async def test_reflect_runs_in_a_fresh_session() -> None:
+    """`/reflect` submits cleanly with no prior response so cross-session reflection works in a fresh session."""
     submitted: list[str] = []
-    plugin = refinement([ModelRequest.user_text_prompt('Hello')], submitted)
 
-    assert await plugin.commands.execute_async('/reflect') == 'Nothing to reflect on: the model has not answered yet.'
+    assert await refinement([], submitted).commands.execute_async('/reflect test retries') == ''
 
-    assert submitted == []
+    assert submitted == [f'{REFLECT_INSTRUCTIONS}\n\nFocus on: test retries']
+    assert 'search_conversation_history` is unavailable' in REFLECT_INSTRUCTIONS
 
 
 async def test_reflect_command_end_to_end_with_repo_recall_in_shell(tmp_path: Path) -> None:
-    """In a real Pax shell, `/reflect` submits reflection instructions and the model can recall earlier repo sessions."""
+    """In a real Pax shell, `/reflect` runs in a fresh session and recalls earlier sessions in the same repo."""
     repo = (tmp_path / 'repo').resolve()
     (repo / '.git').mkdir(parents=True)
     store = SettingsStore(tmp_path / 'config.db')
@@ -152,7 +153,6 @@ async def test_reflect_command_end_to_end_with_repo_recall_in_shell(tmp_path: Pa
         await shell.loader.load_all()
         shell.send_input('We hit obsidian-flake-note when running pytest.')
         shell.send_input('/new')
-        shell.send_input('Check the test run.')
         shell.send_input('/reflect pytest flakes')
         shell.send_input('/exit')
         await shell.run()
