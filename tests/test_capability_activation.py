@@ -1,4 +1,8 @@
-"""`on_activate` and `on_deactivate` fire once per activation of a capability, including one loaded mid-run."""
+"""`on_activate` and `on_deactivate` fire once per activation of a capability, including one loaded mid-run.
+
+Network-free: these pin when the framework fires the hooks relative to toolset entry and exit and to model requests,
+which no recorded provider exchange shows, so they drive `Agent.run` with a `FunctionModel`.
+"""
 
 from __future__ import annotations
 
@@ -23,8 +27,6 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
 from ._inline_snapshot import snapshot
-
-pytestmark = pytest.mark.anyio
 
 
 class _Toolset(FunctionToolset[Any]):
@@ -353,8 +355,10 @@ async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_
 
     result = await agent.run('hi')
 
+    # The model reads only the error's type, not its message.
     assert "Couldn't load capability 'billing'" in str(result.output)
-    assert 'billing cannot activate' in str(result.output)
+    assert '(RuntimeError)' in str(result.output)
+    assert 'billing cannot activate' not in str(result.output)
     # Its toolset is exited again, it stays unloaded, and it was never active to deactivate.
     assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit', 'model request'])
 
@@ -386,12 +390,20 @@ async def test_a_failing_rollback_is_raised_with_the_failed_activation() -> None
         description='A group.',
         defer_loading=True,
     )
-    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+    hooks = Hooks[Any]()
 
-    result = await agent.run('hi')
+    @hooks.on.before_run
+    def load(ctx: RunContext[Any]) -> None:
+        # Loaded from code, so the failure reaches the application rather than being reported to the model.
+        ctx.load_capability('group')
 
-    assert 'two cannot activate' in str(result.output)
-    assert log == ['model request', 'one: activate (active=True)', 'one: deactivate', 'model request']
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks])
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await agent.run('hi')
+
+    assert [str(error) for error in exc_info.value.exceptions] == ['two cannot activate', 'one cannot deactivate']
+    assert log == ['one: activate (active=True)', 'one: deactivate']
 
 
 async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards() -> None:

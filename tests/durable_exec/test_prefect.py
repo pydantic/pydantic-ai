@@ -7170,6 +7170,7 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     agent: Agent[None, str] = Agent(
         FunctionModel(_activation_model_fn),
         name='prefect_activation_agent',
+        deps_type=type(None),
         capabilities=[
             _ActivationOperations('audit'),
             _ActivationOperations('ledger', defer_loading=True),

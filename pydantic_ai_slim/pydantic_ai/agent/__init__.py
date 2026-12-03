@@ -4818,11 +4818,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     if runner.context_id is not None
                 },
             )
-            await activate_capabilities(run_context)
             try:
-                yield resolution
+                # Inside the `try`, so a session cancelled mid-activation still deactivates what had activated.
+                await activate_capabilities(run_context)
+                try:
+                    yield resolution
+                finally:
+                    yielded = True
             finally:
-                yielded = True
                 await deactivate_capabilities(run_context)
 
         if yielded:

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Self
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent
@@ -2076,3 +2077,31 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
         assert log == ['audit: activate', 'weather: activate']
 
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
+
+
+async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
+    """Cancelling a session as it opens, while a later capability's `on_activate` waits, still deactivates the ones before it."""
+    log: list[str] = []
+    scope = anyio.CancelScope()
+
+    @dataclass
+    class _CancelsWhileActivating(_ActivationLog):
+        def get_toolset(self) -> None:
+            return None
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+            raise NotImplementedError  # pragma: no cover
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        capabilities=[_ActivationLog(log=log, id='audit'), _CancelsWhileActivating(log=log, id='slow')],
+    )
+
+    with scope:
+        async with agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session():
+            raise NotImplementedError  # pragma: no cover
+
+    assert scope.cancelled_caught
+    assert log == ['audit: activate', 'audit: deactivate']
