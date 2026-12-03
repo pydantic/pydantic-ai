@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field as dataclass_field, replace
+from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
 from itertools import pairwise
 from typing import Any, Generic, Literal, TypeVar
@@ -75,6 +75,7 @@ from pydantic_ai_harness._sub_agent_output import (
     unresumable_output_message,
 )
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
@@ -230,6 +231,17 @@ _ALWAYS_PROPAGATE: tuple[type[Exception], ...] = (
 )
 
 
+@positional_args_deprecated(
+    'agent',
+    'name',
+    'description',
+    'models',
+    'usage_limits',
+    'timeout_seconds',
+    'max_calls',
+    'on_failure',
+    'contain_errors',
+)
 @dataclass(frozen=True)
 class SubAgent(Generic[AgentDepsT]):
     """One delegate: a child agent plus its per-delegate run controls.
@@ -246,6 +258,7 @@ class SubAgent(Generic[AgentDepsT]):
     agent: AbstractAgent[AgentDepsT, Any]
     """The agent that runs when this delegate is invoked."""
 
+    _: KW_ONLY
     name: str | None = None
     """Name the parent model uses to delegate to this agent. Defaults to the
     agent's own `name` when unset."""
@@ -633,21 +646,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Run-scoped delegation counts, keyed by run_id then sub-agent name.
         # Shared with the capability, which clears each run's entry in wrap_run.
         self._call_counts = call_counts
-        # A delegation to the running agent alone, on its own model or a menu option, runs the child on
-        # the same durable agent, so under Temporal it runs in the workflow, where the child's model
-        # requests and tools become activities; a tool activity cannot run it on the parent run's model
-        # (`ctx.model` is unavailable there). Any other delegate would make its model requests in
-        # workflow code, so it stays an activity. With `dynamic_agents`, the roster and the tools that read it
-        # stay in the workflow, and a delegation to any other agent runs in the `delegate` operation's activity,
-        # which carries the parent run's model across. With `task_control`, the tasks and the tools that read them
+        # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
+        # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
+        # become units of their own. Inside a unit, the child would have no parent run's model (`ctx.model` is
+        # unavailable there), and its units would nest in the delegation's, which Lambda refuses and Absurd and
+        # pgtask replay out of order. Any delegation to another agent runs in the `delegate` capability operation's
+        # unit, which carries the parent run's model across. Without `include_self`, `dynamic_agents`, or
+        # `task_control`, `delegate_task` itself stays in a unit so other delegates don't make model requests in
+        # workflow code. With `dynamic_agents` or `task_control`, the roster, tasks, and the tools that read them
         # stay in the workflow too.
-        in_workflow = (include_self and not self._agents) or dynamic_agents is not None or task_control is not None
+        in_workflow = include_self or dynamic_agents is not None or task_control is not None
         self.add_function(
             self.delegate_task,
             name=tool_name,
             retries=tool_retries,
             prepare=self._prepare_delegate,
-            metadata={'temporal': False} if in_workflow else None,
+            durable=False if in_workflow else None,
         )
         if task_control is not None:
             self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})

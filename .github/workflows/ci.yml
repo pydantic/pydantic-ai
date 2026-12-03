@@ -183,7 +183,10 @@ jobs:
           # `test-clai2-clipboard` runs on macOS and Windows runners, so only for a change that reaches
           # `pydantic-ai-pax` or the job itself.
           is_clai2_input() {
-            is_clai2 "$1" || [ "$1" = .github/workflows/ci.yml ]
+            is_clai2 "$1" || case "$1" in
+              .github/workflows/ci.yml|.github/actions/setup-uv/*) return 0 ;;
+              *) return 1 ;;
+            esac
           }
 
           # The Linux web job follows its reusable workflow, the action that builds the web UI, and the
@@ -276,11 +279,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: lint
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install dependencies
         id: install
@@ -323,9 +328,12 @@ jobs:
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
           .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_release_path_caches.py
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
+          .github/scripts/test_harness_integration_paths.py
+          .github/scripts/test_uv_caches.py
           scripts/test_gather_pydantic_ai_review_context.py
 
       - name: Test threat detector telemetry
@@ -520,7 +528,7 @@ jobs:
           #
           # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
           # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
-          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          # running out of memory and of flushing.
           PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
           PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
           NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
@@ -555,7 +563,11 @@ jobs:
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
           # A pull request reaches this step only when pyright-rs did not run or did not pass. The
           # budget times this step alone, so a pyright-rs run before it never counts against it.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
+          # From 2026-11-28 to 30 the 23 pull request runs that reached this step took 125 to 598 s
+          # (median about 360 s), so 370 failed runs with zero type errors at 378 to 538 s. 600 is just
+          # above that maximum. pyright-rs's own budget above is the first check for a slowdown now,
+          # since a pull request only gets here when pyright-rs did not pass.
+          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '600' || '' }}
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
@@ -669,7 +681,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -695,7 +707,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -716,7 +728,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -769,11 +781,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: docs-only
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install documentation test dependencies
         run: uv sync --all-extras --all-packages
@@ -923,7 +937,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1021,10 +1035,11 @@ jobs:
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
-  # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
-  # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
-  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs a
-  # few API calls; don't add `needs: classify` to save them.
+  # is none. Keep the shard counts in step with `SPLITS` in the jobs below (3.11's is briefly
+  # behind; see the fetch step). It runs alongside `classify`, not after it, to stay off the
+  # critical path, so it also runs (and its result goes unused) on content-only and clai2-only
+  # changes, where the sharded jobs are skipped. That costs a few API calls; don't add
+  # `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -1076,6 +1091,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
+            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
+            # also accepts the three-shard `main` runs from before the split. It also accepts a run
+            # whose fourth shard is still going; raise this to 4 once `main` has four-shard runs.
             if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
@@ -1109,12 +1127,14 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
+  # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
+  # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 for its legacy coverage tracer and one shard on every other version.
+  # three shards on 3.11 and one shard on every other version.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1131,18 +1151,18 @@ jobs:
         # so a pull request skips only 3.12 (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs a third shard to stay within the job timeout.
+      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1210,7 +1230,12 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
+      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
+      # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
+      # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
+      # job saves the key, and the cache holds this whole environment.
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1281,8 +1306,9 @@ jobs:
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use three
-      # shards; every test module runs in exactly one shard per version.
+      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
+      # shards (three on a harness-only change); every test module runs in exactly one shard per
+      # version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
@@ -1458,7 +1484,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1466,9 +1492,9 @@ jobs:
 
       - run: mkdir .coverage
 
-      # The Temporal tests download the dev-server binary on first use, to the directory that
-      # `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache it so a CDN
-      # hiccup can't fail the suite at setup (#5399).
+      # `download Temporal binaries` below downloads the dev-server and test-server binaries to the
+      # directory that `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache them
+      # so a run that restores them needs no download (#5399).
       # Separate key per resolution: the lowest leg may resolve a different temporalio version
       # wanting a different binary. A stale restored dir is safe because the SDK names the
       # binary by its own version and re-downloads on a miss.
@@ -1485,6 +1511,53 @@ jobs:
         run: uv sync --all-packages --all-extras --no-extra sentence-transformers --resolution lowest-direct
         env:
           UV_FROZEN: "0"
+
+      # The SDK downloads a missing binary with no timeout and no retry, so a stalled download in a
+      # test fixture hangs the job until `timeout-minutes` (#15745). Starting each server once
+      # downloads its binary here instead, with a timeout and retries, unless the cache restored it. A
+      # killed attempt leaves a `.downloading` file that the next attempt would wait on for a minute,
+      # so each attempt deletes it first. `timeout` runs inside `uv run`, so syncing the environment
+      # doesn't count against it. The `durable-exec` leg of a `pydantic-ai-harness`-only change starts
+      # no server.
+      - name: download Temporal binaries
+        if: matrix.suite == 'harness-temporal' || needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          import asyncio
+          from temporalio.testing import WorkflowEnvironment
+          from tests.temporal_utils import temporal_dev_server_cache_dir
+
+          async def main():
+              for start in WorkflowEnvironment.start_local, WorkflowEnvironment.start_time_skipping:
+                  async with await start(download_dest_dir=temporal_dev_server_cache_dir()):
+                      pass
+
+          asyncio.run(main())
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.cache/temporal-dev-server/*.downloading
+            if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Temporal binary download attempt $i failed."
+          done
+          exit 1
+
+      # Without a database URL, the embedded Hatchet engine that `tests/durable_exec/test_hatchet.py`
+      # starts downloads a bundled PostgreSQL from Maven Central, and any answer but 200 fails every
+      # test in the module at setup (https://github.com/pydantic/pydantic-ai/issues/15947). The
+      # `run tests` step points it at the image's PostgreSQL instead, through
+      # `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
 
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
@@ -1525,6 +1598,12 @@ jobs:
           SUITE: ${{ matrix.suite }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      # The engine creates `~/.embedded-postgres-go` only when it downloads its bundled PostgreSQL.
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # The Render Workflows integration runs nested agents in separate worker processes on the
       # keyless local runtime from the Render CLI. It adds about a minute, so one leg runs it; the
@@ -1533,7 +1612,7 @@ jobs:
         if: env.RENDER_LOCAL_RUNTIME == 'true'
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/render-cli.zip" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
             "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
           echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
           unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
@@ -1613,7 +1692,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1731,7 +1810,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1777,11 +1856,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-          cache-suffix: examples
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: uv run --all-extras python tests/import_examples.py
 
@@ -1805,11 +1886,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: harness-browser-use
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: mkdir .coverage
 
@@ -1869,7 +1952,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1910,7 +1993,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1955,7 +2038,7 @@ jobs:
     uses: ./.github/workflows/clai2-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
-      npm-cache: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
+      use-caches: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
 
   # The workspace locks FastMCP 4 / MCP SDK v2; `[mcp]` still allows FastMCP 3 (MCP SDK v1), so the
   # tests whose behavior depends on the generation run here on its floor and on its newest release.
@@ -1988,7 +2071,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2004,6 +2087,45 @@ jobs:
             temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-
 
       - run: mkdir .coverage
+
+      # See the matching step in `test-durable-exec`. This job sets `COVERAGE_PROCESS_START` for its
+      # tests; the download runs no tests, so it records no coverage.
+      - name: download Temporal binaries
+        shell: bash
+        run: |
+          script='
+          import asyncio
+          from temporalio.testing import WorkflowEnvironment
+          from tests.temporal_utils import temporal_dev_server_cache_dir
+
+          async def main():
+              for start in WorkflowEnvironment.start_local, WorkflowEnvironment.start_time_skipping:
+                  async with await start(download_dest_dir=temporal_dev_server_cache_dir()):
+                      pass
+
+          asyncio.run(main())
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.cache/temporal-dev-server/*.downloading
+            if uv run --all-extras --no-extra mcp-tasks --no-extra sentence-transformers --all-packages \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Temporal binary download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
+
+      # `tests/durable_exec/test_hatchet.py` runs here too. See the matching step in `test-durable-exec`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
 
       # `--with` layers FastMCP 3 and the MCP SDK v1 it pins over the locked environment without
       # mutating it. `--no-extra mcp-tasks`: that extra is FastMCP 4's tasks extension, which FastMCP 3
@@ -2054,6 +2176,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           SKIP: ${{ matrix.fastmcp.skip }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # See the matching step in the `test` job. No `--with`: combining is
       # environment-independent, so the FastMCP 3 overlay isn't needed.
@@ -2094,16 +2221,18 @@ jobs:
 
       - id: detect
         env:
+          # A pull request's `base.sha` can predate the base its merge commit was built on, and then every base
+          # change since counts as the PR's: diff the merge commit against its first parent, that base.
           # A merge group has no `before`: diff it against the `main` commit it was built on.
           BASE_SHA: >-
-            ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha
+            ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha)
                 || github.event_name == 'merge_group' && github.event.merge_group.base_sha
                 || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           H=src/pydantic_ai_harness
           # `Makefile` because the jobs below run its `integration-*` targets.
-          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml)
+          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml .github/actions/setup-uv)
           detect() {
             local name=$1; shift
             if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
@@ -2115,19 +2244,29 @@ jobs:
             fi
           }
           detect localstack "$H/pydantic_ai_harness/localstack" tests/harness/localstack "$H/integration_tests/localstack"
+          # `.github/scripts/test_harness_integration_paths.py` checks each line against the packages and
+          # `tests/` helpers its suite imports. The modules a store or backend imports, such as
+          # `_history.py`, are listed by hand.
           detect mongodb "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            tests/harness/step_persistence tests/harness/media "$H/integration_tests/mongodb"
+            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_history.py" \
+            "$H/pydantic_ai_harness/_mongo_driver_info.py" tests/harness/step_persistence tests/harness/media \
+            tests/harness/conversation_store "$H/integration_tests/mongodb"
           detect postgres "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            "$H/pydantic_ai_harness/spend_limits" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
-            tests/harness/_postgres_sqlite.py "$H/integration_tests/postgres"
+            "$H/pydantic_ai_harness/spend_limits" "$H/pydantic_ai_harness/conversation_store" \
+            "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
+            "$H/pydantic_ai_harness/_history.py" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
+            tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
+            tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"
           detect azure_durable_task "$H/pydantic_ai_harness/azure_durable_task" tests/harness/azure_durable_task \
-            "$H/integration_tests/azure_durable_task"
+            "$H/pydantic_ai_harness/_retry_after.py" "$H/integration_tests/azure_durable_task"
           detect kubernetes "$H/pydantic_ai_harness/kubernetes_sandbox" tests/harness/kubernetes_sandbox \
             "$H/pydantic_ai_harness/_workspace_provider.py" "$H/pydantic_ai_harness/_workspace.py" \
             "$H/integration_tests/kubernetes" pydantic_ai_slim/pydantic_ai/workspaces
           detect bubblewrap "$H/pydantic_ai_harness/bubblewrap_sandbox" tests/harness/bubblewrap_sandbox \
-            tests/harness/_fake_remote_tools.py .github/actions/install-subprocess-isolation-deps
+            "$H/pydantic_ai_harness/ssh_workspace" tests/harness/ssh_workspace "$H/pydantic_ai_harness/_workspace_provider.py" \
+            tests/harness/_fake_remote_tools.py pydantic_ai_slim/pydantic_ai/workspaces \
+            .github/actions/install-subprocess-isolation-deps
 
   harness-localstack-integration:
     name: harness LocalStack integration tests
@@ -2155,7 +2294,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2202,7 +2341,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2241,7 +2380,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2279,7 +2418,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2324,7 +2463,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2362,7 +2501,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2392,7 +2531,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2450,7 +2589,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: dev
@@ -2783,13 +2922,14 @@ jobs:
   # `pypi-publish` against the already-built artifacts.
   release-build:
     name: build release artifacts
-    needs: [check]
+    needs: [check, test-clai2-web]
     if: ${{ !cancelled() && github.repository == 'pydantic/pydantic-ai' && github.ref_type == 'tag' && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
 
     outputs:
       package-version: ${{ steps.inspect_package.outputs.version }}
       harness-version: ${{ steps.inspect_package.outputs.harness-version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2808,7 +2948,8 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: clai2-web-static
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.test-clai2-web.outputs.artifact-id || 'none' }}
           path: src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - run: uv build --all-packages --no-sources
@@ -2835,6 +2976,7 @@ jobs:
           echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
 
       - name: Upload distribution artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
@@ -2860,7 +3002,8 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.release-build.outputs.artifact-id || 'none' }}
           path: dist/
 
       - name: Publish to PyPI
@@ -2883,6 +3026,7 @@ jobs:
     outputs:
       lock-blob: ${{ steps.lock.outputs.blob }}
       lock-sha256: ${{ steps.lock.outputs.sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     # The workflow-level `GIT_CONFIG_*` would otherwise carry the token here. Nothing here installs
     # from git.
     env:
@@ -2921,7 +3065,8 @@ jobs:
             echo "sha256=$(sha256sum "$lock" | cut -d ' ' -f 1)"
           } >> "$GITHUB_OUTPUT"
 
-      - if: steps.lock.outputs.blob != ''
+      - id: upload
+        if: steps.lock.outputs.blob != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gh-aw-engine-lock
@@ -2983,7 +3128,8 @@ jobs:
       - if: steps.guard.outputs.bump == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: gh-aw-engine-lock
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.gh-aw-engine-pin.outputs.artifact-id || 'none' }}
           path: ${{ runner.temp }}/gh-aw-engine-lock
 
       - name: Open the pin bump pull request
