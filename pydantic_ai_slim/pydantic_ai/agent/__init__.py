@@ -5431,8 +5431,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         pending_message_queue = state.pending_messages
         assert isinstance(pending_message_queue, _enqueue.PendingMessageQueue)
 
-        _failed_conversation = functools.partial(failed_run_conversation, state, graph_deps)
-        capture_conversation_of(_failed_conversation)
+        _failed_conversation = _capture_failed_conversation(state, graph_deps)
 
         async with AsyncExitStack() as stack:
             # Keep errors replayable through recovery and teardown, then break their traceback cycles last.
@@ -5577,12 +5576,26 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                         self.resolve_metadata(agent_run.ctx)
 
 
+def _capture_failed_conversation(
+    state: _agent_graph.GraphAgentState, graph_deps: _agent_graph.GraphAgentDeps[Any, Any]
+) -> Callable[[], Conversation | None] | None:
+    if graph_deps.ephemeral:
+        return None
+    build = functools.partial(failed_run_conversation, state, graph_deps)
+    capture_conversation_of(cast(Callable[[], Conversation], build))
+    return build
+
+
 @contextmanager
-def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]:
+def _carrying_conversation(build: Callable[[], Conversation | None] | None) -> Generator[None]:
     """Give an `AgentRunError` the run raises the run's conversation, so a store can record the failed turn.
 
     A nested run's error is stamped again with this run's conversation, so its caller gets the one it can store.
+    Skipped (`build is None`) for ephemeral runs so failure handlers do not persist discarded side turns.
     """
+    if build is None:
+        yield
+        return
     try:
         yield
     except exceptions.RunCancelled:
@@ -5592,7 +5605,7 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
         error._pydantic_ai_conversation = build()  # pyright: ignore[reportPrivateUsage]
         raise
     finally:
-        end_captured_run(build)
+        end_captured_run(cast(Callable[[], Conversation], build))
 
 
 def _merge_metadata(base: dict[str, object] | None, additional: dict[str, object] | None) -> dict[str, object] | None:

@@ -100,12 +100,15 @@ def unsaved_start(
 
 def failed_run_conversation(
     state: _agent_graph.GraphAgentState, deps: _agent_graph.GraphAgentDeps[Any, Any]
-) -> Conversation:
+) -> Conversation | None:
     """The conversation of a run that raised, with the messages it got to, so a store can record the failed turn.
 
     A run that failed before adding a message, say before it applied the results for the tool calls its
-    conversation was waiting on, leaves those calls waiting.
+    conversation was waiting on, leaves those calls waiting. Returns `None` for ephemeral runs so failure handlers
+    do not persist discarded side turns.
     """
+    if deps.ephemeral:
+        return None
     added = len(state.message_history) > deps.new_message_index
     return conversation_from_state(
         state,

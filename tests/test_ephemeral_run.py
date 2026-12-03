@@ -18,6 +18,7 @@ from pydantic_ai import (
     Agent,
     AgentStreamEvent,
     BinaryContent,
+    CancellationToken,
     CompactionPart,
     Conversation,
     ConversationTypeAdapter,
@@ -31,6 +32,7 @@ from pydantic_ai import (
     ModelResponse,
     OperatorSource,
     PartDeltaEvent,
+    RunCancelled,
     RunContext,
     RunUsage,
     TextPart,
@@ -40,7 +42,9 @@ from pydantic_ai import (
     UsageLimits,
     UserError,
     UserPromptPart,
+    capture_run_conversation,
 )
+from pydantic_ai._run_context import set_current_run_context
 from pydantic_ai.agent import AgentRunResult, WrapperAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -54,6 +58,7 @@ from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
@@ -501,14 +506,30 @@ async def test_ephemeral_tools_selector_drops_native_and_wrapper_tools():
 
 
 async def test_ephemeral_tools_all_and_selectors():
-    """`tools='all'` preserves all tools and cache prefix; sequence, dict, and callable selectors filter function tools."""
-    seen: list[list[str]] = []
+    """`tools='all'` preserves function, deferred, and native tools and cache prefix; selectors drop native/deferred tools."""
+    seen: list[tuple[list[str], list[str]]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen.append([t.name for t in info.function_tools])
+        seen.append(
+            ([t.name for t in info.function_tools], [t.kind for t in info.model_request_parameters.native_tools])
+        )
         return ModelResponse(parts=[TextPart('ok')])
 
-    agent = Agent(FunctionModel(model_fn))
+    @dataclass
+    class DeferredCap(AbstractCapability[Any]):
+        id: str | None = 'deferred_extra'
+        defer_loading: bool = True
+
+        def get_toolset(self) -> FunctionToolset[Any]:
+            ts: FunctionToolset[Any] = FunctionToolset()
+
+            @ts.tool_plain
+            def deferred_tool() -> str:
+                return 'deferred'  # pragma: no cover
+
+            return ts
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[WebSearch(), DeferredCap()])
 
     @agent.tool_plain(metadata={'group': 'alpha'})
     def tool_a() -> str:
@@ -518,35 +539,36 @@ async def test_ephemeral_tools_all_and_selectors():
     def tool_b() -> str:
         return 'b'  # pragma: no cover
 
-    # `tools='all'` after a normal turn keeps the exact same toolset (prefix-stable, no moves_cache_prefix needed!).
+    # `tools='all'` after a normal turn keeps function tools, deferred capability loader, and native tools (prefix-stable).
     turn1 = await agent.run('Turn 1')
     side_all = await agent.run_ephemeral('Side all', conversation=turn1.conversation, tools='all')
     turn2 = await agent.run('Turn 2', conversation=turn1.conversation)
     assert side_all.output == 'ok'
     assert turn2.output == 'ok'
-    assert seen == [['tool_a', 'tool_b'], ['tool_a', 'tool_b'], ['tool_a', 'tool_b']]
+    expected_all = (['load_capability', 'tool_a', 'tool_b'], ['web_search'])
+    assert seen == [expected_all, expected_all, expected_all]
 
-    # Sequence of tool names
+    # Sequence of tool names (drops native tools and deferred loader)
     seen.clear()
     await agent.run_ephemeral('By name', tools=['tool_a'])
-    assert seen == [['tool_a']]
+    assert seen == [(['tool_a'], [])]
 
     # Metadata dict selector
     seen.clear()
     await agent.run_ephemeral('By metadata', tools={'group': 'beta'})
-    assert seen == [['tool_b']]
+    assert seen == [(['tool_b'], [])]
 
     # Sync and async callable selectors
     seen.clear()
     await agent.run_ephemeral('By sync predicate', tools=lambda _ctx, td: td.name == 'tool_a')
-    assert seen == [['tool_a']]
+    assert seen == [(['tool_a'], [])]
 
     async def async_select(_ctx: RunContext[Any], td: ToolDefinition) -> bool:
         return td.name == 'tool_b'
 
     seen.clear()
     await agent.run_ephemeral('By async predicate', tools=async_select)
-    assert seen == [['tool_b']]
+    assert seen == [(['tool_b'], [])]
 
 
 async def test_ephemeral_validation_and_error_cases():
@@ -710,3 +732,107 @@ def test_durable_run_context_ephemeral_serialization():
     assert serialized_ephemeral['ephemeral'] is True
     restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
     assert restored_ephemeral.ephemeral is True
+
+
+async def test_ephemeral_inherits_from_ambient_durable_run_context():
+    """Nested runs started inside a restored durable worker context inherit `ephemeral=True`."""
+    seen: list[bool] = []
+    nested = Agent(TestModel(custom_output_text='worker-sub'))
+
+    @nested.instructions
+    def observe(ctx: RunContext[Any]) -> str:
+        seen.append(ctx.ephemeral)
+        return ''
+
+    ephemeral_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), ephemeral=True)
+    wire = DurableRunContext.serialize_run_context(ephemeral_ctx)
+    restored = DurableRunContext.deserialize_run_context(wire, deps=None)
+
+    with set_current_run_context(restored):
+        result = await nested.run('inside worker')
+        assert result.output == 'worker-sub'
+    assert seen == [True]
+
+    # Outside the restored scope, a normal run is not ephemeral.
+    seen.clear()
+    await nested.run('outside worker')
+    assert seen == [False]
+
+
+async def test_ephemeral_clears_provider_side_openai_conversation_id():
+    """Ephemeral runs strip `openai_conversation_id` from agent, call, and model-default settings."""
+    seen_settings: list[ModelSettings | None] = []
+
+    def capture_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    # 1. Inherited from agent `model_settings` (and explicit call-level `model_settings`): stripped.
+    agent = Agent(
+        FunctionModel(capture_settings),
+        model_settings={'openai_conversation_id': 'conv_parent', 'temperature': 0.2},  # type: ignore[typeddict-unknown-key]
+    )
+    await agent.run('normal turn')
+    assert seen_settings[-1] == {'openai_conversation_id': 'conv_parent', 'temperature': 0.2}
+
+    await agent.run_ephemeral('side turn')
+    assert seen_settings[-1] == {'temperature': 0.2}
+
+    # 2. Inherited from model-level default `model.settings`: overridden to None so merged settings clear it.
+    model_with_default = FunctionModel(
+        capture_settings,
+        settings={'openai_conversation_id': 'conv_model_default'},  # type: ignore[typeddict-unknown-key]
+    )
+    agent2 = Agent(model_with_default)
+    await agent2.run_ephemeral('side turn on model default')
+    effective = merge_model_settings(model_with_default.settings, seen_settings[-1])
+    assert effective is not None
+    assert effective.get('openai_conversation_id') is None
+
+
+async def test_ephemeral_failure_exports_do_not_expose_side_turn_conversation():
+    """Failed or cancelled ephemeral runs keep `error.conversation` and `capture_run_conversation().conversation` None."""
+    agent = Agent(TestModel(call_tools=[], custom_output_text='ok'))
+    turn1 = await agent.run('Main turn')
+
+    # 1. UsageLimitExceeded (`AgentRunError`)
+    with capture_run_conversation() as captured:
+        with pytest.raises(UsageLimitExceeded) as exc_info:
+            await agent.run_ephemeral(
+                'Secret side question',
+                conversation=turn1.conversation,
+                usage_limits=UsageLimits(request_limit=0),
+            )
+    assert exc_info.value.conversation is None
+    assert captured.conversation is None
+
+    # 2. Tool exception inside `capture_run_conversation`
+    @agent.tool_plain
+    def fail_tool() -> str:
+        raise RuntimeError('tool boom')
+
+    def call_fail_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('fail_tool', {}, tool_call_id='ft1')])
+
+    with capture_run_conversation() as captured_tool:
+        with pytest.raises(RuntimeError, match='tool boom'):
+            await agent.run_ephemeral(
+                'Secret tool side question',
+                conversation=turn1.conversation,
+                tools=['fail_tool'],
+                model=FunctionModel(call_fail_tool),
+            )
+    assert captured_tool.conversation is None
+
+    # 3. Cancelled ephemeral run (`RunCancelled`)
+    token = CancellationToken()
+    token.cancel()
+    with capture_run_conversation() as captured_cancel:
+        with pytest.raises(RunCancelled) as cancel_exc:
+            await agent.run_ephemeral(
+                'Cancelled side question',
+                conversation=turn1.conversation,
+                cancellation_token=token,
+            )
+    assert cancel_exc.value.conversation is None
+    assert captured_cancel.conversation is None
