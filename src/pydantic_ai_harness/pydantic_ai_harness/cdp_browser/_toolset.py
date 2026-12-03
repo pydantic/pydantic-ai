@@ -36,6 +36,7 @@ from pydantic_ai_harness.cdp_browser._client import (
     launch_chrome,
 )
 from pydantic_ai_harness.cdp_browser._driver import MAX_STEPS, MIN_STEPS, CDPDriver, PageDriver
+from pydantic_ai_harness.cdp_browser._extension import attach_extension
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
@@ -173,7 +174,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     any of its targets makes is paused until `policy` allows or refuses it.
 
     With `cdp_url`, each run instead attaches to a Chrome that is already running, opens a tab in the browser
-    context `cdp_context` names, and disconnects when the run ends.
+    context `cdp_context` names, and disconnects when the run ends. With `extension`, the Chrome is the one the
+    Pydantic AI Browser Control extension is loaded in, and the tab opens in its default context.
     """
 
     def __init__(
@@ -189,6 +191,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         overlay: bool | None = None,
         cdp_url: CDPUrl[AgentDepsT] | None = None,
         cdp_context: CDPContext = 'new',
+        extension: bool = False,
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         driver: CDPDriver | None = None,
@@ -207,6 +210,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.overlay = overlay
         self.cdp_url = cdp_url
         self.cdp_context: CDPContext = cdp_context
+        self.extension = extension
         self.allowed_methods = frozenset(allowed_methods)
         self.driver = driver
         self._lazy = False
@@ -253,6 +257,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             overlay=self.overlay,
             cdp_url=self.cdp_url,
             cdp_context=self.cdp_context,
+            extension=self.extension,
             id=self.id,
         )
         toolset._lazy = self._lazy
@@ -281,7 +286,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         endpoint = await self._resolve_endpoint()
         stack = AsyncExitStack()
         try:
-            if endpoint is not None:
+            if self.extension:
+                # The extension cannot create a browser context, so the tab opens in the default one.
+                self._client = await stack.enter_async_context(attach_extension())
+                tab = await self._open_tab(self._client, create_tab=True)
+            elif endpoint is not None:
                 self._client = await stack.enter_async_context(attach_chrome(endpoint))
                 tab = await self._open_tab(self._client, create_tab=True, new_context=self.cdp_context != 'default')
             else:

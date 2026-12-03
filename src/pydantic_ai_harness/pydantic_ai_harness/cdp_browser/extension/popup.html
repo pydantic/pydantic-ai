@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Pydantic AI Browser Control</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --muted: #6b6b76;
+      --line: #e4e4e9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --muted: #a0a0ab; --line: #34343c; }
+    }
+    body {
+      width: 280px;
+      margin: 0;
+      padding: 14px 16px;
+      font: 13px/1.4 system-ui, -apple-system, sans-serif;
+    }
+    header { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+    header img { width: 20px; height: 20px; }
+    .status { display: flex; align-items: center; gap: 8px; margin: 14px 0 4px; font-weight: 500; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+    .connected .dot { background: #22a559; }
+    .connecting .dot { background: #e0a100; }
+    .disconnected .dot { background: #d93a3a; }
+    .detail { color: var(--muted); margin: 0 0 0 17px; overflow-wrap: anywhere; }
+    footer {
+      display: flex; justify-content: space-between; margin-top: 14px; padding-top: 10px;
+      border-top: 1px solid var(--line); color: var(--muted); font-size: 12px;
+    }
+    a { color: #e620e9; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header><img src="icons/icon-32.png" alt="">Pydantic AI Browser Control</header>
+  <div id="status" class="status"><span class="dot"></span><span id="state">Checking…</span></div>
+  <p id="detail" class="detail"></p>
+  <footer><span id="version"></span><a id="docs" target="_blank" rel="noopener">Documentation</a></footer>
+  <script src="popup.js"></script>
+</body>
+</html>
