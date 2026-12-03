@@ -505,7 +505,7 @@ Load [Architecture and Decision Guide](./references/ARCHITECTURE.md) only when t
 
 | Topic | What it covers |
 |---|---|
-| Decision Trees | Tool registration, output modes, multi-agent patterns, capabilities, testing approaches, extensibility |
+| Decision Trees | Tool registration, output modes, how many agents, multi-agent patterns, capabilities, testing approaches, extensibility |
 | Comparison Tables | Output modes, model provider prefixes, tool decorators, built-in capabilities, agent methods |
 | Architecture Overview | Execution flow, generic types, construction patterns, lifecycle hooks, model string format |
 

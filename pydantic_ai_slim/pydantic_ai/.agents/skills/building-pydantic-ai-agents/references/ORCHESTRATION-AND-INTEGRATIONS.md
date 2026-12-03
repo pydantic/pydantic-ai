@@ -4,6 +4,8 @@ Read this file when the user wants multi-agent coordination, graphs, direct mode
 
 ## Coordinate Multiple Agents
 
+Before splitting work across agents, check [Choosing How Many Agents](./ARCHITECTURE.md#choosing-how-many-agents): several agents reading the same input usually belong in one agent with a combined `output_type`.
+
 Use agent delegation when one agent should call another and return the result.
 
 ```python
