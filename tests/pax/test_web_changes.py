@@ -495,23 +495,32 @@ async def test_git_command_uses_resolved_executable(
 ) -> None:
     workspace = native_cli.parent / 'workspace'
     monkeypatch.setattr(changes_module, 'native_executable', threaded_cli)
-    run = AsyncMock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b'', stderr=b''))
+
+    def git_result(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        output = b'.git/index' if '--git-path' in command else b''
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=output, stderr=b'')
+
+    run = AsyncMock(side_effect=git_result)
     monkeypatch.setattr(changes_module, 'run_process', run)
-    assert await changes_module._run_git(workspace, 'status') == b''  # pyright: ignore[reportPrivateUsage]
-    assert run.call_args.args[0] == [
+    result = await session_changes([], workspace, scope='uncommitted', diffs=False)
+    assert result.note is None
+    assert result.files == []
+    assert run.call_args_list[0].args[0] == [
         str(native_cli / 'git.exe'),
         '--no-optional-locks',
         '-c',
         'core.quotepath=off',
-        'status',
+        'rev-parse',
+        '--show-toplevel',
     ]
+    assert all(entry.args[0][0] == str(native_cli / 'git.exe') for entry in run.call_args_list)
 
 
 async def test_git_scope_without_resolved_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(changes_module, 'native_executable', Mock(side_effect=FileNotFoundError))
     run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(changes_module, 'run_process', run)
-    result = await changes_module._git_changes(tmp_path, scope='uncommitted', diffs=False)  # pyright: ignore[reportPrivateUsage]
+    result = await session_changes([], tmp_path, scope='uncommitted', diffs=False)
     assert result.note == 'Git is not installed.'
     run.assert_not_called()
 
@@ -526,7 +535,7 @@ async def test_git_scope_times_out_during_lookup(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(changes_module.to_thread, 'run_sync', stalled_lookup)
     run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(changes_module, 'run_process', run)
-    result = await changes_module._git_changes(tmp_path, scope='uncommitted', diffs=False)  # pyright: ignore[reportPrivateUsage]
+    result = await session_changes([], tmp_path, scope='uncommitted', diffs=False)
     assert result.note == 'Git could not compare: git rev-parse took longer than 0 seconds'
     run.assert_not_called()
 
@@ -535,7 +544,7 @@ async def test_git_scope_retains_its_process_timeout_note(tmp_path: Path, monkey
     monkeypatch.setattr(changes_module, 'native_executable', Mock(return_value='git'))
     run = AsyncMock(side_effect=TimeoutError)
     monkeypatch.setattr(changes_module, 'run_process', run)
-    result = await changes_module._git_changes(tmp_path, scope='uncommitted', diffs=False)  # pyright: ignore[reportPrivateUsage]
+    result = await session_changes([], tmp_path, scope='uncommitted', diffs=False)
     assert result.note == f'Git could not compare: git rev-parse took longer than {changes_module.GIT_TIMEOUT} seconds'
     run.assert_called_once()
 
@@ -572,6 +581,6 @@ async def test_later_lookup_timeout_does_not_mean_a_missing_ref(
     monkeypatch.setattr(changes_module, 'fail_after', controlled_deadline)
     monkeypatch.setattr(changes_module.to_thread, 'run_sync', resolve)
     monkeypatch.setattr(changes_module, 'run_process', run)
-    result = await changes_module._git_changes(tmp_path, scope=scope, diffs=False)  # pyright: ignore[reportPrivateUsage]
+    result = await session_changes([], tmp_path, scope=scope, diffs=False)
     assert result.note == f'Git could not compare: git {command} took longer than {changes_module.GIT_TIMEOUT} seconds'
     assert run.call_count == lookup - 1
