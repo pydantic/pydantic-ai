@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.git_command import git_command
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
@@ -96,7 +97,7 @@ def add_worktree(*, repo: Path, path: Path, branch: str, base: str) -> Worktree:
     `.worktrees/`, where `pax --worktree` puts them, is added to Git's excludes as that does.
     """
     try:
-        _git('-C', str(repo), 'worktree', 'add', '--no-track', '-b', branch, '--', str(path), base)
+        _git('-C', str(repo), 'worktree', 'add', '--no-track', '-b', branch, '--', str(path), base, hooks=True)
         head = _git('-C', str(path), 'rev-parse', 'HEAD')
         if path.parent == repo / '.worktrees':
             exclude = repo / _git('-C', str(repo), 'rev-parse', '--git-path', 'info/exclude')
@@ -199,7 +200,7 @@ def _check_out(*, path: Path, name: str) -> Worktree:
     if new_branch:
         _git('branch', branch, 'HEAD')
     try:
-        _git('worktree', 'add', '--', str(path), branch)
+        _git('worktree', 'add', '--', str(path), branch, hooks=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         if not new_branch:
             raise
@@ -255,7 +256,7 @@ def offer_worktree_cleanup(
         return
     root = str(worktree.path)
     try:
-        clean = not _git('-C', root, 'status', '--porcelain')
+        clean = not _git('--no-optional-locks', '-C', root, 'status', '--porcelain')
         unchanged = clean and _git('-C', root, 'rev-parse', 'HEAD') == worktree.head
         removable = (
             clean
@@ -420,9 +421,9 @@ def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]
     return repo, [values.get(arg, arg) for arg in command]
 
 
-def _git(*args: str) -> str:
+def _git(*args: str, hooks: bool = False) -> str:
     return subprocess.run(
-        ['git', *args],
+        git_command(*args, hooks=hooks),
         check=True,
         capture_output=True,
         text=True,
