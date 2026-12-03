@@ -11,6 +11,24 @@ Keep an unattended agent working until a caller-defined completion check accepts
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Goal: verify the final answer before the run ends
+    accDescr: The model works with tools and produces a final answer. Goal runs the verify callable on the processed output. If verify returns None, the run returns the accepted answer. If verify returns a gap string and output retries remain, Goal raises ModelRetry with the goal and gap so the model continues working with tools. When output retries run out, the run fails with UnexpectedModelBehavior instead of returning an unverified answer.
+    model(["model<br/>works with tools"])
+    answer["final answer"]
+    check["Goal(verify=...)<br/>verify(ctx, output)"]:::capability
+    accepted["run returns<br/>accepted answer"]
+    failed["output retries exhausted<br/>UnexpectedModelBehavior"]:::blocked
+    model --> answer --> check
+    check -->|"returns None"| accepted
+    check -->|"returns gap, retries left:<br/>ModelRetry with<br/>goal and gap"| model
+    check -.-x|"returns gap, no retries left"| failed
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Define completion
 
 Supply an explicit `goal` and an async `verify(ctx, output)` callable. Without `verify`, `Goal` only adds the goal instructions and never vetoes an answer. The verifier returns `None` to accept the output, or a nonempty string describing what remains. It receives the processed output unchanged, including structured outputs, and can inspect dependencies and message history through [`RunContext`][pydantic_ai.tools.RunContext]; [durable execution](#durable-execution) changes some of this.

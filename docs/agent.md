@@ -1134,6 +1134,8 @@ usage (tokens, requests, tool calls, and cost) on model runs.
 
 You can apply these settings by passing the `usage_limits` argument to the `run{_sync,_stream}` functions.
 
+The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage the run carries in. A run given [`conversation=`](message-history.md#carrying-a-conversation-whole) or `usage=` counts on from that usage, so its limits cover the earlier runs as well as this one. A run given only `message_history=` starts from zero. To limit what each turn of a conversation adds, see [Limiting each turn of a conversation](#limiting-each-turn-of-a-conversation).
+
 A run that hits a limit raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] instead of returning a result. To keep the work it did before that and continue from it, see [Recovering a failed run's messages](#recovering-a-failed-run). To have the model produce its output before the request limit is reached, see [Wrapping up before the request limit](#wrapping-up-before-the-request-limit).
 
 Consider the following example, where we limit the number of output tokens:
@@ -1213,9 +1215,39 @@ except UsageLimitExceeded as e:
 
 When a run resumes a turn the provider paused, from a message history ending in the `'suspended'` response an earlier run left behind (for example by breaking out of [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream]), its usage covers only the requests it makes itself: the earlier run already counted what the suspended response was billed. The response that completes the turn still reports the whole turn's usage in the message history. Adding up the runs' usage gives what the provider billed for the conversation; to have [`UsageLimits`][pydantic_ai.usage.UsageLimits] cap that total rather than the resuming run alone, carry the earlier usage in with `usage=` or [`conversation=`](message-history.md#carrying-a-conversation-whole).
 
+##### Limiting each turn of a conversation {#limiting-each-turn-of-a-conversation}
+
+Since a run given `conversation=` counts on from the conversation's usage, a fixed limit meant for one turn, such as a `request_limit` that stops a runaway tool loop, is eventually reached by a long conversation, and every later turn then fails. That includes the default `request_limit` of 50, which a run gets when it's given no `usage_limits`. To cap what each turn adds instead, set each limit to what the conversation has used so far plus the turn's allowance:
+
+```py
+from pydantic_ai import Agent, Conversation, UsageLimits
+
+agent = Agent('{{ anthropic:medium }}')
+
+
+def run_turn(prompt: str, conversation: Conversation | None) -> Conversation:
+    carried = conversation.usage.requests if conversation else 0
+    result = agent.run_sync(
+        prompt,
+        conversation=conversation,
+        usage_limits=UsageLimits(request_limit=carried + 3),  # (1)!
+    )
+    return result.conversation
+
+
+conversation = run_turn('Tell me a joke.', None)
+conversation = run_turn('Explain?', conversation)
+print(conversation.usage.requests)
+#> 2
+```
+
+1. Each turn may make up to 3 requests, however many the conversation made before it.
+
+Each cumulative limit you set needs its matching [`RunUsage`][pydantic_ai.usage.RunUsage] counter added the same way, such as `tool_calls` for `tool_calls_limit`. [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost] is `None` when no cost could be determined, so treat it as zero when adding it to a `cost_limit`. `per_request_input_tokens_limit` is checked against each request on its own and needs no adjustment.
+
 ##### Capping tool calls
 
-If you need a limit on the number of successful tool invocations within a single run, use `tool_calls_limit`:
+If you need a limit on the number of successful tool invocations, use `tool_calls_limit`:
 
 ```py
 from pydantic_ai import Agent
@@ -2070,6 +2102,13 @@ Instructions that Pydantic AI and [Pydantic AI Harness](harness/index.md) comput
     [UI adapters](ui/overview.md) keep instruction baselines and changes in trusted server-side history. Client-submitted instruction delta and baseline parts are stripped with system prompts. Browser-only history therefore starts a new baseline; matching an old value to current text does not authenticate its origin. A loaded capability's instructions are stated again on the request holding its load, where server-held history states them, with the capability's current text: the client's history decides only which loads it holds.
 
     Append delivery does not make instruction callbacks durable. In [durable execution](durable_execution/overview.md), callbacks must be deterministic or obtain changing external values through a [durable capability operation](capabilities/custom.md#durable-capability-operations) or the engine's durable units. Registering a bound async capability method decorated with `@durable_operation` through `capability.instructions(name='state', on_change='append')(capability.read_state)` records its result before history changes are computed. Replay then uses recorded values rather than fresh external reads.
+
+#### Keeping a rule in force over a long conversation {#keeping-a-rule-in-force}
+
+Instructions are sent with every request, but in a long conversation a rule competes with everything the model reads after it: the user's later requests, tool output, and the model's own earlier turns. Smaller and faster models tend to lose track of it first; frontier models hold it longer. Two mechanisms help, both in the application's voice:
+
+- **When the rule changes**, models differ in which version they follow. Some follow the latest update in the conversation: for those, give the instruction a `name` and `on_change='append'`, so the new text is sent after the latest message, as described [above](#appending-instruction-changes). Others follow the instructions at the front of the request and drift back from an appended change a turn or two later: for those, keep the default `on_change='rewrite'`, which changes the cached prefix on every change. To check which your model does, change the rule partway through a test conversation and see whether the next few replies keep following the new version.
+- **When the rule stays the same but has to keep holding**, keep it in the instructions and restate it with the Harness's [`SystemReminders`](harness/system-reminders.md). A request-scoped `Reminder` on a cadence (`interval=`) adds recency: the model sees it only on the requests it fires on. With `scope='conversation'`, the restatement stays in front of the model for the rest of the conversation, and each firing adds another copy that later requests send again: set `skip_unchanged=True` to keep a single copy (see [lasting reminders](harness/system-reminders.md#lasting-reminders)). A [dynamic reminder](harness/system-reminders.md#dynamic-reminders) returns the rule only when the run calls for it, such as after compaction or once the conversation has grown past a length you choose. Each firing is a system prompt at the tail of that request: a native system message where the model supports one, and a `<system>` block otherwise.
 
 #### Instructions for specific models {#model-specific-instructions}
 

@@ -446,9 +446,10 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'run.speculative_code_mode': True,
     'run.permissions': 'full',
     'run.instructions': 'Project rule.',
-    'accounts.pool': False,
+    'accounts.pool': True,
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
+    'sessions.import_external': False,
     'run.decision_model': 'system-one:nimble',
 }
 """A non-default value for each key that waits for approval, by `/set` key."""

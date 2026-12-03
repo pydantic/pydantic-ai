@@ -470,29 +470,44 @@ def test_repo_context_settings_edit_paths_and_json_lists(tmp_path: Path) -> None
     rows = {row.key: row for row in menu.rows}
     roots = rows['repo_context.walk_up_roots']
     targets = rows['repo_context.autoload_symlink_roots']
+    globals_row = rows['repo_context.global_file_paths']
     assert roots.default == '["~"]'
     assert targets.default == '[]'
+    assert globals_row.default == '["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]'
     assert source.current(roots) == '["~"]'
     assert source.current(targets) == '[]'
+    assert source.current(globals_row) == globals_row.default
     assert source.problem(roots, '~') is not None
     assert source.problem(roots, '["relative"]') is not None
     assert source.problem(targets, '/not-json') is not None
     assert source.problem(targets, '["relative"]') is not None
+    assert source.problem(globals_row, '["relative/CLAUDE.md"]') is not None
     raw_roots = '["~/my projects", "/offline mount"]'
     assert source.apply(roots, raw_roots) == 'Saved repo_context.walk_up_roots. Applied.'
     raw = '["~/shared tooling", "/offline instructions"]'
     assert source.apply(targets, raw) == 'Saved repo_context.autoload_symlink_roots. Applied.'
+    raw_globals = '["~/.claude/CLAUDE.md", "/offline mount/AGENTS.md"]'
+    assert source.apply(globals_row, raw_globals) == 'Saved repo_context.global_file_paths. Applied.'
     assert source.current(roots) == raw_roots
     assert source.current(targets) == raw
+    assert source.current(globals_row) == raw_globals
     assert menu.initial(roots) == raw_roots, 'lists must roundtrip as JSON, not Python repr'
     assert menu.initial(targets) == raw, 'lists must roundtrip as JSON, not Python repr'
+    assert menu.initial(globals_row) == raw_globals, 'lists must roundtrip as JSON, not Python repr'
     assert context.store.load().repo_context_walk_up_roots == ['~/my projects', '/offline mount']
     assert context.store.load().repo_context_autoload_symlink_roots == ['~/shared tooling', '/offline instructions']
+    assert context.store.load().repo_context_global_file_paths == ['~/.claude/CLAUDE.md', '/offline mount/AGENTS.md']
     source.reset(roots)
     source.reset(targets)
+    source.reset(globals_row)
     assert context.settings.repo_context_walk_up_roots == ['~']
     assert context.settings.repo_context_autoload_symlink_roots == []
-    assert applied == [roots.key, targets.key, roots.key, targets.key]
+    assert context.settings.repo_context_global_file_paths == [
+        '~/.claude/CLAUDE.md',
+        '~/.agents/AGENTS.md',
+        '~/.codex/AGENTS.md',
+    ]
+    assert applied == [roots.key, targets.key, globals_row.key, roots.key, targets.key, globals_row.key]
 
 
 @pytest.mark.parametrize('key', ['display.splash', 'display.full_screen'])
