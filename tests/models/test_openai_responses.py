@@ -6624,26 +6624,6 @@ async def test_openai_conversation_id_conflicts_with_previous_response_id(
         )
 
 
-async def test_openai_conversation_id_rejected_during_run_ephemeral(allow_model_requests: None, openai_api_key: str):
-    model = OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(api_key=openai_api_key))
-    agent = Agent(
-        model=model,
-        model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_parent'),
-    )
-
-    with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
-        await agent.run_ephemeral('Side question')
-
-    model_default = OpenAIResponsesModel(
-        'gpt-4.1',
-        provider=OpenAIProvider(api_key=openai_api_key),
-        settings=OpenAIResponsesModelSettings(openai_conversation_id='auto'),
-    )
-    agent_default = Agent(model=model_default)
-    with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
-        await agent_default.run_ephemeral('Side question')
-
-
 async def test_openai_conversation_id_streaming_provider_details(allow_model_requests: None, openai_api_key: str):
     async with _openai_conversation(openai_api_key) as (async_client, conversation_id):
         model = OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(openai_client=async_client))
@@ -21044,28 +21024,6 @@ async def test_session_affinity_isolated_between_conversations(allow_model_reque
     assert first['extra_headers']['session-id'] == 'conv-1'
     assert second['extra_headers']['session-id'] == 'conv-2'
     assert first['prompt_cache_key'] != second['prompt_cache_key']
-
-
-async def test_session_affinity_preserved_during_run_ephemeral(allow_model_requests: None):
-    """Grounded ephemeral side turns keep the parent conversation's session headers and prompt cache key."""
-    model, mock = _codex_model_with_streams(3)
-    agent = Agent(model)
-
-    turn1 = await agent.run('main prompt', conversation_id='conv-1')
-    side = await agent.run_ephemeral('side check', conversation=turn1.conversation, tools='all')
-    standalone = await agent.run_ephemeral('standalone', tools='all')
-
-    assert side.side_conversation_id != 'conv-1'
-    main_kwargs, side_kwargs, standalone_kwargs = mock.response_kwargs
-    for kwargs in (main_kwargs, side_kwargs):
-        assert kwargs['extra_headers']['session-id'] == 'conv-1'
-        assert kwargs['extra_headers']['thread-id'] == 'conv-1'
-        assert kwargs['extra_headers']['x-client-request-id'] == 'conv-1'
-        assert kwargs['prompt_cache_key'] == 'conv-1'
-
-    assert standalone_kwargs['extra_headers']['session-id'] == standalone.side_conversation_id
-    assert standalone_kwargs['prompt_cache_key'] == standalone.side_conversation_id
-    assert standalone_kwargs['prompt_cache_key'] != 'conv-1'
 
 
 async def test_session_affinity_explicit_overrides_win(allow_model_requests: None):

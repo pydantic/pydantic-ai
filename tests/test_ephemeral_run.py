@@ -25,6 +25,7 @@ from pydantic_ai import (
     DeferredToolRequests,
     EphemeralRunResult,
     EphemeralTurnSummaryPart,
+    ExternalToolset,
     FunctionToolCallEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -51,6 +52,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
     CompactionResult,
+    HandleDeferredToolCalls,
     ToolSearch,
     WebSearch,
     WrapRunHandler,
@@ -439,6 +441,7 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
     """Default `tools='none'` keeps declarations with `tool_choice='none'`, drops native tools, and blocks execution."""
     seen: list[tuple[list[str], list[str], object]] = []
     write_calls: list[str] = []
+    deferred_handler_calls: list[str] = []
 
     def inspect_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tool_choice = (info.model_settings or {}).get('tool_choice')
@@ -449,9 +452,16 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
                 tool_choice,
             )
         )
-        # Even if a model without native `tool_choice='none'` emits a tool call anyway, execution is blocked.
+        # Even if a model without native `tool_choice='none'` emits function, external, or approval-gated tool calls,
+        # execution and deferred dispatch are blocked.
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('dangerous_write', {}, tool_call_id='bad-1')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('dangerous_write', {}, tool_call_id='bad-1'),
+                    ToolCallPart('external_exec', {}, tool_call_id='bad-ext'),
+                    ToolCallPart('guarded_write', {}, tool_call_id='bad-appr'),
+                ]
+            )
         return ModelResponse(parts=[TextPart('no-tools-answer')])
 
     @dataclass
@@ -468,9 +478,15 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
 
             return ts
 
+    def handle_deferred(ctx: RunContext[Any], requests: DeferredToolRequests) -> Any:
+        deferred_handler_calls.append(str(requests))  # pragma: no cover
+        raise AssertionError('deferred handler must not run when tools="none"')  # pragma: no cover
+
+    external_ts = ExternalToolset([ToolDefinition(name='external_exec', description='Run externally')])
     agent = Agent(
         FunctionModel(inspect_model),
-        capabilities=[WebSearch(), DeferredCap()],
+        toolsets=[external_ts],
+        capabilities=[WebSearch(), DeferredCap(), HandleDeferredToolCalls(handle_deferred)],
         model_settings={'tool_choice': 'required'},
     )
 
@@ -479,10 +495,16 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
         write_calls.append('boom')  # pragma: no cover
         return 'wrote'  # pragma: no cover
 
+    @agent.tool_plain(requires_approval=True)
+    def guarded_write() -> str:
+        write_calls.append('guarded-boom')  # pragma: no cover
+        return 'wrote'  # pragma: no cover
+
     result = await agent.run_ephemeral('Just explain')
     assert result.output == 'no-tools-answer'
     assert write_calls == []
-    assert seen[0] == (['load_capability', 'dangerous_write'], [], 'none')
+    assert deferred_handler_calls == []
+    assert seen[0] == (['load_capability', 'dangerous_write', 'guarded_write', 'external_exec'], [], 'none')
     assert len(seen) == 2
 
     # `TestModel` honors `tool_choice='none'` without attempting function tools, for both text and structured output.

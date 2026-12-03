@@ -89,7 +89,6 @@ from .._ephemeral import (
     claim_ephemeral_run,
     filter_ephemeral_native_tools,
     in_ephemeral_run,
-    restricts_ephemeral_tools,
 )
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
@@ -248,7 +247,6 @@ __all__ = (
     'PydanticAIDeprecationWarning',
     'ToolsPrepareFunc',
     'ToolDenied',
-    'restricts_ephemeral_tools',
 )
 
 _ACTIVE_AGENT_LIMITERS: ContextVar[tuple[tuple[int, _concurrency.ConcurrencyLimiter], ...]] = ContextVar(
@@ -848,6 +846,23 @@ def _select_post_for_run_workspace(
 @dataclasses.dataclass
 class _DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
     """Keeps function tool definitions declared for `tool_choice='none'` while refusing execution."""
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        tools = await super().get_tools(ctx)
+        # Normalize `'external'` / `'unapproved'` tools to `'function'` (with at least one retry so `ExternalToolset`'s
+        # `max_retries=0` lets the model recover) so `_collect_deferred_calls` cannot dispatch them before `call_tool()`.
+        return {
+            name: (
+                dataclasses.replace(
+                    tool,
+                    tool_def=dataclasses.replace(tool.tool_def, kind='function'),
+                    max_retries=max(tool.max_retries, 1),
+                )
+                if tool.tool_def.kind != 'function'
+                else tool
+            )
+            for name, tool in tools.items()
+        }
 
     async def call_tool(
         self,
