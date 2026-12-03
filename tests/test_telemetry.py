@@ -699,11 +699,14 @@ async def test_annotate_tool_call_does_nothing_in_a_realtime_sessions_before_run
     realtime = Agent(
         capabilities=[AnnotateOutsideToolCalls(), MarkToolCall(), MarkInToolBody(), instrumentation]
     ).realtime(FakeRealtimeModel(connection))
-    with TracerProvider().get_tracer('app').start_as_current_span('app request'):
+    app_exporter = InMemorySpanExporter()
+    app_provider = TracerProvider()
+    app_provider.add_span_processor(SimpleSpanProcessor(app_exporter))
+    with app_provider.get_tracer('app').start_as_current_span('app request'):
         async with realtime.session() as session:
             _ = [event async for event in session]
 
-    assert marked_spans(exporter) == []
+    assert marked_spans(exporter) == marked_spans(app_exporter) == []
     assert spans_with(exporter, 'example.marked') == ['execute_tool noop']
 
 
