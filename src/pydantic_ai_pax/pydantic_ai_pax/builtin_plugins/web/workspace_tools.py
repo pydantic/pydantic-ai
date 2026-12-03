@@ -324,7 +324,7 @@ class WorkspaceTools:
         # Every `/permissions` card carries `approval`. An `approve_call` card (a `requires_approval=True` tool's)
         # carries none, but only `pax --web --agent` asks one, and its sessions never load `workspaces`.
         if view.questions[request].approval is not None:
-            return f'Not answered: request {request} asks the user to approve a tool call, which only they can do.'
+            return f'Not answered: request {request!r} asks the user to approve a tool call, which only they can do.'
         given = None if answers is None else [_answer(answer) for answer in answers]
         await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'

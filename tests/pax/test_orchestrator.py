@@ -502,7 +502,7 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         approve = [SessionAnswer(header='Approve?', selected=['Approve'])]
         answered = await tools.session_answer(workspace, request, approve)
         again = await tools.session_wait(workspace, timeout=10)
-        refused = f'Not answered: request {request} asks the user to approve a tool call, which only they can do.'
+        refused = f'Not answered: request {request!r} asks the user to approve a tool call, which only they can do.'
         assert (waited, answered, again, made.ran) == (held, refused, held, [])
         read = await tools.session_read(workspace)
         assert 'A tool call waits for the user to approve it.' in read and 'Question request' not in read

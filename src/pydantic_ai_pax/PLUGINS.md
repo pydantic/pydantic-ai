@@ -2008,6 +2008,10 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 orchestrator's conversation picked the option `Destroy ID` for that workspace; the model is told to
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
+`session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
+session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
+it and the model asks you to type it yourself. A settings dialog you open in the page never
+shows to the orchestrator.
 
 **Approving is yours.** A tool call a workspace's session holds for approval, as `/permissions`
 does outside `full`, waits for you in that session's page or the terminal. `session_read` and
@@ -2015,10 +2019,6 @@ does outside `full`, waits for you in that session's page or the terminal. `sess
 and `session_answer` checks whether a request is such a card and, when it is, returns a message
 saying you answer it. The model is told to pass that on to you. It still sends the session prompts
 and reads its output, which can steer that session's model.
-`session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
-it and the model asks you to type it yourself. A settings dialog you open in the page never
-shows to the orchestrator.
 
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
