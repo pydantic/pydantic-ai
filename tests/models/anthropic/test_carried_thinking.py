@@ -35,7 +35,7 @@ from pydantic_ai.messages import NativeToolSearchCallPart, NativeToolSearchRetur
 from ..._inline_snapshot import snapshot
 from ...cassette_utils import single_request_body
 from ...conftest import try_import
-from ..conftest import AnthropicModelFactory, RequestCapture, message_shape
+from ..conftest import AnthropicModelFactory, RequestCapture, content_blocks, message_shape
 
 if TYPE_CHECKING:
     from cassetter import Cassette
@@ -284,6 +284,19 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
 
     body = request_capture.body('/v1/messages')
     assert body.get('thinking') == expected_thinking
+    # The split keeps the tools the search discovered.
+    assert content_blocks(body, 'tool_search_tool_result') == snapshot(
+        [
+            {
+                'tool_use_id': 'srvtoolu_01',
+                'type': 'tool_search_tool_result',
+                'content': {
+                    'type': 'tool_search_tool_search_result',
+                    'tool_references': [{'tool_name': 'get_weather', 'type': 'tool_reference'}],
+                },
+            }
+        ]
+    )
     assert message_shape(body) == snapshot(
         [
             ('user', ['text']),
