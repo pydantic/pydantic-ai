@@ -4298,7 +4298,8 @@ def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors
         'All models from FallbackModel failed',
         [
             _rate_limited(first),
-            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m'),
+            # Shorter than either retryable wait, so counting it would shorten the delay.
+            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m', retry_after=1.0),
             _rate_limited(second),
         ],
     )
