@@ -13,10 +13,10 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import httpx2
 import pytest
+from pydantic import JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -68,7 +68,7 @@ def message_history() -> list[ModelMessage]:
     ]
 
 
-LIVE_WIRE: dict[str, list[dict[str, Any]]] = {
+LIVE_WIRE: dict[str, list[dict[str, str | None]]] = {
     'chat': snapshot(
         [
             {'role': 'system', 'content': INSTRUCTIONS},
@@ -205,7 +205,7 @@ async def test_gpt_oss_announcement_joins_a_standing_system_prompt(allow_model_r
     transport stands in for a cassette because the claim is the leading system message the code builds, not how a
     server answers; `ignore_hosts` keeps the module's `vcr` mark from answering `nim.example` before the mock sees it.
     """
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, JsonValue]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
@@ -273,7 +273,7 @@ def compatible_provider(client: httpx2.AsyncClient) -> OpenAICompatibleProvider:
 class Case:
     id: str
     build: Callable[[httpx2.AsyncClient], Model]
-    expected: dict[str, Any]
+    expected: dict[str, JsonValue]
 
 
 CASES = [
@@ -460,7 +460,7 @@ async def test_mid_conversation_system_prompt_rendering(allow_model_requests: No
     A mock transport stands in for a cassette because the claim is which rendering each provider picks, not how a
     particular server answers: the servers the default protects reject the request, and no key reaches them here.
     """
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, JsonValue]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
