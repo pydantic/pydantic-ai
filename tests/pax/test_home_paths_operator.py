@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -57,8 +58,8 @@ async def run_in(repo: Path, *, trusted: bool) -> tuple[list[ModelMessage], str]
         instructions.append(info.instructions or '')
         yield 'done'
 
-    def host(name: str, **settings: bool) -> PluginHost[None]:
-        values = {'repo_context.walk_up_roots': ['~'], 'repo_context.autoload_symlink_roots': []}
+    def host(name: str, **settings: JsonValue) -> PluginHost[None]:
+        values: dict[str, JsonValue] = {'repo_context.walk_up_roots': ['~'], 'repo_context.autoload_symlink_roots': []}
         return PluginHost[None](
             name=name,
             console=Console(file=io.StringIO()),
