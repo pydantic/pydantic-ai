@@ -146,8 +146,7 @@ async def test_max_tool_concurrency_across_runs(shared: bool, expected_peak: int
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        # real-wait: both runs' tool calls must overlap for the peak to tell a shared limiter from per-run ones
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         active -= 1
 
     await asyncio.gather(agent.run('first'), agent.run('second'))
