@@ -1633,10 +1633,14 @@ def test_binary_content_identifier_by_field_name(cls: type[BinaryContent], media
 def test_binary_content_identifier_loaded_from_json(cls: type[BinaryContent], media_type: str):
     """A loaded identifier equal to the content hash is recomputed after `replace(data=...)`; a custom one is kept."""
     adapter = TypeAdapter(cls)
-    computed = adapter.validate_json(adapter.dump_json(cls(data=b'abc', media_type=media_type)))
+    original_computed = cls(data=b'abc', media_type=media_type)
+    computed = adapter.validate_json(adapter.dump_json(original_computed))
+    assert computed == original_computed
     assert computed.identifier == snapshot('a9993e')
     assert replace(computed, data=b'xyz').identifier == snapshot('66b274')
-    custom = adapter.validate_json(adapter.dump_json(cls(data=b'abc', media_type=media_type, identifier='custom')))
+    original_custom = cls(data=b'abc', media_type=media_type, identifier='custom')
+    custom = adapter.validate_json(adapter.dump_json(original_custom))
+    assert custom == original_custom
     assert custom.identifier == 'custom'
     assert replace(custom, data=b'xyz').identifier == 'custom'
 
