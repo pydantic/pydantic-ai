@@ -263,6 +263,16 @@ it back in the editor so you can change it. Rewinding does not undo changes to f
 
 ![The rewind picker listing earlier prompts](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/rewind.png)
 
+### Review changes: `/diffs`
+
+`/diffs` opens a full-screen Git diff browser for the session's repository, during or between
+turns. Cycle **All**, **Uncommitted**, and **Since review** with <kbd>Ctrl+V</kbd>, press
+<kbd>Ctrl+A</kbd> to record a persistent review checkpoint so later openings show only new edits,
+and press <kbd>Ctrl+N</kbd> on any diff line or file heading to leave a note. Closing `/diffs`
+inserts each note into your prompt draft with its `path:line` anchor and surrounding diff context.
+
+![The /diffs review browser showing changed files and an inline review note](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/diffs.png)
+
 ### Usage, cost, and `/compact`
 
 `/usage` shows the tokens and cost of each turn, and `/cost` the total. Costs come from

@@ -30,6 +30,7 @@ from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.runtime.diff_review import delete_checkpoint
 from pydantic_ai_pax.runtime.imported_sessions import (
     IMPORT_SOURCES,
     ImportCatalog,
@@ -541,6 +542,7 @@ class Sessions(Generic[DepsT, OutputT]):
         await self.namer.auxiliary_usage.delete(source.id)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
+        await delete_checkpoint(Path(source.workspace), source.id)
 
     async def _preview(self, conversation_id: str, *, imports: ImportCatalog) -> str:
         try:

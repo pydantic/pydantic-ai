@@ -1,0 +1,757 @@
+"""Headless `/diffs` TUI browser interactions, rendering safety, and runtime integration."""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Sequence
+from functools import partial
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+from rich.text import Text
+from termflow.ansi.utils import visible_length
+from termflow.tui.completion import CompleteEvent, Document
+from termflow.tui.keys import Key
+
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.diff_review import (
+    DiffSnapshot,
+    NoteAnchor,
+    ReviewBundle,
+    ReviewedFile,
+    ReviewError,
+    ReviewNote,
+    checkpoint_ref,
+    load_review_bundle,
+    parse_unified_diff,
+    save_checkpoint,
+)
+from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.menus.diff_browser import (
+    CloseReview,
+    DiffBrowser,
+    OpenInEditor,
+    open_diff_browser,
+)
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
+from pydantic_ai_pax.ui.rendering import theme
+from tests.pax.test_live_prompt import editor
+
+
+def plain_frame(lines: list[str]) -> str:
+    return '\n'.join(Text.from_ansi(line).plain for line in lines)
+
+
+def git(repo: Path, *args: str) -> str:
+    command = ['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', *args]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def sample_bundle(tmp_path: Path, *, with_checkpoint: bool = False) -> ReviewBundle:
+    diff_a, _ = parse_unified_diff(
+        '--- a/src/weather/forecast.py\n'
+        '+++ b/src/weather/forecast.py\n'
+        '@@ -10,3 +10,5 @@ def fetch_forecast(city):\n'
+        ' def fetch_forecast(city):\n'
+        '-    return SAMPLE.get(city, [])\n'
+        '+    if city not in SAMPLE:\n'
+        '+        return []\n'
+        '+    return SAMPLE[city]\n'
+    )
+    diff_b, _ = parse_unified_diff(
+        '--- /dev/null\n+++ b/src/weather/cache.py\n@@ -0,0 +1,2 @@\n+CACHE: dict[str, str] = {}\n+TTL = 60\n'
+    )
+    file_a = ReviewedFile(
+        path='src/weather/forecast.py',
+        status='M',
+        added=3,
+        removed=1,
+        lines=diff_a,
+        uncommitted=True,
+    )
+    file_b = ReviewedFile(
+        path='src/weather/cache.py',
+        status='A',
+        added=2,
+        removed=0,
+        lines=diff_b,
+        uncommitted=False,
+    )
+    file_bin = ReviewedFile(path='assets/logo.png', status='A', note='Binary file.', uncommitted=True)
+    file_trunc = ReviewedFile(path='src/weather/long.py', status='M', added=5, removed=0, lines=diff_b, truncated=True)
+    since_snap = (
+        DiffSnapshot(scope='since_review', files=(file_a,), has_checkpoint=True)
+        if with_checkpoint
+        else DiffSnapshot(
+            scope='since_review',
+            note='No review checkpoint yet. Press Ctrl+A to mark the current state as reviewed.',
+            has_checkpoint=False,
+        )
+    )
+    return ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(file_a, file_b, file_bin, file_trunc), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(file_a, file_bin), base='HEAD'),
+        since_review=since_snap,
+        checkpoint_oid='a' * 40 if with_checkpoint else None,
+    )
+
+
+def make_browser(
+    tmp_path: Path,
+    *,
+    bundle: ReviewBundle | None = None,
+    keys: list[str] | None = None,
+    with_checkpoint: bool = False,
+    refresh_error: str | None = None,
+    mark_error: str | None = None,
+    editor_cmd: list[str] | None = None,
+    ran_editors: list[list[str]] | None = None,
+    editor_error: OSError | None = None,
+) -> tuple[DiffBrowser, list[str]]:
+    current = [bundle or sample_bundle(tmp_path, with_checkpoint=with_checkpoint)]
+    events: list[str] = []
+    key_iter = iter(keys or [])
+
+    def refresh() -> ReviewBundle:
+        events.append('refresh')
+        if refresh_error is not None:
+            raise ReviewError(refresh_error)
+        return current[0]
+
+    def mark_reviewed() -> ReviewBundle:
+        events.append('mark_reviewed')
+        if mark_error is not None:
+            raise ReviewError(mark_error)
+        empty_since = DiffSnapshot(scope='since_review', files=(), has_checkpoint=True)
+        current[0] = ReviewBundle(
+            repo_root=current[0].repo_root,
+            all=current[0].all,
+            uncommitted=current[0].uncommitted,
+            since_review=empty_since,
+            checkpoint_oid='b' * 40,
+        )
+        return current[0]
+
+    def run_editor(cmd: Sequence[str]) -> int:
+        if ran_editors is not None:
+            ran_editors.append(list(cmd))
+        if editor_error is not None:
+            raise editor_error
+        return 0
+
+    browser = DiffBrowser(
+        bundle=current[0],
+        refresh=refresh,
+        mark_reviewed=mark_reviewed,
+        output=StringIO(),
+        key_source=lambda: next(key_iter),
+        size=lambda: (120, 28),
+        editor_cmd=lambda: editor_cmd,
+        run_editor=run_editor,
+    )
+    return browser, events
+
+
+@pytest.mark.parametrize('width,height', [(120, 30), (80, 24), (50, 14), (24, 10), (12, 5), (1, 4)])
+def test_frame_fits_every_terminal_size_and_neutralizes_control_sequences(
+    tmp_path: Path, width: int, height: int
+) -> None:
+    unsafe_diff, _ = parse_unified_diff(
+        '--- a/evil\x1b]52;c;bad\x07.py\n+++ b/evil\x1b]52;c;bad\x07.py\n@@ -1 +1 @@\n-old\tval\n+new\x1b[2Jval\n'
+    )
+    unsafe_file = ReviewedFile(path='evil\x1b]52;c;bad\x07.py', status='M', added=1, removed=1, lines=unsafe_diff)
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(unsafe_file,), base='main', omitted=3),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(unsafe_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False, note='No checkpoint.'),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    # Add a note so wrapped note rendering is tested at every size too.
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key('ctrl-n')
+    for ch in 'Check this long review note across narrow panes':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+
+    for mode in ('browse', 'note', 'search'):
+        if mode == 'note':
+            browser.handle_key('ctrl-n')
+        elif mode == 'search':
+            browser.handle_key(Key.ESCAPE)
+            browser.handle_key('/')
+        frame = browser.frame(width=width, height=height)
+        assert len(frame) <= height
+        assert all(visible_length(line) <= max(1, width - 1) for line in frame)
+        joined = '\n'.join(frame)
+        assert '\x1b]52;' not in joined and '\x07' not in joined and '\x1b[2J' not in joined
+
+
+@pytest.mark.parametrize('palette', ['default', 'tokyo_night'])
+@pytest.mark.parametrize('background', [None, '#FFFFFF'])
+def test_theme_and_light_background_rendering(tmp_path: Path, palette: str, background: str | None) -> None:
+    browser, _ = make_browser(tmp_path)
+    with theme.use(lambda: palette, background=background):
+        frame = browser.frame(width=110, height=26)
+    text = plain_frame(frame)
+    assert 'Pax > Diffs' in text
+    assert '[All (4)]' in text
+    assert 'Uncommitted (2)' in text
+    assert 'Since review (-)' in text
+    assert 'src/weather/forecast.py' in text
+    assert 'Binary file.' in text
+    assert '[Diff truncated]' in text
+
+
+def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
+    browser, events = make_browser(tmp_path)
+    assert browser.scope == 'all' and browser.focus == 'diff'
+    assert browser.selected_path == 'src/weather/forecast.py'
+
+    # Move through diff pane (Down/Up/PgDn/PgUp/Ctrl+D/Ctrl+U/Home/End/[/]).
+    browser.handle_key(']')
+    assert browser.selected_path == 'src/weather/cache.py'
+    browser.handle_key('[')
+    assert browser.selected_path == 'src/weather/forecast.py'
+    browser.handle_key(Key.END)
+    assert browser.selected_path == 'src/weather/long.py'
+    browser.handle_key(Key.HOME)
+    assert browser.selected_path == 'src/weather/forecast.py'
+    browser.handle_key('ctrl-d')
+    browser.handle_key('ctrl-u')
+    browser.handle_key(Key.PAGE_DOWN)
+    browser.handle_key(Key.PAGE_UP)
+    browser.handle_key('j')
+    browser.handle_key('k')
+
+    # Switch to file list with Tab / Left, move selection, return with Enter / Right.
+    browser.handle_key(Key.TAB)
+    assert browser.focus == 'files'
+    assert 'Enter open diff' in plain_frame([browser.footer(width=140)])
+    browser.handle_key(Key.DOWN)
+    assert browser.selected_path == 'src/weather/cache.py'
+    browser.handle_key(Key.ENTER)
+    assert browser.focus == 'diff' and browser.selected_path == 'src/weather/cache.py'
+    browser.handle_key(Key.LEFT)
+    assert browser.focus == 'files'
+    browser.handle_key(Key.END)
+    assert browser.selected_path == 'src/weather/long.py'
+    browser.handle_key(Key.HOME)
+    assert browser.selected_path == 'src/weather/forecast.py'
+    browser.handle_key(Key.RIGHT)
+    assert browser.focus == 'diff'
+
+    # Cycle views with Ctrl+V: all -> uncommitted -> since_review -> all.
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'uncommitted'
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'since_review'
+    assert 'No review checkpoint yet' in plain_frame(browser.frame(width=110, height=24))
+    browser.handle_key('v')
+    assert browser.scope == 'all'
+
+    # Mark reviewed with Ctrl+A reloads views and updates Since review to (0).
+    browser.handle_key('ctrl-a')
+    assert events == ['mark_reviewed']
+    assert browser.notice == 'Marked reviewed.'
+    text = plain_frame(browser.frame(width=110, height=24))
+    assert 'Since review (0)' in text
+
+    # Render uncommitted view frame so its `vs HEAD` header detail is shown.
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'uncommitted'
+    assert 'vs HEAD' in plain_frame(browser.frame(width=110, height=24))
+
+    # Viewing empty Since review shows clean empty state.
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'since_review'
+    assert 'No changes since last review' in plain_frame(browser.frame(width=110, height=24))
+
+    # Refresh with Ctrl+G.
+    browser.handle_key('ctrl-g')
+    assert events == ['mark_reviewed', 'refresh']
+    assert browser.notice == 'Refreshed.'
+
+
+def test_line_anchored_and_file_notes_crud_and_close_output(tmp_path: Path) -> None:
+    browser, _ = make_browser(tmp_path)
+    # Row 0 is file header for forecast.py -> Ctrl+N opens a file-level note.
+    browser.handle_key('ctrl-n')
+    assert browser.mode == 'note'
+    for ch in 'Split helper':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    assert browser.mode == 'browse'
+    assert 'File note: Split helper' in plain_frame(browser.frame(width=110, height=26))
+
+    # Move down to the added line `+    if city not in SAMPLE:` (line 11).
+    # Rows: 0 file, 1 file note, 2 hunk, 3 context, 4 remove, 5 add (line 11).
+    for _ in range(5):
+        browser.handle_key(Key.DOWN)
+    browser.handle_key('ctrl-n')
+    for ch in 'Raise KeyError instead':
+        browser.handle_key(ch)
+    # Exercise inline editing keys: Left, Backspace, Delete, Home, End, Ctrl+W, Ctrl+U.
+    browser.handle_key(Key.LEFT)
+    browser.handle_key(Key.RIGHT)
+    browser.handle_key('ctrl-w')
+    for ch in 'with city':
+        browser.handle_key(ch)
+    browser.handle_key(Key.HOME)
+    browser.handle_key(Key.END)
+    browser.handle_key(Key.BACKSPACE)
+    browser.handle_key('y')
+    browser.handle_key(Key.LEFT)
+    browser.handle_key(Key.DELETE)
+    browser.handle_key('y')
+    browser.handle_key(Key.ENTER)
+    assert browser.notice == 'Saved note on src/weather/forecast.py:11.'
+    text = plain_frame(browser.frame(width=110, height=28))
+    assert 'Note: Raise KeyError with city' in text
+    assert '2 notes' in text
+
+    # Move onto the inline note row, press Enter to edit it, then Escape to cancel unchanged.
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.ENTER)
+    assert browser.mode == 'note' and browser.input_buffer == 'Raise KeyError with city'
+    browser.handle_key('ctrl-u')
+    browser.handle_key(Key.ESCAPE)
+    assert browser.mode == 'browse'
+    assert len(browser.notes) == 2
+
+    # Edit via Ctrl+N and clear to empty to delete the file note.
+    browser.handle_key(Key.HOME)
+    browser.handle_key('ctrl-n')
+    browser.handle_key('ctrl-u')
+    browser.handle_key(Key.ENTER)
+    assert browser.notice == 'Removed note on src/weather/forecast.py.'
+    assert len(browser.notes) == 1
+
+    # Add a second note from the files pane, then delete via Backspace on its note row.
+    browser.handle_key(Key.TAB)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key('ctrl-n')
+    for ch in 'Temp note':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    assert len(browser.notes) == 2
+    browser.handle_key(Key.ENTER)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.BACKSPACE)
+    assert len(browser.notes) == 1
+
+    # Closing with Esc returns the surviving ReviewNote with path:line and diff context.
+    result = browser.handle_key(Key.ESCAPE)
+    assert isinstance(result, CloseReview)
+    assert len(result.notes) == 1
+    [note] = result.notes
+    assert note.anchor == NoteAnchor(path='src/weather/forecast.py', side='new', line=11)
+    assert note.text == 'Raise KeyError with city'
+    assert '+    if city not in SAMPLE:' in note.context
+
+
+def test_search_filter_in_files_and_diff_panes(tmp_path: Path) -> None:
+    browser, _ = make_browser(tmp_path)
+    # Diff search with / and Ctrl+S / Ctrl+R.
+    browser.handle_key('/')
+    assert browser.mode == 'search' and browser.search_target == 'diff'
+    for ch in 'SAMPLE':
+        browser.handle_key(ch)
+    assert 'Search diff: SAMPLE' in plain_frame(browser.frame(width=110, height=26))
+    browser.handle_key(Key.ENTER)
+    assert browser.mode == 'browse'
+    browser.handle_key('ctrl-s')
+    assert browser.notice.startswith('Match ')
+    browser.handle_key('ctrl-r')
+    assert browser.notice.startswith('Match ')
+
+    # Escape clears active search first before closing.
+    assert browser.handle_key(Key.ESCAPE) is None
+    assert browser.diff_query == '' and browser.notice == 'Cleared search.'
+    # Ctrl+S with no search explains how to search.
+    browser.handle_key('ctrl-s')
+    assert 'No active diff search' in browser.notice
+
+    # Search with no matches.
+    browser.handle_key('ctrl-f')
+    for ch in 'zzzz_missing':
+        browser.handle_key(ch)
+    assert 'No matches' in browser.notice
+    browser.handle_key(Key.ENTER)
+    browser.handle_key('ctrl-s')
+    assert 'No matches' in browser.notice
+    browser.handle_key(Key.ESCAPE)
+
+    # File filter in files pane.
+    browser.handle_key(Key.TAB)
+    browser.handle_key('/')
+    for ch in 'cache':
+        browser.handle_key(ch)
+    assert [f.path for f in browser.visible_files] == ['src/weather/cache.py']
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.ENTER)
+    assert [f.path for f in browser.visible_files] == ['src/weather/cache.py']
+    # Filter to nothing shows empty message.
+    browser.handle_key('/')
+    for ch in 'nope':
+        browser.handle_key(ch)
+    assert 'No files match' in plain_frame(browser.frame(width=110, height=26))
+    browser.handle_key(Key.ESCAPE)
+    assert len(browser.visible_files) == 4
+
+
+def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
+    target = tmp_path / 'src' / 'weather' / 'forecast.py'
+    target.parent.mkdir(parents=True)
+    target.write_text('x = 1\n')
+
+    # Without an editor configured, Ctrl+E shows a notice and stays in browse mode.
+    no_ed, _ = make_browser(tmp_path, editor_cmd=None)
+    assert no_ed.handle_key('ctrl-e') is None
+    assert 'Set $VISUAL or $EDITOR' in no_ed.notice
+
+    # Deleted / missing file shows a notice.
+    missing_ed, _ = make_browser(tmp_path, editor_cmd=['nvim'])
+    missing_ed.handle_key(']')  # cache.py does not exist on disk
+    assert missing_ed.handle_key('ctrl-e') is None
+    assert 'does not exist on disk' in missing_ed.notice
+
+    # With an editor configured and an existing file, run() launches the editor at the cursor line and reloads.
+    ran: list[list[str]] = []
+    browser, events = make_browser(
+        tmp_path,
+        keys=[Key.DOWN, Key.DOWN, Key.DOWN, Key.DOWN, 'ctrl-e', 'q'],
+        editor_cmd=['nvim'],
+        ran_editors=ran,
+    )
+    notes = browser.run()
+    assert notes == ()
+    assert ran == [['nvim', '+11', str(target)]]
+    assert events == ['refresh']
+
+    # OSError launching editor stays inside the browser with a notice.
+    failing, _ = make_browser(
+        tmp_path,
+        keys=['ctrl-e', 'ctrl-c'],
+        editor_cmd=['missing-editor'],
+        editor_error=OSError('No such file'),
+    )
+    assert failing.run() == ()
+    assert 'Could not start editor' in failing.notice
+
+    # Refresh / mark_reviewed errors stay inside the notice bar.
+    errored, _ = make_browser(tmp_path, refresh_error='git failed', mark_error='cannot write ref')
+    errored.handle_key('ctrl-g')
+    assert errored.notice == 'git failed'
+    errored.handle_key('ctrl-a')
+    assert errored.notice == 'cannot write ref'
+    assert isinstance(errored.handle_key('q'), CloseReview)
+    assert OpenInEditor(command=('nvim',), path=target, line=11).line == 11
+
+
+def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise empty views, file-list scrolling, meta lines, search shortcuts, note-row editor jump, and loop error recovery."""
+    # Empty bundle covers all empty states and no-op navigation / note / editor guards.
+    empty_bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all'),
+        uncommitted=DiffSnapshot(scope='uncommitted', base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=True),
+    )
+    empty, _ = make_browser(tmp_path, bundle=empty_bundle, editor_cmd=['nvim'])
+    assert 'No changes to review.' in plain_frame(empty.frame(width=90, height=16))
+    empty.handle_key('ctrl-v')
+    assert 'Working tree is clean.' in plain_frame(empty.frame(width=90, height=16))
+    empty.handle_key('ctrl-v')
+    assert 'No changes since last review.' in plain_frame(empty.frame(width=90, height=16))
+    for key in (Key.DOWN, Key.UP, Key.HOME, Key.END, '[', ']', Key.ENTER, 'ctrl-n', Key.BACKSPACE, 'ctrl-e'):
+        assert empty.handle_key(key) is None
+    assert empty.notice == 'No file selected.'
+    empty.handle_key(Key.TAB)
+    for key in (Key.DOWN, Key.HOME, 'ctrl-n', Key.ENTER):
+        assert empty.handle_key(key) is None
+    assert empty.notice == ''
+
+    # Meta line (`\ No newline`) + many files to exercise file-list scrolling up and down + note editing edge cases.
+    meta_diff, _ = parse_unified_diff(
+        '--- a/f0.py\n+++ b/f0.py\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n'
+    )
+    many_files = tuple(
+        ReviewedFile(
+            path=f'dir/sub/very_long_file_name_{i}.py',
+            status='M',
+            added=1,
+            removed=1,
+            lines=meta_diff,
+            uncommitted=(i % 2 == 0),
+        )
+        for i in range(8)
+    )
+    many_bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=many_files, base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=many_files, base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    target = tmp_path / many_files[0].path
+    target.parent.mkdir(parents=True)
+    target.write_text('new')
+    browser, _ = make_browser(tmp_path, bundle=many_bundle, editor_cmd=['nvim'])
+    # Small width (<24) omits counts, hitting the no-right-column path on a clean committed file.
+    browser.frame(width=20, height=12)
+    # Small height forces file-list scroll down and back up.
+    assert 'No newline at end of file' in plain_frame(browser.frame(width=90, height=10))
+    browser.handle_key(Key.TAB)
+    for _ in range(7):
+        browser.handle_key(Key.DOWN)
+    browser.frame(width=90, height=10)
+    assert browser.file_scroll > 0
+    for _ in range(7):
+        browser.handle_key(Key.UP)
+    browser.frame(width=90, height=10)
+    assert browser.file_scroll == 0
+
+    # Ctrl+E from files pane opens file without line number; Ctrl+E from note row opens at anchored line;
+    # Ctrl+E from file header opens without line number.
+    req_files = browser.handle_key('ctrl-e')
+    assert isinstance(req_files, OpenInEditor) and req_files.line is None
+    browser.handle_key(Key.ENTER)
+    req_header = browser.handle_key('ctrl-e')
+    assert isinstance(req_header, OpenInEditor) and req_header.line is None
+    browser.handle_key(Key.DOWN)  # hunk
+    browser.handle_key(Key.DOWN)  # remove
+    browser.handle_key(Key.DOWN)  # add (line 1)
+    browser.handle_key('ctrl-n')
+    browser.handle_key(Key.ENTER)  # saving empty note on an unannotated line clears notice cleanly
+    assert browser.notice == ''
+    # Edge editing keys when cursor is at start / end of buffer (no-ops return False).
+    browser.handle_key('ctrl-n')
+    for noop in (Key.BACKSPACE, Key.DELETE, 'ctrl-u', 'ctrl-w', Key.TAB):
+        browser.handle_key(noop)
+    for ch in 'check   note  ':
+        browser.handle_key(ch)
+    browser.handle_key('ctrl-w')  # deletes trailing spaces + "note"
+    browser.handle_key('x')
+    browser.handle_key(Key.ENTER)
+    browser.handle_key(Key.DOWN)  # onto inline note row
+    req_note = browser.handle_key('ctrl-e')
+    assert isinstance(req_note, OpenInEditor) and req_note.line == 1
+
+    # Search shortcuts while inside diff search bar: Left (cursor move), Ctrl+S, Ctrl+R, Up, Down, clear, Esc.
+    browser.handle_key('/')
+    for ch in 'check':
+        browser.handle_key(ch)
+    browser.handle_key(Key.LEFT)
+    browser.handle_key(Key.RIGHT)
+    browser.handle_key('ctrl-s')
+    browser.handle_key('ctrl-r')
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.UP)
+    browser.handle_key('ctrl-u')  # clear query live
+    assert browser.diff_query == ''
+    browser.handle_key('a')
+    browser.handle_key(Key.ESCAPE)
+    assert browser.mode == 'browse' and browser.diff_query == ''
+
+    # Default editor command resolution reads `$VISUAL`/`$EDITOR` and handles unclosed quotes.
+    monkeypatch.delenv('VISUAL', raising=False)
+    monkeypatch.delenv('EDITOR', raising=False)
+    default_browser = DiffBrowser(
+        bundle=many_bundle,
+        refresh=lambda: many_bundle,
+        mark_reviewed=lambda: many_bundle,
+        output=StringIO(),
+    )
+    assert default_browser.handle_key('ctrl-e') is None
+    assert 'Set $VISUAL or $EDITOR' in default_browser.notice
+    monkeypatch.setenv('EDITOR', 'nvim')
+    req_default = default_browser.handle_key('ctrl-e')
+    assert isinstance(req_default, OpenInEditor) and req_default.command == ('nvim',)
+    monkeypatch.setenv('EDITOR', '"unclosed')
+    assert default_browser.handle_key('ctrl-e') is None
+    assert 'Set $VISUAL or $EDITOR' in default_browser.notice
+
+    # Test `loop()` idle key poll (`''`), resize detection, and exception containment.
+    sizes = iter([(100, 20), (100, 20), (90, 20), (90, 20)])
+    polls = iter(['', 'boom', 'q'])
+
+    def flaky_key() -> str:
+        val = next(polls)
+        if val == 'boom':
+            raise RuntimeError('transient glitch')
+        return val
+
+    loop_browser = DiffBrowser(
+        bundle=sample_bundle(tmp_path),
+        refresh=lambda: sample_bundle(tmp_path),
+        mark_reviewed=lambda: sample_bundle(tmp_path),
+        output=StringIO(),
+        key_source=flaky_key,
+        size=lambda: next(sizes, (90, 20)),
+    )
+    action = loop_browser.loop()
+    assert isinstance(action, CloseReview)
+    assert loop_browser.notice == 'transient glitch'
+
+
+async def test_open_diff_browser_and_session_runtime_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/diffs` inserts formatted notes into `LivePrompt`'s draft, preserves existing text, persists checkpoints, and cleans them up on delete."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    (repo / 'app.py').write_text('def greet():\n    return "hi"\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    (repo / 'app.py').write_text('def greet():\n    return "hello"\n')
+
+    # Under `without_terminal`, `/diffs` fails with a helpful message pointing to the web Changes panel.
+    with without_terminal('/diffs'):
+        with pytest.raises(ValueError, match='Changes panel'):
+            await open_diff_browser(repo, conversation_id='c1', persistent=True, memory_checkpoints={})
+
+    # Non-git directory raises ValueError before opening a browser.
+    plain_dir = tmp_path / 'plain'
+    plain_dir.mkdir()
+    with pytest.raises(ValueError, match='not in a Git repository'):
+        await open_diff_browser(plain_dir, conversation_id='c1', persistent=True, memory_checkpoints={})
+
+    # Unsaved session (`persistent=False`) records checkpoint in `memory_checkpoints` and refreshes cleanly.
+    mem_checkpoints: dict[str, str] = {}
+
+    def script_unsaved(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+        browser.handle_key('ctrl-a')
+        browser.handle_key('ctrl-g')
+        result = browser.handle_key(Key.ESCAPE)
+        assert isinstance(result, CloseReview)
+        return result.notes
+
+    assert (
+        await open_diff_browser(
+            repo,
+            conversation_id='mem-conv',
+            persistent=False,
+            memory_checkpoints=mem_checkpoints,
+            run=script_unsaved,
+        )
+        == ()
+    )
+    assert 'mem-conv' in mem_checkpoints
+
+    # Real `open_diff_browser` scripted to mark reviewed and add a line note.
+    def script_review(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+        # Row 0: file header, 1: hunk, 2: context, 3: remove, 4: add (`return "hello"`).
+        for _ in range(4):
+            browser.handle_key(Key.DOWN)
+        browser.handle_key('ctrl-n')
+        for ch in 'Use a greeting constant.':
+            browser.handle_key(ch)
+        browser.handle_key(Key.ENTER)
+        browser.handle_key('ctrl-a')
+        result = browser.handle_key(Key.ESCAPE)
+        assert isinstance(result, CloseReview)
+        return result.notes
+
+    notes = await open_diff_browser(
+        repo,
+        conversation_id='saved-conv',
+        persistent=True,
+        memory_checkpoints={},
+        run=script_review,
+    )
+    assert len(notes) == 1
+    assert notes[0].anchor == NoteAnchor(path='app.py', side='new', line=2)
+    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('saved-conv')).strip()
+
+    # Wire through `SessionRuntime` with a real `LivePrompt` editor and verify draft insertion.
+    store = SettingsStore(tmp_path / 'settings.db')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=repo,
+        headless=True,
+        load_plugins=False,
+    )
+    try:
+        assert shell.commands.runs_during_turn('/diffs')
+        assert shell.commands.runs_during_turn('/diffs uncommitted')
+        assert [c.text for c in shell.commands.get_completions(Document('/diffs '), CompleteEvent())] == [
+            'all',
+            'uncommitted',
+            'since-review',
+        ]
+        assert [c.text for c in shell.commands.get_completions(Document('/diffs all '), CompleteEvent())] == []
+        with pytest.raises(ValueError, match='Usage: /diffs'):
+            await shell.diffs_command(['invalid'])
+
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            partial(open_diff_browser, run=script_review),
+        )
+        # Headless (no editor): returns the formatted notes directly.
+        headless_out = await shell.diffs_command(['uncommitted'])
+        assert '`app.py:2`:' in headless_out and 'Use a greeting constant.' in headless_out
+
+        # With LivePrompt: inserts into empty draft and appends to non-empty draft.
+        async with editor() as (live, _, _):
+            shell.editor = live
+            status_msg = await shell.diffs_command([])
+            assert status_msg == 'Added 1 review note to the prompt draft.'
+            assert '`app.py:2`:' in live.buffer.text
+            assert 'Use a greeting constant.' in live.buffer.text
+
+            live.restore_draft('Please address these:')
+            await shell.diffs_command([])
+            assert live.buffer.text.startswith('Please address these:\n\n`app.py:2`:')
+            live.insert_draft('')  # no-op for empty string
+            shell.editor = None
+
+        # Saved checkpoint exists for the active session, and deleting a saved session removes its ref.
+        saved_id = shell.session.summary.id
+        await shell.session.prompt('save me')
+        await save_checkpoint(repo, conversation_id=saved_id, persistent=True)
+        assert git(repo, 'rev-parse', '--verify', checkpoint_ref(saved_id)).strip()
+
+        await shell.session.clear()
+        await shell.sessions.delete(saved_id)
+        bundle_after = await load_review_bundle(repo, conversation_id=saved_id, persistent=True)
+        assert not bundle_after.since_review.has_checkpoint
+
+        # Reclaiming an unused explicit session ID also drops any stale checkpoint ref.
+        await save_checkpoint(repo, conversation_id='reused-id', persistent=True)
+        await shell.session.clear(conversation_id='reused-id')
+        reused = await load_review_bundle(repo, conversation_id='reused-id', persistent=True)
+        assert not reused.since_review.has_checkpoint
+
+        # `/clear` also resets any in-memory checkpoints.
+        await shell.commands.execute_async('/clear')
+
+        # Closing with no notes returns empty string.
+        def close_empty(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+            return ()
+
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            partial(open_diff_browser, run=close_empty),
+        )
+        assert await shell.diffs_command([]) == ''
+    finally:
+        await shell.close('exit')

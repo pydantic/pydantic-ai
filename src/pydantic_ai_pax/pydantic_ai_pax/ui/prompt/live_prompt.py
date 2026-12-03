@@ -766,6 +766,14 @@ class LivePrompt:
         self.buffer.replace(text)
         self.refresh_completions()
 
+    def insert_draft(self, text: str) -> None:
+        """Append `text` into the prompt draft, preserving any existing text."""
+        if not text:
+            return
+        existing = self.buffer.text
+        combined = f'{existing.rstrip()}\n\n{text}' if existing.strip() else text
+        self.restore_draft(combined)
+
     def _arrows_cycle_completions(self) -> bool:
         """Whether Up/Down move through the popup rather than the draft and history.
 

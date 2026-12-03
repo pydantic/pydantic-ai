@@ -95,6 +95,7 @@ from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
+from pydantic_ai_pax.runtime.diff_review import DiffScope, format_notes_for_prompt
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
@@ -120,6 +121,7 @@ from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
+from pydantic_ai_pax.ui.menus.diff_browser import open_diff_browser
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.key_menu import keys_command, keys_menu
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
@@ -154,6 +156,17 @@ from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
+_DIFF_SCOPES: dict[str, DiffScope] = {
+    'all': 'all',
+    'uncommitted': 'uncommitted',
+    'since-review': 'since_review',
+}
+
+
+def _diffs_completions(args: list[str]) -> tuple[str, ...]:
+    return tuple(_DIFF_SCOPES) if len(args) <= 1 else ()
+
+
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
 
@@ -553,6 +566,7 @@ def create_shell(
 
     async def clear(_: list[str]) -> str:
         await session.clear()
+        shell.clear_review_checkpoints()
         reset_screen()
         return ''
 
@@ -734,6 +748,16 @@ def create_shell(
             description='Inspect and control delegated tasks',
             handler=shell.tasks_command,
             during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='diffs',
+            description='Review git diffs with checkpoints and line-anchored notes: /diffs [all|uncommitted|since-review]',
+            handler=shell.diffs_command,
+            complete=_diffs_completions,
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(Command(name='forks', description='Show background forks', handler=shell.forks.status_command))
@@ -919,6 +943,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
+    _review_checkpoints: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False)
+    """In-memory `/diffs` review checkpoint tree OIDs for unsaved (`--no-save`) conversations."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
@@ -1238,6 +1264,31 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return f'Task {record.id} may now be resumed with delegate_task(resume={record.id!r}).'
         self.editor.submit(resume_prompt(record))
         return f'Resume requested for task {record.id[:8]}.'
+
+    def clear_review_checkpoints(self) -> None:
+        """Drop in-memory `/diffs` checkpoints when starting a new conversation."""
+        self._review_checkpoints.clear()
+
+    async def diffs_command(self, args: list[str]) -> str:
+        """`/diffs [all|uncommitted|since-review]`: browse Git diffs with checkpoints and draft notes."""
+        if len(args) > 1 or (args and args[0] not in _DIFF_SCOPES):
+            raise ValueError('Usage: /diffs [all|uncommitted|since-review]')
+        requested = _DIFF_SCOPES[args[0]] if args else None
+        notes = await open_diff_browser(
+            Path(self.session.workspace),
+            conversation_id=self.session.summary.id,
+            persistent=self.session.conversations is not None,
+            memory_checkpoints=self._review_checkpoints,
+            scope=requested,
+        )
+        if not notes:
+            return ''
+        draft = format_notes_for_prompt(notes)
+        if self.editor is None:
+            return draft
+        self.editor.insert_draft(draft)
+        count = len(notes)
+        return f'Added {count} review note{"s" if count != 1 else ""} to the prompt draft.'
 
     async def prompt_task(self, record: DelegationTask, text: str) -> None:
         """Resume `record` with `text` as the user's message, outside the conversation, with this session's plugins.
