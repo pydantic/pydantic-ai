@@ -19,6 +19,10 @@ def resolve_user_id(user_id: str | None) -> str | None:
 @contextmanager
 def bind_user_id(user_id: str | None) -> Generator[None]:
     """Make `user_id` what a run started in this context inherits, until the block exits."""
+    if _active.get() == user_id:
+        # Nothing to change, so nothing to reset: a durable engine can close the block from another context.
+        yield
+        return
     token = _active.set(user_id)
     try:
         yield

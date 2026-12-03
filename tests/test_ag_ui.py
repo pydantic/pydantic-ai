@@ -7002,12 +7002,12 @@ async def test_tool_call_delta_dict_args_are_serialized_compactly():
     ]
 
 
-async def _dispatch_recording_user_id(body: dict[str, Any], **kwargs: Any) -> list[str | None]:
+async def _dispatch_recording_user_id(body: dict[str, Any], *, user_id: str | None = None) -> list[str | None]:
     seen: list[str | None] = []
     agent = Agent(model=TestModel(), name='recorder')
 
     @agent.instructions
-    def record(ctx: RunContext[None]) -> str:
+    def record(ctx: RunContext[object]) -> str:
         seen.append(ctx.user_id)
         return ''
 
@@ -7018,7 +7018,7 @@ async def _dispatch_recording_user_id(body: dict[str, Any], **kwargs: Any) -> li
         scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
         receive=receive,
     )
-    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, **kwargs)
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, user_id=user_id)
     assert isinstance(response, StreamingResponse)
 
     async def send(data: MutableMapping[str, Any]) -> None:
