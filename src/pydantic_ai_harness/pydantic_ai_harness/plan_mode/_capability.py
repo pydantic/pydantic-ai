@@ -5,15 +5,15 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
-from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal
+from dataclasses import KW_ONLY, dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability, WrapperCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
-from pydantic_ai.messages import InstructionPart, ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -41,6 +41,9 @@ from pydantic_ai_harness.planning import Planning
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, DelegationTasks, SubAgents
 from pydantic_ai_harness.sub_agents._toolset import ANSWER_TASK_TOOL_NAME, MESSAGE_TASK_TOOL_NAME
 
+if TYPE_CHECKING:
+    from pydantic_ai.models import ModelRequestContext
+
 DEFAULT_PLAN_MODE_INSTRUCTIONS = (
     'Plan mode is active. Explore the codebase with read-only tools, clarify requirements when a choice '
     'materially affects the design, and write a concrete implementation plan using your planning tools '
@@ -50,10 +53,10 @@ DEFAULT_PLAN_MODE_INSTRUCTIONS = (
 )
 """Default instructions stated while plan mode is active."""
 
-PlanAction = Literal['write', 'command', 'delegate', 'exit']
-"""What a call `PlanMode` acted on would do: write a file, run a command, delegate, or exit plan mode."""
-
+_PlanAction = Literal['write', 'command', 'delegate', 'exit']
 _PLAN_APPROVAL_REASON = 'Approve this plan to leave plan mode and begin implementing it.'
+_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
+_APPROVED_KEY = 'plan_mode_approved'
 
 
 class _AnyRun:
@@ -75,13 +78,9 @@ class _PlanAskedMetadata(BaseModel):
 
 
 class _PlanApproved(BaseModel):
+    """What `PlanMode` records under `ModelRequest.metadata['__pydantic_ai__']['plan_mode_approved']`."""
+
     run_id: str | None
-
-
-class _PlanApprovedMetadata(BaseModel):
-    """What `PlanMode` attaches to an approved `exit_plan_mode` return, read back across turns and durable replay."""
-
-    plan_mode_approved: _PlanApproved
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -132,6 +131,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     """Stable capability ID so the `mode` instruction block supports `on_change='append'` and merging."""
 
     _approved: bool = field(default=False, init=False, repr=False, compare=False)
+    _pending_approval_record: bool = field(default=False, init=False, repr=False, compare=False)
     _approved_conversations: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -149,6 +149,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         self.get_toolset()
         clone = copy(self)
         clone._approved = False
+        clone._pending_approval_record = False
         return clone
 
     def is_active(self, ctx: RunContext[AgentDepsT]) -> bool:
@@ -239,6 +240,18 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         # unset so re-entering plan mode later in the same run takes effect immediately.
         if not callable(self.active) or self.active(ctx):
             self._approved = True
+            self._pending_approval_record = True
+
+    async def before_model_request(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        """Record the approval marker under `ModelRequest.metadata['__pydantic_ai__']` for history and durable replay."""
+        if self._pending_approval_record:
+            self._pending_approval_record = False
+            _record_approval(ctx.messages, ctx.run_id)
+        return request_context
 
     async def before_tool_execute(
         self,
@@ -263,24 +276,6 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             _trace(ctx, decision='deny', action=action)
             raise SkipToolExecution(ToolDenied(message))
         return args
-
-    async def after_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        result: Any,
-    ) -> Any:
-        """Record the approval marker on `exit_plan_mode`'s return in workflow code for history and durable replay."""
-        del call, args
-        if self._is_exit_plan_mode(tool_def) and ctx.tool_call_approved and self._approved:
-            return ToolReturn(
-                result,
-                metadata=_PlanApprovedMetadata(plan_mode_approved=_PlanApproved(run_id=ctx.run_id)).model_dump(),
-            )
-        return result
 
 
 @dataclass(init=False)
@@ -397,7 +392,7 @@ def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
 
 def _denied_delegation(
     owner: SubAgents[Any], tool_def: ToolDefinition, args: dict[str, Any]
-) -> tuple[PlanAction, str] | None:
+) -> tuple[_PlanAction, str] | None:
     if tool_name_exposes(tool_def.name, owner.tool_name):
         agent_name = args.get('agent_name')
         if isinstance(agent_name, str) and not _is_read_only_delegate(owner, agent_name):
@@ -428,7 +423,7 @@ def _denied_delegation(
 
 def _denied_action(
     ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]
-) -> tuple[PlanAction, str] | None:
+) -> tuple[_PlanAction, str] | None:
     """Return `(action, message)` when plan mode denies this tool call, or `None` when allowed."""
     if tool_def.tool_kind in WRITE_TOOL_KINDS:
         return (
@@ -454,21 +449,40 @@ def _denied_action(
     return None
 
 
-def _approval_from(part: object) -> _PlanApproved | None:
-    if not isinstance(part, ToolReturnPart) or part.metadata is None:
+def _is_str_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _record_approval(history: list[ModelMessage], run_id: str | None) -> None:
+    """Stamp `plan_mode_approved` into `__pydantic_ai__` on the latest `ModelRequest` in `history`."""
+    requests = [i for i, message in enumerate(history) if isinstance(message, ModelRequest)]
+    index = requests[-1]
+    message = history[index]
+    assert isinstance(message, ModelRequest)
+    metadata = message.metadata or {}
+    existing: Any = metadata.get(_FRAMEWORK_METADATA_KEY)
+    framework: dict[str, Any] = dict(existing) if _is_str_dict(existing) else {}
+    framework[_APPROVED_KEY] = _PlanApproved(run_id=run_id).model_dump()
+    history[index] = replace(message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: framework})
+
+
+def _approval_from(message: ModelMessage) -> _PlanApproved | None:
+    if not isinstance(message, ModelRequest) or not message.metadata:
+        return None
+    framework: Any = message.metadata.get(_FRAMEWORK_METADATA_KEY)
+    if not _is_str_dict(framework) or _APPROVED_KEY not in framework:
         return None
     try:
-        return _PlanApprovedMetadata.model_validate(part.metadata).plan_mode_approved
+        return _PlanApproved.model_validate(framework[_APPROVED_KEY])
     except ValidationError:
         return None
 
 
 def _approved_in(messages: Sequence[ModelMessage], *, run_id: str | None | _AnyRun = _ANY_RUN) -> bool:
     for message in messages:
-        for part in message.parts:
-            approved = _approval_from(part)
-            if approved is not None and (isinstance(run_id, _AnyRun) or approved.run_id == run_id):
-                return True
+        approved = _approval_from(message)
+        if approved is not None and (isinstance(run_id, _AnyRun) or approved.run_id == run_id):
+            return True
     return False
 
 
@@ -476,7 +490,7 @@ def _trace(
     ctx: RunContext[Any],
     *,
     decision: Literal['deny', 'approve'],
-    action: PlanAction,
+    action: _PlanAction,
 ) -> None:
     """Record the plan-mode decision on the open `execute_tool` span."""
     span = get_current_span()
@@ -498,11 +512,6 @@ def plan_mode_guards(capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> 
     for capability in capabilities:
         capability.apply(visit)
     return tuple(found)
-
-
-def is_plan_mode_active(capabilities: Sequence[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT]) -> bool:
-    """Whether any `PlanModeGuard` in `capabilities` (including nested wrappers) is active for `ctx`."""
-    return any(guard.is_active(ctx) for guard in plan_mode_guards(capabilities))
 
 
 def plan_approval_requests(requests: DeferredToolRequests) -> list[PlanApprovalRequest]:
@@ -533,7 +542,7 @@ async def ask_plan_approval(requests: DeferredToolRequests, approver: PlanApprov
         if decision.approved:
             approvals[call_id] = ToolApproved()
         else:
-            approvals[call_id] = ToolDenied(plan_denial_message(request, feedback=decision.feedback))
+            approvals[call_id] = ToolDenied(_plan_denial_message(feedback=decision.feedback))
     return DeferredToolResults(approvals=approvals)
 
 
@@ -553,9 +562,8 @@ def plan_approval_ask(
     return ask
 
 
-def plan_denial_message(request: PlanApprovalRequest, *, feedback: str | None = None) -> str:
-    """What the model is told when the user declines `request`, with their `feedback` when given."""
-    del request
+def _plan_denial_message(*, feedback: str | None = None) -> str:
+    """What the model is told when the user declines a plan, with their `feedback` when given."""
     message = 'The user did not approve the plan yet; stay in plan mode and revise it.'
     return f'{message} Their feedback: {feedback}' if feedback else message
 
@@ -566,16 +574,13 @@ __all__ = (
     'EXIT_PLAN_MODE_TOOL_NAME',
     'ExitPlanModeArgs',
     'ExitPlanModeCallPart',
-    'PlanAction',
     'PlanApprovalDecision',
     'PlanApprovalRequest',
     'PlanApprover',
     'PlanMode',
     'PlanModeGuard',
     'ask_plan_approval',
-    'is_plan_mode_active',
     'plan_approval_ask',
     'plan_approval_requests',
-    'plan_denial_message',
     'plan_mode_guards',
 )

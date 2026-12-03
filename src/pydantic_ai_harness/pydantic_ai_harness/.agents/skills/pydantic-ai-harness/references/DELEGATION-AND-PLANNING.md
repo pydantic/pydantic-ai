@@ -106,8 +106,8 @@ Gotchas:
 Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
 (`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
 shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
-`message_task`/`answer_task`), downgrades `CodeMode` mounts to `'read-only'`, and states
-`DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
+`message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
+writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
 
 ```python
 from pydantic_ai import Agent
