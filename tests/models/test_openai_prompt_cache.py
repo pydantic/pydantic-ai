@@ -1795,7 +1795,9 @@ async def test_azure_responses_stable_instructions_as_input(allow_model_requests
     """Azure OpenAI's GPT-6.2 never caches the top-level `instructions` either, so the static instructions and the
     append blocks lead the input there too, and the instruction that rewrites the prefix stays in the field."""
     mock_client = MockOpenAIResponses.create_mock(responses_completion())
-    model = OpenAIResponsesModel('gpt-6.2-sol', provider=AzureProvider(openai_client=cast(Any, mock_client)))
+    model = OpenAIResponsesModel(
+        'gpt-6.2-sol', provider=AzureProvider(openai_client=cast(AsyncAzureOpenAI, mock_client))
+    )
 
     await _support_agent(model).run('Where is order 1234?', deps='open')
 
