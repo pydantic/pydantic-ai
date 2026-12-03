@@ -1806,6 +1806,15 @@ async def test_request_limit_approaching_warning_as_error_does_not_fail_a_durabl
     assert result.output == 'done'
 
 
+async def test_request_limit_approaching_warning_as_error_fails_a_run_outside_a_durable_run() -> None:
+    """The counterpart of the durable case: outside a replay scope, an error filter raises at the 40th request."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        with pytest.raises(RequestLimitApproachingWarning, match='model request 40'):
+            await agent.run('go')
+
+
 async def test_request_limit_approaching_warning_warns_in_a_durable_run_that_is_not_replaying() -> None:
     agent = _looping_agent(44)
     with pytest.warns(RequestLimitApproachingWarning) as record, replay_scope(is_replaying=lambda: False):
