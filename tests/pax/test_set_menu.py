@@ -299,7 +299,10 @@ def test_space_hint_requires_multiple_choices(
     fields = FieldMenu(SettingsSource(context, keys=[key]), searchable=searchable)
     monkeypatch.setattr(field_menu, 'menu_key', lambda: 'escape')
     fields.build().run()
-    assert ('Space cycle' in capsys.readouterr().out) is cycling
+    footer = capsys.readouterr().out
+    assert ('Space cycle' in footer) is cycling
+    # Every footer variant says Esc keeps what Space or Enter already saved (#14845).
+    assert '(changes are saved)' in footer
 
 
 def test_choice_free_search_keeps_type_to_filter_and_literal_space(
