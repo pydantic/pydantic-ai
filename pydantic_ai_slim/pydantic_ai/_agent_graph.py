@@ -5800,8 +5800,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None = None
     tool_call_metadata: dict[str, dict[str, Any]] | None = None
     """Metadata for deferred tool calls, keyed by `tool_call_id`."""
-    tool_call_answered_by: dict[str, str] | None = None
-    """Who answered each deferred tool call, keyed by `tool_call_id`."""
+    tool_call_answered_by: dict[str, str] | None = field(default=None, kw_only=True)
+    """Who answered each deferred tool call, keyed by `tool_call_id`.
+
+    Keyword-only, so the positional parameters that predate it keep their positions.
+    """
     user_prompt: str | Sequence[_messages.UserContent] | None = None
     """Optional user prompt to include alongside tool call results.
 
