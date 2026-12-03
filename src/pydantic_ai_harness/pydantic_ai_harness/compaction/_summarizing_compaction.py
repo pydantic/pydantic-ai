@@ -7,7 +7,7 @@ import html
 import re
 import warnings
 from bisect import bisect_left, bisect_right
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
@@ -23,7 +23,7 @@ from pydantic_ai._capability_loads import (
 )
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
-from pydantic_ai._utils import is_str_dict
+from pydantic_ai._utils import is_str_dict, is_str_mapping
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import (
@@ -1174,9 +1174,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         return await write_summary(self, messages, ctx, previous_summary=previous_summary)
 
 
-# Run settings that bind a request to the outer conversation, shape its reply length/format,
-# or configure tools — none of which belong on a standalone text summary call.
-_NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+# Run settings that bind a request to the outer conversation, shape its reply length or format,
+# or configure tools. None of them belong on a standalone text summary call.
+NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
         # Output length/format limits belong to the run's reply, not the summary.
         'max_tokens',
@@ -1194,10 +1194,23 @@ _NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'anthropic_context_management',
         'openai_context_management',
         'google_cached_content',
+        'bedrock_prompt_variables',
         # The summary agent has no outer tools (`tool_choice` is handled separately below).
         'parallel_tool_calls',
         'openai_native_tools',
         'google_interactions_native_tools',
+    }
+)
+
+# Provider-level tool keys stripped from a copied `extra_body` before inheriting it on a summary request.
+_NON_INHERITED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+    {
+        'tools',
+        'tool_choice',
+        'tool_config',
+        'parallel_tool_calls',
+        'functions',
+        'function_call',
     }
 )
 
@@ -1211,15 +1224,22 @@ def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSetti
     if not ctx_settings:
         return None
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
-    raw = cast('dict[str, Any]', ctx_settings)
-    inherited: dict[str, Any] = {
-        k: v for k, v in raw.items() if k not in _NON_INHERITED_SUMMARY_SETTINGS and k != 'tool_choice'
+    raw: Mapping[str, object] = ctx_settings
+    inherited: dict[str, object] = {
+        k: v for k, v in raw.items() if k not in NON_INHERITED_SUMMARY_SETTINGS and k != 'tool_choice'
     }
     # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
     # Normalize any tools-off choice to `'none'` (static `[]` is rejected by `Agent._prepare_run`), so native tools
     # configured on `model.settings` stay off too.
     if _is_tools_off_choice(raw.get('tool_choice')):
         inherited['tool_choice'] = 'none'
+    # Strip raw provider-level tool configuration from a copied `extra_body` while keeping data-handling fields.
+    if is_str_mapping(extra_body := inherited.get('extra_body')):
+        filtered_extra_body = {k: v for k, v in extra_body.items() if k not in _NON_INHERITED_EXTRA_BODY_KEYS}
+        if filtered_extra_body:
+            inherited['extra_body'] = filtered_extra_body
+        else:
+            inherited.pop('extra_body', None)
     return cast('ModelSettings', inherited) or None
 
 
