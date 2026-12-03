@@ -56,7 +56,7 @@ class JSONPatchOp(BaseModel):
 
 
 agent = Agent(
-    'openai:gpt-5-mini',
+    'openai:gpt-6.1-terra',
     instructions=dedent(
         """
         When planning use tools only, without any other messages.

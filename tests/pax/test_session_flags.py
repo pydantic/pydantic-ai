@@ -25,8 +25,9 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, SessionStart
+from pydantic_ai_pax.plugins import ConversationDeleted, Plugin, SessionStart
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 
@@ -63,8 +64,8 @@ async def test_fork_copies_and_leaves_the_original(tmp_path: Path) -> None:
     assert store is not None
     await session.prompt('original work')
     original = session.summary
-    notice = await session._fork(NEW_ID)  # pyright: ignore[reportPrivateUsage]
-    assert notice == f'Forked original work ({original.id}) into {NEW_ID}.'
+    forked = await session.fork(NEW_ID)
+    assert forked.id == NEW_ID
     assert session.conversation_id == NEW_ID
     assert session.title == 'original work'
     await session.prompt('only in the copy')
@@ -74,11 +75,11 @@ async def test_fork_copies_and_leaves_the_original(tmp_path: Path) -> None:
     assert len(copy.messages) > len(source.messages)
     assert source.summary.revision == original.revision
 
-    assert UUID(await session._fork() and session.conversation_id)  # pyright: ignore[reportPrivateUsage]
+    assert UUID((await session.fork()).id)
     with pytest.raises(ValueError, match='already uses the ID'):
-        await session._fork(original.id)  # pyright: ignore[reportPrivateUsage]
+        await session.fork(original.id)
     with pytest.raises(ValueError, match='not configured'):
-        await Session(Agent(TestModel()), deps=None)._fork()  # pyright: ignore[reportPrivateUsage]
+        await Session(Agent(TestModel()), deps=None).fork()
 
 
 async def test_fork_refuses_a_running_conversation(tmp_path: Path) -> None:
@@ -102,7 +103,7 @@ async def test_fork_refuses_a_running_conversation(tmp_path: Path) -> None:
         tasks.start_soon(session.prompt, 'go')
         await started.wait()
         with pytest.raises(RuntimeError, match='Cannot fork a running conversation'):
-            await session._fork()  # pyright: ignore[reportPrivateUsage]
+            await session.fork()
         release.set()
 
 
@@ -255,6 +256,47 @@ async def test_headless_session_id(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert result == 0
     saved = await SqliteSessionStore(database=tmp_path / 'sessions.db').get(conversation_id=NEW_ID)
     assert saved.summary.title == 'go' and saved.messages
+
+
+async def test_deferred_startup_claim_fires_once(tmp_path: Path) -> None:
+    """`Sessions.start(defer_notify=True)` holds `ConversationDeleted(reason='reused')` until `finish_start()`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None, session_namer=False),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        headless=True,
+    )
+    seen: list[ConversationDeleted] = []
+
+    async def record(event: ConversationDeleted) -> None:
+        seen.append(event)
+
+    shell.session.on_delete = record
+    try:
+        # Deferred startup claim: silent before plugins load, then fires once in `finish_start()`.
+        await shell.sessions.start(resume=None, session_id=NEW_ID, defer_notify=True)
+        assert seen == []
+        await shell.sessions.finish_start()
+        assert seen == [ConversationDeleted(conversation_id=NEW_ID, reason='reused')]
+        await shell.sessions.finish_start()
+        assert len(seen) == 1
+
+        # Non-deferred claim (as after startup plugins load): fires immediately and leaves nothing for `finish_start()`.
+        seen.clear()
+        await shell.sessions.start(resume=None, session_id=OTHER_ID)
+        assert seen == [ConversationDeleted(conversation_id=OTHER_ID, reason='reused')]
+        await shell.sessions.finish_start()
+        assert len(seen) == 1
+    finally:
+        await shell.close('exit')
 
 
 async def test_fork_keeps_the_interrupted_warning(tmp_path: Path) -> None:

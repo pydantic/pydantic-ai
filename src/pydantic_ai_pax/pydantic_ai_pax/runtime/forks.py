@@ -128,10 +128,12 @@ class Forks(Generic[DepsT, OutputT]):
         models: Callable[[], Iterable[str]] = lambda: (),
         fire: Callable[[HostEvent], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        branch: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         """Bind the foreground history, child-session factory, and the shell's plugin hooks.
 
         `fire` receives each fork's `TurnStart` and `TurnEnd`, like a foreground turn, then its `ForkEnd`.
+        `branch`, when given, runs for bare `/fork` to fork the current session at a chosen point.
         """
         self.console = console
         self._history = history
@@ -139,6 +141,7 @@ class Forks(Generic[DepsT, OutputT]):
         self._models = models
         self._fire = fire or _ignore
         self._clock = clock
+        self._branch = branch
         self._store_ready = False
         self._records: dict[int, ForkRecord] = {}
         self._busy = 0
@@ -209,6 +212,8 @@ class Forks(Generic[DepsT, OutputT]):
         """`/fork`: receives the unparsed argument text so prompts keep their quotes."""
         text = args[0].strip() if args else ''
         if not text:
+            if self._branch is not None:
+                return await self._branch()
             return USAGE
         head, *rest = text.split(maxsplit=1)
         if head == 'cancel':
@@ -290,6 +295,8 @@ class Forks(Generic[DepsT, OutputT]):
         with session_context(session.summary.id):
             try:
                 result = await session.prompt(prompt)
+                # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
+                await session.save_unsaved_turn()
             except asyncio.CancelledError:
                 record = self._finish(fork_id, 'cancelled', session)
                 self._notify(f'{record.tag} cancelled after {record.elapsed:.1f}s', theme.MUTED)
