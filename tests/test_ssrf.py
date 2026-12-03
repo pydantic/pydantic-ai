@@ -30,6 +30,7 @@ from pydantic_ai import _ssrf, models
 from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
     ResolvedUrl,
     _domain_key,  # pyright: ignore[reportPrivateUsage]
@@ -80,8 +81,20 @@ def mock_ssrf_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
             assert stream is True
             url, request_kwargs = request
             response = await client.get(url, follow_redirects=follow_redirects, **request_kwargs)
-            if not isinstance(response.headers, (dict, httpx2.Headers)):
-                response.headers = httpx2.Headers()
+            if isinstance(response, httpx2.Response):
+                return response
+            # A mock response stands for one whose body is already read. `safe_download` builds
+            # the `httpx2.Response` it returns from these attributes when it applies `max_bytes`.
+            # A test may hand out the same mock for every hop, so headers set on an earlier one are kept.
+            configured = isinstance(response.headers, (dict, httpx2.Headers))
+            response.headers = httpx2.Headers(response.headers if configured else None)
+            response.status_code = 200
+            response.is_stream_consumed = True
+            response.request = httpx2.Request('GET', url)
+            response.history = []
+            response.extensions = {}
+            if not isinstance(response.content, bytes):
+                response.content = b''
             return response
 
         client.build_request = build_request
@@ -1279,6 +1292,17 @@ class TestSafeDownload:
         with pytest.raises(DownloadTooLargeError, match=f'maximum size of {max_bytes} bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
 
+    async def test_default_max_bytes_rejects_oversized_body(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """Without `max_bytes`, a body over the 50 MiB file URL limit is refused."""
+        assert DEFAULT_MAX_DOWNLOAD_BYTES == models._MAX_FILE_URL_DOWNLOAD_BYTES == 50 * 1024 * 1024  # pyright: ignore[reportPrivateUsage]
+        # One zero-filled chunk is refused on its length, before any of it is copied.
+        serve_requests(stream_response(bytes(DEFAULT_MAX_DOWNLOAD_BYTES + 1)))
+
+        with pytest.raises(DownloadTooLargeError, match=f'maximum size of {DEFAULT_MAX_DOWNLOAD_BYTES} bytes'):
+            await safe_download('https://example.com/file.txt')
+
     @pytest.mark.parametrize('max_bytes', [None, 64])
     async def test_x_gzip_alias(self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None) -> None:
         payload = b'x-gzip body'
@@ -1427,7 +1451,7 @@ class TestSafeDownload:
         """
         serve_requests(stream_response(encoded, content_encoding=coding))
 
-        response = await safe_download('https://example.com/file.txt')
+        response = await safe_download('https://example.com/file.txt', max_bytes=None)
 
         assert response.content == httpx2.Response(200, content=encoded, headers={'content-encoding': coding}).content
 
@@ -1470,7 +1494,7 @@ class TestSafeDownload:
 
         serve_requests(handle_request)
 
-        response = await safe_download('https://example.com/file.txt')
+        response = await safe_download('https://example.com/file.txt', max_bytes=None)
         assert response.content == b'ok'
         assert seen == [httpx2.AsyncClient().headers['accept-encoding']]
 

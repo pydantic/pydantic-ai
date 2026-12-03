@@ -149,6 +149,8 @@ _CLOUD_METADATA_IPV6: frozenset[ipaddress.IPv6Address] = frozenset(
 
 _MAX_REDIRECTS = 10
 _DEFAULT_TIMEOUT = 30  # seconds
+DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+"""Default maximum response body size of a download, also the per-file limit for file URLs."""
 _SENSITIVE_HEADERS = frozenset(('authorization', 'cookie', 'proxy-authorization'))
 
 
@@ -677,7 +679,7 @@ async def safe_download(
     headers: dict[str, str] | None = None,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
-    max_bytes: int | None = None,
+    max_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
 ) -> httpx2.Response:
     """Download content from a URL with SSRF protection.
 
@@ -703,10 +705,10 @@ async def safe_download(
                     Cloud metadata addresses are refused regardless.
         max_redirects: Maximum number of redirects to follow (default: 10).
         timeout: Request timeout in seconds (default: 30).
-        max_bytes: Maximum response-body size in bytes. When set, the response body
+        max_bytes: Maximum response-body size in bytes (default: 50 MiB). The response body
             is read as a stream and rejected once either the decoded body or the
-            encoded stream it arrives in exceeds this limit. The default `None` reads
-            the whole body, so set a limit when the server is not trusted.
+            encoded stream it arrives in exceeds this limit. With a limit, only unencoded
+            and `gzip`-encoded bodies are accepted. Pass `None` to read the body without a limit.
         headers: Additional HTTP headers to include in the request.
                 The `Host` header is always set to the original host, including a
                 non-default port, and cannot be overridden. Sensitive headers (`Authorization`,
@@ -723,7 +725,8 @@ async def safe_download(
 
     Raises:
         ValueError: If the URL fails SSRF validation or domain validation, too many
-                redirects occur, or the body exceeds `max_bytes`.
+                redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
+                has a content encoding other than `gzip`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.

@@ -276,7 +276,7 @@ async def fetch_robots_txt(site: str) -> str:
     return response.text
 ```
 
-A refused URL raises a `ValueError`, as does a body larger than `max_bytes`. Without `max_bytes` the whole body is read, so set it when you don't trust the server. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked.
+A refused URL raises a `ValueError`, as does a body larger than `max_bytes`, which defaults to the same 50 MiB that file URL downloads are limited to. Pass `max_bytes=None` to read a body without a limit. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked.
 
 ## Uploaded Files
 
