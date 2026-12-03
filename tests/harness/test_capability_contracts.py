@@ -57,6 +57,7 @@ from ..capability_cases import (
     PENDING_CALLS,
     RENAMED,
     SINK,
+    TOOLSET_ID,
     UNSET_ID,
     WORKSPACE_FROM_FUNCTION,
     Anonymous,
@@ -356,8 +357,11 @@ def _built(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Abstra
     return capability
 
 
-def _toolset_ids(capability: AbstractCapability[DepsT]) -> list[str | None] | None:
-    """The id of every toolset `capability` builds itself, or `None` when it builds none or is made of others."""
+def _toolset_ids(capability: AbstractCapability[DepsT], *, chosen: bool = False) -> list[str | None] | None:
+    """The id of every toolset `capability` builds itself, or `None` when it builds none or is made of others.
+
+    With `chosen`, an id derived rather than chosen, like an MCP server's hostname, is `None`, as Temporal reads it.
+    """
     if leaf_capabilities(capability) != [capability]:
         return None
     toolset = capability.get_toolset()
@@ -369,7 +373,7 @@ def _toolset_ids(capability: AbstractCapability[DepsT]) -> list[str | None] | No
     leaves: list[AbstractToolset[DepsT]] = []
     # Pyright can't narrow the toolset function out of `AgentToolset`, as core's `CombinedCapability` notes.
     toolset.apply(leaves.append)  # pyright: ignore[reportUnknownMemberType]
-    return [leaf.id for leaf in leaves]
+    return [leaf._explicit_id if chosen else leaf.id for leaf in leaves]  # pyright: ignore[reportPrivateUsage]
 
 
 def test_a_toolset_function_has_no_toolset_id() -> None:
@@ -426,6 +430,15 @@ def test_a_custom_id_reaches_every_toolset(name: str, tmp_path: Path, monkeypatc
     ids = _toolset_ids(custom)
     reached = ids is None or all(toolset_id == 'custom' for toolset_id in ids)
     _assert_holds(CUSTOM_ID, name, [] if reached else [f"with `id='custom'`, its toolset ids are {ids}"])
+
+
+@pytest.mark.parametrize('name', _cases(TOOLSET_ID))
+def test_every_toolset_has_an_id(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ids = _toolset_ids(_built(name, tmp_path, monkeypatch), chosen=True)
+    if ids is None:
+        _assert_not_exempt(TOOLSET_ID, name, 'builds no toolset of its own')
+        return
+    _assert_holds(TOOLSET_ID, name, [f'its toolset ids are {ids}'] if None in ids else [])
 
 
 def _through_client(cls: Callable[..., AbstractCapability[DepsT]], *, auth: str) -> AbstractCapability[DepsT]:

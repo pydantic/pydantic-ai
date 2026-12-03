@@ -739,6 +739,7 @@ def _buildable(_: str, case: CapabilityCase) -> bool:
 
 
 _ISSUES = 'https://github.com/pydantic/pydantic-ai/issues/'
+_PULLS = 'https://github.com/pydantic/pydantic-ai/pull/'
 _UNSET_ID_KEEPS_TOOLSET_ID = (
     f'with `id=None` the capability is anonymous, but its toolset keeps the default id: {_ISSUES}13968'
 )
@@ -754,10 +755,6 @@ _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {
 _TOOLSET_WITHOUT_ID = f'its toolset has no id, so a durable engine refuses it: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
-_NO_DURABLE_TOOLSET_ID = (
-    'it declares a default id, but its toolset has none; it refuses durable agents, so no durable unit is '
-    f'named after it: {_ISSUES}13968'
-)
 
 UNSET_ID = Contract(
     'unset_id',
@@ -789,7 +786,6 @@ UNSET_ID = Contract(
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
         'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
 )
@@ -808,7 +804,6 @@ CUSTOM_ID = Contract(
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
         'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
         'BrowserUse': Exempt(_TOOLSET_WITHOUT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
         'PrefixTools': Exempt(_WRAPPED_TOOLSET),
@@ -817,6 +812,30 @@ CUSTOM_ID = Contract(
 )
 """A capability built with a custom `id` gives it to every toolset it builds, so two with distinct ids never
 share a toolset id, which a durable engine names its units after."""
+
+TOOLSET_ID = Contract(
+    'toolset_id',
+    applies=_buildable,
+    exempt={
+        **dict.fromkeys(('BrowserUse', 'PydanticAIDocs'), Exempt(f'{_TOOLSET_WITHOUT_ID}; fixed by {_PULLS}15396')),
+        'MCP': Exempt(_USERS_TOOLSET),
+        'Toolset': Exempt(_USERS_TOOLSET),
+        'PrefixTools': Exempt(_WRAPPED_TOOLSET),
+        'Capability': Exempt(
+            "a bundle of the toolsets and tools the user passes it, which take the id the user gives it; it's "
+            'anonymous, since several per agent is the usual shape'
+        ),
+        'DynamicCapability': Exempt(
+            'the capability its function returns builds the toolset, and is a case of its own; one per capability '
+            'function, so it has no id of its own to give its toolset'
+        ),
+    },
+)
+"""Built with its defaults, every leaf toolset a capability builds has an `id` of its own, the capability's by
+default, since a durable engine names its units after it and Temporal refuses an agent with an id-less leaf.
+
+A hostname-derived MCP id doesn't count: Temporal only names activities after an id that was chosen.
+"""
 
 COMBINE_FIXED_POINT = Contract(
     'combine_fixed_point',
@@ -942,6 +961,7 @@ CONTRACTS = (
     RENAMED,
     UNSET_ID,
     CUSTOM_ID,
+    TOOLSET_ID,
     COMBINE_FIXED_POINT,
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
