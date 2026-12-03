@@ -2230,6 +2230,8 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         # limits and counted in its usage, like the run's own model requests.
         if run_context is not None and run_context.usage_limits is not None:
             run_context.usage_limits.check_before_request(run_context.usage)
+            # A server that catches the error a crossed limit raises can ask again, which the run's own requests can't.
+            run_context.usage_limits.check_tokens(run_context.usage)
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
         with (
             set_current_run_context(run_context),

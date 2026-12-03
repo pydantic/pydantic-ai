@@ -1387,6 +1387,51 @@ class TestMCPToolsetIntegration:
         assert sampled == ['sampled', 'sampled', 'sampled']
         assert run_context.usage == expected_usage
 
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_past_the_output_token_limit_is_refused(self):
+        """Once a sampling request crosses the run's `output_tokens_limit`, the next one is refused before it is sent.
+
+        The server receives each refusal as an error, so one that catches it and asks again gets no more paid requests.
+        """
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_despite_errors(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            outcomes: list[str] = []
+            for _ in range(4):
+                try:
+                    # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+                    await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+                    outcomes.append('sampled')
+                except McpError:
+                    outcomes.append('refused')
+            return ','.join(outcomes)
+
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=1, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=1, output_tokens=1)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_despite_errors', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match='output_tokens_limit of 50'):
+                await agent.run('Hello', usage_limits=UsageLimits(output_tokens_limit=50), usage=usage)
+        assert sampled == snapshot(['sampled', 'sampled'])
+        assert usage == snapshot(RunUsage(output_tokens=82, input_tokens=4, requests=4, tool_calls=1))
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
         """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""
