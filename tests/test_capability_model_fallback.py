@@ -6,7 +6,9 @@ The attempt loop it drives (`prepare_model_request`, `RetryModelRequest`) is tes
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which model is attempted
 next, and what each attempt is sent and records, doesn't depend on the provider, and scripted models can fail, reject
 or suspend on cue. A few read internals no request shows, such as a model's provider name, the post-compaction window
-tool dispatch uses, and a run's cancellation.
+tool dispatch uses, and a run's cancellation. The exception is
+`test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_models`, which replays one recorded OpenAI
+(`gpt-5.6-sol`) stream to show that a real provider's streamed response is judged and followed in the same order.
 """
 
 from __future__ import annotations
