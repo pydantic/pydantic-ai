@@ -274,7 +274,9 @@ class Sessions(Generic[DepsT, OutputT]):
             notice = ''
         if fork and notice:
             # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
-            notice = f'{notice}\n{await self.session._fork(session_id, notify=not defer_notify)}'  # pyright: ignore[reportPrivateUsage]
+            source = self.session.summary
+            forked = await self.session.fork(session_id, notify=not defer_notify)
+            notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'
         elif session_id is not None:
             await self.session.clear(session_id, notify=not defer_notify)
         if defer_notify and session_id is not None:
