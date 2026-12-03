@@ -234,7 +234,7 @@ values; `Agent.instrument_all()` settings do not override it. Their spans go to 
 
 | Capability | What the model gets | Best with |
 |---|---|---|
-| CDP Browser | One `browser_cdp` tool that sends raw CDP commands | Code Mode, which calls the tool from Python |
+| CDP Browser | A `browser_cdp` tool for raw CDP commands, plus `drive` for goal-level steps when `driver` is set | Code Mode, which calls the tool from Python |
 | [Playwright Browser](playwright.md) | 18 typed tools: navigate, snapshot, click, type, screenshot, and more | Direct tool calls, one action per call |
 | [Browser Use](browser-use.md) | One `browse_web` tool that hands a goal to a browser-use agent | Open-ended tasks the host model should not drive step by step |
 

@@ -414,7 +414,7 @@ class PageDriver:
     async def _write_text(self, snapshot: Snapshot, el: Element, failed: str) -> TextEntry:
         model = self._text_model()
         # Only a run whose own model is not request-response, such as a realtime session, has none to fall back on.
-        if model is None:  # pragma: no cover
+        if model is None:
             raise _StepFailed(failed, 'no language model available to compose text')
         if not has_request_room(self.ctx):
             raise _StepFailed(failed, 'the run has no request budget left to compose text')

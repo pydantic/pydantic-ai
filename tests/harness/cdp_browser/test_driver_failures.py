@@ -15,13 +15,15 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, RunContext, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _driver as driver_module
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPBrowserToolset, CDPDriver, _driver as driver_module
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
     choice_model,
@@ -327,7 +329,27 @@ class TestDriveBudget:
         assert offered == [['done', 'click_1', 'type_2']]
 
 
+class _RealtimeModel(AbstractModel):
+    """A model that is not request-response, as a realtime session's is, so a drive has no text model to fall back on."""
+
+    @property
+    def model_name(self) -> str:
+        return 'realtime'
+
+    @property
+    def system(self) -> str:
+        return 'test'
+
+
 class TestDriveModels:
+    async def test_a_realtime_run_without_a_text_model_cannot_fill_a_field(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        toolset = CDPBrowserToolset[None](driver=CDPDriver(choice_model(['type_2', 'done'])))
+        ctx = RunContext[None](deps=None, model=_RealtimeModel(), usage=RunUsage())
+        async with toolset:
+            report = await toolset.drive(ctx, 'Search for shoes')
+        assert 'Type into "Search" failed: no language model available to compose text' in report
+
     async def test_an_unknown_model_name_fails_the_run(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         with pytest.raises(UserError, match='nonexistent'):

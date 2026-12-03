@@ -61,7 +61,7 @@ binary yourself.
 from pydantic_ai import Agent
 from pydantic_ai_harness import CDPBrowser, CodeMode
 
-agent = Agent('anthropic:claude-sonnet-5-5', capabilities=[CDPBrowser(), CodeMode()])
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CDPBrowser(), CodeMode()])
 result = agent.run_sync('List the titles of the books in the Mystery category on books.toscrape.com.')
 print(result.output)
 ```
@@ -119,7 +119,7 @@ from pydantic_ai import Agent
 from pydantic_ai_harness import CDPBrowser, CDPDriver
 
 agent = Agent(
-    'anthropic:claude-sonnet-5-5',
+    'anthropic:claude-sonnet-4-6',
     capabilities=[CDPBrowser(driver=CDPDriver('system-one:nimble', max_steps=15))],
 )
 ```
@@ -238,7 +238,7 @@ values; `Agent.instrument_all()` settings do not override it. Their spans go to 
 
 | Capability | What the model gets | Best with |
 |---|---|---|
-| CDP Browser | One `browser_cdp` tool that sends raw CDP commands | Code Mode, which calls the tool from Python |
+| CDP Browser | A `browser_cdp` tool for raw CDP commands, plus `drive` for goal-level steps when `driver` is set | Code Mode, which calls the tool from Python |
 | [Playwright Browser](../playwright/) | 18 typed tools: navigate, snapshot, click, type, screenshot, and more | Direct tool calls, one action per call |
 | [Browser Use](../browser_use/) | One `browse_web` tool that hands a goal to a browser-use agent | Open-ended tasks the host model should not drive step by step |
 
