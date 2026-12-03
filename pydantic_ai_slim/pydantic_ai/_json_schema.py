@@ -10,7 +10,7 @@ from typing import Any, ClassVar, Literal, NoReturn, TypeAlias, assert_never, ca
 from pydantic import JsonValue
 
 from ._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas, map_subschemas
-from ._utils import capture_class_source, contains_ref
+from ._utils import _decode_json_pointer_token, capture_class_source, contains_ref
 from .exceptions import UserError
 
 JsonSchema = dict[str, Any]
@@ -205,8 +205,8 @@ def resolve_json_pointer(schema: JsonSchema, ref: str) -> JsonSchema | None:
 
 
 def definition_name(ref: str) -> str:
-    """The `$defs` name a `$ref` like `#/$defs/Model` points at, with its `~1` and `~0` escapes decoded."""
-    return ref.removeprefix('#/$defs/').replace('~1', '/').replace('~0', '~')
+    """The `$defs` name a `$ref` points at, with its URI-fragment and JSON Pointer escapes decoded."""
+    return _decode_json_pointer_token(ref.removeprefix('#/$defs/'))
 
 
 def definition_refs(schema: Subschema) -> Iterator[str]:

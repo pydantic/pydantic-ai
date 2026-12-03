@@ -367,10 +367,25 @@ def _ref_targets(schema: JsonSchema) -> dict[str, object]:
     return targets
 
 
-@pytest.mark.parametrize('case', sorted(CORPUS))
-def test_merge_keeps_each_ref_target(case: str):
+@pytest.mark.parametrize(
+    'case',
+    [
+        *sorted(CORPUS),
+        pytest.param(('A B/C', '#/$defs/A%20B~1C'), id='percent-and-tilde-escaped-def-name'),
+        pytest.param(('X/Y', '#/$defs/X~1Y'), id='tilde-escaped-def-name'),
+    ],
+)
+def test_merge_keeps_each_ref_target(case: str | tuple[str, str]):
     """After a merge renames colliding definitions, each `$ref` points at the definition it pointed at before."""
-    schema = _titled(CORPUS[case], 'schema')
+    if isinstance(case, tuple):
+        name, ref = case
+        schema = _root(
+            {'$ref': ref},
+            defs={name: {'type': 'object', 'properties': {'value': {'type': 'integer'}}}},
+        )
+    else:
+        schema = CORPUS[case]
+    schema = _titled(schema, 'schema')
     other = _titled({'$defs': {name: {'type': 'boolean'} for name in schema['$defs']}}, 'other')
     (_, rewritten), definitions = merge_json_schema_defs([other, schema])
     merged: JsonSchema = {**rewritten, '$defs': definitions}
