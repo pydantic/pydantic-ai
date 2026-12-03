@@ -1075,6 +1075,100 @@ async def test_temporal_stream_cancellation_replays_history_recorded_without_the
     await _replay_partial_cancellation(history)
 
 
+_fallback_cancellation_activity_started: asyncio.Event | None = None
+
+
+async def _fallback_cancellation_stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'The partial '
+    assert _fallback_cancellation_activity_started is not None
+    _fallback_cancellation_activity_started.set()
+    try:
+        # Block until the run's cancellation cancels the model activity.
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        # The stream ends normally as the run's cancellation reaches the activity, which then returns what it streamed.
+        yield 'reply'
+
+
+_fallback_cancellation_agent = Agent(
+    # A `FallbackModel` leaves `'auto'` to the model that answers, so the activity returns a `ResolvedOutputModeResult`.
+    FallbackModel(FunctionModel(stream_function=_fallback_cancellation_stream_model)),
+    name='fallback_partial_cancellation_agent',
+    deps_type=type(None),
+    output_type=int,
+    capabilities=[
+        TemporalDurability(
+            event_stream_handler=_cancellation_event_stream_handler,
+            model_activity_config=ActivityConfig(
+                heartbeat_timeout=timedelta(seconds=1),
+                cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            ),
+        )
+    ],
+)
+
+_fallback_cancellation_messages: list[ModelMessage] = []
+"""What the cancelled run recorded."""
+
+
+@workflow.defn
+class FallbackPartialCancellationWorkflow:
+    def __init__(self) -> None:
+        self._token = CancellationToken()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        try:
+            await _fallback_cancellation_agent.run(prompt, cancellation_token=self._token)
+        except RunCancelled as exc:
+            _fallback_cancellation_messages[:] = exc.all_messages()
+            return 'run cancelled'
+        return 'completed'  # pragma: no cover
+
+    @workflow.signal
+    def cancel(self) -> None:
+        self._token.cancel()
+
+
+async def test_temporal_run_cancelled_by_signal_keeps_fallback_model_stream_response(client: Client) -> None:
+    """A run cancelled as its `FallbackModel` stream's activity completes keeps the response, with `'auto'` output.
+
+    The activity returns the response with the output mode the answering model resolved `'auto'` to, which the run
+    unwraps to record the response, as it records a bare `ModelResponse`.
+    """
+    global _fallback_cancellation_activity_started
+
+    _fallback_cancellation_activity_started = asyncio.Event()
+    _fallback_cancellation_messages.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackPartialCancellationWorkflow],
+        plugins=[AgentPlugin(_fallback_cancellation_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            FallbackPartialCancellationWorkflow.run,
+            args=['Write a reply.'],
+            id=f'{FallbackPartialCancellationWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await _fallback_cancellation_activity_started.wait()
+        await handle.signal(FallbackPartialCancellationWorkflow.cancel)
+        assert await handle.result() == 'run cancelled'
+        history = await handle.fetch_history()
+
+    response = _fallback_cancellation_messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == [TextPart(content='The partial reply')]
+    assert response.state == 'interrupted'
+    await Replayer(
+        workflows=[FallbackPartialCancellationWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin()],
+    ).replay_workflow(history)
+
+
 async def _migration_event_stream_handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in stream:
         pass
