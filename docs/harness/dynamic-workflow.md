@@ -283,6 +283,8 @@ Under Temporal the script runs in workflow code, so the worker must be reachable
 
 Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflow`, and to each sub-agent whose model requests should run as activities, then register every agent with its own `AgentPlugin`. The script runs in workflow code, like [Code Mode's `run_code`](code-mode.md#temporal-durability), and is re-executed during replay against the recorded sub-agent results. Unlike Code Mode, a `max_duration_seconds` you set still applies inside the workflow, so a script that runs close to it can stop at a different point on replay and cause a `NondeterminismError`.
 
+`DynamicWorkflow` doesn't support `AzureDurableTaskDurability` yet: the script would run in orchestrator code, where nothing stops one that computes forever, so `run_workflow` raises `UserError` there ([#14974](https://github.com/pydantic/pydantic-ai/issues/14974)).
+
 ## Running under other durable engines
 
 When any sub-agent in the catalog carries `DBOSDurability`, the script's sub-agent calls, and any
