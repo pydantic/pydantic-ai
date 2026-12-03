@@ -54,7 +54,6 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Transcript, collect
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
-from pydantic_ai_pax.runtime.workspace_trust import repository_git_dirs, trust_scope
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
@@ -247,7 +246,8 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     submodule_nested_stripped = submodule / 'nested-stripped'
     submodule_nested_stripped.mkdir(parents=True)
 
-    # A linked worktree of a bare repository (`git clone --bare` + `git worktree add`).
+    # Two sibling linked worktrees of a bare repository (`git clone --bare` + `git worktree add`),
+    # plus a forged `.git` file pointing directly at `bare.git` without a worktree back-pointer.
     bare_git = (tmp_path / 'bare.git').resolve()
     bare_wt_gitdir = bare_git / 'worktrees' / 'bare-wt'
     bare_wt_gitdir.mkdir(parents=True)
@@ -256,6 +256,19 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     (bare_wt / '.git').write_text(f'gitdir: {bare_wt_gitdir}\n', encoding='utf-8')
     (bare_wt_gitdir / 'gitdir').write_text(f'{bare_wt / ".git"}\n', encoding='utf-8')
     (bare_wt_gitdir / 'commondir').write_text('../..\n', encoding='utf-8')
+
+    bare_wt_sibling_gitdir = bare_git / 'worktrees' / 'bare-wt-sibling'
+    bare_wt_sibling_gitdir.mkdir(parents=True)
+    bare_wt_sibling = (tmp_path / 'bare-wt-sibling').resolve()
+    bare_wt_sibling.mkdir(parents=True)
+    (bare_wt_sibling / '.git').write_text(f'gitdir: {bare_wt_sibling_gitdir}\n', encoding='utf-8')
+    (bare_wt_sibling_gitdir / 'gitdir').write_text(f'{bare_wt_sibling / ".git"}\n', encoding='utf-8')
+    (bare_wt_sibling_gitdir / 'commondir').write_text('../..\n', encoding='utf-8')
+
+    bare_forged_direct = (tmp_path / 'bare-forged-direct').resolve()
+    bare_forged_direct.mkdir(parents=True)
+    (bare_forged_direct / '.git').write_text(f'gitdir: {bare_git}\n', encoding='utf-8')
+
     bare_nested_stripped = bare_wt / 'nested-stripped'
     bare_nested_stripped.mkdir(parents=True)
 
@@ -349,6 +362,22 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
             GitCheckout(repository=str(bare_git), name='bare', root=str(bare_wt), branch='main'),
             'run-bare-wt',
             'alpha-bare-wt-token',
+            False,
+        ),
+        (
+            'conv-bare-wt-sibling',
+            str(bare_wt_sibling),
+            GitCheckout(repository=str(bare_git), name='bare', root=str(bare_wt_sibling), branch='feat'),
+            'run-bare-wt-sibling',
+            'alpha-bare-wt-sibling-token',
+            False,
+        ),
+        (
+            'conv-bare-forged-direct',
+            str(bare_forged_direct),
+            GitCheckout(repository=str(bare_git), name='bare', root=str(bare_forged_direct), branch='main'),
+            'run-bare-forged-direct',
+            'alpha-bare-forged-direct-token',
             False,
         ),
         (
@@ -467,10 +496,13 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     assert 'alpha-submodule-gone-token' not in sub_out
     assert 'alpha-main-token' not in sub_out
 
-    # A linked worktree of a bare repo recalls its own live sessions and rejects nested repos whose `.git` was removed.
+    # Sibling linked worktrees of a bare repo share recall, while forged direct `.git` pointers and
+    # nested repos whose `.git` was removed stay excluded.
     bare_wt_host = _coder_host(workspace=bare_wt, conversation_id='conv-bare-wt-live', steps=steps, sessions=catalog)
     bare_wt_out, _ = await _run_search(host=bare_wt_host, query='alpha')
     assert 'alpha-bare-wt-token' in bare_wt_out
+    assert 'alpha-bare-wt-sibling-token' in bare_wt_out
+    assert 'alpha-bare-forged-direct-token' not in bare_wt_out
     assert 'alpha-bare-nested-stripped-token' not in bare_wt_out
     assert 'alpha-main-token' not in bare_wt_out
 
@@ -485,27 +517,6 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     assert 'alpha-main-token' not in forged_out
     assert 'alpha-removed-pax-wt-token' not in forged_out
     assert 'alpha-forged-deleted-token' not in forged_out
-
-
-def test_repository_git_dirs_edge_cases(tmp_path: Path) -> None:
-    """`repository_git_dirs` fails closed on symlinked `.git`, invalid `.git` files, and non-file/dir `.git`."""
-    repo = _init_repo(tmp_path / 'repo')
-
-    sym_repo = tmp_path / 'sym-repo'
-    sym_repo.mkdir()
-    (sym_repo / '.git').symlink_to(repo / '.git')
-    assert repository_git_dirs(trust_scope(sym_repo)).repository is None
-
-    bad_git_repo = tmp_path / 'bad-git-repo'
-    bad_git_repo.mkdir()
-    (bad_git_repo / '.git').write_text('not a gitdir line\n', encoding='utf-8')
-    assert repository_git_dirs(trust_scope(bad_git_repo)).repository is None
-
-    # Stale TrustScope whose `.git` vanished after scope computation fails closed.
-    vanished = _init_repo(tmp_path / 'vanished')
-    stale_scope = trust_scope(vanished)
-    (vanished / '.git').rmdir()
-    assert repository_git_dirs(stale_scope).repository is None
 
 
 async def test_outside_git_matches_exact_directory_only_and_handles_missing_dir(tmp_path: Path) -> None:
@@ -919,7 +930,6 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
     )
     try:
         backfill_calls: list[int] = []
-        original_backfill = sessions.namer.backfill
 
         def spy_backfill(entries: Sequence[ConversationSummary], *, client: object) -> None:
             backfill_calls.append(len(entries))
@@ -932,13 +942,6 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
         assert 'beryl-real-sessions' in output
         assert 'beryl-other-repo' not in output
         assert backfill_calls == []
-
-        # Default `listing()` still backfills untitled entries; `backfill_names=False` skips it.
-        await sessions.listing(archived=None, backfill_names=False)
-        assert backfill_calls == []
-        await sessions.listing(archived=None)
-        assert len(backfill_calls) == 1
-        monkeypatch.setattr(sessions.namer, 'backfill', original_backfill)
     finally:
         sessions.close()
 

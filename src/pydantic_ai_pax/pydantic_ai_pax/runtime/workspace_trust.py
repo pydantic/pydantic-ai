@@ -80,7 +80,7 @@ class RepositoryGitDirs:
     repository: Path | None
     """Resolved Git common directory of `scope.key`, including verified `.git`-file layouts."""
     common_git: Path | None
-    """Verified `.git` directory at `scope.key / '.git'`, or `None` when `.git` is not a directory."""
+    """Verified common Git directory when `scope.key` is a main checkout or back-pointer-verified worktree."""
     worktree_roots: frozenset[Path]
     """Checkout roots listed in `common_git/worktrees/*/gitdir` (verified back-pointers recorded by Git)."""
 
@@ -88,16 +88,20 @@ class RepositoryGitDirs:
 _NO_GIT_DIRS = RepositoryGitDirs(repository=None, common_git=None, worktree_roots=frozenset())
 
 
-def _git_file_repository(root: Path, dot_git: Path) -> Path | None:
-    """Resolved Git common directory for a `.git` file (submodule, separate git-dir, or verified bare worktree)."""
+def _git_file_dirs(root: Path, dot_git: Path) -> RepositoryGitDirs:
+    """Resolve Git directories for a `.git` file (submodule, separate git-dir, or verified bare worktree)."""
     target = _gitdir_target(dot_git)
     if target is None:
-        return None
+        return _NO_GIT_DIRS
     gitdir = (root / target).resolve()
     if (gitdir / 'commondir').is_file():
         common = _verified_worktree_common(root, gitdir)
-        return common if common is not None and common.is_dir() else None
-    return gitdir if gitdir.is_dir() else None
+        if common is None or not common.is_dir():
+            return _NO_GIT_DIRS
+        return RepositoryGitDirs(repository=common, common_git=common, worktree_roots=_worktree_roots(common))
+    return RepositoryGitDirs(
+        repository=gitdir if gitdir.is_dir() else None, common_git=None, worktree_roots=frozenset()
+    )
 
 
 def repository_git_dirs(scope: TrustScope) -> RepositoryGitDirs:
@@ -111,9 +115,7 @@ def repository_git_dirs(scope: TrustScope) -> RepositoryGitDirs:
         common = dot_git.resolve()
         return RepositoryGitDirs(repository=common, common_git=common, worktree_roots=_worktree_roots(common))
     if dot_git.is_file():
-        return RepositoryGitDirs(
-            repository=_git_file_repository(scope.key, dot_git), common_git=None, worktree_roots=frozenset()
-        )
+        return _git_file_dirs(scope.key, dot_git)
     return _NO_GIT_DIRS
 
 

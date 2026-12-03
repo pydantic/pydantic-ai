@@ -59,12 +59,19 @@ def _removed_checkout_allowed(
     )
 
 
+def _live_scope_info(workspace: Path) -> tuple[TrustScope, Path | None] | None:
+    if not workspace.exists():
+        return None
+    scope = trust_scope(workspace)
+    return scope, repository_git_dirs(scope).common_git
+
+
 def _in_scope(
     entry: ConversationSummary,
     *,
     current: TrustScope,
     git_dirs: RepositoryGitDirs,
-    cache: dict[str, TrustScope | None],
+    cache: dict[str, tuple[TrustScope, Path | None] | None],
 ) -> bool:
     """Whether `entry` belongs to `current`'s repository (including verified worktrees) or directory."""
     workspace = Path(entry.workspace)
@@ -78,10 +85,15 @@ def _in_scope(
     ):
         return False
     if entry.workspace not in cache:
-        cache[entry.workspace] = trust_scope(workspace) if workspace.exists() else None
-    entry_scope = cache[entry.workspace]
-    if entry_scope is not None:
-        return entry_scope.repository == current.repository and entry_scope.key == current.key
+        cache[entry.workspace] = _live_scope_info(workspace)
+    live = cache[entry.workspace]
+    if live is not None:
+        entry_scope, entry_common_git = live
+        if entry_scope.repository != current.repository:
+            return False
+        return entry_scope.key == current.key or (
+            git_dirs.common_git is not None and entry_common_git == git_dirs.common_git
+        )
     if entry.checkout is not None and git_dirs.common_git is not None:
         return _removed_checkout_allowed(
             workspace,
@@ -96,7 +108,7 @@ def _repo_summaries(entries: Sequence[ConversationSummary], workspace: Path) -> 
     """The entries in `workspace`'s repository or directory, preserving `entries` order."""
     current = trust_scope(workspace)
     git_dirs = repository_git_dirs(current)
-    cache: dict[str, TrustScope | None] = {}
+    cache: dict[str, tuple[TrustScope, Path | None] | None] = {}
     return [entry for entry in entries if _in_scope(entry, current=current, git_dirs=git_dirs, cache=cache)]
 
 
