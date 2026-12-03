@@ -49,8 +49,10 @@ with try_import() as imports_successful:
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
@@ -381,6 +383,16 @@ _ANTHROPIC_MESSAGE_START: tuple[str, dict[str, Any]] = (
         },
     },
 )
+
+# Recorded from the live API, which sends it for a request and a stream alike.
+_MISTRAL_INVALID_MODEL: dict[str, object] = {
+    'object': 'error',
+    'message': 'Invalid model: mistral-nonexistent-xyz',
+    'type': 'invalid_model',
+    'param': None,
+    'code': '1500',
+    'raw_status_code': 400,
+}
 
 _GEMINI_FREE_TIER_RATE_LIMIT: dict[str, Any] = {
     'error': {
@@ -1474,6 +1486,21 @@ CASES = [
         ),
         categories=_REJECTED,
         attrs={'status_code': 422, 'provider_error_code': '3051'},
+    ),
+    Case(
+        id='mistral-invalid-model',
+        model=_mistral,
+        handler=_json(400, _MISTRAL_INVALID_MODEL),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
+    ),
+    Case(
+        id='mistral-invalid-model-stream',
+        model=_mistral,
+        handler=_json(400, _MISTRAL_INVALID_MODEL),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
+        stream=True,
     ),
     Case(
         id='mistral-rate-limit',
@@ -3157,6 +3184,18 @@ def _bedrock_error(
             {ModelConnectionError},
             {'phase': 'connect'},
             id='connection',
+        ),
+        pytest.param(
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
+            id='credential-retrieval',
+        ),
+        pytest.param(
+            lambda: MetadataRetrievalError(error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`MetadataRetrievalError`)'},
+            id='metadata-retrieval',
         ),
     ],
 )

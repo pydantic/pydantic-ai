@@ -34,7 +34,7 @@ from pydantic_ai_harness._combine import one_per_id
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
 from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
-from pydantic_ai_harness._warn import renamed_duration_limit
+from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
 from pydantic_ai_harness.code_mode._speculation import (
@@ -84,6 +84,7 @@ class DiscoveryAnnouncementPart(InstructionCapabilityPart, namespace='code_mode'
     """The names of the tools it announces, as the search found them. Never sent to the model."""
 
 
+@positional_args_deprecated('tools', 'max_retries')
 @dataclass
 class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability that exposes selected tools as callables inside a `run_code` sandbox.
@@ -147,10 +148,9 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     from `run_code` then needs a `HandleDeferredToolCalls` capability to resolve it inline.
     """
 
+    _: KW_ONLY
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
-
-    _: KW_ONLY
 
     id: str | None = 'code_mode'
     """Stable capability ID, so its instructions are addressable, `defer_loading=True` needs none, and a
@@ -376,7 +376,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         """
         return cls(
             tools,
-            max_retries,
+            max_retries=max_retries,
             id=id,
             description=description,
             defer_loading=defer_loading,

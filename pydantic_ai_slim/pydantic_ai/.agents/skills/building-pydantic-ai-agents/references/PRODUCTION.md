@@ -35,7 +35,7 @@ Then there are two levels, and they are not the same:
 
 Both, and they answer different questions:
 
-- `UsageLimits` per run: this run cannot exceed N requests or tokens.
+- `UsageLimits` per run: this run cannot exceed N requests or tokens. A run given `conversation=` or `usage=` counts on from that usage, so the limit covers the whole conversation; to cap each turn, add the carried counts to each limit. See [Limiting each turn of a conversation](https://pydantic.dev/docs/ai/core-concepts/agent/#limiting-each-turn-of-a-conversation).
 - `SpendLimits` (Harness) per day, tenant or month: this tenant cannot exceed a budget. Two caveats that only matter in production: its default store is in memory, so a budget resets on every restart and is not shared between worker processes, and it is a brake rather than a reservation, so concurrent runs can overshoot. See [Spend](https://pydantic.dev/docs/ai/harness/spend/). Where neither caveat is acceptable, the Gateway enforces daily, weekly and monthly caps per project, user and key before the request reaches the provider.
 
 A loop that never terminates is a cost incident, so set the per-run limit on every agent that runs
