@@ -69,6 +69,7 @@ from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, ToolCall, drain_events
@@ -210,6 +211,9 @@ class Calls:
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
+    model_profile: ModelProfile | None = None
+    """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
+    the image media types a model accepts."""
 
 
 @dataclass(frozen=True)
@@ -747,7 +751,6 @@ _SKILLS_ID = (
     "has an id of its own, so a durable engine names their activities apart from `read_skill_file`'s"
 )
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
-_TOOLSET_WITHOUT_ID = f'its toolset has no id, so a durable engine refuses it: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
 _NO_DURABLE_TOOLSET_ID = (
@@ -784,7 +787,7 @@ UNSET_ID = Contract(
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
+        'BrowserUse': Exempt(_NO_DEFAULT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
@@ -802,8 +805,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
-        'BrowserUse': Exempt(_TOOLSET_WITHOUT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
@@ -956,35 +957,16 @@ SUITE_ENGINES: tuple[Engine, ...] = ('dbos', 'temporal')
 """The engines a suite runs every case with `calls` under: a cell `ENGINE_SUPPORT` doesn't list is `supported`
 there, and `untested` under the others."""
 
-ID_LESS_TOOLSETS = ('BrowserUse', 'PydanticAIDocs')
-"""The cases whose toolset has no id, which Temporal and Prefect refuse."""
-
 ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
     **{
         name: {
             'temporal': Support(
-                'refused',
-                'its toolset has no id, which Temporal names the activity of a function tool after',
-                raises='need to have a unique `id` in order to be used with Temporal',
-                issue=9233,
+                'broken',
+                'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
+                issue=14403,
             )
         }
-        for name in ID_LESS_TOOLSETS
-    },
-    'CompactOnRequest': {
-        'temporal': Support(
-            'broken',
-            'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-            issue=14403,
-        )
-    },
-    'Planning': {
-        'temporal': Support(
-            'refused',
-            'its tools emit plan events, which Temporal refuses from an activity',
-            raises='Emitting events from a tool or event stream handler is not supported',
-            issue=7971,
-        )
+        for name in ('CompactOnRequest', 'PydanticAIDocs')
     },
 }
 """The cells of the engine x case table that differ from the default `engine_support` gives, by case name."""
