@@ -365,7 +365,7 @@ class CapabilityPolicy:
     def strict(
         cls, *, allow: Sequence[str] = (), config: Mapping[str, CapabilityArgumentCheck] | None = None
     ) -> CapabilityPolicy:
-        """A policy for specs from callers you don't trust: built-in capabilities that only shape the model's requests.
+        """A policy that allows only the built-in capabilities that shape the model's requests.
 
         It allows the built-ins that can't pick a model, a network endpoint or a way onto this machine, and
         nothing else. That leaves out `MCP`, `NativeTool` and `WebFetch`, which connect to what the spec names;
