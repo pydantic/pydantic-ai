@@ -32,7 +32,7 @@ import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
 
 # Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
@@ -1569,6 +1569,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         'task': not _MCP_SDK_V2
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
+                    annotations=_map_tool_annotations(mcp_tool.annotations),
                     return_schema=output_schema or None,
                     include_return_schema=self.include_return_schema,
                 ),
@@ -2304,6 +2305,22 @@ def _map_mcp_call_tool_result(result: CallToolResult, *, prefer_structured: bool
         return structured
 
     return _map_mcp_tool_results(result.content)
+
+
+def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:
+    """Map an MCP tool's `ToolAnnotations` to Pydantic AI's [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations] behavior hints.
+
+    Returns `None` when the server declared no annotations, so unannotated tools keep the all-`None` default.
+    The MCP `title` hint is intentionally not carried here (it's not a behavior hint).
+    """
+    if mcp_annotations is None:
+        return None
+    return ToolAnnotations(
+        read_only=mcp_optional_field(mcp_annotations, 'read_only_hint', bool),
+        destructive=mcp_optional_field(mcp_annotations, 'destructive_hint', bool),
+        idempotent=mcp_optional_field(mcp_annotations, 'idempotent_hint', bool),
+        open_world=mcp_optional_field(mcp_annotations, 'open_world_hint', bool),
+    )
 
 
 def _map_mcp_tool_results(
