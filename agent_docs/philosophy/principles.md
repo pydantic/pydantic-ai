@@ -35,7 +35,7 @@ Cite principles by ID ("per CORE-5") in proposals and reviews.
 - **CORE-10 Evidence before design.** Check provider docs, peer implementations and earlier experiments. Don't re-propose an alternative that was already tested and rejected without saying what changed.
 - **CORE-11 Cache prefix stability is a constraint.** Proven reliability beats token cost.
 - **CORE-13 Bridge tools are one family.** Code Mode and the MCP tool bridge are both a single tool that calls many tools. They share how deferred calls, parallelism, hooks, spans, advertising tools to the model, and toolset changes work. Check every fix, bug or vulnerability in one against the other, and prefer sharing the mechanism.
-- **CORE-14 Send reasoning back as fully as the destination allows.** Replay summarized reasoning when that's all there is, use the assistant thinking tags when there's no summary or no dedicated field, and send encrypted reasoning whenever the destination accepts it. Whether encrypted data may move between providers is decided by the portability field, not case by case.
+- **CORE-14 Send reasoning back to the model as fully as the destination allows.** Losing reasoning between turns or providers makes models worse; use whatever form the destination accepts.
 - **CORE-15 Recommend app-side conversation storage for UI apps.** The app stores the conversation (for example with `ConversationStore`) and the frontend sends only the new message, rather than the frontend sending the whole history on every request. Both are supported; design for the first.
 - **CORE-12 Cost reports what was billed.** Work the provider billed for still shows in cost, even when it was rejected or discarded.
 
