@@ -1586,7 +1586,7 @@ async def test_tool_return_attachments_survive_raw_content_in_durable_run() -> N
     Not a VCR test: `TestModel` and an in-process journal pin journaling behavior no provider request carries.
     """
 
-    async def run(*capabilities: AbstractCapability[Any]) -> list[Any]:
+    async def run(*capabilities: AbstractCapability[Any]) -> list[list[ToolResultAttachment]]:
         agent = Agent(
             TestModel(),
             name='compat',

@@ -9649,7 +9649,7 @@ class TestMultipleToolCalls:
             ]
         )
 
-    def test_exhaustive_function_tool_user_content(self):
+    def test_exhaustive_function_tool_tool_return_content(self):
         """Under `exhaustive`, a function tool's `ToolReturn` content is kept with its result."""
 
         def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -9665,14 +9665,23 @@ class TestMultipleToolCalls:
 
         result = agent.run_sync('test')
         assert result.output == 'done'
-        assert [
-            attachment.content
-            for message in result.all_messages()
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, ToolReturnPart)
-            for attachment in part.attachments
-        ] == ['extra context for the model']
+        assert result.all_messages()[2].parts == snapshot(
+            [
+                ToolReturnPart(
+                    tool_name='ctx_tool',
+                    content='ok',
+                    tool_call_id=IsStr(),
+                    timestamp=IsDatetime(),
+                    attachments=[
+                        ToolResultAttachment(
+                            content='extra context for the model',
+                            tool_call_id=IsStr(),
+                            tool_name='ctx_tool',
+                        )
+                    ],
+                )
+            ]
+        )
 
     def test_exhaustive_approval_required_then_resume(self):
         """Under `exhaustive`, a tool raising `ApprovalRequired` defers; resuming with an approval

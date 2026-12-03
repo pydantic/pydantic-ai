@@ -1625,7 +1625,10 @@ def test_sanitize_messages_checks_attachment_files_and_text_metadata() -> None:
         ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')]),
         ModelRequest(parts=[ToolReturnPart('fetch', 'ok', tool_call_id='c1', attachments=attachments)]),
     ]
-    with pytest.warns(UserWarning):
+    with (
+        pytest.warns(UserWarning, match=r"file URLs with scheme\(s\) \['s3'\]"),
+        pytest.warns(UserWarning, match=r'`TextContent.metadata` was dropped'),
+    ):
         sanitized = sanitize_messages(client)
     tool_return = sanitized[-1].parts[0]
     assert isinstance(tool_return, ToolReturnPart)
