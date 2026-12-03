@@ -32,12 +32,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from .conftest import try_import
 
 with try_import() as imports_successful:
+    from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.cohere import CohereModel
     from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai or cohere not installed')
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai, cohere or anthropic not installed')
 
 
 def _answer_after(seen: list[ModelMessage]):
@@ -130,6 +132,31 @@ async def test_file_input_feature(
 ):
     """Cohere takes no files, so each kind of file input reaches its `.feature` through `agent.run`."""
     model = CohereModel('command-r7b-12-2024', provider=CohereProvider(api_key='test'))
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        await Agent(model).run(['Describe', item])
+    assert exc_info.value.feature == feature
+
+
+DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+
+@pytest.mark.parametrize(
+    'item, feature',
+    [
+        (AudioUrl(url='http://localhost/a.mp3'), 'audio_input'),
+        (VideoUrl(url='http://localhost/a.mp4'), 'video_input'),
+        (BinaryContent(b'x', media_type='audio/wav'), 'audio_input'),
+        (BinaryContent(b'x', media_type=DOCX), 'document_input'),
+        (DocumentUrl(url='http://localhost/a.docx', media_type=DOCX), 'document_input'),
+    ],
+)
+async def test_anthropic_file_input_feature(
+    item: AudioUrl | VideoUrl | DocumentUrl | BinaryContent,
+    feature: str,
+    allow_model_requests: None,
+):
+    """Each kind of file input Anthropic can't take reaches its `.feature` through `agent.run`, before any request."""
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', item])
     assert exc_info.value.feature == feature

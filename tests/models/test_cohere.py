@@ -692,14 +692,14 @@ async def test_multimodal(allow_model_requests: None):
 
 
 @pytest.mark.parametrize(
-    'file',
+    ('file', 'feature'),
     [
-        ImageUrl(url='https://example.com/image.png'),
-        DocumentUrl(url='https://example.com/document.pdf'),
-        UploadedFile(file_id='file-abc', provider_name='openai'),
+        (ImageUrl(url='https://example.com/image.png'), 'image_input'),
+        (DocumentUrl(url='https://example.com/document.pdf'), 'document_input'),
+        (UploadedFile(file_id='file-abc', provider_name='openai'), 'file_url_input'),
     ],
 )
-def test_multimodal_tool_return(file: MultiModalContent):
+def test_multimodal_tool_return(file: MultiModalContent, feature: str):
     """A file in a tool return raises instead of being dropped from the tool message.
 
     An agent run replaces an image, document, audio or video file with a note before mapping, but a direct
@@ -710,6 +710,7 @@ def test_multimodal_tool_return(file: MultiModalContent):
     with pytest.raises(NotImplementedError, match='Files are not supported in Cohere tool returns') as exc_info:
         list(CohereModel._map_user_message(req, model_name='command-r'))  # pyright: ignore[reportPrivateUsage]
     assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == feature
 
 
 def test_model_status_error(allow_model_requests: None) -> None:
