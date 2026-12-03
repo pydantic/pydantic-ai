@@ -173,13 +173,20 @@ export interface ForkEntry {
   session_id: string | null
 }
 
-/** What `/usage` and `/cost` report about the retained history. */
+/** One auxiliary usage source row (such as `compaction` or `naming`), as `/usage` lists it. */
+export interface AuxiliaryUsageEntry {
+  source: string
+  usage: TurnUsage
+}
+
+/** What `/usage` and `/cost` report about the retained history and auxiliary requests. */
 export interface UsageReport {
   turns: TurnUsage[]
   total: TurnUsage
   /** The models without price data, whose responses no cost counts. */
   unpriced: string[]
   unmeasured_requests: number
+  auxiliary?: AuxiliaryUsageEntry[]
 }
 
 export interface Palette {
