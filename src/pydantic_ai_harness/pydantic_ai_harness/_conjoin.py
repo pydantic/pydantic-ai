@@ -87,7 +87,7 @@ class RecordsStated:
     @classmethod
     def _stated_or_own_tools(
         cls, capabilities: Sequence[R], get: Callable[[R], Sequence[str]], *, owner: str
-    ) -> list[str]:
+    ) -> Sequence[str]:
         """The tools every one of `capabilities` registers, as those that state `tools` say, else as each one's own.
 
         An instance that leaves `tools` unstated has its class's default, which a subclass may restrict, so the
@@ -98,12 +98,11 @@ class RecordsStated:
         )
         if stated is not None:
             return stated
-        return (
-            intersection(
-                [get(capability) for capability in capabilities], owner=owner, field='tools', empty_means_all=False
-            )
-            or []
-        )
+        own = [get(capability) for capability in capabilities]
+        if all(tools == own[0] for tools in own[1:]):
+            # Instances that agree, like those of one class at its default, keep that value as it is.
+            return own[0]
+        return intersection(own, owner=owner, field='tools', empty_means_all=False) or []
 
 
 C = TypeVar('C', bound=RecordsStated)

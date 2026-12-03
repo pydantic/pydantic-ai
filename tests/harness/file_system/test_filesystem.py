@@ -3459,9 +3459,9 @@ def test_file_system_fields_conjoin() -> None:
         ['read_file'],
     )
     plain = _combined_file_system(FileSystem(), FileSystem())
-    assert (list(plain.read_only_patterns), list(plain.tools), plain.max_list_results) == (
+    assert (list(plain.read_only_patterns), plain.tools, plain.max_list_results) == (
         list(FileSystem().read_only_patterns),
-        list(FileSystem().tools),
+        FileSystem().tools,
         1000,
     )
 
