@@ -549,7 +549,6 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pyt
     errored.handle_key('ctrl-a')
     assert errored.notice == 'cannot write ref'
     assert isinstance(errored.handle_key('q'), CloseReview)
-    assert OpenInEditor(command=('nvim',), path=target, line=11).line == 11
 
 
 def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(

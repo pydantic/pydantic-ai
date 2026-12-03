@@ -481,7 +481,7 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
     with pytest.raises(ReviewError, match='took longer than 0 seconds'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)
 
-    # Missing git binary (also covers `_try_git` catching `ReviewError` in `delete_checkpoint`).
+    # Missing git binary (also covers `try_git` catching `OSError` in `delete_checkpoint`).
     monkeypatch.setattr(git_diff, 'GIT_TIMEOUT', 30.0)
     monkeypatch.setenv('PATH', '')
     with pytest.raises(ReviewError, match='Git is not installed'):
