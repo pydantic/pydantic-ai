@@ -12,6 +12,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction
@@ -106,6 +107,17 @@ async def test_a_later_first_user_message_carries_the_system_prompt(strategy: st
     assert isinstance(opening, ModelRequest)
     assert isinstance(opening.parts[0], SystemPromptPart)
     assert opening.parts[0].content == SYSTEM_PROMPT
+    # The kept first user message is in that same request, right after the system prompt.
+    assert any(isinstance(part, UserPromptPart) and part.content == 'now do the task' for part in opening.parts[1:])
+    assert (
+        sum(
+            isinstance(part, SystemPromptPart)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
+        == 1
+    )
 
 
 @pytest.mark.parametrize('prompt', ['do the task', None], ids=['with a prompt', 'without a prompt'])
