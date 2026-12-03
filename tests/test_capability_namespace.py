@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, CapabilityNamespace, CapabilityPolicy
@@ -822,3 +823,54 @@ def test_from_file_applies_a_policy(write_module: ModuleWriter, tmp_path: Path):
         )
 
     assert module not in sys.modules
+
+
+def test_a_policy_pattern_question_mark_matches_one_character_within_a_part():
+    agent = Agent.from_spec(
+        _spec('Thinking'), capability_policy=CapabilityPolicy(allow=['pydantic_ai.capabilities:Th?nking'])
+    )
+    assert [type(c) for c in _loaded(agent)] == [Thinking]
+
+    with pytest.raises(UserError, match='which the capability policy does not allow'):
+        Agent.from_spec(
+            _spec('Thinking'), capability_policy=CapabilityPolicy(allow=['pydantic_ai?capabilities:Thinking'])
+        )
+
+
+def test_the_strict_policy_allows_exactly_its_listed_built_ins():
+    """The list is a security decision, so any change to it shows up here; each entry is a real built-in."""
+    from pydantic_ai.capabilities import CAPABILITY_TYPES
+
+    allow = CapabilityPolicy.strict().allow
+    assert allow == snapshot(
+        [
+            'pydantic_ai.capabilities:BatchModelRequests',
+            'pydantic_ai.capabilities:Caching',
+            'pydantic_ai.capabilities:Citations',
+            'pydantic_ai.capabilities:FileUnderstanding',
+            'pydantic_ai.capabilities:ImageGeneration',
+            'pydantic_ai.capabilities:IncludeToolReturnSchemas',
+            'pydantic_ai.capabilities:MCP',
+            'pydantic_ai.capabilities:ModelFallback',
+            'pydantic_ai.capabilities:NativeCompaction',
+            'pydantic_ai.capabilities:PrefixTools',
+            'pydantic_ai.capabilities:RaiseContentFilterError',
+            'pydantic_ai.capabilities:ReinjectSystemPrompt',
+            'pydantic_ai.capabilities:RetryOnModelErrors',
+            'pydantic_ai.capabilities:SetToolMetadata',
+            'pydantic_ai.capabilities:Thinking',
+            'pydantic_ai.capabilities:ToolSearch',
+            'pydantic_ai.capabilities:WebSearch',
+            'pydantic_ai.capabilities:XSearch',
+        ]
+    )
+    built_ins = {f'pydantic_ai.capabilities:{cls.__name__}' for cls in CAPABILITY_TYPES.values()}
+    assert set(allow or ()) <= built_ins
+
+
+def test_the_strict_policy_allows_a_nested_built_in():
+    agent = Agent.from_spec(
+        _spec({'PrefixTools': {'prefix': 'deep', 'capability': 'Thinking'}}),
+        capability_policy=CapabilityPolicy.strict(),
+    )
+    assert [type(c) for c in _loaded(agent)] == [PrefixTools]
