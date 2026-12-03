@@ -128,7 +128,7 @@ def make_browser(
             raise ReviewError(refresh_error)
         return current[0]
 
-    def mark_reviewed() -> tuple[ReviewBundle, bool]:
+    def mark_reviewed() -> ReviewBundle:
         events.append('mark_reviewed')
         if mark_error is not None:
             raise ReviewError(mark_error)
@@ -140,7 +140,7 @@ def make_browser(
             since_review=empty_since,
             checkpoint_oid='b' * 40,
         )
-        return current[0], True
+        return current[0]
 
     def run_editor(cmd: Sequence[str]) -> int:
         if ran_editors is not None:
@@ -271,6 +271,63 @@ def test_cycle_scope_clears_render_cache_for_same_path_with_different_lines(tmp_
     second_text = plain_frame(browser.frame(width=100, height=20))
     assert 'uncommitted_only_value = 2' in second_text
     assert 'all_only_value = 1' not in second_text
+
+
+def test_old_side_notes_are_disambiguated_by_diff_baseline(tmp_path: Path) -> None:
+    """Old-side notes in `all` and `uncommitted` at the same path/line do not collide or overwrite each other."""
+    all_lines, _ = parse_unified_diff('--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-from_main = 1\n+current = 3\n')
+    uncommitted_lines, _ = parse_unified_diff('--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-from_head = 2\n+current = 3\n')
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(
+            scope='all',
+            files=(ReviewedFile(path='a.py', status='M', added=1, removed=1, lines=all_lines, uncommitted=True),),
+            base='main',
+            baseline='main-oid',
+        ),
+        uncommitted=DiffSnapshot(
+            scope='uncommitted',
+            files=(
+                ReviewedFile(path='a.py', status='M', added=1, removed=1, lines=uncommitted_lines, uncommitted=True),
+            ),
+            base='HEAD',
+            baseline='head-oid',
+        ),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    # Row 0: file header, 1: hunk, 2: removed line 1 (`-from_main = 1`).
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key('ctrl-n')
+    for ch in 'Main removal note':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    assert 'Note: Main removal note' in plain_frame(browser.frame(width=100, height=20))
+
+    # Switch to `uncommitted`: different baseline, so the `all` note does not render on `-from_head = 2`.
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'uncommitted'
+    assert 'Main removal note' not in plain_frame(browser.frame(width=100, height=20))
+    browser.handle_key(Key.HOME)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key('ctrl-n')
+    for ch in 'Head removal note':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    assert len(browser.notes) == 2
+    uncommitted_text = plain_frame(browser.frame(width=100, height=20))
+    assert 'Note: Head removal note' in uncommitted_text
+    assert 'Main removal note' not in uncommitted_text
+
+    # Back in `all`, the original note survives intact without the `uncommitted` note.
+    browser.handle_key('ctrl-v')
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'all'
+    all_text = plain_frame(browser.frame(width=100, height=20))
+    assert 'Note: Main removal note' in all_text
+    assert 'Head removal note' not in all_text
 
 
 def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
@@ -665,7 +722,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     default_browser = DiffBrowser(
         bundle=many_bundle,
         refresh=lambda: many_bundle,
-        mark_reviewed=lambda: (many_bundle, True),
+        mark_reviewed=lambda: many_bundle,
         output=StringIO(),
     )
     assert default_browser.handle_key('ctrl-e') is None
@@ -690,7 +747,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     loop_browser = DiffBrowser(
         bundle=sample_bundle(tmp_path),
         refresh=lambda: sample_bundle(tmp_path),
-        mark_reviewed=lambda: (sample_bundle(tmp_path), True),
+        mark_reviewed=lambda: sample_bundle(tmp_path),
         output=StringIO(),
         key_source=flaky_key,
         size=lambda: next(sizes, (90, 20)),
@@ -770,16 +827,19 @@ async def test_open_diff_browser_and_session_runtime_integration(
     assert notes[0].anchor == NoteAnchor(path='app.py', side='new', line=2)
     assert git(repo, 'rev-parse', '--verify', checkpoint_ref('saved-conv')).strip()
 
-    # If a file changes while `/diffs` is open, Ctrl+A refreshes instead of marking unseen edits reviewed.
+    # If a file changes while `/diffs` is open, Ctrl+A checkpoints the displayed snapshot so the
+    # concurrent edit immediately appears in `Since review` instead of being swallowed.
     def script_concurrent_edit(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+        displayed_oid = browser.bundle.snapshot_oid
         (repo / 'mid_review.py').write_text('created_mid_review = True\n')
         browser.handle_key('ctrl-a')
-        assert 'Working tree changed while reviewing' in browser.notice
-        assert any(f.path == 'mid_review.py' for f in browser.bundle.uncommitted.files)
-        assert git(repo, 'for-each-ref', checkpoint_ref('concurrent-conv')) == ''
-        # Pressing Ctrl+A again after reviewing the refreshed diff saves the checkpoint.
+        assert browser.notice == 'Marked reviewed (1 new change since load).'
+        assert git(repo, 'rev-parse', '--verify', checkpoint_ref('concurrent-conv')).strip() == displayed_oid
+        assert [f.path for f in browser.bundle.since_review.files] == ['mid_review.py']
+        # Pressing Ctrl+A again after reviewing the refreshed diff marks `mid_review.py` reviewed too.
         browser.handle_key('ctrl-a')
         assert browser.notice == 'Marked reviewed.'
+        assert browser.bundle.since_review.files == ()
         result = browser.handle_key(Key.ESCAPE)
         assert isinstance(result, CloseReview)
         return result.notes

@@ -36,7 +36,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     editor_args,
     initial_scope,
     load_review_bundle,
-    save_reviewed_checkpoint,
+    save_checkpoint,
     sort_notes,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
@@ -159,7 +159,7 @@ class DiffBrowser:
         *,
         bundle: ReviewBundle,
         refresh: Callable[[], ReviewBundle],
-        mark_reviewed: Callable[[], tuple[ReviewBundle, bool]],
+        mark_reviewed: Callable[[], ReviewBundle],
         scope: DiffScope | None = None,
         output: TextIO | None = None,
         key_source: Callable[[], str] = menu_key,
@@ -259,9 +259,10 @@ class DiffBrowser:
         self._restore_position(prev_row=prev_row, prev_path=prev_path, files=files)
 
     def _append_entry_rows(self, rows: list[_DiffRow], file: ReviewedFile, wrap_width: int) -> None:
+        baseline = self.snapshot.baseline or self.scope
         seen_anchors: set[NoteAnchor] = {NoteAnchor(path=file.path, side='file')}
         for entry_index, entry in enumerate(file.lines):
-            anchor = anchor_for_entry(file.path, file.lines, entry_index)
+            anchor = anchor_for_entry(file.path, file.lines, entry_index, baseline=baseline)
             rows.append(
                 _DiffRow(
                     kind='entry',
@@ -336,19 +337,11 @@ class DiffBrowser:
         max_scroll = max(0, len(self._rows) - budget)
         self.diff_scroll = min(self.diff_scroll, max_scroll)
 
-    def reload(self, *, mark_reviewed: bool = False) -> bool:
-        """Reload repository diffs (or mark reviewed and reload), preserving cursor and notes.
-
-        Returns `True` when a requested review checkpoint was saved (or on plain refresh), and
-        `False` when marking reviewed was deferred because files changed while reviewing.
-        """
-        if mark_reviewed:
-            self.bundle, marked = self.mark_reviewed_bundle()
-        else:
-            self.bundle, marked = self.refresh_bundle(), True
+    def reload(self, *, mark_reviewed: bool = False) -> None:
+        """Reload repository diffs (or mark reviewed and reload), preserving cursor and notes."""
+        self.bundle = self.mark_reviewed_bundle() if mark_reviewed else self.refresh_bundle()
         self._render_cache.clear()
         self._rebuild_rows(keep_position=True)
-        return marked
 
     def frame(self, *, width: int, height: int) -> list[str]:
         """Render one bounded responsive frame for `(width, height)` without terminal IO."""
@@ -850,15 +843,15 @@ class DiffBrowser:
 
     def _mark_reviewed(self) -> None:
         try:
-            marked = self.reload(mark_reviewed=True)
+            self.reload(mark_reviewed=True)
         except ReviewError as exc:
             self.notice = _safe(str(exc))
             return
-        self.notice = (
-            'Marked reviewed.'
-            if marked
-            else 'Working tree changed while reviewing; refreshed. Press Ctrl+A again to mark reviewed.'
-        )
+        new_count = len(self.bundle.since_review.files)
+        if new_count:
+            self.notice = f'Marked reviewed ({new_count} new change{"s" if new_count != 1 else ""} since load).'
+        else:
+            self.notice = 'Marked reviewed.'
 
     def _refresh_action(self) -> None:
         try:
@@ -1184,25 +1177,21 @@ async def open_diff_browser(
         latest[0] = bundle
         return bundle
 
-    async def mark_and_reload() -> tuple[ReviewBundle, bool]:
-        displayed = latest[0]
-        oid = await save_reviewed_checkpoint(
+    async def mark_and_reload() -> ReviewBundle:
+        oid = await save_checkpoint(
             workspace,
             conversation_id=conversation_id,
             persistent=persistent,
-            expected_target=displayed.uncommitted_target,
-            expected_digest=displayed.working_tree_digest,
+            tree_oid=latest[0].snapshot_oid,
         )
-        if oid is None:
-            return await load_latest(), False
         if not persistent:
             memory_checkpoints[conversation_id] = oid
-        return await load_latest(), True
+        return await load_latest()
 
     def refresh_sync() -> ReviewBundle:
         return asyncio.run_coroutine_threadsafe(load_latest(), loop).result()
 
-    def mark_sync() -> tuple[ReviewBundle, bool]:
+    def mark_sync() -> ReviewBundle:
         return asyncio.run_coroutine_threadsafe(mark_and_reload(), loop).result()
 
     def browse() -> tuple[ReviewNote, ...]:

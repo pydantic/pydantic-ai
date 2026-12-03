@@ -1,9 +1,11 @@
 """Git diff review views, persistent review checkpoints, and note formatting for `/diffs`.
 
-Review checkpoints are stored as Git tree objects under `refs/pax/reviews/<id>` for saved
-conversations (never polluting `git log --all` or the repository index), and kept in memory until
-a conversation is saved (or for `--no-save` sessions). Shared Git diffing and temporary-index
-mechanics live in `runtime/git_diff.py`.
+Loading `/diffs` snapshots the working tree (including untracked non-ignored files) once into an
+immutable Git tree via a temporary index, then diffs all three views against that tree so concurrent
+edits never drift between views or sneak into a `Ctrl+A` checkpoint. For saved conversations,
+`Ctrl+A` anchors that reviewed tree under `refs/pax/reviews/<id>` (never polluting `git log --all`
+or the repository index); unsaved conversations keep the tree OID in memory until saved or cleared.
+Shared Git diffing and temporary-index mechanics live in `runtime/git_diff.py`.
 """
 
 from __future__ import annotations
@@ -13,7 +15,6 @@ import re
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -71,6 +72,8 @@ class DiffSnapshot:
     scope: DiffScope
     files: tuple[ReviewedFile, ...] = ()
     base: str | None = None
+    baseline: str = ''
+    """Left-hand commit or tree OID this view was diffed against, used to disambiguate old-side notes."""
     note: str | None = None
     omitted: int = 0
     has_checkpoint: bool = False
@@ -78,17 +81,15 @@ class DiffSnapshot:
 
 @dataclass(frozen=True, kw_only=True)
 class ReviewBundle:
-    """All three views of one repository snapshot, loaded from a single temporary index."""
+    """All three views of one immutable working-tree snapshot (`snapshot_oid`)."""
 
     repo_root: Path
     all: DiffSnapshot
     uncommitted: DiffSnapshot
     since_review: DiffSnapshot
     checkpoint_oid: str | None = None
-    uncommitted_target: str = ''
-    """Commit or empty-tree OID that `working_tree_digest` was computed against."""
-    working_tree_digest: str = ''
-    """SHA-256 fingerprint of the working-tree delta displayed in this bundle."""
+    snapshot_oid: str = ''
+    """Immutable Git tree OID snapshotted when this bundle was loaded and stored on `Ctrl+A`."""
 
     def view(self, scope: DiffScope) -> DiffSnapshot:
         """Return the snapshot for `scope`."""
@@ -107,6 +108,8 @@ class NoteAnchor:
     side: NoteSide
     line: int = 0
     """1-based line number, or `0` for a file-level note."""
+    baseline: str = ''
+    """Diff baseline identifying which left-hand tree an `old` or `hunk` note belongs to."""
 
     @property
     def label(self) -> str:
@@ -198,13 +201,13 @@ def _parse_hunk_line(raw: str, old_line: int, new_line: int) -> tuple[DiffEntry,
     )
 
 
-def anchor_for_entry(path: str, entries: Sequence[DiffEntry], entry_index: int) -> NoteAnchor:
-    """Resolve the `NoteAnchor` for `entries[entry_index]` in `path`."""
+def anchor_for_entry(path: str, entries: Sequence[DiffEntry], entry_index: int, *, baseline: str = '') -> NoteAnchor:
+    """Resolve the `NoteAnchor` for `entries[entry_index]` in `path`, disambiguating old/hunk anchors by `baseline`."""
     entry = entries[entry_index]
     if entry.kind == 'hunk':
-        return NoteAnchor(path=path, side='hunk', line=entry.new_line or entry.old_line or 0)
+        return NoteAnchor(path=path, side='hunk', line=entry.new_line or entry.old_line or 0, baseline=baseline)
     if entry.kind == 'remove' and entry.old_line is not None:
-        return NoteAnchor(path=path, side='old', line=entry.old_line)
+        return NoteAnchor(path=path, side='old', line=entry.old_line, baseline=baseline)
     if entry.new_line is not None:
         return NoteAnchor(path=path, side='new', line=entry.new_line)
     for back in range(entry_index - 1, -1, -1):
@@ -214,7 +217,7 @@ def anchor_for_entry(path: str, entries: Sequence[DiffEntry], entry_index: int) 
         if prev.new_line is not None:
             return NoteAnchor(path=path, side='new', line=prev.new_line)
         if prev.old_line is not None:
-            return NoteAnchor(path=path, side='old', line=prev.old_line)
+            return NoteAnchor(path=path, side='old', line=prev.old_line, baseline=baseline)
     return NoteAnchor(path=path, side='file')
 
 
@@ -238,7 +241,7 @@ def diff_context_lines(entries: Sequence[DiffEntry], entry_index: int, *, radius
 
 
 def sort_notes(notes: Iterable[ReviewNote]) -> tuple[ReviewNote, ...]:
-    """Return review notes in deterministic path, file-before-line, and line order."""
+    """Return review notes in deterministic path, file-before-line, line, side, and baseline order."""
     return tuple(
         sorted(
             notes,
@@ -247,6 +250,7 @@ def sort_notes(notes: Iterable[ReviewNote]) -> tuple[ReviewNote, ...]:
                 0 if note.anchor.side == 'file' else 1,
                 note.anchor.line,
                 note.anchor.side,
+                note.anchor.baseline,
             ),
         )
     )
@@ -297,7 +301,7 @@ async def load_review_bundle(
     persistent: bool,
     memory_checkpoint: str | None = None,
 ) -> ReviewBundle:
-    """Load `all`, `uncommitted`, and `since_review` diffs for `workspace` in one Git index pass."""
+    """Snapshot the working tree once and load `all`, `uncommitted`, and `since_review` diffs from it."""
     async with _review_errors():
         root = await _repo_root(workspace)
         head = await git_diff.try_git(
@@ -317,54 +321,33 @@ async def load_review_bundle(
         )
 
 
-async def save_checkpoint(workspace: Path, *, conversation_id: str, persistent: bool) -> str:
-    """Snapshot the working tree (including untracked non-ignored files) as a Git tree OID.
+async def save_checkpoint(
+    workspace: Path,
+    *,
+    conversation_id: str,
+    persistent: bool,
+    tree_oid: str | None = None,
+) -> str:
+    """Save `tree_oid` (or a fresh working-tree snapshot when `tree_oid` is `None`) as a review checkpoint.
 
     When `persistent` is true, stores the tree OID under `refs/pax/reviews/<id>`.
     Leaves the repository's real index untouched.
     """
     async with _review_errors():
         root = await _repo_root(workspace)
-        async with git_diff.temp_index(root, intent_to_add=False, timeout=git_diff.GIT_TIMEOUT, isolated=True) as index:
-            return await _snapshot_index(root, index, conversation_id=conversation_id, persistent=persistent)
-
-
-async def save_reviewed_checkpoint(
-    workspace: Path,
-    *,
-    conversation_id: str,
-    persistent: bool,
-    expected_target: str,
-    expected_digest: str,
-) -> str | None:
-    """Snapshot the working tree only if it still matches the reviewed `expected_digest`.
-
-    Returns the saved tree OID when unchanged, or `None` if files changed since the bundle was loaded
-    (writing no objects or refs so unseen edits are never marked reviewed).
-    """
-    async with _review_errors():
-        root = await _repo_root(workspace)
-        async with git_diff.temp_index(root, intent_to_add=True, timeout=git_diff.GIT_TIMEOUT, isolated=True) as index:
-            current = await git_diff.diff_against(
-                root, expected_target, index=index, diffs=False, timeout=git_diff.GIT_TIMEOUT, isolated=True
+        oid = tree_oid if tree_oid is not None else await _snapshot_working_tree(root)
+        if persistent:
+            await git_diff.git(
+                root, 'update-ref', checkpoint_ref(conversation_id), oid, timeout=git_diff.GIT_TIMEOUT, isolated=True
             )
-            current_digest = await to_thread.run_sync(
-                partial(_hash_working_tree_delta, root, target=expected_target, paths=current.all_paths)
-            )
-            if current_digest != expected_digest:
-                return None
-            return await _snapshot_index(root, index, conversation_id=conversation_id, persistent=persistent)
+        return oid
 
 
-async def _snapshot_index(root: Path, index: Path, *, conversation_id: str, persistent: bool) -> str:
+async def _snapshot_working_tree(root: Path) -> str:
     timeout = git_diff.GIT_TIMEOUT
-    await git_diff.git(root, 'add', '-A', '--', ':/', index=index, timeout=timeout, isolated=True)
-    tree_oid = (await git_diff.git(root, 'write-tree', index=index, timeout=timeout, isolated=True)).strip()
-    if persistent:
-        await git_diff.git(
-            root, 'update-ref', checkpoint_ref(conversation_id), tree_oid, timeout=timeout, isolated=True
-        )
-    return tree_oid
+    async with git_diff.temp_index(root, intent_to_add=False, timeout=timeout, isolated=True) as index:
+        await git_diff.git(root, 'add', '-A', '--', ':/', index=index, timeout=timeout, isolated=True)
+        return (await git_diff.git(root, 'write-tree', index=index, timeout=timeout, isolated=True)).strip()
 
 
 async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oid: str) -> None:
@@ -386,13 +369,30 @@ async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oi
 
 
 async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
-    """Delete `conversation_id`'s saved review checkpoint ref, ignoring missing repos or refs."""
+    """Delete `conversation_id`'s saved review checkpoint ref, skipping Git when no ref exists."""
+    ref_name = checkpoint_ref(conversation_id)
+    if not await to_thread.run_sync(_may_have_checkpoint_ref, workspace, ref_name):
+        return
     root = await _try_repo_root(workspace)
     if root is None:
         return
-    await git_diff.try_git(
-        root, 'update-ref', '-d', checkpoint_ref(conversation_id), timeout=git_diff.GIT_TIMEOUT, isolated=True
-    )
+    await git_diff.try_git(root, 'update-ref', '-d', ref_name, timeout=git_diff.GIT_TIMEOUT, isolated=True)
+
+
+def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
+    """Fast filesystem pre-check so deleting conversations without `/diffs` checkpoints spawns no Git process."""
+    if not workspace.is_dir():
+        return False
+    for folder in (workspace, *workspace.parents):
+        dot_git = folder / '.git'
+        if dot_git.is_dir():
+            if (dot_git / ref_name).exists() or (dot_git / 'reftable').is_dir():
+                return True
+            packed = dot_git / 'packed-refs'
+            return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
+        if dot_git.is_file():
+            return True
+    return False
 
 
 async def _try_repo_root(workspace: Path) -> Path | None:
@@ -404,27 +404,6 @@ async def _try_repo_root(workspace: Path) -> Path | None:
     return Path(root_text) if root_text else None
 
 
-def _hash_working_tree_delta(root: Path, *, target: str, paths: Iterable[str]) -> str:
-    """Pure SHA-256 fingerprint of `target` plus the current contents/mode of `paths` (no Git writes)."""
-    hasher = hashlib.sha256()
-    hasher.update(target.encode('ascii'))
-    hasher.update(b'\0')
-    for rel in sorted(paths):
-        hasher.update(rel.encode('utf-8', errors='surrogateescape'))
-        hasher.update(b'\0')
-        full = root / rel
-        try:
-            st = full.lstat()
-            hasher.update(f'{st.st_mode & 0o170111:o}:'.encode('ascii'))
-            with full.open('rb') as stream:
-                while chunk := stream.read(65_536):
-                    hasher.update(chunk)
-        except OSError:
-            hasher.update(b'gone')
-        hasher.update(b'\0')
-    return hasher.hexdigest()
-
-
 async def _load_views(
     root: Path,
     *,
@@ -433,37 +412,37 @@ async def _load_views(
     uncommitted_target: str,
     checkpoint_oid: str | None,
 ) -> ReviewBundle:
-    async with git_diff.temp_index(root, intent_to_add=True, timeout=git_diff.GIT_TIMEOUT, isolated=True) as index:
-        uncommitted_files, uncommitted_omitted, uncommitted_paths = await _diff_view(
-            root, uncommitted_target, index=index
-        )
-        uncommitted_marked = tuple(_mark_uncommitted(uncommitted_files, uncommitted_paths))
-        if all_target == uncommitted_target:
-            all_files, all_omitted = uncommitted_marked, uncommitted_omitted
-        else:
-            raw_all, all_omitted, _ = await _diff_view(root, all_target, index=index)
-            all_files = tuple(_mark_uncommitted(raw_all, uncommitted_paths))
-        since_snapshot = await _since_review_snapshot(
-            root, checkpoint_oid=checkpoint_oid, index=index, uncommitted_paths=uncommitted_paths
-        )
-    digest = await to_thread.run_sync(
-        partial(_hash_working_tree_delta, root, target=uncommitted_target, paths=uncommitted_paths)
+    snapshot_oid = await _snapshot_working_tree(root)
+    uncommitted_files, uncommitted_omitted, uncommitted_paths = await _diff_view(
+        root, uncommitted_target, right=snapshot_oid
+    )
+    uncommitted_marked = tuple(_mark_uncommitted(uncommitted_files, uncommitted_paths))
+    if all_target == uncommitted_target:
+        all_files, all_omitted = uncommitted_marked, uncommitted_omitted
+    else:
+        raw_all, all_omitted, _ = await _diff_view(root, all_target, right=snapshot_oid)
+        all_files = tuple(_mark_uncommitted(raw_all, uncommitted_paths))
+    since_snapshot = await _since_review_snapshot(
+        root, checkpoint_oid=checkpoint_oid, snapshot_oid=snapshot_oid, uncommitted_paths=uncommitted_paths
     )
     return ReviewBundle(
         repo_root=root,
-        all=DiffSnapshot(scope='all', files=all_files, base=base, omitted=all_omitted),
+        all=DiffSnapshot(scope='all', files=all_files, base=base, baseline=all_target, omitted=all_omitted),
         uncommitted=DiffSnapshot(
-            scope='uncommitted', files=uncommitted_marked, base='HEAD', omitted=uncommitted_omitted
+            scope='uncommitted',
+            files=uncommitted_marked,
+            base='HEAD',
+            baseline=uncommitted_target,
+            omitted=uncommitted_omitted,
         ),
         since_review=since_snapshot,
         checkpoint_oid=checkpoint_oid,
-        uncommitted_target=uncommitted_target,
-        working_tree_digest=digest,
+        snapshot_oid=snapshot_oid,
     )
 
 
 async def _since_review_snapshot(
-    root: Path, *, checkpoint_oid: str | None, index: Path, uncommitted_paths: frozenset[str]
+    root: Path, *, checkpoint_oid: str | None, snapshot_oid: str, uncommitted_paths: frozenset[str]
 ) -> DiffSnapshot:
     if checkpoint_oid is None:
         return DiffSnapshot(
@@ -471,10 +450,11 @@ async def _since_review_snapshot(
             note='No review checkpoint yet. Press Ctrl+A to mark the current state as reviewed.',
             has_checkpoint=False,
         )
-    raw_since, since_omitted, _ = await _diff_view(root, checkpoint_oid, index=index)
+    raw_since, since_omitted, _ = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
     return DiffSnapshot(
         scope='since_review',
         files=tuple(_mark_uncommitted(raw_since, uncommitted_paths)),
+        baseline=checkpoint_oid,
         omitted=since_omitted,
         has_checkpoint=True,
     )
@@ -549,11 +529,11 @@ async def _repo_root(workspace: Path) -> Path:
     )
 
 
-async def _diff_view(root: Path, target: str, *, index: Path) -> tuple[list[ReviewedFile], int, frozenset[str]]:
+async def _diff_view(root: Path, target: str, *, right: str) -> tuple[list[ReviewedFile], int, frozenset[str]]:
     result = await git_diff.diff_against(
         root,
         target,
-        index=index,
+        right=right,
         max_files=git_diff.MAX_FILES,
         max_patch_bytes=git_diff.MAX_PATCH_BYTES,
         timeout=git_diff.GIT_TIMEOUT,

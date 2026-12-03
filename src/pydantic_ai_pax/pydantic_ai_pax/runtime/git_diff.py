@@ -295,6 +295,7 @@ async def diff_against(
     workspace: Path,
     target: str,
     *,
+    right: str | None = None,
     index: Path | None = None,
     diffs: bool = True,
     max_files: int | None = None,
@@ -302,15 +303,18 @@ async def diff_against(
     timeout: float | None = None,
     isolated: bool = False,
 ) -> DiffResult:
-    """Changed files between `target` and the working tree, sorted by path and capped at `max_files`.
+    """Changed files between `target` and `right` (or the working tree when `right` is `None`).
 
-    Patch generation is restricted to the selected non-binary literal paths and streamed under a
-    `max_patch_bytes` memory budget. `DiffResult.all_paths` always holds every changed path before
-    applying `max_files`.
+    Sorted by path and capped at `max_files`. Patch generation is restricted to the selected
+    non-binary literal paths and streamed under a `max_patch_bytes` memory budget.
+    `DiffResult.all_paths` always holds every changed path before applying `max_files`.
     """
+    if right is not None and target == right:
+        return DiffResult(files=())
     file_limit = MAX_FILES if max_files is None else max_files
     byte_limit = MAX_PATCH_BYTES if max_patch_bytes is None else max_patch_bytes
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
+    targets = (target, right) if right is not None else (target,)
     listing = await git(
         workspace,
         'diff',
@@ -318,7 +322,7 @@ async def diff_against(
         '--numstat',
         '-z',
         *DIFF_OPTIONS,
-        target,
+        *targets,
         index=index,
         timeout=cmd_timeout,
         isolated=isolated,
@@ -332,7 +336,7 @@ async def diff_against(
         return DiffResult(files=tuple(selected), omitted=omitted, all_paths=all_paths)
     bodies, truncated_paths = await _fetch_patches(
         workspace,
-        target,
+        targets,
         text_paths,
         index=index,
         max_patch_bytes=byte_limit,
@@ -372,7 +376,7 @@ def _batch_paths(paths: Sequence[str]) -> list[list[str]]:
 
 async def _fetch_patches(
     workspace: Path,
-    target: str,
+    targets: tuple[str, ...],
     text_paths: Sequence[str],
     *,
     index: Path | None,
@@ -389,7 +393,7 @@ async def _fetch_patches(
             workspace,
             'diff',
             *DIFF_OPTIONS,
-            target,
+            *targets,
             '--',
             *(f':(top,literal){path}' for path in batch),
             max_bytes=remaining,

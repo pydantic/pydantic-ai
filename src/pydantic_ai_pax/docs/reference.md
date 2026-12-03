@@ -3575,27 +3575,29 @@ views inside the browser with **Ctrl+V** (or `v`):
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.
 
-Pressing **Ctrl+A** snapshots the reviewed working tree (including tracked and untracked non-ignored
-files) as Git blobs and trees in `.git/objects`, and only when files have not changed since `/diffs`
-loaded or refreshed (if they changed meanwhile, `/diffs` refreshes instead of marking unseen edits
-reviewed). For saved sessions, Pax anchors that tree under `refs/pax/reviews/<session-id>`, so it
-survives restarts and `git gc` keeps those blobs reachable until the saved session is deleted (or
-you remove the ref manually with `git update-ref -d refs/pax/reviews/<session-id>`). Unignored files
-such as a local `.env` are included in those objects; normal `git push` omits `refs/pax/reviews/*`,
-while `git push --mirror` or a refspec that pushes `refs/*` includes them. Unsaved sessions keep the
-checkpoint in memory until the conversation is saved, cleared, or closed.
+Loading or refreshing `/diffs` snapshots the working tree (including tracked and untracked
+non-ignored files) once as an immutable Git tree in `.git/objects` via a temporary index, and diffs
+all three views against that snapshot so concurrent edits never sneak into what you reviewed.
+Pressing **Ctrl+A** records that exact reviewed tree as the checkpoint and reloads, so any edits
+made while `/diffs` was open appear immediately under **Since review**. For saved sessions, Pax
+anchors the tree under `refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps
+those blobs reachable until the saved session is deleted (or you remove the ref manually with
+`git update-ref -d refs/pax/reviews/<session-id>`). Unignored files such as a local `.env` are
+included in those objects; normal `git push` omits `refs/pax/reviews/*`, while `git push --mirror`
+or a refspec that pushes `refs/*` includes them. Unsaved sessions keep the checkpoint in memory
+until the conversation is saved, cleared, or closed.
 
 Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **Enter** to save or
 **Esc** to cancel. Pressing **Ctrl+N** on a file heading or from the file list attaches a
 file-level note; saving an empty note (or pressing **Backspace**/**Delete** on an inline note row)
-removes it. When you close `/diffs` with **Esc** or **Ctrl+C**, Pax appends your notes to the
+removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your notes to the
 prompt draft with each `path:line` anchor and surrounding diff context, ready to edit or send.
 
 Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
 `k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,
 `/` (or **Ctrl+F**) searches the focused pane with **Ctrl+S**/**Ctrl+R** for next/previous match,
-**Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` and reloads on exit, and
-**Ctrl+G** refreshes the diffs in place.
+**Ctrl+E** (or `e`) opens the selected file and line in `$VISUAL` or `$EDITOR` and reloads on exit,
+and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
 ### Sandboxes: `/sandbox`
 

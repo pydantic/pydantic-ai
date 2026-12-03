@@ -28,7 +28,6 @@ from pydantic_ai_pax.runtime.diff_review import (
     load_review_bundle,
     parse_unified_diff,
     save_checkpoint,
-    save_reviewed_checkpoint,
     write_checkpoint_ref,
 )
 from pydantic_ai_pax.runtime.git_diff import GitError, run_git_bounded, split_patches
@@ -286,10 +285,10 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     assert iso_env['GIT_TERMINAL_PROMPT'] == '0' and iso_env['GIT_OPTIONAL_LOCKS'] == '0'
 
 
-async def test_uncommitted_badge_survives_display_cap_and_concurrent_edit_blocks_checkpoint(
+async def test_uncommitted_badge_survives_display_cap_and_snapshot_excludes_concurrent_edits(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Dirty badges use the uncapped uncommitted set, and concurrent edits block `save_reviewed_checkpoint`."""
+    """Dirty badges use the uncapped uncommitted set, and checkpointing `bundle.snapshot_oid` never swallows later edits."""
     git(repo, 'switch', '-q', '-c', 'feat')
     (repo / 'a1.py').write_text('one = 1\n')
     (repo / 'a2.py').write_text('two = 2\n')
@@ -307,28 +306,64 @@ async def test_uncommitted_badge_survives_display_cap_and_concurrent_edit_blocks
     assert [f.path for f in bundle.all.files] == ['z_dirty.py']
     assert bundle.all.files[0].uncommitted is True
 
-    # Editing a file after loading prevents `save_reviewed_checkpoint` from marking unseen changes reviewed.
+    # Editing a file after loading and then checkpointing `bundle.snapshot_oid` keeps the unseen edit in `since_review`.
     (repo / 'z_dirty.py').write_text('dirty = "mutated"\n')
-    deferred = await save_reviewed_checkpoint(
-        repo,
-        conversation_id='cap-badge',
-        persistent=True,
-        expected_target=bundle.uncommitted_target,
-        expected_digest=bundle.working_tree_digest,
-    )
-    assert deferred is None
-    assert git(repo, 'for-each-ref', checkpoint_ref('cap-badge')) == ''
+    saved_oid = await save_checkpoint(repo, conversation_id='cap-badge', persistent=True, tree_oid=bundle.snapshot_oid)
+    assert saved_oid == bundle.snapshot_oid
+    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('cap-badge')).strip() == bundle.snapshot_oid
 
-    refreshed = await load_review_bundle(repo, conversation_id='cap-badge', persistent=True)
-    saved_oid = await save_reviewed_checkpoint(
-        repo,
-        conversation_id='cap-badge',
-        persistent=True,
-        expected_target=refreshed.uncommitted_target,
-        expected_digest=refreshed.working_tree_digest,
-    )
-    assert saved_oid is not None
-    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('cap-badge')).strip() == saved_oid
+    reloaded = await load_review_bundle(repo, conversation_id='cap-badge', persistent=True)
+    assert [f.path for f in reloaded.since_review.files] == ['z_dirty.py']
+    assert any(entry.kind == 'add' and '"mutated"' in entry.text for entry in reloaded.since_review.files[0].lines)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlinks')
+async def test_symlinks_to_devices_do_not_hang_and_retargeting_is_detected(repo: Path) -> None:
+    """Symlinks are snapshotted by target path, so `/dev/zero` never stalls and retargeting appears in `since_review`."""
+    (repo / 'target_a.txt').write_text('same\n')
+    (repo / 'target_b.txt').write_text('same\n')
+    (repo / 'hang').symlink_to('/dev/zero')
+    (repo / 'ptr').symlink_to('target_a.txt')
+
+    initial = await load_review_bundle(repo, conversation_id='sym-1', persistent=True)
+    await save_checkpoint(repo, conversation_id='sym-1', persistent=True, tree_oid=initial.snapshot_oid)
+
+    (repo / 'ptr').unlink()
+    (repo / 'ptr').symlink_to('target_b.txt')
+    retargeted = await load_review_bundle(repo, conversation_id='sym-1', persistent=True)
+    assert [f.path for f in retargeted.since_review.files] == ['ptr']
+
+
+async def test_delete_checkpoint_skips_git_when_absent_and_handles_packed_reftable_and_worktree(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`delete_checkpoint` skips spawning Git when no checkpoint ref exists, while still deleting packed/worktree refs."""
+    # Packed refs (`git pack-refs --all`) are detected and deleted cleanly.
+    await save_checkpoint(repo, conversation_id='packed-conv', persistent=True)
+    git(repo, 'pack-refs', '--all')
+    assert not (repo / '.git' / checkpoint_ref('packed-conv')).exists()
+    await delete_checkpoint(repo, 'packed-conv')
+    assert git(repo, 'for-each-ref', checkpoint_ref('packed-conv')) == ''
+
+    # Linked worktree (`.git` file) falls through to Git and deletes its shared checkpoint ref.
+    wt = tmp_path / 'wt'
+    git(repo, 'worktree', 'add', '-q', '-b', 'wt-branch', str(wt))
+    await save_checkpoint(wt, conversation_id='wt-conv', persistent=True)
+    await delete_checkpoint(wt, 'wt-conv')
+    assert git(repo, 'for-each-ref', checkpoint_ref('wt-conv')) == ''
+
+    # When a repo has no checkpoint ref for a conversation, `delete_checkpoint` spawns no Git process at all.
+    async def fail_if_called(*args: object, **kwargs: object) -> object:
+        raise AssertionError('git should not run when no checkpoint ref exists')  # pragma: no cover
+
+    monkeypatch.setattr(git_diff, 'run_process', fail_if_called)
+    await delete_checkpoint(repo, 'never-reviewed')
+    monkeypatch.undo()
+
+    # Reftable repos (`.git/reftable`) fall through cleanly.
+    (repo / '.git' / 'reftable').mkdir()
+    await delete_checkpoint(repo, 'reftable-conv')
+    (repo / '.git' / 'reftable').rmdir()
 
 
 async def test_bounded_patch_streaming_and_literal_pathspec_omission(
@@ -350,10 +385,10 @@ async def test_bounded_patch_streaming_and_literal_pathspec_omission(
     # Multi-batch byte budget truncation marks the cut file and subsequent batches as truncated.
     monkeypatch.setattr(git_diff, 'MAX_FILES', 10)
     monkeypatch.setattr(git_diff, '_PATHSPEC_BATCH_CHARS', 25)
-    monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 220)
+    monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 300)
     capped = await load_review_bundle(repo, conversation_id='bytes-1', persistent=True)
     by_path = {f.path: f for f in capped.uncommitted.files}
-    assert by_path['b_mid.py'].truncated
+    assert by_path['b_mid.py'].truncated and by_path['b_mid.py'].lines
     assert by_path['c_next.py'].truncated and by_path['c_next.py'].note == 'Diff output exceeded size limit.'
 
     # Tiny byte cap (before the first newline) marks all selected text files truncated without crashing.
@@ -481,8 +516,9 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
     with pytest.raises(ReviewError, match='took longer than 0 seconds'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)
 
-    # Missing git binary (also covers `try_git` catching `OSError` in `delete_checkpoint`).
+    # Missing git binary (also covers `try_git` catching `OSError` in `delete_checkpoint` when a ref exists).
     monkeypatch.setattr(git_diff, 'GIT_TIMEOUT', 30.0)
+    await save_checkpoint(repo, conversation_id='x', persistent=True)
     monkeypatch.setenv('PATH', '')
     with pytest.raises(ReviewError, match='Git is not installed'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)
