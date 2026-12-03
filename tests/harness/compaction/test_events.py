@@ -201,9 +201,6 @@ async def test_an_agent_listener_can_cancel() -> None:
     assert len(result.all_messages()) == 6
 
 
-# Leftover 1: a composed compaction emits one pair, for the outer strategy.
-
-
 @dataclass
 class Counted:
     """A strategy that records its calls, and fails with `fails`."""
@@ -251,9 +248,6 @@ async def test_cancelling_a_composite_skips_every_tier(composite: Callable[[Coun
     assert recorder.kinds == ['compaction_start']
     assert counted.calls == [], 'no tier ran'
     assert summaries(result.all_messages()) == []
-
-
-# Leftover 2: a cancelled attempt does not count as a compaction.
 
 
 def requesting(*call_ids: str, focus: str | None = None) -> FunctionModel:

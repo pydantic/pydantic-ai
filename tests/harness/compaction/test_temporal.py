@@ -124,10 +124,6 @@ class _RecordEvents(AbstractCapability[None]):
         _events.append(event.event_kind)
 
 
-def _request_compaction(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-    raise NotImplementedError('a listener streams the run')
-
-
 async def _stream_request_compaction(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
@@ -145,7 +141,7 @@ class _Summary:
 
 
 composed_agent = Agent(
-    FunctionModel(_request_compaction, stream_function=_stream_request_compaction),
+    FunctionModel(stream_function=_stream_request_compaction),
     name='composed_compact_on_request',
     deps_type=type(None),
     capabilities=[
