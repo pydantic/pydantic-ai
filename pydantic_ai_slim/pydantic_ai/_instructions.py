@@ -992,7 +992,7 @@ def _split_removed_blocks(parts: Sequence[InstructionPart]) -> tuple[set[Instruc
     removed: set[InstructionId] = set()
     kept: list[InstructionPart] = []
     for part in parts:
-        if part.id is not None and part.on_change != 'append' and not part.content.strip():
+        if part.id is not None and part.on_change != 'append' and not part.content:
             removed.add(part.id)
         else:
             kept.append(part)
