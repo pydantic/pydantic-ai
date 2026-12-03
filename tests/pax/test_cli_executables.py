@@ -75,8 +75,12 @@ def test_windows_native_executable_excludes_directory_aliases(tmp_path: Path, mo
     alias.symlink_to(workspace, target_is_directory=True)
     monkeypatch.chdir(workspace)
     monkeypatch.setenv('PATH', str(alias))
+    # Model a native executable without creating or running one.
+    is_file = Mock(return_value=True)
+    monkeypatch.setattr(Path, 'is_file', is_file)
     with pytest.raises(FileNotFoundError):
         processes.native_executable('git', windows=True)
+    is_file.assert_not_called()
 
 
 @pytest.mark.parametrize('program', ['git', 'gh'])
