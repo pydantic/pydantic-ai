@@ -164,6 +164,13 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         trimmed = messages[cutoff:]
         if self.preserve_first_user_message:
             trimmed = prepend_first_user_message(messages, cutoff, trimmed)
+            # Core merges consecutive requests in the request view, so the head re-added above can
+            # carry a receipt from an earlier compaction, not just the user's original turn.
+            if trimmed and isinstance(trimmed[0], ModelRequest):
+                kept_parts = [part for part in trimmed[0].parts if not is_receipt_part(part)]
+                # Leave an all-receipt head alone: `_without_receipts` drops those wholesale.
+                if kept_parts and len(kept_parts) != len(trimmed[0].parts):
+                    trimmed = [replace(trimmed[0], parts=kept_parts), *trimmed[1:]]
         protected_tail = len(messages) - cutoff if self.keep_tokens else 0
         trimmed = reinject_pinned(messages, trimmed, protected_tail=protected_tail)
         if self.receipts:
