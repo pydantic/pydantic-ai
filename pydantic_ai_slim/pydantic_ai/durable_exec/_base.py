@@ -76,6 +76,7 @@ from pydantic_ai.models import (
 from pydantic_ai.models._continuation import mark_run_suspended
 from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
@@ -164,10 +165,12 @@ from ._toolset import (
 from ._utils import (
     CountTokensResult,
     DurableModel,
+    ResolvedOutputModeResult,
     StreamedModelRequestResult,
     agent_instrumentation_settings,
     consume_event_stream,
     managed_model_scope,
+    mark_resolved_output_mode,
     mark_streamed_before_failing,
     unwrap_model,
 )
@@ -264,6 +267,34 @@ def _framework_metadata(request: ModelRequest) -> dict[str, Any]:
     """The `__pydantic_ai__` metadata on `request`, which only the framework writes."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return namespace if is_str_dict(namespace) else {}
+
+
+def _resolved_output_mode(
+    params: ModelRequestParams, model: Model, streamed: StreamedResponse
+) -> StructuredOutputMode | None:
+    """The output mode `'auto'` resolved to in a streamed model request's unit, if the run needs to be told it.
+
+    The run replays the response against the parameters it prepares again, in which the model resolves `'auto'`. A
+    model that answers through others, like a `FallbackModel` through its candidates, leaves that to the one that
+    answers, so the mode it resolved to is handed over with the response, whether the stream completed or failed
+    partway through.
+    """
+    if (
+        params.model_request_parameters.output_mode == 'auto'
+        and not unwrap_model(model)._answers_requests_itself  # pyright: ignore[reportPrivateUsage]
+        and (output_mode := streamed.model_request_parameters.output_mode) in ('tool', 'native', 'prompted')
+    ):
+        return output_mode
+    return None
+
+
+def _with_resolved_output_mode(
+    params: ModelRequestParams, model: Model, streamed: StreamedResponse, response: ModelResponse
+) -> ModelResponse | ResolvedOutputModeResult:
+    """What a completed streamed model request's unit hands the run: `response`, with `_resolved_output_mode` if any."""
+    if (output_mode := _resolved_output_mode(params, model, streamed)) is not None:
+        return ResolvedOutputModeResult(response=response, output_mode=output_mode)
+    return response
 
 
 class _ResolvedRequestModel(NamedTuple):
@@ -2085,7 +2116,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._stamp_response(response, params.messages)
         return response
 
-    async def _model_request_stream_operation(self, params: ModelRequestParams) -> ModelResponse:
+    async def _model_request_stream_operation(
+        self, params: ModelRequestParams
+    ) -> ModelResponse | ResolvedOutputModeResult:
+        model: Model | None = None
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
         produced_output = False
@@ -2135,22 +2169,32 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 with suppress(Exception):
                     response = streamed.get()
             await self._withdraw_unreturned_response(params, response)
-            if produced_output and response is not None:
-                interrupted = self._settle_streamed_failure(error, response, params)
+            if produced_output and model is not None and streamed is not None and response is not None:
+                output_mode = _resolved_output_mode(params, model, streamed)
+                interrupted = self._settle_streamed_failure(error, response, params, output_mode)
                 if interrupted is not None:
                     return interrupted
             raise
         self._stamp_response(response, params.messages)
-        return response
+        return _with_resolved_output_mode(params, model, streamed, response)
 
     def _settle_streamed_failure(
-        self, error: BaseException, response: ModelResponse, params: ModelRequestParams
+        self,
+        error: BaseException,
+        response: ModelResponse,
+        params: ModelRequestParams,
+        output_mode: StructuredOutputMode | None,
     ) -> ModelResponse | None:
-        """Handle a stream that produced output before `error`: the interrupted response to return, or `None` to raise."""
+        """Handle a stream that produced output before `error`: the interrupted response to return, or `None` to raise.
+
+        `output_mode` is what `_resolved_output_mode` gave for the stream, which a failure carries to the run's replay.
+        """
         if isinstance(error, Exception):
             # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall back
             # from it as from a stream that failed to open, and should count the usage of what it produced.
             mark_streamed_before_failing(error, response)
+            if output_mode is not None:
+                mark_resolved_output_mode(error, output_mode)
         elif isinstance(error, asyncio.CancelledError) and response.parts and self._returns_cancelled_stream_output():
             # The run was cancelled, and waits for this result to record what the stream produced, as a stream
             # cancelled outside durable execution is recorded.

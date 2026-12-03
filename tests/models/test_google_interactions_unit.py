@@ -514,7 +514,11 @@ async def test_tool_return_files_follow_profile(
 async def test_incomplete_tool_return_with_fallback_files_gets_one_note(
     mock_model: GoogleInteractionsModel, mock_google: MockGoogle, allow_model_requests: None
 ):
-    """A partial result whose files go out of band gets the incomplete note once, not again on its file references."""
+    """A partial result whose files go out of band gets the incomplete note once, not again on its file references.
+
+    Pins the grouping of the note and the out-of-band file reference in the request body, which cassette matching
+    does not inspect.
+    """
     provider = mock_model.provider
     assert provider is not None
     model = GoogleInteractionsModel(
