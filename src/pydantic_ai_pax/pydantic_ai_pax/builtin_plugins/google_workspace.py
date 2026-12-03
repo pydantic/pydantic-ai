@@ -201,11 +201,11 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
                     messages.append(_AT_LEAST_ONE)
                 continue
             services = [name for name in SERVICES if (name in chosen) != (name == service)]
-
-            def save_services() -> None:
-                self.save(GoogleWorkspaceSettings.model_validate({**self.settings.model_dump(), 'services': services}))
-
-            await to_thread.run_sync(save_services)
+            await to_thread.run_sync(
+                lambda services=services: self.save(
+                    GoogleWorkspaceSettings.model_validate({**self.settings.model_dump(), 'services': services})
+                )
+            )
             messages.append(f'Products: {", ".join(services)}.')
 
 

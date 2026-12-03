@@ -3652,10 +3652,15 @@ A `FieldRow` with an action may set `button`, what the web UI's button for it sa
 `host.command_menu`'s actions, needs `view` and `text`'s `multiline` too.
 
 ```python
+from functools import partial
+
+from anyio import to_thread
+
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 
+_SOUND = FieldRow(key='sound', label='Sound', description='Alert sound.', default='bell')
 _ROWS = (
-    FieldRow(key='sound', label='Sound', description='Alert sound.', default='bell'),
+    _SOUND,
     FieldRow(
         key='enabled',
         label='Enabled',
@@ -3670,18 +3675,18 @@ _ROWS = (
 class Notify(Plugin[NotifySettings]):
     def settings_menu(self) -> SettingsMenu:
         source = ModelFieldSource(self.host, NotifySettings, title='Notify', rows=_ROWS)
-        return SettingsMenu(source=source, actions={'sound': self._pick_sound})
+        return SettingsMenu(source=source, actions={'sound': partial(self._pick_sound, source)})
 
-    async def _pick_sound(self, dialogs: Dialogs) -> list[str]:
+    async def _pick_sound(self, source: ModelFieldSource[NotifySettings], dialogs: Dialogs) -> list[str]:
+        current = await to_thread.run_sync(lambda: source.settings.sound)
         sound = await dialogs.choose(
             title='Notification sound',
             options=[Option(value='bell', label='Bell'), Option(value='chime', label='Chime')],
-            current=self.settings.sound,
+            current=current,
         )
         if sound is None:
             return []
-        self.host.save_settings(self.settings.model_copy(update={'sound': sound}))
-        return [f'Sound set to {sound}.']
+        return [await to_thread.run_sync(source.apply, _SOUND, sound)]
 ```
 
 When the saved settings changed, Pax loads the plugin again after the menu closes,
