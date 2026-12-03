@@ -46,7 +46,7 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, ID_LESS_TOOLSETS, SCENARIO_RUNS, Scenario
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
 from ._contracts import CASES, assert_cell_holds, contract_cases
 from ._durable_cases import (
     assert_scenario_cell,
@@ -101,7 +101,7 @@ def _case_agent(name: str) -> Agent[None, str]:
     assert calls is not None
     directory = Path(tempfile.mkdtemp(prefix=f'harness_durable_tool_io_{name}_'))
     return Agent(
-        one_call_per_response(calls.made),
+        one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*build_case(name, directory), DBOSDurability[None]()],
@@ -383,11 +383,7 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
 
 @pytest.mark.parametrize(
     'name',
-    [
-        name
-        for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and name not in ID_LESS_TOOLSETS
-    ],
+    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses

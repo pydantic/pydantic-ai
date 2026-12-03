@@ -1,8 +1,10 @@
 """Every capability case's calls, run in a Temporal workflow: `DURABLE_TEMPORAL`, half of D1.
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
-construction, and what can go wrong is around it: an id-less toolset, which Temporal refuses, and workflow code
-(hooks, instructions, workflow-side tools) that doesn't replay the way it ran. Each case in
+construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
+doesn't replay the way it ran. Every case's toolsets now carry an `id`, so an id-less toolset, which Temporal
+refuses when the agent is built, would fail the module-scoped fixture and so every case in this module, not just
+its own. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
@@ -24,7 +26,6 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -89,8 +90,6 @@ class ScenarioWorkflow:
 @dataclass
 class _Temporal:
     client: Client
-    refused: dict[str, str]
-    """Why Temporal refused the agent of each case it did."""
 
 
 def _activity_config() -> ActivityConfig:
@@ -104,23 +103,19 @@ def _activity_config() -> ActivityConfig:
 @pytest.fixture(scope='module')
 async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_Temporal]:
     """One dev server, and one worker for every case's agent, built here rather than at collection."""
-    refused: dict[str, str] = {}
     for name, case in CASES.items():
         if not (DURABLE_TEMPORAL.applies(name, case) and installed(name)):
             continue
         assert case.calls is not None
-        try:
-            _AGENTS[name] = Agent(
-                one_call_per_response(case.calls.made),
-                name=f'{name}_agent',
-                deps_type=type(None),
-                capabilities=[
-                    *build_case(name, tmp_path_factory.mktemp(name)),
-                    TemporalDurability[None](activity_config=_activity_config()),
-                ],
-            )
-        except UserError as error:
-            refused[name] = str(error)
+        _AGENTS[name] = Agent(
+            one_call_per_response(case.calls.made, case.calls.model_profile),
+            name=f'{name}_agent',
+            deps_type=type(None),
+            capabilities=[
+                *build_case(name, tmp_path_factory.mktemp(name)),
+                TemporalDurability[None](activity_config=_activity_config()),
+            ],
+        )
     for scenario in SCENARIO_RUNS:
         _AGENTS[scenario] = scenario_agent(scenario, TemporalDurability[None](activity_config=_activity_config()))
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
@@ -132,7 +127,7 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
             plugins=[AgentPlugin(agent) for agent in _AGENTS.values()],
             workflow_runner=_RUNNER,
         ):
-            yield _Temporal(client, refused)
+            yield _Temporal(client)
     _AGENTS.clear()
 
 
@@ -148,8 +143,6 @@ def _causes(error: BaseException) -> str:
 
 async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], Counter[str]]) -> list[str]:
     """How the case of `name` breaks `DURABLE_TEMPORAL`."""
-    if (refusal := temporal.refused.get(name)) is not None:
-        return [f'Temporal refuses the agent: {refusal}']
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = f'{name}-{uuid.uuid4()}'
