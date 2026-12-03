@@ -1429,6 +1429,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         **Raise** the original `error` (or a different exception) to propagate it.
         **Return** a [`ModelResponse`][pydantic_ai.messages.ModelResponse] to suppress
         the error and use the response as if the model call succeeded.
+        Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError].
         **Raise** [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to retry the model request
         with a retry prompt instead of recovering or propagating.
         **Raise** [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to make another
