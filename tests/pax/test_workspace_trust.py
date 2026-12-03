@@ -722,6 +722,13 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     home_trust = WorkspaceTrust.saved(store, home)
     assert prompt_detail(home_trust, home) == 'No keeps this folder untrusted; asked again next session.'
 
+    (home / 'AGENTS.md').write_text('Rules')
+    (home / '.mcp.json').write_text('{}')
+    assert (
+        prompt_detail(home_trust, home)
+        == 'No keeps its AGENTS.md untrusted; MCP servers still need approval; asked again next session.'
+    )
+
 
 async def test_no_in_home_folder_says_session_only(tmp_path: Path, terminal: Console) -> None:
     home = Path.home().resolve()
