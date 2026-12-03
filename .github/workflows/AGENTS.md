@@ -173,8 +173,13 @@ when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise.
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
-`CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
-use, and the inputs that turn their caches off.
+`CACHE_INPUTS` in `.github/scripts/workflow_caches.py` lists the actions such a job may use, and the
+inputs that turn their caches off.
+
+On a run that ships something, a job on the release path restores no cache, and downloads an
+artifact only by `artifact-ids`, with the `|| 'none'` fallback.
+`.github/scripts/test_release_path_caches.py` enforces this: `SHIPPING_JOBS` lists the jobs that ship
+something, and the same `CACHE_INPUTS` lists the actions a job on the path may use.
 
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
