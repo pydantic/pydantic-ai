@@ -28,12 +28,11 @@ try:
         ClientError,
         ConnectionError as BotocoreConnectionError,
         ConnectTimeoutError,
-        CredentialRetrievalError,
         HTTPClientError,
-        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from botocore.model import StructureShape
+    from botocore.response import StreamingBody
     from urllib3.exceptions import HTTPError as Urllib3HTTPError, TimeoutError as Urllib3TimeoutError
 except ImportError as _import_error:
     raise ImportError(
@@ -232,8 +231,7 @@ def _map_api_errors(
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
-    except (CredentialRetrievalError, MetadataRetrievalError) as e:
-        # `TokenRetrievalError` stays raw: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+    except _model_errors.aws_credential_retrieval_errors() as e:
         raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
@@ -337,7 +335,7 @@ class _RequestAbandoned(Exception):
 
 _CALL_HANDLERS_REGISTRATION_LOCK = Lock()
 _EXTRA_HEADERS_CONTEXT_KEY = 'pydantic_ai_extra_headers'
-_BEDROCK_CALL_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
+_BEDROCK_CALL_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens', 'InvokeModel')
 _bedrock_call_var: ContextVar[_BedrockCallState | None] = ContextVar('_bedrock_call_var', default=None)
 _BedrockCallResult = TypeVar('_BedrockCallResult', bound=Mapping[str, object])
 
@@ -401,14 +399,17 @@ async def _call_bedrock(
     # botocore blocks its thread until the provider answers or its `read_timeout` passes, so a request that's
     # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. The thread
     # then sends no further attempt (`_stop_abandoned_request`), and what it gets, like a `ConverseStream` response's
-    # open event stream, is closed rather than left open: by the thread when it sees the request was given up on, or
-    # by the request when the thread had already finished. Both may close it, which is harmless; neither can miss it.
+    # open event stream or an `InvokeModel` response's unread body, is closed rather than left open: by the thread when
+    # it sees the request was given up on, or by the request when the thread had already finished. Both may close it,
+    # which is harmless; neither can miss it.
     abandoned = threading.Event()
     results: list[_BedrockCallResult] = []
 
     def close_abandoned_result(result: Mapping[str, object]) -> None:
         if (stream := result.get('stream')) is not None:
             cast('EventStream[Any]', stream).close()
+        if isinstance(body := result.get('body'), StreamingBody):
+            body.close()
 
     def call() -> _BedrockCallResult:
         context_token = _bedrock_call_var.set(_BedrockCallState(id(client), headers, abandoned))
