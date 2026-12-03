@@ -12,6 +12,7 @@ from __future__ import annotations as _annotations
 
 import inspect
 import itertools
+import json
 from collections import Counter, defaultdict, deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Sequence
 from contextlib import (
@@ -2383,6 +2384,9 @@ class MermaidGraph:
     ):
         lines: list[str] = []
         if title:
+            # YAML treats a colon followed by a space as a mapping delimiter.
+            if ': ' in title:
+                title = json.dumps(title, ensure_ascii=False)
             lines = ['---', f'title: {title}', '---']
         lines.append('stateDiagram-v2')
         if direction is not None:

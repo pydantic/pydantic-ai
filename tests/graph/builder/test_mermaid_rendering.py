@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+import yaml
+
 from pydantic_graph import GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.graph_builder import build_mermaid_graph
 
@@ -12,6 +14,16 @@ from pydantic_graph.graph_builder import build_mermaid_graph
 @dataclass
 class SimpleState:
     counter: int = 0
+
+
+def test_render_with_title_containing_colon():
+    g = GraphBuilder()
+    g.add_edge(g.start_node, g.end_node)
+
+    title = 'Import: Phase 1'
+    _, frontmatter, _ = g.build().render(title=title).split('---\n', 2)
+
+    assert yaml.safe_load(frontmatter) == {'title': title}
 
 
 async def test_render_with_step_label():
