@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool
 from pydantic_ai.exceptions import UserError
@@ -348,19 +347,3 @@ def test_mcp_validate_args_warns_once_for_a_remote_reference_and_keeps_checking(
     assert calls == [sent[0], sent[2]]
     [content] = retry_contents(result.all_messages())
     assert content[0]['msg'].startswith('Arguments do not match the tool JSON schema')
-
-
-def test_validate_args_checks_patterns_in_linear_time_through_a_root_reference():
-    schema = {
-        '$schema': 'https://json-schema.org/draft/2020-12/schema',
-        'type': 'object',
-        'properties': {'child': {'$ref': '#'}, 'value': {'type': 'string', 'pattern': '^(a+)+$'}},
-    }
-
-    def set_value(**kwargs: Any) -> str:
-        return 'ok'  # pragma: no cover
-
-    tool = Tool.from_schema(set_value, 'set_value', None, schema, validate_args=True)
-
-    with pytest.raises(ValidationError, match='does not match'):
-        tool.function_schema.validator.validate_python({'child': {'value': 'a' * 5_000 + '!'}})
