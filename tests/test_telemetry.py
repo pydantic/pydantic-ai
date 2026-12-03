@@ -864,10 +864,15 @@ def test_own_and_standard_prefixes_are_accepted(method: str):
 def test_a_key_outside_the_namespace_raises(method: str, where: str):
     provider, exporter = _provider()
     ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
-    bad: dict[str, AttributeValue] = {'example.kind': 'x', 'acme.no_deletes_extra': 'y'}
+    bad = {'example.kind': 'x', 'acme.no_deletes_extra': 'y'}
 
     with pytest.raises(UserError) as error:
-        _record(ctx, method, bad if where == 'attributes' else {}, bad if where == 'content' else {})
+        _record(
+            ctx,
+            method,
+            dict[str, AttributeValue](bad) if where == 'attributes' else {},
+            bad if where == 'content' else {},
+        )
 
     assert str(error.value) == snapshot(
         '`AcmeNoDeletes` can only record attributes named `acme.no_deletes.*`, `gen_ai.*`, `error.*`, `exception.*`, '
