@@ -45,10 +45,20 @@ _UI_LOAD = (
     "the operator chose `manage_system_prompt='client'`, the documented opt-in"
 )
 
+_REASONING_EVENT = (
+    "the AG-UI reasoning-message start event, whose role is the constant `REASONING_MESSAGE_ROLE` (`'reasoning'`): "
+    'a UI event, not a system or developer message'
+)
 ROLE_SITES: dict[Site, str] = {
     # The operator's own prompts and what core renders from capability parts by authority.
     (CORE + '_system_prompt.py', 'resolve_system_prompts', SYSTEM_PART): (
         "the agent's own static prompts and `@agent.system_prompt` functions: operator-authored"
+    ),
+    (CORE + '_system_prompt.py', 'resolve_system_prompts#2', SYSTEM_PART): (
+        'the dynamic `@agent.system_prompt` result, with the ref it re-evaluates by: operator-authored'
+    ),
+    (CORE + '_system_prompt.py', 'resolve_system_prompts#3', SYSTEM_PART): (
+        'the result of a static `@agent.system_prompt` function, run once: operator-authored'
     ),
     (CORE + '_system_prompt.py', 'reevaluate_dynamic_system_prompts', SYSTEM_PART): (
         'a dynamic `@agent.system_prompt` function run again: operator-authored'
@@ -61,6 +71,11 @@ ROLE_SITES: dict[Site, str] = {
         "checked in this function); below it the content is framed user text, and the note is the framework's fixed "
         'wording about the frame (`_note`), naming the author by an id the operator configured'
     ),
+    (CORE + '_capability_parts.py', 'render_capability_part#2', SYSTEM_PART): (
+        "the framework's fixed note about the frame (`_note`) that precedes a capability part rendered below "
+        "'operator'; it names the author by an id the operator configured, and the part's own text is the framed user "
+        'body'
+    ),
     (CORE + '_capability_parts.py', 'lowered_instruction_statement', SYSTEM_PART): (
         "the framework's fixed 'no longer applies' note naming the capability by its configured id; the lowered "
         "block's own text goes out as a capability part at its authority, framed user text"
@@ -68,6 +83,10 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/__init__.py', '_project_instruction_state', SYSTEM_PART): (
         "restates an operator-authority instruction block mid-conversation; a block below 'operator' is "
         'handled before it, by `is_lowered_statement` and `_project_lowered_statement`'
+    ),
+    (CORE + 'models/__init__.py', '_project_instruction_state#2', SYSTEM_PART): (
+        'restates an instruction change written by a newer version of the same operator-authority instruction '
+        "state (an `InstructionDeltaPart`); a part below 'operator' is handled earlier, by `is_lowered_statement`"
     ),
     (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
         'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
@@ -90,6 +109,9 @@ ROLE_SITES: dict[Site, str] = {
         'the primitive that wraps text as a `<system>` block, escaping a `<system>` tag in the body '
         '(`neutralize_voice_tag`); its callers are the sites listed from `models/__init__.py`'
     ),
+    (CORE + '_framing.py', 'system_frame#2', SYSTEM_FRAME): (
+        'the unsealed branch of the same primitive: the `<system>` frame with the tag escaped in the body'
+    ),
     (CORE + '_framing.py', 'lookalike_note_announcement', SYSTEM_FRAME): (
         "the framework's fixed announcement of how `<system>` blocks look on this model; no interpolated content"
     ),
@@ -111,6 +133,10 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'realtime/_session.py', 'RealtimeSession._replay_instruction_changes', SYSTEM_PART): (
         'replays instruction changes this session already delivered through `_refresh_instructions`'
     ),
+    (CORE + 'realtime/_session.py', 'RealtimeSession._refresh_instructions#2', SYSTEM_FRAME): (
+        'the same changed instructions, framed as plain text for a model without system messages '
+        '(`supports_system_messages` unset)'
+    ),
     (CORE + 'realtime/_session.py', '_pending_message_text', SYSTEM_FRAME): (
         'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
         '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
@@ -131,6 +157,20 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'realtime/openai_live.py', 'OpenAILiveConnection._send_text', ROLE_LITERAL): (
         "the `developer` role only for `SystemPromptText` (the operator's); typed text is a user message"
     ),
+    (CORE + 'realtime/openai.py', 'OpenAIRealtimeConnection._send_text', ROLE_LITERAL): (
+        "the role is `'system'` only when `send` passes `SystemPromptText` (the operator's mid-session prompt), and "
+        "`'user'` for other text"
+    ),
+    (CORE + 'realtime/_openai_protocol.py', '_message_item', ROLE_LITERAL): (
+        "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
+    ),
+    (CORE + 'realtime/google.py', '_seed_turns', ROLE_LITERAL): (
+        "`'user'` for a request and `'model'` for a response: seeded system prompts are wrapped as framed user text "
+        '(`wrap_seeded_system_prompts`)'
+    ),
+    (CORE + 'realtime/openai_live.py', '_seed_item', ROLE_LITERAL): (
+        "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
+    ),
     (CORE + 'realtime/google.py', 'GoogleRealtimeModel._config', SYSTEM_CHANNEL): (
         "the session's instructions, resolved from the agent and left without capabilities below 'operator'"
     ),
@@ -138,6 +178,12 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._append_model_request_turns', ROLE_LITERAL): (
         'the mid-conversation `system` entries, built from `SystemPromptPart`s, request-scoped prompts and an '
         'effort change: ' + _MAPS_PREPARED
+    ),
+    (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._append_model_request_turns#2', ROLE_LITERAL): (
+        'a `system` entry with no content that carries a reasoning-effort change: no text'
+    ),
+    (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._append_model_request_turns#3', ROLE_LITERAL): (
+        'the request-scoped prompts, resent with every request: ' + _MAPS_PREPARED
     ),
     (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._messages_create_params', SYSTEM_CHANNEL): _SENDS_PREPARED,
     (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._count_message_tokens', SYSTEM_CHANNEL): (
@@ -175,6 +221,19 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_model_request', ROLE_LITERAL): (
         _MAPS_PREPARED
     ),
+    (CORE + 'models/openai/_chat_model.py', 'system_prompt_message#2', ROLE_LITERAL): (
+        'the same helper, building the system message for the default role: its callers pass a prepared '
+        '`SystemPromptPart` or an instruction'
+    ),
+    (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._responses_text_config', ROLE_LITERAL): (
+        "`role` is the profile's `openai_system_prompt_role`; the content is the agent's instructions, moved into an "
+        'input message so a `json_object` request can name JSON: operator-resolved, the same text as the top-level '
+        '`instructions`'
+    ),
+    (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._relocate_instructions', ROLE_LITERAL): (
+        "`role` is the profile's `openai_system_prompt_role`; moves the agent's instruction parts into leading input "
+        'messages, the same text that would go in the top-level `instructions`'
+    ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_additional_tools', ROLE_LITERAL): (
         '`developer` role for an `additional_tools` item: tool definitions, which are operator configuration and carry '
         'no free text'
@@ -182,6 +241,23 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/openai_decisions.py', '_Conversation._request_part', ROLE_LITERAL): (
         "a decision question's conversation: `SystemPromptPart`s that `prepare_messages` rendered, and "
         "`developer` for harness retry feedback (the application's fixed no-output text only)"
+    ),
+    (CORE + 'models/openai_decisions.py', '_Conversation._message', ROLE_LITERAL): (
+        "the one helper that appends a decision conversation message; its callers pass `'system'` for a prepared "
+        "`SystemPromptPart`, `'developer'` for harness retry feedback and `'assistant'` for the model's own text"
+    ),
+    (CORE + 'models/openai_decisions.py', '_Conversation._request_part#2', ROLE_LITERAL): (
+        "`developer` for harness retry feedback: the application's fixed no-output text only"
+    ),
+    (CORE + 'models/instrumented.py', 'InstrumentationSettings._request_otel_messages', ROLE_LITERAL): (
+        'builds the OTel record of a request that observers read; nothing here is sent to the model'
+    ),
+    (CORE + 'models/xai.py', 'XaiModel._map_builtin_tool_return_part', ROLE_LITERAL): (
+        "`role=ROLE_TOOL` with the tool's encrypted content: a tool message, never a system or developer one"
+    ),
+    (CORE + 'mcp.py', 'MCPToolset.get_prompt', ROLE_LITERAL): (
+        "relays an MCP server's prompt messages with the `user` or `assistant` role the server set (the MCP "
+        'protocol has no system role); the result is returned to the caller, not sent to the model by the library'
     ),
     (CORE + 'models/openrouter.py', 'OpenRouterModel._map_model_settings_delta', ROLE_LITERAL): (
         'a `system` entry with empty content that carries a reasoning-effort setting: no text'
@@ -192,8 +268,14 @@ ROLE_SITES: dict[Site, str] = {
         "dumps harness `'no_output'` feedback in its system voice for the UI client; a client's system messages are "
         "dropped on the way back unless the operator chose `manage_system_prompt='client'`"
     ),
+    (CORE + 'ui/ag_ui/_thinking_0_11.py', 'handle_thinking_start', ROLE_LITERAL): _REASONING_EVENT,
+    (CORE + 'ui/ag_ui/_thinking_0_11.py', 'handle_thinking_delta', ROLE_LITERAL): _REASONING_EVENT,
+    (CORE + 'ui/ag_ui/_thinking_0_11.py', 'handle_thinking_end', ROLE_LITERAL): _REASONING_EVENT,
     (CORE + 'ui/ag_ui/_adapter.py', '_load_system_message', SYSTEM_PART): _UI_LOAD,
     (CORE + 'ui/vercel_ai/_adapter.py', 'VercelAIAdapter._dump_request_message', ROLE_LITERAL): _UI_DUMP,
+    (CORE + 'ui/vercel_ai/_adapter.py', 'VercelAIAdapter._dump_request_ui_messages', ROLE_LITERAL): (
+        'wraps the segments `_dump_request_message` produced, a `system` one included, as UI messages: ' + _UI_DUMP
+    ),
     (CORE + 'ui/vercel_ai/_adapter.py', '_load_system_message', SYSTEM_PART): _UI_LOAD,
     # Harness.
     (HARNESS + 'browser_use/_model.py', '_map_messages', SYSTEM_PART): (
@@ -213,6 +295,8 @@ ROLE_SITES: dict[Site, str] = {
     ),
 }
 """Every site the scan finds, with the reason it is safe, which a reviewer can check against the code.
+
+A function with several sites of one kind lists them as `function`, `function#2`, `function#3`, in source order.
 
 A reason says which text reaches the site and why only the operator's does, or what else makes it harmless. Start
 it with `KNOWN: <issue>` for a site where text below `'operator'` is known to reach the system voice, and with
@@ -254,6 +338,15 @@ def test_every_role_site_has_a_reason():
         ("def f():\n    return EasyInputMessageParam(role='developer', content=x)", {('m.py', 'f', ROLE_LITERAL)}),
         ('def f():\n    return ChatCompletionSystemMessageParam(content=x)', {('m.py', 'f', ROLE_LITERAL)}),
         ('def f():\n    return system(x)', {('m.py', 'f', ROLE_LITERAL)}),
+        ('def f(role):\n    return EasyInputMessageParam(role=role, content=x)', {('m.py', 'f', ROLE_LITERAL)}),
+        ("def f(role):\n    return {'role': role}", {('m.py', 'f', ROLE_LITERAL)}),
+        ("def f():\n    return {'role': 'user'}", set[Site]()),
+        ("def f():\n    return g(role='assistant')", set[Site]()),
+        (
+            'def f():\n    a = SystemPromptPart("x")\n    return [a, SystemPromptPart("y")]',
+            {('m.py', 'f', SYSTEM_PART), ('m.py', 'f#2', SYSTEM_PART)},
+        ),
+        ("def f():\n    return ChatSystemMessage(role='system', content=x)", {('m.py', 'f', ROLE_LITERAL)}),
         ("class C:\n    def f(self):\n        return self.m('system', x)", {('m.py', 'C.f', ROLE_LITERAL)}),
         ('def f():\n    return client.create(system=prompt)', {('m.py', 'f', SYSTEM_CHANNEL)}),
         ('def f():\n    return client.create(system=params.system)', {('m.py', 'f', SYSTEM_CHANNEL)}),
