@@ -3332,6 +3332,7 @@ async def test_model_step_config_timeout_seconds(dbos: DBOS) -> None:
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         attempts.append(1)
+        # real-wait: the sleep must outlast the step's 0.1s timeout for the timeout to fire
         await asyncio.sleep(1)
         # The step times out during the sleep, so the response after it is never returned.
         return ModelResponse(parts=[TextPart('answered')])  # pragma: no cover
