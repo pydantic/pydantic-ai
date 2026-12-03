@@ -481,7 +481,6 @@ The same holds for the model's turn when the capability's model request hooks wr
 
 - A hook that raises [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] with a response, an `after_model_request` that returns a different response or changes the parts of the one it was given, a `wrap_model_request` that returns anything but its handler's response or changes its parts, and an `on_model_request_error` that returns a response each raise `UserError`. Such a capability can still inspect the response, raise an error, or hand on what its handler returned.
 - A part its `before_model_request` or `prepare_model_request` adds to `request_context.messages` directly, or its `wrap_model_request` adds before calling its handler, or one either changes there in place, is held as if it had enqueued it.
-- A typed tool return it received, such as a tool search result, can have its `content` changed there, which is tool output whoever writes it. Changing its type or any other field, or adding one it didn't receive, raises `UserError`.
 - Adding or changing a `ModelResponse` there, or the instructions in `request_context.model_request_parameters`, raises `UserError`. Removing messages, or copying them, adds nothing.
 - A [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] it raises from one of these hooks sends its message as the capability's own text, as retry feedback it enqueues does: plain user text at `'user'`, and data at `'none'`.
 
