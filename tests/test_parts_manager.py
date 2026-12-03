@@ -1192,16 +1192,34 @@ def test_tool_call_args_delta_with_unmapped_vendor_id_attaches_by_tool_call_id()
     args for a call that was introduced under a different index (or by a second choice entry).
     The manager has no part for that index, so without a `tool_call_id` fallback the delta becomes
     an orphan `ToolCallPartDelta` that `get_parts()` excludes, and the call silently keeps `{}`.
+    No recorded stream re-indexes a call mid-stream (the shape is hardening, see #14620), so this
+    pins the manager's fallback directly rather than through a cassette.
     """
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
 
     event = manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
     assert isinstance(event, PartStartEvent)
     assert event.part == ToolCallPart(tool_name='get_weather', tool_call_id='call_1')
+    event = manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_time', args=None, tool_call_id='call_2')
+    assert isinstance(event, PartStartEvent)
 
-    for args in ('{"city":', '"Paris"}'):
+    events = [
         manager.handle_tool_call_delta(vendor_part_id=7, args=args, tool_call_id='call_1')
+        for args in ('{"city":', '"Paris"}')
+    ]
 
+    # Both deltas land on `call_1` (part 0), not on the latest call, and the events point at that part.
+    assert events == snapshot(
+        [
+            PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"city":', tool_call_id='call_1')),
+            PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='"Paris"}', tool_call_id='call_1')),
+        ]
+    )
+    # A delta for the later call skips past `call_1` to its own part.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_2') == snapshot(
+        PartDeltaEvent(index=1, delta=ToolCallPartDelta(args_delta='{}', tool_call_id='call_2'))
+    )
     assert manager.get_parts() == [
-        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_1')
+        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
     ]

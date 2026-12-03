@@ -495,12 +495,12 @@ class ModelResponsePartsManager:
                     ToolCallPart, NativeToolCallPart, ToolCallPartDelta
                 )
         else:
-            # vendor_part_id is provided, so look up the corresponding part or delta. A delta can
+            # vendor_part_id is provided, so look up the corresponding part or delta. An args delta can
             # arrive under an index the manager never saw (a second choice entry, or a provider that
             # re-indexes a call mid-stream), so fall back to the `tool_call_id` the delta carries.
             # Without the fallback the args would land on an orphan `ToolCallPartDelta` that
             # `get_parts()` excludes, and the call would silently keep empty args.
-            part_index = self._part_index_for_delta(vendor_part_id, tool_call_id)
+            part_index = self._part_index_for_delta(vendor_part_id, tool_name, tool_call_id)
             if part_index is not None:
                 existing_part = self._parts[part_index]
                 if not isinstance(existing_part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart):
@@ -688,11 +688,20 @@ class ModelResponsePartsManager:
             self._vendor_id_to_part_index[vendor_part_id] = new_part_index
         return PartStartEvent(index=new_part_index, part=part)
 
-    def _part_index_for_delta(self, vendor_part_id: VendorId, tool_call_id: str | None) -> int | None:
-        """Find the part a delta belongs to, by vendor index and then by `tool_call_id`."""
+    def _part_index_for_delta(
+        self, vendor_part_id: VendorId, tool_name: str | None, tool_call_id: str | None
+    ) -> int | None:
+        """Find the part a delta belongs to, by vendor index and then, for a nameless delta, by `tool_call_id`.
+
+        A delta that names a tool starts a new call, so it never falls back. A part found by `tool_call_id` is
+        mapped to `vendor_part_id` too, so the call's later deltas on that index are a dict lookup rather than
+        another scan.
+        """
         part_index = self._vendor_id_to_part_index.get(vendor_part_id)
-        if part_index is None and tool_call_id is not None:
-            return self._part_index_for_tool_call_id(tool_call_id)
+        if part_index is None and tool_name is None and tool_call_id is not None:
+            part_index = self._part_index_for_tool_call_id(tool_call_id)
+            if part_index is not None:
+                self._vendor_id_to_part_index[vendor_part_id] = part_index
         return part_index
 
     def _part_index_for_tool_call_id(self, tool_call_id: str) -> int | None:
