@@ -28,6 +28,7 @@ USAGE = 'Usage: /plan [on|off|status]'
 SUBCOMMANDS = ('on', 'off', 'status')
 
 HEADER = 'Approve plan?'
+PROMPT = 'Approve this plan to leave plan mode and begin implementing it.'
 APPROVE = 'Approve and start implementing'
 REVISE = 'Keep planning'
 EXTERNALLY_MANAGED = 'This agent manages plan mode itself; /plan cannot override it.'
@@ -68,8 +69,8 @@ def plan_summary_shown_in_full(request: PlanApprovalRequest) -> bool:
 
 def _question_text(request: PlanApprovalRequest) -> str:
     if request.summary:
-        return printable(f'{request.reason}\n\n{request.summary}')
-    return printable(request.reason)
+        return printable(f'{PROMPT}\n\n{request.summary}')
+    return PROMPT
 
 
 def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:

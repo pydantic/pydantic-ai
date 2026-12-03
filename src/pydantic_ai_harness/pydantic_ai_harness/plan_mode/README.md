@@ -30,7 +30,7 @@ from pydantic_ai_harness.plan_mode import (
 
 
 async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
-    answer = input(f'{request.reason}\n{request.summary}\nApprove? [y/N] ')
+    answer = input(f'Approve plan?\n{request.summary}\n[y/N] ')
     return PlanApprovalDecision(approved=answer.lower() == 'y')
 
 

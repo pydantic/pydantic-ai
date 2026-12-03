@@ -56,7 +56,6 @@ DEFAULT_PLAN_MODE_INSTRUCTIONS = (
 """Default instructions stated while plan mode is active."""
 
 _PlanAction = Literal['write', 'command', 'delegate', 'exit']
-_PLAN_APPROVAL_REASON = 'Approve this plan to leave plan mode and begin implementing it.'
 _FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
 _APPROVED_KEY = 'plan_mode_approved'
 
@@ -70,7 +69,6 @@ _ANY_RUN = _AnyRun()
 
 class _PlanAsked(BaseModel):
     summary: str
-    reason: str
 
 
 class _PlanAskedMetadata(BaseModel):
@@ -94,9 +92,6 @@ class PlanApprovalRequest:
 
     summary: str
     """The plan summary the model passed to `exit_plan_mode`, empty when omitted."""
-
-    reason: str
-    """Short prompt explaining what approving does."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -126,7 +121,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS
     """Instructions stated while plan mode is active, appended and withdrawn without rewriting earlier history."""
 
-    on_approve: Callable[[RunContext[AgentDepsT]], object] | None = None
+    on_approve: Callable[[RunContext[AgentDepsT]], None | Awaitable[None]] | None = None
     """Optional sync or async callback run when `exit_plan_mode` is approved."""
 
     id: str | None = 'plan_mode'
@@ -326,7 +321,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         *,
         planning: bool | Planning[AgentDepsT] = True,
         instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS,
-        on_approve: Callable[[RunContext[AgentDepsT]], object] | None = None,
+        on_approve: Callable[[RunContext[AgentDepsT]], None | Awaitable[None]] | None = None,
         id: str | None = 'plan_mode',
     ) -> None:
         """Build `PlanMode`, optionally bundling `Planning` alongside the read-only guard.
@@ -368,10 +363,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
 
 def _plan_approval_required(args: dict[str, Any]) -> ApprovalRequired:
     summary = args.get('summary')
-    asked = _PlanAsked(
-        summary=summary.strip() if isinstance(summary, str) else '',
-        reason=_PLAN_APPROVAL_REASON,
-    )
+    asked = _PlanAsked(summary=summary.strip() if isinstance(summary, str) else '')
     return ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
 
 
@@ -506,7 +498,7 @@ def plan_approval_requests(requests: DeferredToolRequests) -> list[PlanApprovalR
             asked = _PlanAskedMetadata.model_validate(requests.metadata.get(call.tool_call_id)).plan_mode
         except ValidationError:
             continue
-        found.append(PlanApprovalRequest(call=call, summary=asked.summary, reason=asked.reason))
+        found.append(PlanApprovalRequest(call=call, summary=asked.summary))
     return found
 
 

@@ -62,6 +62,7 @@ from pydantic_ai_pax.runtime.permissions import (
 from pydantic_ai_pax.runtime.plan_mode import (
     APPROVE,
     EXTERNALLY_MANAGED,
+    PROMPT,
     REVISE,
     SUBCOMMANDS,
     USAGE,
@@ -132,7 +133,6 @@ def _plan_request(summary: str = '1. Inspect code\n2. Write tests') -> PlanAppro
     return PlanApprovalRequest(
         call=ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': summary}, tool_call_id='plan-call-1'),
         summary=summary,
-        reason='Approve this plan to leave plan mode and begin implementing it.',
     )
 
 
@@ -281,7 +281,7 @@ async def test_plan_approval_question_and_decisions() -> None:
 
     empty = _plan_request('')
     assert plan_summary_shown_in_full(empty) is True
-    assert plan_approval_question(empty).questions[0].question == empty.reason
+    assert plan_approval_question(empty).questions[0].question == PROMPT
 
     long_summary = 'x' * 700
     long_req = _plan_request(long_summary)
@@ -364,7 +364,7 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
     # `ask_call_approvals` skips `exit_plan_mode` requests held by `PlanMode`.
     held_plan = DeferredToolRequests(
         approvals=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 's'}, tool_call_id='p1')],
-        metadata={'p1': {'plan_mode': {'summary': 's', 'reason': 'Approve?'}}},
+        metadata={'p1': {'plan_mode': {'summary': 's'}}},
     )
     assert await ask_call_approvals(held_plan, lambda _call: _fail_call()) is None
 
