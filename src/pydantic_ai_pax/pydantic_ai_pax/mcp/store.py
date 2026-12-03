@@ -109,15 +109,9 @@ class MCPStore:
         self.save(data.model_copy(update={'servers': {k: v for k, v in data.servers.items() if k != name}}))
         return True
 
-    def project_files(self, *, include_shadowed: bool = False) -> list[Path]:
-        """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`).
-
-        With `include_shadowed=True`, also includes any `.clai/mcp_servers.json` shadowed by `.pax/mcp_servers.json`.
-        """
-        if not include_shadowed:
-            return list(self._project_files())
-        found = (find_project_file(self.workspace, name) for names, _ in _MCP_SOURCES for name in names)
-        return list(dict.fromkeys(path for path in found if path is not None))
+    def project_files(self) -> list[Path]:
+        """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`)."""
+        return list(self._project_files())
 
     def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
         found = ((find_project_file(self.workspace, names), model) for names, model in _MCP_SOURCES)
@@ -155,6 +149,18 @@ class MCPStore:
             trusted = {k: v for k, v in data.trusted_projects.items() if k not in keys}
             self.save(data.model_copy(update={'trusted_projects': trusted}))
         return revoked
+
+    def revoke_project_files(self) -> list[Path]:
+        """Withdraw acceptance for every active or shadowed project MCP file for `workspace`; the paths that had it."""
+        candidates: list[Path] = []
+        for names, _ in _MCP_SOURCES:
+            for name in names:
+                found = find_project_file(self.workspace, name)
+                if found is None:
+                    continue
+                root = found.parents[len(name.parts) - 1]
+                candidates.extend(root / other for other in names)
+        return self.revoke(*dict.fromkeys(candidates))
 
     def review(self, path: Path) -> str:
         """A project file's text, to read before trusting it, or why it cannot be read."""

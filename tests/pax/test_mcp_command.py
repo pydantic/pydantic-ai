@@ -619,6 +619,15 @@ async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
     pax_file.unlink()
     assert store.project_servers() == {}
 
+    # Revoking also clears an approved `.clai/` file removed during migration, so restoring it later requires trust again.
+    store.trust(legacy)
+    legacy.unlink()
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert str(legacy) in await command(['trust', 'revoke'])
+    pax_file.unlink()
+    legacy.write_text(legacy_json)
+    assert store.project_servers() == {}
+
     # A nested `.pax/` shadowing an ancestor `.clai/` also clears the ancestor approval on `/mcp trust revoke`.
     store.trust(legacy)
     nested = repo / 'sub'
