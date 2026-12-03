@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -200,28 +201,112 @@ class Launch:
     cwd: Path
 
 
+@dataclass
+class VibeLaunch:
+    """One Vibe launch: its command, its parsed `config.toml`, its environment and its system prompt."""
+
+    args: list[str]
+    config: dict[str, object]
+    env: dict[str, str]
+    system_prompt: str
+
+
+@dataclass
+class VibeRun:
+    """What one fake Vibe run writes: its stream entries, its `export.json`, the failed model call its journal records,
+    and the error its process raises."""
+
+    entries: Sequence[Mapping[str, object]]
+    export: Mapping[str, object] | None
+    failed: Mapping[str, object] | None = None
+    error: BaseException | None = None
+
+
+VIBE_SESSION = '9fddb4e6-f0b8-3529-e048-567f820b111a'
+VIBE_ANSWER: dict[str, object] = {
+    'type': 'message',
+    'role': 'assistant',
+    'generationStatus': 'completed',
+    'outcome': {'type': 'committed'},
+    'content': [{'type': 'text', 'text': '{}'}],
+}
+VIBE_READ: dict[str, object] = {'type': 'effect', 'detail': {'toolName': 'file_system.read_file'}}
+
+
+def vibe_export(steps: int, outcome: str = 'finished') -> dict[str, object]:
+    """The `export.json` of a Vibe 3.2.0 run that made `steps` model calls; 35 tokens, 20 of them cached input."""
+    usage = {'input_tokens': 30, 'output_tokens': 5, 'cached_input_tokens': 20, 'total_tokens': 35}
+    return {'outcome': outcome, 'session_id': VIBE_SESSION, 'steps': steps, 'usage': usage}
+
+
+def vibe_failure(status: int | None, code: str | None) -> dict[str, object]:
+    """The journal record of a model call Vibe 3.2.0 failed with HTTP `status` and Mistral's `code`.
+
+    A 402 from https://api.mistral.ai/v1/chat/completions recorded `{"code": "model_billing_denied", "details":
+    {"apiErrorCode": "2304", "exceptionType": "SDKError", "httpStatus": 402, "reason": "billing_vibe_budget_exhausted",
+    ...}}`; a 429 and a 503 recorded `model_stream_failed` with their status and code.
+    """
+    details: dict[str, object] = {'exceptionType': 'SDKError' if status else 'ConnectError'}
+    if status is not None:
+        details['httpStatus'] = status
+    if code is not None:
+        details['apiErrorCode'] = code
+    error = {'code': 'model_billing_denied' if status == 402 else 'model_stream_failed', 'details': details}
+    return {'type': 'action_result', 'payload': {'result': {'type': 'completion_failed', 'error': error}}}
+
+
+def _write_lines(stdout: object, lines: Sequence[Mapping[str, object] | str | bytes]) -> None:
+    assert isinstance(stdout, io.TextIOBase)
+    # OpenCode writes bytes to the stream's descriptor, so an event can be invalid UTF-8.
+    encoded = [
+        line if isinstance(line, bytes) else (line if isinstance(line, str) else json.dumps(line)).encode()
+        for line in lines
+    ]
+    os.write(stdout.fileno(), b''.join(line + b'\n' for line in encoded))
+
+
+def _fake_vibe(run: VibeRun, args: list[str], env: dict[str, str], stdout: object) -> subprocess.CompletedProcess[str]:
+    home = Path(env['VIBE_HOME'])
+    _write_lines(stdout, run.entries)
+    if run.export is not None:
+        (home / 'run').mkdir(exist_ok=True)
+        (home / 'run' / 'export.json').write_text(json.dumps(run.export), encoding='utf-8')
+    if run.failed is not None:
+        journal = home / 'run' / 'session' / 'journal'
+        journal.mkdir(parents=True, exist_ok=True)
+        (journal / '0000000000000001.jsonl').write_text(json.dumps(run.failed) + '\n', encoding='utf-8')
+    if run.error is not None:
+        raise run.error
+    return subprocess.CompletedProcess(args, 0)
+
+
 def fake_opencode(
-    monkeypatch: pytest.MonkeyPatch, *runs: tuple[Sequence[Mapping[str, object] | str | bytes], BaseException | None]
+    monkeypatch: pytest.MonkeyPatch,
+    *runs: tuple[Sequence[Mapping[str, object] | str | bytes], BaseException | None] | VibeRun,
+    vibe: list[VibeLaunch] | None = None,
 ) -> list[Launch]:
-    """Make each OpenCode launch write its event lines and then raise its error, recording each launch."""
+    """Make each OpenCode launch write its event lines and then raise its error, recording each launch.
+
+    A `VibeRun` is a Vibe launch's run instead, which `vibe` records.
+    """
     invoked: list[Launch] = []
+    vibe_invoked = [] if vibe is None else vibe
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         env = TypeAdapter(dict[str, str]).validate_python(kwargs['env'])
+        run = runs[len(invoked) + len(vibe_invoked)]
+        if isinstance(run, VibeRun):
+            home = Path(env['VIBE_HOME'])
+            config = tomllib.loads((home / 'config.toml').read_text(encoding='utf-8'))
+            vibe_invoked.append(VibeLaunch(args, config, env, (home / 'system-prompt.md').read_text(encoding='utf-8')))
+            return _fake_vibe(run, args, env, kwargs['stdout'])
         config = (Path(env['XDG_CONFIG_HOME']) / 'opencode' / 'opencode.json').read_text(encoding='utf-8')
         prompt, timeout = kwargs['input'], TypeAdapter(float | None).validate_python(kwargs['timeout'])
         assert isinstance(prompt, str)
         cwd = TypeAdapter(Path).validate_python(kwargs['cwd'])
         invoked.append(Launch(args, OpenCodeConfig.model_validate_json(config), env, prompt, timeout, cwd))
-        events, error = runs[len(invoked) - 1]
-        stdout = kwargs['stdout']
-        assert isinstance(stdout, io.TextIOBase)
-        # OpenCode writes bytes to the stream's descriptor, so an event can be invalid UTF-8.
-        lines = [
-            event if isinstance(event, bytes) else (event if isinstance(event, str) else json.dumps(event)).encode()
-            for event in events
-        ]
-        os.write(stdout.fileno(), b''.join(line + b'\n' for line in lines))
+        events, error = run
+        _write_lines(kwargs['stdout'], events)
         if error is not None:
             raise error
         return subprocess.CompletedProcess(args, 0)
@@ -713,7 +798,7 @@ def review_on(
     """Run the fallback chain with `configured_chain` and `matrix_index`, appending each run to `attempts`; return the
     provider that served."""
     _, provider = douwebot_opencode_run.run_with_fallback(
-        lambda command, env, stream: subprocess.run(
+        lambda command, env, stream, _provider: subprocess.run(
             command, input='', text=True, cwd=review_env.parent, env=env, stdout=stream, check=True, timeout=None
         ),
         agent='reviewer',
@@ -777,6 +862,44 @@ def test_zen_free_tier_refusal_hands_the_run_on(review_env: Path, monkeypatch: p
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
 
 
+def test_retired_model_hands_the_run_on(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A link whose model the provider has retired answers 410 before its first step, and the next link serves."""
+    gone = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': 410}}]
+    invoked = fake_opencode(monkeypatch, (gone, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': GO_HY4.model, 'secret': 'OPENCODE_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    assert review_on(review_env, json.dumps(chain)) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], GO_HY4)
+    assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
+    go_hy4 = f'{GO_HY4.model} on {GO_HY4.plan}'
+    assert capsys.readouterr().out == (
+        f'OpenCode run on {go_hy4} failed with error type provider.invalid-request, status 410.\n'
+        f'{GO_HY4.model} is no longer served (status 410); retrying on {GLM} on {ZAI.plan}.\n'
+        f'OpenCode run served by {GLM} on {ZAI.plan}.\n'
+    )
+
+
+def test_a_retired_model_after_a_step_ends_the_chain(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 410 after the run took steps is not a retired model refusing it, so the chain stops there."""
+    gone_late = [*FINISHED, {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': 410}}]
+    invoked = fake_opencode(monkeypatch, (gone_late, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': GO_HY4.model, 'secret': 'OPENCODE_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
+def test_a_410_of_another_type_ends_the_chain(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a 410 that OpenCode types `provider.invalid-request` reads as a model the provider no longer serves."""
+    other = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.internal', 'status': 410}}]
+    invoked = fake_opencode(monkeypatch, (other, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': GLM, 'secret': 'ZAI_API_KEY'}, {'model': ZEN_HY4.model, 'secret': None}]
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
 def test_coding_plan_rate_limit_after_a_step_restarts_the_review_on_the_next_link(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -805,59 +928,110 @@ def test_coding_plan_rate_limit_after_a_step_restarts_the_review_on_the_next_lin
     )
 
 
-MISTRAL_DEEPSEEK = replace(MISTRAL, declares_model=True)
-MISTRAL_LOG = f'OpenCode run on {MISTRAL.model} on {MISTRAL.plan}'
+MISTRAL_LOG = f'Vibe run on {MISTRAL.model} on {MISTRAL.plan}'
 MISTRAL_THEN_GLM = json.dumps(
     [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
 )
 
 
-CAPACITY = 'Not enough capacity available for this request, please retry later.'
+def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
+    """The Vibe run names `model` in its own config, enables only `read_file`, approves nothing, loads nothing from the
+    checkout, sends no telemetry, and holds only the Mistral key."""
+    args = launch.args
+    name = model.partition('/')[2]
+    # DeepSeek V4.1 Flash on Mistral reasons only when asked to, so its runs ask for high effort.
+    thinking = {'thinking': 'high'} if name == 'deepseek-v4-1-flash-1017' else {}
+    assert args[: args.index('--enabled-tools')] == [
+        'vibe',
+        '--prompt',
+        '--output',
+        'streaming',
+        '--output-dir',
+        f'{launch.env["VIBE_HOME"]}/run',
+        '--system-prompt-file',
+        f'{launch.env["VIBE_HOME"]}/system-prompt.md',
+    ]
+    assert [args[index + 1] for index, arg in enumerate(args) if arg == '--enabled-tools'] == ['read_file']
+    assert not {'--trust', '--add-dir', '--auto-approve', '--yolo', '--approval-policy', '--agent'} & set(args)
+    assert args[args.index('--model') + 1] == 'review'
+    assert launch.config == {
+        'active_model': 'review',
+        'enable_telemetry': False,
+        'enable_update_checks': False,
+        'enable_auto_update': False,
+        'enable_model_catalog': False,
+        'enable_builtin_models': False,
+        'enable_connectors': False,
+        'enable_mcp': False,
+        'enable_subagents': False,
+        'enable_background_processes': False,
+        'enable_pr_monitoring': False,
+        'enable_notifications': False,
+        'outside_workdir': 'deny',
+        'include_commit_signature': False,
+        'include_project_context': False,
+        'experiments': {'enable': False},
+        'session_logging': {'generate_titles': False},
+        'models': [{'name': name, 'provider': 'mistral', 'alias': 'review', **thinking}],
+    }
+    assert 'read_file' in launch.system_prompt
+    assert launch.env == {
+        'HOME': str(Path(launch.env['VIBE_HOME']).parent),
+        'PATH': os.environ['PATH'],
+        'VIBE_HOME': launch.env['VIBE_HOME'],
+        'MISTRAL_API_KEY': 'mistral-key',
+    }
 
 
-def mistral_error(kind: str, status: int, code: str, name: str, message: str) -> dict[str, object]:
-    """The `error` OpenCode 2.2.5 writes for a Mistral response whose body carries Mistral's `code` and error `name`.
-
-    Mistral's chat completions endpoint answers an error with a flat body: on 2026-11-29, a request to
-    https://api.mistral.ai/v1/chat/completions for model `no-such-model` returned 400 with `{"object": "error",
-    "message": "Invalid model: no-such-model", "type": "invalid_model", "param": null, "code": "1500",
-    "raw_status_code": 400}`. See https://docs.mistral.ai/resources/error-glossary
-    """
-    body = json.dumps({'object': 'error', 'message': message, 'type': name, 'param': None, 'code': code})
-    return {'type': kind, 'message': message, 'status': status, 'response': {'body': body}}
+def test_vibe_link_serves_a_configured_chain(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Mistral link runs on Vibe with the entry's model, and its usage comes from Vibe's export."""
+    vibe: list[VibeLaunch] = []
+    fake_opencode(monkeypatch, VibeRun([VIBE_READ, VIBE_ANSWER], vibe_export(2)), vibe=vibe)
+    attempts: list[douwebot_opencode_run.Attempt] = []
+    chain = json.dumps([{'model': 'mistral/devstral-3', 'secret': 'MISTRAL_API_KEY'}])
+    assert review_on(review_env, chain, attempts=attempts) == replace(
+        MISTRAL, model='mistral/devstral-3', declares_model=True
+    )
+    assert_vibe_runs(vibe[0], 'mistral/devstral-3')
+    assert (attempts[0].steps, attempts[0].tokens) == (2, 35)
+    assert capsys.readouterr().out == f'Vibe run served by mistral/devstral-3 on {MISTRAL.plan}.\n'
 
 
 @pytest.mark.parametrize(
-    'error',
+    ('status', 'code', 'kind'),
     [
-        pytest.param(
-            mistral_error('provider.quota', 402, '2304', 'billing_vibe_budget_exhausted', 'Vibe budget exhausted.'),
-            id='vibe-budget',
-        ),
-        pytest.param(
-            mistral_error('provider.rate-limit', 429, '1300', 'rate_limited', 'Rate limit exceeded'), id='rate-limit'
-        ),
-        pytest.param(
-            mistral_error('provider.rate-limit', 429, '3505', 'backend_out_of_capacity', CAPACITY),
-            id='capacity',
-        ),
+        pytest.param(402, '2304', 'provider.quota', id='vibe-budget'),
+        pytest.param(429, '1300', 'provider.rate-limit', id='rate-limit'),
+        pytest.param(429, '3505', 'provider.rate-limit', id='capacity'),
     ],
 )
 def test_mistral_refusal_hands_the_run_on(
-    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: dict[str, object]
+    review_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    code: str,
+    kind: str,
 ) -> None:
-    """A spent Vibe budget, or a Mistral 429 that outlasted OpenCode's retries, hands the run to the next link.
+    """A spent Vibe budget, or a Mistral 429 that outlasted Vibe's retries, hands the run to the next link.
 
-    The Mistral link runs with only its own key, and the job log names Mistral's code.
+    The job log types the failure as OpenCode types the same status, and names Mistral's code from Vibe's journal.
     """
-    refused = [REFUSED[0], {'type': 'error', 'error': error}]
-    invoked = fake_opencode(monkeypatch, (refused, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    vibe: list[VibeLaunch] = []
+    refused = VibeRun(
+        [],
+        vibe_export(1, 'infrastructure_failure'),
+        vibe_failure(status, code),
+        subprocess.CalledProcessError(2, 'vibe'),
+    )
+    invoked = fake_opencode(monkeypatch, refused, (FINISHED, None), vibe=vibe)
     assert review_on(review_env, MISTRAL_THEN_GLM) == replace(ZAI, declares_model=True)
-    assert_runs_on(invoked[0], MISTRAL_DEEPSEEK)
-    assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
-    body = json.loads(TypeAdapter(dict[str, str]).validate_python(error['response'])['body'])
+    assert_vibe_runs(vibe[0], MISTRAL.model)
+    assert_runs_on(invoked[0], replace(ZAI, declares_model=True))
     assert capsys.readouterr().out == (
-        f'{MISTRAL_LOG} failed with error type {error["type"]}, status {error["status"]}, code {body["code"]}.\n'
+        f'{MISTRAL_LOG} failed with error type {kind}, status {status}, code {code}.\n'
         f'{MISTRAL.model} refused the run before its first step; retrying on {GLM} on {ZAI.plan}.\n'
         f'OpenCode run served by {GLM} on {ZAI.plan}.\n'
     )
@@ -866,12 +1040,11 @@ def test_mistral_refusal_hands_the_run_on(
 def test_mistral_rate_limit_after_a_step_restarts_the_review(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A Mistral 429 that outlasted OpenCode's retries after the run took steps restarts the run on the next link."""
-    capacity = mistral_error('provider.rate-limit', 429, '3505', 'backend_out_of_capacity', CAPACITY)
-    refusal = subprocess.CalledProcessError(1, 'opencode')
-    invoked = fake_opencode(monkeypatch, ([*FINISHED, {'type': 'error', 'error': capacity}], refusal), (FINISHED, None))
+    """A Mistral 429 that outlasted Vibe's retries after the run took steps restarts the run on the next link."""
+    refusal = subprocess.CalledProcessError(2, 'vibe')
+    capacity = VibeRun([VIBE_READ], vibe_export(2, 'infrastructure_failure'), vibe_failure(429, '3505'), refusal)
+    fake_opencode(monkeypatch, capacity, (FINISHED, None), vibe=[])
     assert review_on(review_env, MISTRAL_THEN_GLM) == replace(ZAI, declares_model=True)
-    assert_runs_on(invoked[0], MISTRAL_DEEPSEEK)
     assert capsys.readouterr().out == (
         f'{MISTRAL_LOG} failed with error type provider.rate-limit, status 429, code 3505.\n'
         f'{MISTRAL.model} rate-limited the run after it took steps; restarting the run on {GLM} on {ZAI.plan}.\n'
@@ -879,13 +1052,31 @@ def test_mistral_rate_limit_after_a_step_restarts_the_review(
     )
 
 
-def test_rejected_mistral_key_fails_the_review(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A rejected key is not a refusal another link can serve past, so it fails the review on the Mistral link."""
-    rejected = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'status': 401}}]
-    invoked = fake_opencode(monkeypatch, (rejected, subprocess.CalledProcessError(1, 'opencode')))
+@pytest.mark.parametrize(
+    ('status', 'code', 'described'),
+    [
+        pytest.param(401, '3001', 'no error type, status 401, code 3001', id='rejected-key'),
+        pytest.param(503, '3000', 'error type provider.internal, status 503, code 3000', id='server-error'),
+        pytest.param(None, None, 'error type provider.transport', id='transport'),
+    ],
+)
+def test_other_mistral_failures_fail_the_review(
+    review_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int | None,
+    code: str | None,
+    described: str,
+) -> None:
+    """A rejected key is no refusal another link can serve past, and only `PR Review Checks` restarts a run after a
+    server or transport failure, so each fails the run on the Mistral link here."""
+    failed = VibeRun([], vibe_export(1, 'infrastructure_failure'), vibe_failure(status, code))
+    vibe: list[VibeLaunch] = []
+    invoked = fake_opencode(monkeypatch, replace(failed, error=subprocess.CalledProcessError(2, 'vibe')), vibe=vibe)
     with pytest.raises(subprocess.CalledProcessError):
         review_on(review_env, MISTRAL_THEN_GLM)
-    assert len(invoked) == 1
+    assert (len(vibe), len(invoked)) == (1, 0)
+    assert capsys.readouterr().out == f'{MISTRAL_LOG} failed with {described}.\n'
 
 
 SECOND_ZAI = replace(ZAI, secret_variable='SECOND_ZAI_KEY', plan='a second Coding Plan')
@@ -1040,7 +1231,11 @@ def test_classifier_reads_an_answer_after_prose(classify_env: Path, monkeypatch:
             'validation failed: extra_forbidden',
             id='extra-field',
         ),
-        pytest.param(classifier_answer('The category is bug.'), 'validation failed: json_invalid', id='prose'),
+        pytest.param(
+            classifier_answer('The category is bug.'),
+            'validation failed: json_invalid (expected value at line 1 column 1)',
+            id='prose',
+        ),
         pytest.param(REFUSED[:1], 'OpenCode review did not complete', id='incomplete'),
     ],
 )
