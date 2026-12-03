@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import dataclasses
@@ -11,6 +12,7 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -20,6 +22,7 @@ from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 
+import pydantic_ai
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
@@ -85,6 +88,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
@@ -127,6 +131,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 from pydantic_ai_harness.compaction._summarizing_compaction import (
     _DEFAULT_SUMMARY_PROMPT,  # pyright: ignore[reportPrivateUsage]
+    _INHERITED_SUMMARY_SETTINGS,  # pyright: ignore[reportPrivateUsage]
     _KEPT_USER_MESSAGE_METADATA,  # pyright: ignore[reportPrivateUsage]
     SUMMARY_PREFIX,
     _extract_system_prompts,  # pyright: ignore[reportPrivateUsage]
@@ -1200,6 +1205,136 @@ async def _run_summary_settings(
     return observed_settings
 
 
+# Every core `ModelSettings` / provider `*ModelSettings` key deliberately NOT inherited on `model=None` summaries.
+# Adding a setting in core fails `test_every_core_model_setting_is_classified_for_summary_inheritance` until it is
+# classified either here or in `_INHERITED_SUMMARY_SETTINGS`.
+_NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+    {
+        'anthropic_betas',
+        'anthropic_cache',
+        'anthropic_cache_diagnostics',
+        'anthropic_cache_instructions',
+        'anthropic_cache_messages',
+        'anthropic_cache_tool_definitions',
+        'anthropic_code_execution_tool_version',
+        'anthropic_container',
+        'anthropic_context_management',
+        'anthropic_eager_input_streaming',
+        'anthropic_effort',
+        'anthropic_previous_message_id',
+        'anthropic_service_tier',
+        'anthropic_speed',
+        'anthropic_task_budget',
+        'anthropic_thinking',
+        'anthropic_thinking_display',
+        'anthropic_web_tools_allowed_callers',
+        'bedrock_additional_model_requests_fields',
+        'bedrock_additional_model_response_fields_paths',
+        'bedrock_cache_instructions',
+        'bedrock_cache_messages',
+        'bedrock_cache_tool_definitions',
+        'bedrock_performance_configuration',
+        'bedrock_prompt_variables',
+        'bedrock_service_tier',
+        'bedrock_thinking_display',
+        'cache',
+        'cerebras_clear_thinking',
+        'cerebras_disable_reasoning',
+        'citations',
+        'decision_boolean_threshold',
+        'decision_route_threshold',
+        'extra_body',
+        'framing_announcement',
+        'frequency_penalty',
+        'google_cached_content',
+        'google_cloud_service_tier',
+        'google_interactions_generation_config',
+        'google_interactions_native_tools',
+        'google_interactions_response_format',
+        'google_interactions_service_tier',
+        'google_interactions_thinking_level',
+        'google_interactions_thinking_summaries',
+        'google_logprobs',
+        'google_thinking_config',
+        'google_top_logprobs',
+        'google_video_resolution',
+        'groq_reasoning_effort',
+        'groq_reasoning_format',
+        'groq_service_tier',
+        'huggingface_logprobs',
+        'huggingface_top_logprobs',
+        'logit_bias',
+        'max_tokens',
+        'mcp_model_preferences',
+        'mistral_prompt_cache_key',
+        'openai_background',
+        'openai_cache_instructions',
+        'openai_context_management',
+        'openai_continuous_usage_stats',
+        'openai_conversation_id',
+        'openai_include_code_execution_outputs',
+        'openai_include_file_search_results',
+        'openai_include_raw_annotations',
+        'openai_include_unmapped_response_data',
+        'openai_include_web_search_results',
+        'openai_include_web_search_sources',
+        'openai_logprobs',
+        'openai_native_tools',
+        'openai_prediction',
+        'openai_previous_response_id',
+        'openai_prompt_cache_diagnostics',
+        'openai_prompt_cache_key',
+        'openai_prompt_cache_options',
+        'openai_reasoning_context',
+        'openai_reasoning_effort',
+        'openai_reasoning_mode',
+        'openai_reasoning_summary',
+        'openai_send_reasoning_ids',
+        'openai_service_tier',
+        'openai_text_verbosity',
+        'openai_top_logprobs',
+        'openai_transport',
+        'openai_truncation',
+        'openrouter_cache_instructions',
+        'openrouter_cache_messages',
+        'openrouter_cache_tool_definitions',
+        'openrouter_models',
+        'openrouter_preset',
+        'openrouter_reasoning',
+        'openrouter_transforms',
+        'openrouter_usage',
+        'parallel_tool_calls',
+        'presence_penalty',
+        'seed',
+        'service_tier',
+        'snowflake_reasoning',
+        'stop_sequences',
+        'temperature',
+        'thinking',
+        'thinking_summary',
+        'top_k',
+        'top_p',
+        'typesafe_boolean_threshold',
+        'typesafe_tool_call_threshold',
+        'xai_agent_count',
+        'xai_include_attachment_search_output',
+        'xai_include_code_execution_output',
+        'xai_include_collections_search_output',
+        'xai_include_encrypted_content',
+        'xai_include_inline_citations',
+        'xai_include_mcp_output',
+        'xai_include_web_search_output',
+        'xai_include_x_search_output',
+        'xai_logprobs',
+        'xai_max_turns',
+        'xai_previous_response_id',
+        'xai_reasoning_effort',
+        'xai_top_logprobs',
+        'zai_clear_thinking',
+    }
+)
+
+
 class TestCompaction:
     async def test_registered_without_trigger_raises(self):
         agent = Agent(TestModel(), capabilities=[SummarizingCompaction(model='test')])
@@ -1371,6 +1506,24 @@ class TestCompaction:
             ),
             pytest.param(
                 None,
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                id='keeps-tools-off-none',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice=[], extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                id='keeps-tools-off-empty-list',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice=ToolOrOutput(function_tools=[]), extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                id='keeps-tools-off-empty-tool-or-output',
+            ),
+            pytest.param(
+                None,
                 ModelSettings(temperature=1.0, max_tokens=256),
                 None,
                 id='all-settings-excluded',
@@ -1388,6 +1541,7 @@ class TestCompaction:
         """OpenAI/OpenRouter storage opt-outs and identifiers inherit while conversation, tool, and reasoning settings do not."""
         openai_run = OpenAIResponsesModelSettings(
             openai_store=False,
+            openai_prompt_cache_retention='in_memory',
             openai_user='user-1',
             openai_safety_identifier='safe-1',
             openai_moderation={'model': 'omni-moderation-latest'},
@@ -1401,11 +1555,37 @@ class TestCompaction:
         )
         openai_expected = OpenAIResponsesModelSettings(
             openai_store=False,
+            openai_prompt_cache_retention='in_memory',
             openai_user='user-1',
             openai_safety_identifier='safe-1',
             openai_moderation={'model': 'omni-moderation-latest'},
         )
         assert await _run_summary_settings(openai_run) == [openai_expected, openai_run]
+
+        # When `model.settings` carries native tools and the run disables tools, the summary keeps them off.
+        model_observed: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            model_observed.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        native_tools_model = FunctionModel(
+            respond, settings=OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}])
+        )
+        native_tools_agent = Agent(
+            native_tools_model, capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1)]
+        )
+        await native_tools_agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(tool_choice=ToolOrOutput(function_tools=[])),
+        )
+        assert model_observed == [
+            OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}], tool_choice='none'),
+            OpenAIResponsesModelSettings(
+                openai_native_tools=[{'type': 'web_search'}], tool_choice=ToolOrOutput(function_tools=[])
+            ),
+        ]
 
         openrouter_run = OpenRouterModelSettings(
             openrouter_provider={'data_collection': 'deny'},
@@ -1497,6 +1677,7 @@ class TestCompaction:
         )
         assert await _run_summary_settings(run_settings) == [expected, run_settings]
 
+    @pytest.mark.parametrize('wrap_primary', [False, True], ids=['bare', 'wrapped'])
     @pytest.mark.parametrize(
         ('summary_settings', 'expected_fallback'),
         [
@@ -1509,7 +1690,7 @@ class TestCompaction:
         ],
     )
     async def test_summary_does_not_leak_primary_model_settings_to_summary_fallback(
-        self, summary_settings: ModelSettings | None, expected_fallback: ModelSettings
+        self, summary_settings: ModelSettings | None, expected_fallback: ModelSettings, wrap_primary: bool
     ):
         """Inherited settings stay scoped to the primary model so a summary fallback keeps its own credentials."""
         primary_observed: list[ModelSettings | None] = []
@@ -1528,9 +1709,10 @@ class TestCompaction:
             fallback_observed.append(info.model_settings)
             return ModelResponse(parts=[TextPart(content='Fallback summary.')])
 
-        primary_model = FunctionModel(
+        base_primary = FunctionModel(
             primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary-key'})
         )
+        primary_model: Model = WrapperModel(base_primary) if wrap_primary else base_primary
         fallback_model = FunctionModel(
             fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback-key'})
         )
@@ -1549,6 +1731,40 @@ class TestCompaction:
         )
         assert primary_observed == [expected_primary_summary, ModelSettings(extra_headers={'X-Api-Key': 'primary-key'})]
         assert fallback_observed == [expected_fallback]
+
+    def test_every_core_model_setting_is_classified_for_summary_inheritance(self):
+        """Every key on `ModelSettings` and provider `*ModelSettings` must be explicitly classified."""
+        assert pydantic_ai.__file__ is not None
+        core_root = Path(pydantic_ai.__file__).parent
+        class_def = re.compile(r'^class \w*ModelSettings\(', re.MULTILINE)
+        all_core_settings: set[str] = set()
+        for path in sorted(core_root.rglob('*.py')):
+            if 'realtime' in path.relative_to(core_root).parts:
+                continue
+            text = path.read_text(encoding='utf-8')
+            if not class_def.search(text):
+                continue
+            tree = ast.parse(text)
+            for node in tree.body:
+                if (
+                    isinstance(node, ast.ClassDef)
+                    and node.name.endswith('ModelSettings')
+                    and node.name not in {'StepModelSettings', 'RecordedModelSettings'}
+                ):
+                    for stmt in node.body:
+                        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                            all_core_settings.add(stmt.target.id)
+
+        assert set(ModelSettings.__annotations__) <= all_core_settings
+        assert _INHERITED_SUMMARY_SETTINGS.isdisjoint(_NOT_INHERITED_SUMMARY_SETTINGS)
+        assert 'tool_choice' not in _INHERITED_SUMMARY_SETTINGS
+        assert 'tool_choice' not in _NOT_INHERITED_SUMMARY_SETTINGS
+
+        classified = _INHERITED_SUMMARY_SETTINGS | _NOT_INHERITED_SUMMARY_SETTINGS | {'tool_choice'}
+        unclassified = sorted(all_core_settings - classified)
+        stale = sorted(classified - all_core_settings)
+        assert unclassified == [], f'Classify new core ModelSettings keys for summary inheritance: {unclassified}'
+        assert stale == [], f'Remove stale ModelSettings keys from summary classification: {stale}'
 
     async def test_summary_on_its_own_model_does_not_inherit_run_model_settings(self):
         """The run's settings are meant for the run's model, so a summarizer on another model doesn't get them."""

@@ -49,11 +49,10 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
-from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
-from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
@@ -705,9 +704,10 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     policy that differs from the running agent without mutating the model. When `model` is
     `None`, they also merge over allowlisted data-handling, safety, metadata, residency, and
     transport settings from the request being compacted (such as `openai_store=False`,
-    `xai_store_messages`, `anthropic_inference_geo`, `extra_headers`, and timeouts), scoped
-    to the originating model. Output-shaping, reasoning, tool, and server-side conversation
-    settings are not inherited.
+    `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`,
+    `extra_headers`, and timeouts), plus explicit tools-off `tool_choice` normalized to
+    `'none'`, scoped to the originating model. Output-shaping, reasoning, enabled tool, and
+    server-side conversation settings are not inherited.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -1183,8 +1183,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 # tool, and server-side conversation settings stay scoped to the outer run.
 _INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
-        # Storage opt-outs and provider data-handling policy.
+        # Storage opt-outs, retention limits, and provider data-handling policy.
         'openai_store',
+        'openai_prompt_cache_retention',
         'xai_store_messages',
         'openrouter_provider',
         # User/safety identifiers, moderation, and audit metadata/labels.
@@ -1212,6 +1213,16 @@ _INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
 )
 
 
+def _is_tools_off_choice(tool_choice: object) -> bool:
+    return tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools)
+
+
+def _unwrap_model(model: AbstractModel) -> AbstractModel:
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    return model
+
+
 def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
     """Copy allowlisted data-handling and transport settings from the run for a `model=None` summary."""
     if not ctx_settings:
@@ -1219,28 +1230,27 @@ def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSetti
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
     inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
-    # Every key comes from `ctx_settings` (a `ModelSettings` mapping).
+    # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
+    # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
+    if _is_tools_off_choice(raw.get('tool_choice')):
+        inherited['tool_choice'] = 'none'
+    # Every key comes from `ctx_settings` (a `ModelSettings` mapping), with only a valid `'none'` `tool_choice` override.
     return cast('ModelSettings', inherited) or None
 
 
-def _resolve_summary_model_settings(
-    model: Model[Any] | str,
-    inherited_settings: ModelSettings | None,
+def _scope_summary_settings(
+    origin_model: AbstractModel,
+    inherited_settings: ModelSettings,
     summarizer_settings: ModelSettings | None,
-) -> AgentModelSettings[None] | None:
-    """Build `model_settings` for the summary agent, scoping inherited run settings to *model*."""
-    if inherited_settings is None or isinstance(model, str):
-        return summarizer_settings
-    origin = unwrap_model(model)
+) -> Callable[[RunContext[None]], ModelSettings]:
+    """Scope inherited run settings to *origin_model* so a summary fallback keeps its own model defaults."""
+    origin = _unwrap_model(origin_model)
     merged_for_origin = merge_model_settings(inherited_settings, summarizer_settings)
     assert merged_for_origin is not None
     fallback_settings = summarizer_settings or ModelSettings()
 
     def _for_model(summary_ctx: RunContext[None]) -> ModelSettings:
-        # Scope inherited settings to the originating model so a summary fallback capability
-        # (such as `ModelFallback`) does not send the primary model's settings or headers to a fallback model.
-        # The summary agent always runs on a request-response `Model`, never a realtime model.
-        if unwrap_model(cast('Model[Any]', summary_ctx.model)) is origin:
+        if _unwrap_model(summary_ctx.model) is origin:
             return merged_for_origin
         return fallback_settings
 
@@ -1285,13 +1295,16 @@ async def write_summary(
             'to a language model to summarize with.'
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
-    inherited_settings = _inherit_run_model_settings(ctx.model_settings) if summarizer.model is None else None
+    if summarizer.model is None and (inherited := _inherit_run_model_settings(ctx.model_settings)):
+        model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
+            ctx.model, inherited, summarizer.model_settings
+        )
+    else:
+        model_settings = summarizer.model_settings
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
-    summary_model = cast('Model[Any] | str', model)
-    model_settings = _resolve_summary_model_settings(summary_model, inherited_settings, summarizer.model_settings)
     agent: Agent[None, str] = Agent(
-        summary_model,
+        cast('Model[Any] | str', model),
         name='summarizing_compaction',
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),
