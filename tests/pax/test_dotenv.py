@@ -59,9 +59,16 @@ def test_a_dotenv_does_not_decide_the_splash(tmp_path: Path, monkeypatch: pytest
     (tmp_path / '.env').write_text('CLAI_NO_SPLASH=1\n')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, 'argv', ['pax'])
-    monkeypatch.setattr(cli, 'run', lambda *, splash=None: None)
     seen: list[str | None] = []
-    monkeypatch.setattr(Splash, 'start', lambda self: seen.append(os.getenv('CLAI_NO_SPLASH')))  # pyright: ignore[reportUnknownLambdaType]
+
+    def run(*, splash: Splash | None = None) -> None:
+        pass
+
+    def start(self: Splash) -> None:
+        seen.append(os.getenv('CLAI_NO_SPLASH'))
+
+    monkeypatch.setattr(cli, 'run', run)
+    monkeypatch.setattr(Splash, 'start', start)
     entry_point.main()
     assert seen == [None]
 
