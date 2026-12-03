@@ -39,7 +39,9 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
@@ -80,6 +82,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
+    ConversationDeleted,
     InstallProgress,
     QueuedInput,
     Renderer,
@@ -94,6 +97,7 @@ from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
+from pydantic_ai_pax.runtime.background_commands import BackgroundCommandObserver
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
@@ -360,16 +364,10 @@ def create_shell(
 
     session_settings = SessionSettings(session=session, console=console, settings=settings)
 
-    def apply_setting(key: str, settings: Settings) -> None:
-        session_settings(key, settings)
-        # A model chosen outside the prompt, as from the web UI, shows at once, not at the next read; a running
-        # turn holds the change, and its model, until it ends.
-        shell.show_model()
-
     context = CommandContext(
         settings=settings,
         store=store,
-        apply_setting=apply_setting,
+        apply_setting=lambda key, updated: shell.apply_setting(key, updated),
         project=project,
         settings_for=settings_for,
         workspace=lambda: Path(session.workspace),
@@ -650,8 +648,14 @@ def create_shell(
         shown=session.conversation_id,
         history=lambda: session.messages,
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
+        on_switch=lambda: shell.background_commands.wake(),
     ).changed
-    session.on_delete = loader.fire
+
+    async def _on_delete(event: ConversationDeleted) -> None:
+        process.background_commands.drop(event.conversation_id)
+        await loader.fire(event)
+
+    session.on_delete = _on_delete
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
@@ -832,6 +836,7 @@ class _ConversationFooter:
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
     refresh_cost: Callable[[], None] = lambda: None
+    on_switch: Callable[[], None] = lambda: None
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
@@ -840,6 +845,7 @@ class _ConversationFooter:
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
+            self.on_switch()
         await self.fire(event)
 
 
@@ -908,6 +914,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    background_commands: BackgroundCommandObserver = field(init=False)
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
@@ -1015,6 +1022,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Count this session among the process's live sessions, as again after a failed `/reload`; `close` leaves them."""
         self.sessions.join()
         self.tasks.join()
+        self.background_commands.join()
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
@@ -1028,6 +1036,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.sessions.close()
             self.tasks.close()
+            self.background_commands.close()
             self.process.live.remove(self)
 
     @contextmanager
@@ -1099,6 +1108,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             show_task_models=lambda: self.context.settings.task_models,
         )
         self.status.subagent = self.tasks.focused
+        self.background_commands = BackgroundCommandObserver(
+            store=self.process.background_commands,
+            conversation_id=lambda: self.session.summary.id,
+            enabled=lambda: 'background_commands' in self.context.settings.footer_fields,
+            on_change=self._background_commands_changed,
+        )
+        self.status.background_commands = self.background_commands.counts
+        self.session.on_shell_command = self._observe_shell_command
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
         self.status.queued = lambda: len(self.editor.runnable_prompts()) if self.editor is not None else self.queued
         self.status.updates = self.updates.segment
@@ -1116,9 +1133,26 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.refresh_cost()
         self.permissions = session_permissions(lambda: self.context.settings.permissions)
 
+    def apply_setting(self, key: str, updated: Settings) -> None:
+        """Apply a changed setting to the session and refresh dependent footer state."""
+        self.session_settings(key, updated)
+        if key == 'display.footer_fields':
+            self.background_commands.wake()
+        # A model chosen outside the prompt, as from the web UI, shows at once, not at the next read; a running
+        # turn holds the change, and its model, until it ends.
+        self.show_model()
+
     def refresh_cost(self) -> None:
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
+
+    def _observe_shell_command(self, workspace: Workspace, event: CommandFinishedEvent) -> None:
+        self.process.background_commands.record(self.session.summary.id, workspace, event)
+
+    def _background_commands_changed(self) -> None:
+        if self.editor is not None:
+            self.editor.paint()
+        self.live_session.changed()
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
@@ -1373,7 +1407,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner:
+                async with self.process.tasks.opened(view=self.tasks) as owner, self.background_commands.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
                     # Reports a task left while no Pax ran are known once the owner opened.
@@ -1821,10 +1855,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.turning = True
         self.live_session.changed()
         try:
-            return await self._run_turn(start, images=images, headless=headless, automated=automated)
+            ended = await self._run_turn(start, images=images, headless=headless, automated=automated)
         finally:
             self.turning = False
             self.live_session.changed()
+        return ended
 
     async def _run_turn(
         self, start: TurnStart, *, images: Sequence[BinaryContent], headless: bool, automated: bool

@@ -333,6 +333,56 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
+To observe whether a detached job is still running without parsing tool output
+or scanning the workspace, build a `CommandHandle` from the workspace and
+`CommandFinishedEvent` (`CommandHandle.from_event(workspace, event)`) and await
+`handle.status()`. It returns a `CommandStatus` whose `state` (`CommandState`) is
+one of `'running'`, `'finished'`, `'lost'`, or `'unknown'`, plus `exit_code` when
+finished.
+
+`status()` checks `status.json` first, re-reads it if a liveness probe reports the process
+gone to resolve completion races, and returns `'unknown'` when a probe fails, times out, or
+encounters missing or invalid job metadata. When the launcher recorded a wrapper process
+identity (`identity` on POSIX, `wrapper.started` on Windows), the probe compares it against
+the running process; for a job launched without a recorded identity (such as one started
+before identity recording), the probe falls back to checking the PID or process group directly
+(`kill -0` on POSIX, `Get-Process` on Windows), which cannot distinguish a reused PID. On
+Windows, only the wrapper PID is checked, so a command that outlives a killed wrapper reads as
+`'lost'`. `handle.key` returns `(workspace.ref, handle.directory)` when `workspace.ref` is not
+`None`, or `None` otherwise, for deduplicating replays and reattachments across workspaces
+that carry a stable `WorkspaceRef`.
+
+```python {names="defined"}
+from collections.abc import AsyncIterable
+
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, Shell
+
+handles: dict[object, CommandHandle] = {}
+
+
+async def track_background(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in events:
+        if isinstance(event, CommandFinishedEvent) and event.exit_code is None:
+            handle = CommandHandle.from_event(ctx.workspace, event)
+            if handle.key is not None:
+                handles[handle.key] = handle
+
+
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    capabilities=[LocalWorkspace('.'), Shell(tools=['shell'])],
+)
+
+
+async def main() -> None:
+    await agent.run('Start a local dev server in the background.', event_stream_handler=track_background)
+    for handle in handles.values():
+        status = await handle.status()
+        print(handle.job_id, status.state, status.exit_code)
+```
+
 ## Working directory
 
 By default each command runs in the workspace's working directory and `cd` has

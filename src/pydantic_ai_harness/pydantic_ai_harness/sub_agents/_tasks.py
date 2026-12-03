@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.output import OutputContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
@@ -227,6 +228,8 @@ class DelegationTaskEvent:
     """The model the child run is using, for events from the child's own stream; `None` otherwise."""
     context_window: int | None = None
     """That model's context window, when its profile knows one, so a UI can show the child's context usage."""
+    workspace: Workspace | None = None
+    """The workspace the child run is using, for events from the child's own stream; `None` otherwise."""
 
 
 @dataclass(kw_only=True)
@@ -660,6 +663,7 @@ class DelegationTasks:
         *,
         model_name: str | None = None,
         context_window: int | None = None,
+        workspace: Workspace | None = None,
     ) -> None:
         """Send correlated activity, and the child's model when known, to the application's observer."""
         live = self._live.get(record.id)
@@ -668,7 +672,13 @@ class DelegationTasks:
             live.final_text = len(_run_responses(record))
         if self.observer is not None:
             await self.observer(
-                DelegationTaskEvent(task=record, event=event, model_name=model_name, context_window=context_window)
+                DelegationTaskEvent(
+                    task=record,
+                    event=event,
+                    model_name=model_name,
+                    context_window=context_window,
+                    workspace=workspace,
+                )
             )
 
     def follow(self, record: DelegationTask, output_tools: frozenset[str]) -> None:

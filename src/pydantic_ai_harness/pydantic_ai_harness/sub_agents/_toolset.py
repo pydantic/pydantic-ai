@@ -1766,7 +1766,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 record.messages = child_ctx.messages
                 # The model streaming this request, so an observer can show the child's context usage.
                 model = child_ctx.model
-                await owner.notify(record, event, model_name=model.model_name, context_window=model.context_window)
+                await owner.notify(
+                    record,
+                    event,
+                    model_name=model.model_name,
+                    context_window=model.context_window,
+                    workspace=child_ctx.workspace if child_ctx.workspace.attached else None,
+                )
                 if self._forward_events:
                     progress = TaskProgressEvent(task_id=record.id, agent_name=record.agent_name, event=event)
                     await owner.publish(record, progress, observe=False)
