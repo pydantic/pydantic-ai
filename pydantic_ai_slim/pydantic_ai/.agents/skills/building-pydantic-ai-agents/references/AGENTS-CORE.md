@@ -58,7 +58,7 @@ If the user is choosing between output modes:
 Use `Choices({key: description})` when the model has to pick one of a set that only exists once the run is under
 way — the records a search returned, the actions available on a screen. Each option carries its meaning into the
 schema, the output is validated against the keys, and it is a type, so the same value also works as a model field
-or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`. For a set you know when you write the code, use a `Literal` or an `Enum` (with
+or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`, where `Intent = Choices({...})` is the set bound to a name (`list[Annotated[str, Intent]]` for several). For a set you know when you write the code, use a `Literal` or an `Enum` (with
 `UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking.
 
 ```python
@@ -162,6 +162,9 @@ async def check_orders_exist(ctx: RunContext[RefundDeps], output: list[Refund]) 
 - The validator may return a modified output; what it returns is `result.output`.
 - When the valid ids are known as the run starts and the model must pick one, `Choices` (above) puts them in the
   schema itself; a validator also covers ids nested in larger outputs and checks that need I/O.
+- For an id the model passes to a tool rather than returns as output, the same check goes in the tool's `args_validator=`
+  (raise `ModelRetry`), or a `Choices` parameter when the set is known as the run starts. See
+  [Validate or Require Approval Before Tool Execution](./TOOLS-ADVANCED.md#validate-or-require-approval-before-tool-execution).
 - To ground facts extracted from text you hold, give each fact a verbatim `quote` field and check in the validator
   that every quote, with whitespace collapsed, is a substring of the source. See
   [Checking quoted evidence against the source](https://pydantic.dev/docs/ai/core-concepts/output/#grounding-validators).
