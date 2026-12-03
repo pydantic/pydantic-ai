@@ -37,7 +37,7 @@ from pydantic_ai_harness.cdp_browser._client import (
 )
 from pydantic_ai_harness.cdp_browser._driver import MAX_STEPS, MIN_STEPS, CDPDriver, PageDriver
 from pydantic_ai_harness.cdp_browser._extension import attach_extension
-from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
+from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, STAGING_INSTRUCTIONS, OverlaySession
 from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
@@ -238,8 +238,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
         default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        base = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
-        return base + DRIVER_INSTRUCTIONS_ADDENDUM if self.driver is not None else base
+        text = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        if self.driver is not None:
+            text += DRIVER_INSTRUCTIONS_ADDENDUM
+        # The overlay stages clicks. A run can turn it on by going headed, so the configuration decides, not the run.
+        if self.overlay or (self.overlay is None and (not self.headless or self.allow_headless_override)):
+            text += STAGING_INSTRUCTIONS
+        return text
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser."""
