@@ -650,6 +650,8 @@ embedder = Embedder(
 )
 ```
 
+When a request fails, the requests already sent still finish, and those still waiting for a slot aren't sent. The call then raises that failure. When several requests failed, it raises the first [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] among them, with all the failures in an `ExceptionGroup` as its `__context__`, or that `ExceptionGroup` itself when none of them is a `ModelAPIError`.
+
 #### Regional Prefixes (Cross-Region Inference)
 
 Bedrock supports cross-region inference using geographic prefixes like `us.`, `eu.`, or `apac.`:

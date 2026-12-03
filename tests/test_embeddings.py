@@ -1658,7 +1658,12 @@ class TestBedrock:
                 assert pytest.RaisesGroup(ModelAPIError, ModelRateLimitError).matches(exc_info.value.__context__)
 
     async def test_failed_request_stops_requests_not_yet_sent(self, bedrock_provider: BedrockProvider):
-        """Once a request fails, the requests still waiting for a `bedrock_max_concurrency` slot aren't sent."""
+        """Once a request fails, the requests still waiting for a `bedrock_max_concurrency` slot aren't sent.
+
+        The client is stubbed because the claim is how many requests go out: a cassette replays by method and URL, and
+        every `InvokeModel` request to one model has the same URL, so it can't show which requests were sent. The error
+        is stubbed as `test_client_error_on_every_concurrent_request` stubs it.
+        """
         model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
         error_response = {
             'Error': {'Code': 'ValidationException', 'Message': 'Invalid input'},
