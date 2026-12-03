@@ -11,7 +11,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
 - [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
-- [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
+- [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Terminal status](#terminal-status), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
 
@@ -45,6 +45,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/compact [FOCUS]` | Summarise older messages now (from the built-in `compaction` plugin) |
 | `/auto-compact [TOKENS\|PERCENT\|reset]` | Choose when compaction runs automatically in the compaction settings, or set it directly, such as `70%` or `150k` (from the built-in `compaction` plugin) |
 | `/refine [FOCUS]` | Have the model review and revise its last answer (from the built-in `refinement` plugin) |
+| `/reflect [FOCUS]` | Reflect on friction in this session and earlier repo sessions to propose `AGENTS.md`, skill, hook, or plugin edits (from the built-in `refinement` plugin) |
 | `/usage` | Tokens and cost per turn and auxiliary source |
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
@@ -715,7 +716,7 @@ repository symlinks can select any readable file beneath it. See
 for symlink loading, scope, and backend requirements.
 
 Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
-`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` from the built-in `refinement` plugin.
+`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
 you type a command name, the best match comes first and is highlighted without
@@ -1570,7 +1571,9 @@ Small terminals omit the border to leave room for output.
 
 Copy a screenshot or image, then press **Ctrl+V** in Pax to attach it. If your
 terminal intercepts Ctrl+V, use **Alt+V** (or press Esc, then V). On macOS, Cmd+V
-is the terminal's text paste, not Pax's clipboard-image shortcut.
+is the terminal's text paste, not Pax's clipboard-image shortcut. A terminal paste
+with no text, which Windows Terminal sends when the clipboard holds only an image,
+also attaches the clipboard image.
 
 You can also paste or drag local image file paths into the prompt. This requires
 the terminal's bracketed-paste support. A paste containing only existing image
@@ -1592,7 +1595,10 @@ Pillow uses `wl-paste` (from `wl-clipboard`) for Wayland or `xclip` for X11.
 If the active desktop backend's binary is missing, Pax names the package to
 install. It includes an installation command only when it recognizes your
 Linux distribution and finds its package manager; otherwise, use your
-distribution's package manager.
+distribution's package manager. In WSL, when neither backend can read the
+clipboard (typically no `DISPLAY` or `WAYLAND_DISPLAY`), Pax reads the Windows
+clipboard through `powershell.exe`, found on `PATH` or at
+`/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`.
 
 If an installed backend cannot read the clipboard, check access to the graphical
 session or, over SSH, your remote clipboard bridge. Installing the package again
@@ -3956,18 +3962,22 @@ instructions, and a subdirectory's as the agent works there; `/plugins disable
 repo_context` turns that off.
 On Windows, the agent's workspace is a `WindowsWorkspace` on the launch directory, so commands run
 in PowerShell; Pax does not provide repository context or skills there yet.
-`coder` clears old tool results as the context fills.
+`coder` clears old tool results as the context fills, and exposes Harness
+[Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
+scoped to the current conversation and earlier unarchived saved sessions in the same repository
+(including verified linked and removed worktrees) or directory outside Git, so the model can recall
+turns compaction dropped or prior decisions without reaching other repositories. While **Session
+recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
+with the current model (excluding imported sessions whose model is unknown); saving `true` in
+`/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool with strict mode off, whatever the
 provider, and relies on argument repair and retries instead. A `NativeOutput` schema keeps
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
-The built-in `refinement` plugin adds `/refine`: the model reviews its last answer and gives it
-again, revised, as a turn of its own. Add words to say what to look at, such as
-`/refine check the error handling`. To have every answer reviewed without asking, add harness
-[Refine Output](../../../docs/harness/refine-output.md):
-`/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows
-the first answer followed by the revised one.
+The built-in `refinement` plugin adds `/refine` and `/reflect`:
+- `/refine` has the model review its last answer and give it again, revised, as a turn of its own. Add words to say what to look at, such as `/refine check the error handling`. To have every answer reviewed without asking, add harness [Refine Output](../../../docs/harness/refine-output.md): `/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows the first answer followed by the revised one.
+- `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a
@@ -4031,6 +4041,32 @@ Use `/plugins disable notifications` to persistently turn them off and
 resets the built-in default. Missing services, nonzero exits, and a two-second
 submission timeout do not fail the turn. No notification-specific telemetry is
 emitted.
+
+### Terminal status
+
+The built-in `terminal_status` plugin is enabled by default. It reports the
+session's state to the terminal with
+[OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
+Protocol), which Ghostty-based terminals such as cmux show per pane:
+
+- `idle` at start
+- `working` while a turn (or a `/fork`) runs
+- `blocked` while Pax waits on you: `kind=permission` for a `/permissions`
+  approval, `kind=question` for an `ask_user` question, and `kind=auth` while a
+  sign-in waits for the browser
+- `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
+- `clear` on exit
+
+Each report carries `app=pax` and, where it has one, a generic message, not
+prompts, answers, or errors. Reports are escape sequences, so they reach the
+terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
+Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
+none. tmux and screen drop OSC sequences
+they do not know, so a Pax inside them does not update the outer terminal. With
+several live sessions, only the one the terminal shows reports, and a session
+reports its current state when the terminal switches to it.
+Use `/plugins disable terminal_status` to turn them off. See
+[the plugin guide](../PLUGINS.md#terminal-status) for details.
 
 ### Herdr integration
 

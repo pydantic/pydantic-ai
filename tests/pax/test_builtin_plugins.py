@@ -35,6 +35,7 @@ CURATED = {
     'timers',
     'observability',
     'notifications',
+    'terminal_status',
     'hooks',
     'herdr',
     'aoe',
