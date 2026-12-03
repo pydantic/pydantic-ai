@@ -197,7 +197,8 @@ def support(
 ```
 
 Inside activities, live run fields such as `ctx.messages` and `ctx.prompt` are unavailable and raise
-`UserError`, and tools cannot emit run events.
+`UserError`. An event a tool emits reaches the run's event stream when its activity completes, except one
+dispatched immediately, which raises `UserError`.
 
 ## Tool arguments
 

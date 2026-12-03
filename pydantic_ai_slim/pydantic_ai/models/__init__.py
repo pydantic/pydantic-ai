@@ -5584,7 +5584,7 @@ def _without_unsupported_files(part: ToolReturnPart, profile: ModelProfile) -> T
     new_items = [_note_if_unsupported(item, profile) for item in items]
     if all(new is old for new, old in zip(new_items, items)):
         return part
-    return replace(part, content=new_items if isinstance(part.content, list) else new_items[0])
+    return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
 
 
 def _narrowed_media_types(listed: frozenset[str] | None, adapter_media_types: frozenset[str]) -> frozenset[str]:

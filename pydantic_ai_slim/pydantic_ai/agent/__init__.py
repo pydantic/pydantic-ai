@@ -90,6 +90,7 @@ from .._run_context import (
     RealtimeEventBuffer,
     check_realtime_durability,
     dispatch_event_stream,
+    find_durability,
     set_current_run_context,
 )
 from .._run_conversation import failed_run_conversation
@@ -118,7 +119,9 @@ from ..capabilities.abstract import (
     _reject_class_crossing_id,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputs,  # pyright: ignore[reportPrivateUsage]
+    durable_container_spec,
     leaf_capabilities,
+    reject_durable_unsupported,
     select_workspace,
 )
 from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
@@ -151,6 +154,7 @@ from ..tools import (
     RunContext,
     SystemPromptFunc,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolDenied,
     ToolFuncContext,
@@ -1284,6 +1288,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `self.toolsets`). The flip side is that `innermost` capabilities can't
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
+        _reject_under_a_new_engine([self._root_capability], unbound=[self._root_capability])
         self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
         cap_toolset = self._root_capability.get_toolset()
         if cap_toolset is not None:
@@ -3484,6 +3489,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3509,6 +3515,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3534,6 +3541,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3599,6 +3607,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3634,6 +3644,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -3665,6 +3676,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3690,6 +3702,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3715,6 +3728,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3781,6 +3795,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3814,6 +3830,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -3981,6 +3998,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _inject_auto_capabilities(override_caps)
         _reject_second_of_a_kind(override_caps)
         configured = {id(capability) for capability in self._root_capability.capabilities}
+        _reject_under_a_new_engine(
+            override_caps, unbound=[capability for capability in override_caps if id(capability) not in configured]
+        )
         # Private on `AbstractCapability` for the same reason as `_validate_runtime_capabilities`.
         self._root_capability._validate_override_capabilities(  # pyright: ignore[reportPrivateUsage]
             [
@@ -4022,7 +4042,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
-        _reject_second_of_a_kind([self._effective_root_capability(), *extra_capabilities])
+        root = self._effective_root_capability()
+        _reject_second_of_a_kind([root, *extra_capabilities])
+        _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
+        # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
+        if (spec := durable_container_spec([root, *extra_capabilities])) is not None:
+            reject_durable_unsupported(extra_capabilities, spec, where='run')
         return [capability._keep_authority(capability.for_agent(self)) for capability in extra_capabilities]  # pyright: ignore[reportPrivateUsage]
 
     async def _resolve_model_selection(
@@ -4224,6 +4249,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # the capability its factory returns here, so a second engine returned from one was not
         # there to count before binding. It was never bound either, since `for_run` is all it gets.
         _reject_second_of_a_kind(resolved_layers)
+        # Inside a durable container, refuse a capability that can't run durably among those the run resolved:
+        # one it adds, an `override(capabilities=...)` addition, and what a capability function or a
+        # `DynamicCapability` resolved to. The agent's own were checked when its durability capability bound.
+        if (spec := durable_container_spec(resolved_layers)) is not None:
+            reject_durable_unsupported(resolved_layers, spec, where='run')
         base_capability._validate_runtime_capabilities(  # pyright: ignore[reportPrivateUsage]
             ctx,
             [
@@ -5987,6 +6017,20 @@ def _innermost_capability(capability: AbstractCapability[AgentDepsT]) -> Abstrac
     while isinstance(capability, WrapperCapability):
         capability = capability.wrapped
     return capability
+
+
+def _reject_under_a_new_engine(
+    capabilities: Sequence[AbstractCapability[Any]], *, unbound: Sequence[AbstractCapability[Any]]
+) -> None:
+    """Refuse a capability in `capabilities` that can't run under the durable engine one of `unbound` brings, if any.
+
+    Called before `unbound` binds, so a refused capability's `for_agent`, which can have side effects such as
+    joining a peer network, never runs.
+    """
+    for capability in unbound:
+        if (durability := find_durability(capability)) is not None:
+            reject_durable_unsupported(capabilities, durability.engine_spec)
+            return
 
 
 def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) -> None:
