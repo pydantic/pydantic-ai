@@ -1209,8 +1209,9 @@ async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
     status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
     finalize the run, the stream ends at once on their status.
     """
-    async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
-        pass
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
+            pass
 
 
 async def test_replayed_durable_task_reuses_child_results(app: App):
