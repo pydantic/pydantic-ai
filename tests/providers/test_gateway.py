@@ -518,7 +518,10 @@ async def test_gateway_doubleword_thinking(
 
 
 def test_gateway_doubleword_profile_with_gateway_prefix():
-    """`gateway_provider` also takes the route as `gateway/doubleword`, and it gets the same profiles."""
+    """`gateway_provider` also takes the route as `gateway/doubleword`, and it gets the same profiles.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
     model_name = 'deepseek-ai/DeepSeek-V4.1-Flash'
     prefixed = gateway_provider('gateway/doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
     plain = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
@@ -530,7 +533,10 @@ def test_gateway_doubleword_profile_with_gateway_prefix():
     [('deepseek-ai/DeepSeek-V4.1-Flash', True), ('Qwen/Qwen3-30B-A3B', True), ('gpt-5', False)],
 )
 def test_gateway_doubleword_keeps_special_token_escaping(model_name: str, may_tokenize: bool):
-    """The `doubleword` route escapes chat-template tokens in content for open-weight models, as `OpenAIProvider` does."""
+    """The `doubleword` route escapes chat-template tokens in content for open-weight models, as `OpenAIProvider` does.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
     provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
     profile = provider.model_profile(model_name)
     assert profile is not None
