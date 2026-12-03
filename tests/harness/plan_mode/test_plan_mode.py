@@ -11,9 +11,11 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic_monty import MountDir
 
+import pydantic_ai_harness
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CombinedCapability,
     HandleDeferredToolCalls,
     Instrumentation,
     LocalWorkspace,
@@ -46,11 +48,13 @@ from pydantic_ai_harness import (
 )
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, approval_ask
 from pydantic_ai_harness.plan_mode import (
+    DEFAULT_PLAN_MODE_INSTRUCTIONS as MODULE_INSTRUCTIONS,
     EXIT_PLAN_MODE_KIND,
     EXIT_PLAN_MODE_TOOL_NAME,
     ExitPlanModeCallPart,
     PlanApprovalDecision,
     PlanApprovalRequest,
+    PlanMode as MODULE_PLAN_MODE,
     PlanModeGuard,
     ask_plan_approval,
     plan_approval_ask,
@@ -586,6 +590,54 @@ async def test_prefix_tools_composition_and_plan_mode_guards(tmp_path: Path) -> 
     inactive = PrefixTools(PlanMode[None](False, planning=False), prefix='pm')
     assert any(guard.is_active(ctx) for guard in plan_mode_guards([inactive])) is False
 
+    # `SubAgents` nested inside a deferred `CombinedCapability` still resolves through the group's `capability_id`.
+    (tmp_path / 'readme.txt').write_text('hello')
+    deferred_team = CombinedCapability[None](
+        [FileSystem(), SubAgents(agents=[SubAgent(writer)], agent_folders=None)],
+        id='team',
+        description='Team tools',
+        defer_loading=True,
+    )
+    deferred_agent = Agent(
+        _calls(
+            ('load_capability', {'id': 'team'}),
+            ('read_file', {'path': 'readme.txt'}),
+            ('delegate_task', {'agent_name': 'writer', 'task': 'edit'}),
+        ),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), deferred_team, PlanMode(planning=False)],
+    )
+    deferred_result = await deferred_agent.run('load then delegate')
+    deferred_returns = _returns(deferred_result.all_messages())
+    assert [part.outcome for part in deferred_returns] == ['success', 'success', 'denied']
+    assert 'not read-only' in str(deferred_returns[2].content)
+
+    # `PlanMode` wrapped in `PrefixTools` still downgrades `CodeMode` `'read-write'` mounts through the public API.
+    wrapped_dir = tmp_path / 'wrapped_work'
+    wrapped_dir.mkdir()
+    wrapped_target = wrapped_dir / 'file.txt'
+    wrapped_target.write_text('keep')
+    wrapped_snippet = (
+        'import pathlib\n'
+        'try:\n'
+        '    pathlib.Path("/w/file.txt").write_text("bad")\n'
+        '    out = "wrote"\n'
+        'except PermissionError:\n'
+        '    out = "blocked"\n'
+        'out\n'
+    )
+    wrapped_cm_agent = Agent(
+        _calls(('run_code', {'code': wrapped_snippet})),
+        deps_type=type(None),
+        capabilities=[
+            CodeMode(mount=MountDir(virtual_path='/w', host_path=str(wrapped_dir), mode='read-write')),
+            PrefixTools(PlanMode[None](planning=False), prefix='pm'),
+        ],
+    )
+    wrapped_cm_result = await wrapped_cm_agent.run('try write')
+    assert 'blocked' in str(_returns(wrapped_cm_result.all_messages())[0].content)
+    assert wrapped_target.read_text() == 'keep'
+
 
 async def test_instructions_append_and_withdraw_without_rewriting_history(tmp_path: Path) -> None:
     active = False
@@ -1016,20 +1068,13 @@ async def _unreachable() -> PlanApprovalDecision:  # pragma: no cover
 
 
 def test_plan_mode_lazy_root_exports() -> None:
-    import pydantic_ai_harness
-    from pydantic_ai_harness._mount_guard import requires_read_only_mounts
-    from pydantic_ai_harness.plan_mode import (
-        DEFAULT_PLAN_MODE_INSTRUCTIONS as MODULE_INSTRUCTIONS,
-        PlanMode as MODULE_PLAN_MODE,
-    )
-
     assert pydantic_ai_harness.PlanMode is MODULE_PLAN_MODE
     assert pydantic_ai_harness.DEFAULT_PLAN_MODE_INSTRUCTIONS == MODULE_INSTRUCTIONS
+
+
+def test_plan_mode_serialization_names_and_custom_id() -> None:
     assert PlanMode.get_serialization_name() == 'PlanMode'
     assert PlanModeGuard.get_serialization_name() is None
     cap = PlanMode[None](planning=False, id='custom')
     [guard] = plan_mode_guards([cap])
     assert guard.id == 'custom'
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    assert requires_read_only_mounts([PrefixTools(cap, prefix='pm')], ctx) is True
-    assert requires_read_only_mounts([FileSystem()], ctx) is False

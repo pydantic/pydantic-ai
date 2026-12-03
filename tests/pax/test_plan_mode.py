@@ -5,7 +5,6 @@ import stat
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import cast
 
 import anyio
 import pytest
@@ -16,7 +15,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, PrefixTools
 from pydantic_ai.messages import (
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -30,16 +29,18 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDenied
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, Permissions
 from pydantic_ai_harness.plan_mode import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     EXIT_PLAN_MODE_TOOL_NAME,
     PlanApprovalDecision,
     PlanApprovalRequest,
     PlanMode,
+    plan_approval_ask,
 )
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, SqlitePlanStore
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import AskUserPlugin, TerminalAnswerer, terminal_plan_approver
@@ -50,12 +51,13 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import PluginHost, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.permissions import (
     PLAN_UNANSWERED,
     ApprovalHandler,
     approval_handler,
     ask_call_approvals,
+    is_capability,
 )
 from pydantic_ai_pax.runtime.plan_mode import (
     APPROVE,
@@ -360,8 +362,6 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
     assert answerer.questions == []
 
     # `ask_call_approvals` skips `exit_plan_mode` requests held by `PlanMode`.
-    from pydantic_ai.tools import DeferredToolRequests
-
     held_plan = DeferredToolRequests(
         approvals=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 's'}, tool_call_id='p1')],
         metadata={'p1': {'plan_mode': {'summary': 's', 'reason': 'Approve?'}}},
@@ -380,10 +380,9 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
     plugin = load_plugin(WebPlugin, host)
     assert len(plugin.capabilities) == 4
     assert isinstance(plugin.plugin, WebPlugin)
-    assert isinstance(plugin.capabilities[2], ApprovalHandler)
-    handler = cast(ApprovalHandler[None], plugin.capabilities[2])
-
-    from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDenied
+    handler = plugin.capabilities[2]
+    assert is_capability(handler)
+    assert isinstance(handler, ApprovalHandler)
 
     web_answerer = plugin.plugin.service.answerer
 
@@ -461,8 +460,6 @@ async def test_end_to_end_plan_mode_panel_approval_and_same_run_implementation(t
     await shell.commands.execute_async('/plan on')
     assert shell.plan_mode.active is True
 
-    from pydantic_ai_pax.plugins import TurnStart
-
     ended = await shell.run_turn(TurnStart(text='add feature'))
     assert ended.outcome == 'completed'
     assert shell.plan_mode.active is False
@@ -507,8 +504,6 @@ async def test_no_duplicate_plan_panel_when_planning_plugin_is_enabled(tmp_path:
     await shell.loader.load_all()
     try:
         await shell.commands.execute_async('/plan on')
-        from pydantic_ai_pax.plugins import TurnStart
-
         ended = await shell.run_turn(TurnStart(text='plan'))
         assert ended.outcome == 'completed'
         assert output.getvalue().count('◻ Single panel step') == 1
@@ -529,8 +524,6 @@ async def test_custom_agent_with_own_planning_keeps_store_and_renders_panel(tmp_
     agent = Agent(_streamed(respond), deps_type=type(None), capabilities=[Planning(store=store)])
     shell, output = _shell(tmp_path, agent)
     await shell.commands.execute_async('/plan on')
-
-    from pydantic_ai_pax.plugins import TurnStart
 
     ended = await shell.run_turn(TurnStart(text='plan'))
     assert ended.outcome == 'completed'
@@ -576,8 +569,6 @@ async def test_mid_turn_toggle_drops_permissions_to_read_only(tmp_path: Path) ->
         notice = shell.plan_mode.set_active(True)
         assert 'ask first for this turn' in notice
         assert shell.plan_mode.pending_on is True
-        from pydantic_ai_harness.permissions import Permissions
-
         perms = shell.permissions[0]
         assert isinstance(perms, Permissions)
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -612,8 +603,6 @@ async def test_headless_denies_unanswered_plan_approval_and_terminal_agent_gets_
 
     # 2. `pax --agent` on a terminal (`load_plugins=False`, `is_terminal=True`) binds terminal plan approval fallback
     # both when `/plan on` is used and when the supplied agent carries its own `PlanMode`.
-    from pydantic_ai.capabilities import HandleDeferredToolCalls
-
     tty_console = Console(file=io.StringIO(), force_terminal=True, color_system=None)
     plain_tty_shell, _ = _shell(tmp_path / 'tty_slash', Agent(TestModel()), console=tty_console)
     assert not any(isinstance(cap, HandleDeferredToolCalls) for cap in plain_tty_shell.run_plugins())
@@ -688,8 +677,6 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
         active = False
 
     sandbox = speculative_capabilities(SpeculationCounters(), [file_system, plan_mode], speculate=False)
-    from pydantic_ai.capabilities import HandleDeferredToolCalls
-    from pydantic_ai_harness.plan_mode import plan_approval_ask
 
     agent = Agent(
         _streamed(respond),

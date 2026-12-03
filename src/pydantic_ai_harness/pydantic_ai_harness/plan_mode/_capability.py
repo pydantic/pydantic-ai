@@ -373,10 +373,20 @@ def _plan_approval_required(args: dict[str, Any]) -> ApprovalRequired:
     return ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
 
 
-def _unwrap_capability(capability: AbstractCapability[Any] | None) -> AbstractCapability[Any] | None:
-    while isinstance(capability, WrapperCapability):
-        capability = capability.wrapped
-    return capability
+def _sub_agents_in(capability: AbstractCapability[Any] | None) -> tuple[SubAgents[Any], ...]:
+    """Every `SubAgents` inside `capability`, walking both `CombinedCapability` and `WrapperCapability` layers."""
+    if capability is None:
+        return ()
+    found: list[SubAgents[Any]] = []
+
+    def visit(leaf: AbstractCapability[Any]) -> None:
+        if isinstance(leaf, SubAgents):
+            found.append(leaf)
+        elif isinstance(leaf, WrapperCapability):
+            leaf.wrapped.apply(visit)
+
+    capability.apply(visit)
+    return tuple(found)
 
 
 def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
@@ -443,9 +453,9 @@ def _denied_action(
             'Plan mode is active: IPython code execution is disabled until the user approves the plan. '
             'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
         )
-    owner = _unwrap_capability(ctx.capabilities.get(tool_def.capability_id or ''))
-    if isinstance(owner, SubAgents):
-        return _denied_delegation(owner, tool_def, args)
+    for owner in _sub_agents_in(ctx.capabilities.get(tool_def.capability_id or '')):
+        if (denied := _denied_delegation(owner, tool_def, args)) is not None:
+            return denied
     return None
 
 
