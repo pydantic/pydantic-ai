@@ -1243,6 +1243,55 @@ async def test_event_stream_error_leaves_a_private_output_call_unanswered():
     assert "<error type='RuntimeError'>boom</error>" in events
 
 
+class ResponseEndPartsUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_model_response_end(self, event: ModelResponseEndEvent) -> AsyncIterator[str]:
+        assert event.response is not None
+        yield f'<response-end parts={event.response.parts!r} />'
+
+
+async def test_event_stream_response_end_hides_private_tool_calls_from_the_response():
+    """The response a `ModelResponseEndEvent` carries is shown to `handle_model_response_end` as its parts are.
+
+    A `'private'` call is left out of it, as it is left out of the part events, so an adapter serializing the
+    response can't send the client what the part hooks hid.
+    """
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+    private_call = ToolCallPart('secret', {'key': 'k'}, tool_call_id='call_1', ui_visibility='private')
+    text = TextPart(content='Done.')
+
+    def event_generator():
+        async def generate():
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            yield PartStartEvent(index=0, part=private_call)
+            yield PartEndEvent(index=0, part=private_call)
+            yield PartStartEvent(index=1, part=text)
+            yield PartEndEvent(index=1, part=text)
+            yield ModelResponseEndEvent(
+                origin=origin, status='complete', response=ModelResponse(parts=[private_call, text])
+            )
+            yield ModelResponseStartEvent(
+                origin=ModelResponseOrigin(run_id='run', run_step=2), model_name='a', provider_name=None
+            )
+            yield PartStartEvent(index=0, part=private_call)
+            yield PartEndEvent(index=0, part=private_call)
+            yield ModelResponseEndEvent(
+                origin=ModelResponseOrigin(run_id='run', run_step=2),
+                status='complete',
+                response=ModelResponse(parts=[private_call]),
+            )
+
+        return generate()
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+
+    events = [
+        event async for event in ResponseEndPartsUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert [event for event in events if event.startswith('<response-end')] == snapshot(
+        ["<response-end parts=[TextPart(content='Done.')] />", '<response-end parts=[] />']
+    )
+
+
 async def test_run_stream_output_tool():
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo

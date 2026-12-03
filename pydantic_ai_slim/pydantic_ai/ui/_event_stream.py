@@ -30,6 +30,7 @@ from ..messages import (
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelResponse,
     ModelResponseEndEvent,
     ModelResponseRejectedEvent,
     ModelResponseStartEvent,
@@ -72,6 +73,7 @@ from ._utils import (
     TOOL_INTERRUPTED_BY_ERROR,
     client_response_part,
     client_tool_return,
+    message_with_parts,
     return_ui_visibility,
     ui_visibility_of,
     warn_client_held_history_with_hidden_tools,
@@ -839,8 +841,20 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 if part is None:
                     return None
                 return event if part is event.part else replace(event, part=part)
+            case ModelResponseEndEvent(response=ModelResponse() as response):
+                return self._client_response_end(event, response)
             case _:
                 return event
+
+    def _client_response_end(self, event: ModelResponseEndEvent, response: ModelResponse) -> ModelResponseEndEvent:
+        """A `ModelResponseEndEvent` as the client is to be sent it, its response without the tool parts it isn't shown."""
+        parts = [
+            shown
+            for part in response.parts
+            if (shown := client_response_part(part, self._call_ui_visibilities, self.default_ui_visibility)) is not None
+        ]
+        shown_response = message_with_parts(response, parts) or replace(response, parts=[])
+        return event if shown_response is response else replace(event, response=shown_response)
 
     def _client_part_start(self, event: PartStartEvent) -> PartStartEvent | None:
         """A `PartStartEvent` as the client is to be sent it, recording whether the part's later events are hidden."""
