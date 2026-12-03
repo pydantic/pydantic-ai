@@ -131,7 +131,7 @@ from pydantic_ai_harness.compaction._shared import (
 from pydantic_ai_harness.compaction._summarizing_compaction import (
     _DEFAULT_SUMMARY_PROMPT,  # pyright: ignore[reportPrivateUsage]
     _KEPT_USER_MESSAGE_METADATA,  # pyright: ignore[reportPrivateUsage]
-    NON_INHERITED_SUMMARY_SETTINGS,
+    _NON_INHERITED_SUMMARY_SETTINGS,  # pyright: ignore[reportPrivateUsage]
     SUMMARY_PREFIX,
     _extract_system_prompts,  # pyright: ignore[reportPrivateUsage]
     _is_kept_user_part,  # pyright: ignore[reportPrivateUsage]
@@ -1203,7 +1203,7 @@ async def _run_summary_settings(
 
 # Every core `ModelSettings` / provider `*ModelSettings` key intentionally inherited on `model=None` summaries.
 # Adding a setting in core fails `test_every_core_model_setting_is_classified_for_summary_inheritance` until it is
-# classified either here or in `NON_INHERITED_SUMMARY_SETTINGS`.
+# classified either here or in `_NON_INHERITED_SUMMARY_SETTINGS`.
 _INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
         'anthropic_betas',
@@ -1607,11 +1607,15 @@ class TestCompaction:
         """Every key on `ModelSettings` and provider `*ModelSettings` must be explicitly classified."""
         assert pydantic_ai.__file__ is not None
         core_root = Path(pydantic_ai.__file__).parent
+        class_def = re.compile(r'^class \w*ModelSettings\(', re.MULTILINE)
         all_core_settings: set[str] = set()
         for path in sorted(core_root.rglob('*.py')):
             if 'realtime' in path.relative_to(core_root).parts:
                 continue
-            tree = ast.parse(path.read_text(encoding='utf-8'))
+            text = path.read_text(encoding='utf-8')
+            if not class_def.search(text):
+                continue
+            tree = ast.parse(text)
             for node in tree.body:
                 if (
                     isinstance(node, ast.ClassDef)
@@ -1623,11 +1627,11 @@ class TestCompaction:
                             all_core_settings.add(stmt.target.id)
 
         assert set(ModelSettings.__annotations__) <= all_core_settings
-        assert NON_INHERITED_SUMMARY_SETTINGS.isdisjoint(_INHERITED_SUMMARY_SETTINGS)
-        assert 'tool_choice' not in NON_INHERITED_SUMMARY_SETTINGS
+        assert _NON_INHERITED_SUMMARY_SETTINGS.isdisjoint(_INHERITED_SUMMARY_SETTINGS)
+        assert 'tool_choice' not in _NON_INHERITED_SUMMARY_SETTINGS
         assert 'tool_choice' not in _INHERITED_SUMMARY_SETTINGS
 
-        classified = NON_INHERITED_SUMMARY_SETTINGS | _INHERITED_SUMMARY_SETTINGS | {'tool_choice'}
+        classified = _NON_INHERITED_SUMMARY_SETTINGS | _INHERITED_SUMMARY_SETTINGS | {'tool_choice'}
         unclassified = sorted(all_core_settings - classified)
         stale = sorted(classified - all_core_settings)
         assert unclassified == [], f'Classify new core ModelSettings keys for summary inheritance: {unclassified}'

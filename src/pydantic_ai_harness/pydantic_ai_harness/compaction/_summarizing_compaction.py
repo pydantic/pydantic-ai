@@ -1176,7 +1176,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
 # Run settings that bind a request to the outer conversation, shape its reply length or format,
 # or configure tools. None of them belong on a standalone text summary call.
-NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+_NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
         # Output length/format limits belong to the run's reply, not the summary.
         'max_tokens',
@@ -1226,7 +1226,7 @@ def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSetti
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
     inherited: dict[str, object] = {
-        k: v for k, v in raw.items() if k not in NON_INHERITED_SUMMARY_SETTINGS and k != 'tool_choice'
+        k: v for k, v in raw.items() if k not in _NON_INHERITED_SUMMARY_SETTINGS and k != 'tool_choice'
     }
     # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
     # Normalize any tools-off choice to `'none'` (static `[]` is rejected by `Agent._prepare_run`), so native tools
@@ -1240,6 +1240,7 @@ def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSetti
             inherited['extra_body'] = filtered_extra_body
         else:
             inherited.pop('extra_body', None)
+    # Every key comes from `ctx_settings` (a `ModelSettings` mapping), with only valid `tool_choice`/`extra_body` updates.
     return cast('ModelSettings', inherited) or None
 
 
