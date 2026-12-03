@@ -23,7 +23,7 @@ import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, overload
 
 import pydantic_core
 
@@ -126,7 +126,15 @@ def json_text(value: Any) -> str:
     return text.replace('<', r'\u003c').replace('>', r'\u003e').replace('&', r'\u0026')
 
 
-def json_patch(old: Any, new: Any) -> str:
+@overload
+def json_patch(old: Any, new: Any) -> str: ...
+
+
+@overload
+def json_patch(old: Any, new: Any, *, limit: int) -> str | None: ...
+
+
+def json_patch(old: Any, new: Any, *, limit: int | None = None) -> str | None:
     """A JSON Patch ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)) from `old` to `new`, as compact JSON text.
 
     Both are JSON-compatible values (`pydantic_core.to_jsonable_python` of the value). Generated deterministically, so the
@@ -139,17 +147,10 @@ def json_patch(old: Any, new: Any) -> str:
 
     Pointers are escaped as [RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901) says, and the text is escaped like
     [`json_text`][pydantic_ai._state.json_text].
-    """
-    patch = _Patch(limit=None)
-    _diff(old, new, '', patch)
-    return json_text(patch.operations)
 
-
-def json_patch_within(old: Any, new: Any, limit: int) -> str | None:
-    """[`json_patch`][pydantic_ai._state.json_patch] from `old` to `new`, or `None` once it would be longer than `limit`.
-
-    Generation stops as soon as the operations so far add up to more than `limit` characters, so a patch that repeats a
-    long pointer over many changed elements costs no more than the full value it would be stated instead of.
+    With a `limit`, it's `None` once the patch would be longer than `limit` characters: generation stops as soon as the
+    operations so far add up to more than that, so a patch that repeats a long pointer over many changed elements costs
+    no more than the full value it would be stated instead of.
     """
     patch = _Patch(limit=limit)
     try:

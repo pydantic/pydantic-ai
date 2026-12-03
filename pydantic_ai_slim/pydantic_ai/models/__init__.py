@@ -2388,7 +2388,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 model_request_parameters=model_request_parameters or ModelRequestParameters(),
             )
         # State at `'operator'` is a `<system>` block in the user turn on a model with a system role too, so the system
-        # channel holds instructions only (550 A). Without one, the wrap above has already made it one.
+        # channel holds instructions only. Without one, the wrap above has already made it one.
         messages = _wrap_user_turn_system_blocks(messages, announce=framing_announcement != 'never')
 
         messages = _order_tool_results_by_call(messages)
@@ -5148,9 +5148,10 @@ def _wrap_user_turn_system_blocks(messages: list[ModelMessage], *, announce: boo
     """Wrap each `UserTurnSystemPromptPart` as a `<system>`-tagged `UserPromptPart`, on a profile with a system role.
 
     Without one, `_wrap_non_leading_system_prompts` has already wrapped them with every other mid-conversation system
-    prompt, and the system prompt announces them, so there's none left. Here, when `announce` is set, a native system message ahead of the first block says
-    what they are (`lookalike_note_announcement`): it's found from the history alone, so it's in the same place on
-    every later request, and the requests before it are repeated exactly. Returns `messages` itself when there's none.
+    prompt, and the system prompt announces them, so there's none left. Here, when `announce` is set, a native system
+    message ahead of the first block says what they are (`lookalike_note_announcement`): it's found from the history
+    alone, so it's in the same place on every later request, and the requests before it are repeated exactly. Returns
+    `messages` itself when there's none.
     """
     new_messages: list[ModelMessage] = []
     pending_announcement = announce

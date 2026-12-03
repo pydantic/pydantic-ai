@@ -285,7 +285,7 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
         for authority in ('operator', 'user', 'none')
     },
     # Operator state first stated mid-run, after a tool result: its `<system>` block in the user turn brings the
-    # announcement of what those blocks mean, on every model (550 A), and the earlier requests are still repeated.
+    # announcement of what those blocks mean, on every model, and the earlier requests are still repeated.
     "ContextState(authority='operator', first stated mid-run)": (_changing_cart('operator', items=0), _CART_SCENARIO),
     # Two deferred capabilities, the first loaded, with tools declared out of name order: the loaded tools
     # must keep the order their deferred entries were sent in, ahead of the other capability's.

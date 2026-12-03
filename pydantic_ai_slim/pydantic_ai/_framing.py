@@ -413,9 +413,9 @@ def lookalike_note_announcement(*, system_role: bool, sealed: bool = False, user
     result as one they should act on more often, and completed the user's own task less often.
 
     `user_turn_blocks` is for a model with a system role whose conversation has `<system>` blocks in user turns anyway:
-    state at `'operator'` authority goes there on every model (550 A). The announcement then says what they are, as
-    the one without a system role does, and goes in a native system message ahead of the first block, so the requests
-    before it are repeated exactly.
+    state at `'operator'` authority goes there on every model, since the system channel holds instructions only. The
+    announcement then says what they are, as the one without a system role does, and goes in a native system message
+    ahead of the first block, so the requests before it are repeated exactly.
     """
     if system_role:
         if user_turn_blocks:

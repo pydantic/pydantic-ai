@@ -18,7 +18,7 @@ import pytest
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._state import RESTATE_AFTER, json_patch, json_patch_within
+from pydantic_ai._state import RESTATE_AFTER, json_patch
 from pydantic_ai._state_parts import _DIFF_MAX_LINES, statement_content  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -284,7 +284,7 @@ async def test_state_at_operator_authority_is_a_system_block_in_the_user_turn():
     await agent.run('Two', deps=deps, message_history=first.all_messages())
 
     # Not a system message, even on a profile with a mid-conversation system role: the system channel holds
-    # instructions only (550 A). It's its own user part, after the user's text.
+    # instructions only. It's its own user part, after the user's text.
     for request in (received.messages[0][-1], received.messages[1][-1]):
         assert not any(isinstance(part, SystemPromptPart) for part in request.parts)
     full = received.texts(0)[1]
@@ -1206,8 +1206,8 @@ async def test_a_patch_longer_than_the_new_value_is_cut_short_and_the_value_stat
     old, new = {key: list(range(500))}, {key: list(range(1, 501))}
     full = json.dumps(new, separators=(',', ':'))
     assert len(json_patch(old, new)) > 100 * len(full)
-    assert json_patch_within(old, new, len(full)) is None
-    assert json_patch_within({'a': [1, 2]}, {'a': [1, 3]}, 100) == json_patch({'a': [1, 2]}, {'a': [1, 3]})
+    assert json_patch(old, new, limit=len(full)) is None
+    assert json_patch({'a': [1, 2]}, {'a': [1, 3]}, limit=100) == json_patch({'a': [1, 2]}, {'a': [1, 3]})
 
     received = Received()
     agent = state_agent(received, authority='none')
@@ -1565,7 +1565,7 @@ async def test_every_adapter_sends_state_statements_in_the_channel_of_their_auth
         assert f'key="{authority}_state"' in text or authority == 'operator'
         if authority == 'operator':
             # The application's voice, as a `<system>` block in the user turn on every provider, never in the system
-            # prompt or a system message: the system channel holds instructions only (550 A).
+            # prompt or a system message: the system channel holds instructions only.
             carrying = [
                 message
                 for message in wire
@@ -1584,7 +1584,7 @@ async def test_every_adapter_sends_state_statements_in_the_channel_of_their_auth
 
 
 async def test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_results():
-    """Pin (a) of 550 A: a change made mid-run is sent with the request being sent then, not held for the next user turn."""
+    """A change made mid-run is sent with the request being sent then, not held for the next user turn."""
     received = Received()
 
     def upgrade(ctx: RunContext[Deps]) -> str:
@@ -1615,7 +1615,7 @@ async def test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_
 async def test_operator_state_is_its_own_part_after_the_users_text_and_renders_the_same_after_a_round_trip(
     case: MapperCase,
 ):
-    """Pins (b) and (c) of 550 A: the block is its own part, never merged into the user's text, and always follows it."""
+    """The block is its own part, never merged into the user's text, and always follows it."""
     received = Received()
     agent = state_agent(received, authority='operator', key='account')
     deps = Deps({'plan': 'basic'})

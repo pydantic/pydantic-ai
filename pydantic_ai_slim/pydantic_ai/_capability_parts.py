@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Literal
 
 from typing_extensions import TypedDict
 
@@ -178,8 +179,8 @@ class UserTurnSystemPromptPart(SystemPromptPart):
     """A statement of state at `'operator'` authority, as `render_capability_part` renders it.
 
     Every profile sends it as a `<system>` block in the user turn, behind the announcement of what those blocks mean,
-    rather than as a mid-conversation system message, so the system channel holds instructions only (550 A). Made
-    fresh on every request and never stored.
+    rather than as a mid-conversation system message, so the system channel holds instructions only. Made fresh on
+    every request and never stored.
     """
 
 
@@ -337,7 +338,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
     )
 
 
-def _state_statement(key: str, form: str) -> str:
+def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'withdrawn']) -> str:
     """What a statement of the state `key` is, as a note names it: the latest value, a change to it, or its withdrawal."""
     match form:
         case 'json-patch':
@@ -346,7 +347,7 @@ def _state_statement(key: str, form: str) -> str:
             return f'a unified diff to the latest value of the `{key}` state'
         case 'withdrawn':
             return f'a withdrawal of the `{key}` state: its earlier values no longer apply'
-        case _:
+        case 'full':
             return f'the latest value of the `{key}` state, which replaces any earlier one'
 
 

@@ -97,7 +97,8 @@ def _sorted_sets(value: Any) -> Any:
     """`value` with each set in it, at any depth of dicts, lists and tuples, as a list sorted by its elements' JSON.
 
     A set iterates in an order that depends on `PYTHONHASHSEED`, so without this the same value would give different
-    content, and a different change, in another process, such as a durable execution worker replaying the run.
+    content, and a different change, in another process, such as a durable execution worker replaying the run. A set
+    inside a Pydantic model or dataclass isn't sorted yet: https://github.com/pydantic/pydantic-ai/issues/16173.
     """
     if isinstance(value, set | frozenset):
         elements = [pydantic_core.to_jsonable_python(_sorted_sets(e)) for e in cast('Collection[Any]', value)]
@@ -206,7 +207,7 @@ def _change(previous: StatePart, content: str | StructuredContent) -> str | None
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
         text = content if isinstance(content, str) else content.content
-        return _state.json_patch_within(old, new, len(text) + _PATCH_ALLOWANCE)
+        return _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
     before, after = previous.text, content if isinstance(content, str) else content.content
     assert before is not None
     before_lines, after_lines = before.split('\n'), after.split('\n')

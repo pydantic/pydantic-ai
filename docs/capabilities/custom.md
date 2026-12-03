@@ -636,14 +636,14 @@ second = agent.run_sync(
 )  # (1)!
 print(
     [
-        (part.key, part.content)
+        (part.key, part.content, part.withdrawn)
         for message in second.all_messages()
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, StatePart)
     ]
 )
-#> [('document', 'Q3 revenue grew 11%.'), ('document', None)]
+#> [('document', 'Q3 revenue grew 11%.', False), ('document', '', True)]
 ```
 
 1. The second run has no document, so the capability leaves the key out and it's withdrawn.
