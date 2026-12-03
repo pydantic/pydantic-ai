@@ -1,4 +1,7 @@
-"""`/reload` applies settings saved since the session last applied them, as a restart would."""
+"""`/reload` applies settings saved since the session last applied them, as a restart would.
+
+Not VCR tests: `/config`, `/set` and `/reload` are commands that make no model request, so there is nothing to record.
+"""
 
 import io
 from collections.abc import Callable
@@ -31,19 +34,6 @@ def _request_limit(shell: SessionRuntime[None, str]) -> object:
 
 def _thinking(shell: SessionRuntime[None, str]) -> object:
     return shell.context.settings.thinking
-
-
-@pytest.fixture
-def rebuilt(monkeypatch: pytest.MonkeyPatch) -> list[SessionRuntime[None, str]]:
-    """The sessions `/reload` rebuilds, built in place of reloading Pax's modules."""
-    shells: list[SessionRuntime[None, str]] = []
-
-    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
-        shells.append(build())
-        return shells[-1]
-
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
-    return shells
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -124,6 +114,19 @@ CASES = [
         expected=False,
     ),
 ]
+
+
+@pytest.fixture
+def rebuilt(monkeypatch: pytest.MonkeyPatch) -> list[SessionRuntime[None, str]]:
+    """The sessions `/reload` rebuilds, built in place of reloading Pax's modules."""
+    shells: list[SessionRuntime[None, str]] = []
+
+    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        shells.append(build())
+        return shells[-1]
+
+    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    return shells
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in CASES])
