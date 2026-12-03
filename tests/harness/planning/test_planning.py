@@ -23,6 +23,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -1850,7 +1851,26 @@ ends with &lt;/plan_reminder
 
 
 @pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
-async def test_plan_tool_called_inside_code_mode_does_not_record_the_plan_again() -> None:
+@pytest.mark.parametrize(
+    'code',
+    [
+        pytest.param("await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])", id='direct'),
+        pytest.param("print(await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}]))", id='printed'),
+        pytest.param(
+            "print('ok')\nawait write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])",
+            id='output-and-result',
+        ),
+        pytest.param(
+            "[await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}]), 'done']",
+            id='list',
+        ),
+        pytest.param(
+            "(await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}]), 'done')",
+            id='tuple',
+        ),
+    ],
+)
+async def test_plan_tool_called_inside_code_mode_does_not_record_the_plan_again(code: str) -> None:
     """A plan tool run by `run_code` leaves the same history as a direct call: the plan its return shows isn't recorded.
 
     Regression test for https://github.com/pydantic/pydantic-ai/issues/14441.
@@ -1858,7 +1878,6 @@ async def test_plan_tool_called_inside_code_mode_does_not_record_the_plan_again(
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            code = "await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])"
             return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('done')])
 
@@ -1869,18 +1888,71 @@ async def test_plan_tool_called_inside_code_mode_does_not_record_the_plan_again(
 
 
 @pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
-async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still_recorded() -> None:
+@pytest.mark.parametrize(
+    'code',
+    [
+        pytest.param("_ = await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])\n'ok'", id='str'),
+        pytest.param("_ = await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])\n42", id='int'),
+    ],
+)
+async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still_recorded(code: str) -> None:
     """When `run_code` doesn't hand the plan back, the model hasn't seen it, so `Planning` records it."""
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            code = "_ = await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])\n'ok'"
             return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('done')])
 
     agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
     result = await agent.run('go')
     assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
+
+
+@pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
+async def test_plan_tool_inside_code_mode_survives_json_roundtrip() -> None:
+    """After JSON round-trip, `metadata['tool_returns']` holds dicts and still counts as showing the plan."""
+    store = InMemoryPlanStore()
+
+    def first_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            code = "await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(first_turn), capabilities=[Planning(store=store), CodeMode()])
+    first = await agent.run('turn 1')
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+
+    resumed: Agent[None, str] = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        capabilities=[Planning(store=store), CodeMode()],
+    )
+    second = await resumed.run('turn 2', message_history=loaded)
+    assert _plan_records(second.all_messages()) == []
+
+
+async def test_non_return_entry_in_tool_returns_metadata_is_ignored() -> None:
+    """A tool putting non-return values under `metadata['tool_returns']` does not disrupt plan detection."""
+    store = InMemoryPlanStore()
+    turns = iter(
+        [
+            ToolCallPart('write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}]}, tool_call_id='c1'),
+            ToolCallPart('other', {}, tool_call_id='c2'),
+        ]
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(respond), capabilities=[Planning(store=store)])
+
+    @agent.tool_plain
+    def other() -> ToolReturn[str]:
+        return ToolReturn('ok', metadata={'tool_returns': {'k': 'not-a-return'}})
+
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == []
 
 
 async def test_plan_tools_update_and_remove_through_the_recorded_store() -> None:
