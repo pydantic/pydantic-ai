@@ -116,8 +116,12 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
-from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, ask_plan_approval
-from pydantic_ai_harness.plan_mode._capability import _PlanModeGuard  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.plan_mode import (
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    PlanModeGuard,
+    ask_plan_approval,
+)
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -459,7 +463,7 @@ def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> No
     assert (merged.id, merged.notice) == ('label_cross_model_history', 'second')
 
 
-def _check_plan_mode_guard(merged: _PlanModeGuard[None]) -> None:
+def _check_plan_mode_guard(merged: PlanModeGuard[None]) -> None:
     assert (merged.id, merged.instructions) == ('plan_mode', 'second')
 
 
@@ -471,6 +475,13 @@ def _plan_mode_calls(_: Path) -> list[AbstractCapability[None]]:
     # Two-parameter handler works on durable engines without external events (DBOS/Temporal).
     return [
         PlanMode[None](planning=False),
+        HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
+    ]
+
+
+def _plan_mode_guard_calls(_: Path) -> list[AbstractCapability[None]]:
+    return [
+        PlanModeGuard[None](),
         HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
     ]
 
@@ -1004,11 +1015,19 @@ CASES: dict[str, CapabilityCase] = {
     'Permissions': CapabilityCase(
         Anonymous('each mode holds the calls it asks about, so stacked ones ask when any of them would')
     ),
-    '_PlanModeGuard': CapabilityCase(
+    'PlanModeGuard': CapabilityCase(
         Combines(
             'one plan-mode guard and `exit_plan_mode` tool per agent; the later configuration wins',
-            lambda: (_PlanModeGuard[None](instructions='first'), _PlanModeGuard[None](instructions='second')),
+            lambda: (PlanModeGuard[None](instructions='first'), PlanModeGuard[None](instructions='second')),
             _check_plan_mode_guard,
+        ),
+        calls=Calls(
+            (('exit_plan_mode', {'summary': 'Step 1'}),),
+            _plan_mode_guard_calls,
+            durable_steps=DurableSteps(
+                dbos=(),
+                temporal=('toolset__plan_mode__call_tool',),
+            ),
         ),
     ),
     'PlanMode': CapabilityCase(

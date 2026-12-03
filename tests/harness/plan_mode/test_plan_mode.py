@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
 from pydantic_ai.capabilities import (
@@ -27,29 +28,28 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import DEFAULT_PLAN_MODE_INSTRUCTIONS, FileSystem, Permissions, PlanMode, Planning
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, approval_ask
+from pydantic_ai_harness import DEFAULT_PLAN_MODE_INSTRUCTIONS, CodeMode, FileSystem, Permissions, PlanMode, Planning
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, approval_ask
 from pydantic_ai_harness.plan_mode import (
     EXIT_PLAN_MODE_KIND,
     EXIT_PLAN_MODE_TOOL_NAME,
     ExitPlanModeCallPart,
     PlanApprovalDecision,
     PlanApprovalRequest,
+    PlanModeGuard,
     ask_plan_approval,
     is_plan_mode_active,
     plan_approval_ask,
     plan_approval_requests,
     plan_denial_message,
+    plan_mode_guards,
 )
-from pydantic_ai_harness.plan_mode._capability import _PlanModeGuard  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.planning import InMemoryPlanStore
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
-
-pytestmark = pytest.mark.anyio
 
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
@@ -185,6 +185,10 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
             return ModelResponse(
                 parts=[ToolCallPart('message_task', {'task_id': worker_task_id[0], 'message': 'keep editing'})]
             )
+        if len(returns) == 5:
+            return ModelResponse(
+                parts=[ToolCallPart('answer_task', {'task_id': worker_task_id[0], 'answer': 'go ahead and edit'})]
+            )
         return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent(
@@ -201,9 +205,12 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
             result = await agent.run('go')
 
     returns = _returns(result.all_messages())
-    assert [part.outcome for part in returns] == ['success', 'success', 'success', 'success', 'denied']
+    assert [part.outcome for part in returns] == ['success', 'success', 'success', 'success', 'denied', 'denied']
     assert any(record.agent_name == 'Explore' for record in tasks.records.values())
+    assert 'messaging task' in str(returns[4].content)
     assert 'not read-only' in str(returns[4].content)
+    assert 'answering task' in str(returns[5].content)
+    assert 'not read-only' in str(returns[5].content)
 
 
 async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path: Path) -> None:
@@ -320,9 +327,20 @@ async def test_in_run_approval_and_revision_feedback(tmp_path: Path) -> None:
     assert returns[1].content == plan_denial_message(seen_requests[0])
     assert 'Also cover error handling.' in str(returns[2].content)
     assert 'Plan approved' in str(returns[4].content)
+    assert returns[4].metadata == {'plan_mode_approved': {'run_id': result.run_id}}
     assert (tmp_path / 'a.txt').read_text() == 'approved'
     assert ran_commands == ['pytest']
     assert [req.summary for req in seen_requests] == ['v1', 'v2', 'v3 with error handling']
+
+    # Static `PlanMode()` stays off for follow-up turns in the same conversation history.
+    followup_agent = Agent(
+        _calls(('write_file', {'path': 'b.txt', 'content': 'still approved'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False)],
+    )
+    followup = await followup_agent.run('continue', message_history=result.all_messages())
+    assert _returns(followup.all_messages())[-1].outcome == 'success'
+    assert (tmp_path / 'b.txt').read_text() == 'still approved'
 
 
 async def test_plan_approval_ask_leaves_other_approvals_to_next_handler() -> None:
@@ -352,6 +370,7 @@ async def test_plan_approval_ask_leaves_other_approvals_to_next_handler() -> Non
     result = await agent.run('go')
     assert result.output == 'done'
     assert handled == ['gated']
+    assert await ask_plan_approval(DeferredToolRequests(), lambda _req: _unreachable()) is None
 
 
 async def test_write_plan_runs_before_exit_plan_mode_in_same_response(tmp_path: Path) -> None:
@@ -583,7 +602,8 @@ async def test_instructions_append_and_withdraw_without_rewriting_history(tmp_pa
 
 
 async def test_durable_replay_reads_approval_marker_from_history(tmp_path: Path) -> None:
-    guard = _PlanModeGuard[None](True)
+    """Contract: `test_in_run_approval_and_revision_feedback` asserts `PlanMode` produces this metadata shape."""
+    del tmp_path
     approved_msg = ModelRequest(
         parts=[
             ToolReturnPart(
@@ -593,7 +613,7 @@ async def test_durable_replay_reads_approval_marker_from_history(tmp_path: Path)
                 tool_kind=EXIT_PLAN_MODE_KIND.id,
                 metadata={'plan_mode_approved': {'run_id': 'run-1'}},
             ),
-            # Unrelated/invalid metadata on same kind is ignored cleanly.
+            # Unrelated/invalid metadata is ignored cleanly.
             ToolReturnPart(
                 tool_name=EXIT_PLAN_MODE_TOOL_NAME,
                 content='Other',
@@ -607,8 +627,148 @@ async def test_durable_replay_reads_approval_marker_from_history(tmp_path: Path)
     other_run = RunContext[None](
         deps=None, model=TestModel(), usage=RunUsage(), run_id='run-2', messages=[approved_msg]
     )
-    assert guard.is_active(same_run) is False
-    assert guard.is_active(other_run) is True
+    # Static `PlanMode()` stays off across the whole conversation once approved.
+    static_plan = PlanMode[None](True, planning=False)
+    assert is_plan_mode_active([static_plan], same_run) is False
+    assert is_plan_mode_active([static_plan], other_run) is False
+    # Dynamic `active` uses the run-scoped marker for replay while allowing later runs to re-enter plan mode.
+    dynamic_plan = PlanMode[None](active=lambda _ctx: True, planning=False)
+    assert is_plan_mode_active([dynamic_plan], same_run) is False
+    assert is_plan_mode_active([dynamic_plan], other_run) is True
+
+
+async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval(tmp_path: Path) -> None:
+    host_dir = tmp_path / 'work'
+    ro_dir = tmp_path / 'readonly'
+    host_dir.mkdir()
+    ro_dir.mkdir()
+    target = host_dir / 'note.txt'
+    target.write_text('before')
+    snippet = (
+        'import pathlib\n'
+        'p = pathlib.Path("/work/note.txt")\n'
+        'try:\n'
+        '    p.write_text("after")\n'
+        '    result = "wrote"\n'
+        'except PermissionError:\n'
+        '    result = "blocked"\n'
+        'result\n'
+    )
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    seen_tools: list[set[str]] = []
+    queue = [
+        ('run_code', {'code': snippet}),
+        (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}),
+        ('run_code', {'code': snippet}),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_tools.append({tool.name for tool in info.function_tools})
+        if queue:
+            name, args = queue.pop(0)
+            return ModelResponse(parts=[ToolCallPart(name, args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    # Exercise both list-of-mounts (mixed read-write + read-only) and single-mount downgrade paths.
+    mounts = [
+        MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write'),
+        MountDir(virtual_path='/ro', host_path=str(ro_dir), mode='read-only'),
+    ]
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(host_dir),
+            FileSystem(),
+            CodeMode(mount=mounts),
+            PlanMode(planning=False),
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+        ],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert EXIT_PLAN_MODE_TOOL_NAME in seen_tools[0]
+    assert 'blocked' in str(returns[0].content)
+    assert 'Plan approved' in str(returns[1].content)
+    assert 'wrote' in str(returns[2].content)
+    assert target.read_text() == 'after'
+
+    # Mid-turn activation (and wrapped read-only Permissions) downgrades even eager CodeMode mounts immediately.
+    target.write_text('fresh')
+    plan_on = False
+    perm_mode: PermissionMode = 'full'
+    step = 0
+
+    def mid_turn_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        nonlocal step, plan_on, perm_mode
+        step += 1
+        if step == 1:
+            plan_on = True
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
+        if step == 2:
+            plan_on = False
+            perm_mode = 'read-only'
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def mid_turn_stream(messages: list[ModelMessage], info: AgentInfo):
+        response = mid_turn_respond(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+
+    eager_agent = Agent(
+        FunctionModel(mid_turn_respond, stream_function=mid_turn_stream),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(host_dir),
+            FileSystem(),
+            CodeMode(eager=True, mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
+            PlanMode(active=lambda _ctx: plan_on, planning=False),
+            PrefixTools(Permissions[None](lambda _ctx: perm_mode), prefix='p'),
+        ],
+    )
+    eager_result = await eager_agent.run('go')
+    eager_returns = _returns(eager_result.all_messages())
+    assert 'blocked' in str(eager_returns[0].content)
+    assert 'blocked' in str(eager_returns[1].content)
+    assert target.read_text() == 'fresh'
+
+
+async def test_ipython_code_mode_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    pytest.importorskip('jupyter_client')
+    from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+    seen_tools: list[set[str]] = []
+    queue = [('run_code', {'code': '1 + 1'})]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_tools.append({tool.name for tool in info.function_tools})
+        if queue:
+            name, args = queue.pop(0)
+            return ModelResponse(parts=[ToolCallPart(name, args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(), PlanMode(planning=False)],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert EXIT_PLAN_MODE_TOOL_NAME in seen_tools[0]
+    assert returns[0].outcome == 'denied'
+    assert 'IPython code execution is disabled' in str(returns[0].content)
 
 
 async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> None:
@@ -653,21 +813,27 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
         {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
         {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
         {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
-        {'plan_mode.active': True, 'plan_mode.decision': 'ask', 'plan_mode.action': 'exit'},
         {'plan_mode.active': True, 'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
     ]
 
 
 async def test_plan_mode_spec_round_trip() -> None:
-    loaded = PlanMode.from_spec(False, planning=False, instructions='Custom', id='custom_plan')
-    assert isinstance(loaded, PlanMode)
+    loaded = PlanMode[None].from_spec(False, planning=False, instructions='Custom', id='custom_plan')
+    [guard] = plan_mode_guards([loaded])
+    assert (guard.active, guard.instructions, guard.id) == (False, 'Custom', 'custom_plan')
+    leaves: list[AbstractCapability[None]] = []
+    loaded.apply(leaves.append)
+    assert not any(isinstance(leaf, Planning) for leaf in leaves)
+
     agent = Agent.from_spec(
-        {'model': 'test', 'capabilities': [{'PlanMode': {'active': True, 'planning': False}}]},
+        {'model': 'test', 'capabilities': [{'PlanMode': {'active': True, 'planning': False, 'id': 'spec_plan'}}]},
         custom_capability_types=[PlanMode],
     )
-    assert isinstance(agent, Agent)
-    # Direct helper checks for coverage of `ask_plan_approval` returning `None`.
-    assert await ask_plan_approval(DeferredToolRequests(), lambda _req: _unreachable()) is None
+    [agent_guard] = plan_mode_guards([agent.root_capability])
+    assert (agent_guard.active, agent_guard.id) == (True, 'spec_plan')
+    agent_leaves: list[AbstractCapability[object]] = []
+    agent.root_capability.apply(agent_leaves.append)
+    assert not any(isinstance(leaf, Planning) for leaf in agent_leaves)
 
 
 async def _unreachable() -> PlanApprovalDecision:  # pragma: no cover
@@ -679,11 +845,8 @@ def test_plan_mode_lazy_root_exports() -> None:
 
     assert pydantic_ai_harness.PlanMode is PlanMode
     assert pydantic_ai_harness.DEFAULT_PLAN_MODE_INSTRUCTIONS == DEFAULT_PLAN_MODE_INSTRUCTIONS
-    assert _PlanModeGuard.get_serialization_name() is None
-    # Verify non-callable `active` default and `PlanMode(id=...)` pass-through.
+    assert PlanMode.get_serialization_name() == 'PlanMode'
+    assert PlanModeGuard.get_serialization_name() is None
     cap = PlanMode[None](planning=False, id='custom')
-    leaves: list[AbstractCapability[None]] = []
-    cap.apply(leaves.append)
-    assert any(isinstance(leaf, _PlanModeGuard) and leaf.id == 'custom' for leaf in leaves)
-    _check: Callable[[PlanApprovalRequest], object] = lambda req: req  # noqa: E731
-    assert callable(_check)
+    [guard] = plan_mode_guards([cap])
+    assert guard.id == 'custom'

@@ -26,7 +26,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
-from pydantic_ai_harness.file_system._tool_kinds import CREATE_DIRECTORY_KIND, EDIT_FILE_KIND, WRITE_FILE_KIND
+from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict, decide
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -55,7 +55,7 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
-_WRITE_KINDS = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
+_WRITE_KINDS = WRITE_TOOL_KINDS
 
 
 class _Asked(BaseModel):

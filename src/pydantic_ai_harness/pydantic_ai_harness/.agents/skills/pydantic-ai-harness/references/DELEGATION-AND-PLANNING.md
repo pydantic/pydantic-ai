@@ -101,18 +101,29 @@ Gotchas:
   made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
 
-## PlanMode
+## PlanMode and PlanModeGuard
 
-Read-only planning mode bundling `Planning` with an in-run approval gate (`exit_plan_mode`). While active,
-denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`), shell-declared commands, and
-non-`read_only` `SubAgents` delegations, and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only
-`InstructionPart` (`on_change='append'`).
+Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
+(`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
+`message_task`/`answer_task`), downgrades `CodeMode` mounts to `'read-only'`, and states
+`DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
 
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
+
 from pydantic_ai_harness import FileSystem, PlanMode, Shell
-from pydantic_ai_harness.plan_mode import PlanApprovalDecision, plan_approval_ask
+from pydantic_ai_harness.plan_mode import (
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    plan_approval_ask,
+)
+
+
+async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
+    return PlanApprovalDecision(approved=True)
+
 
 agent = Agent(
     'test',
@@ -121,7 +132,7 @@ agent = Agent(
         FileSystem(),
         Shell(),
         PlanMode(),
-        HandleDeferredToolCalls(plan_approval_ask(lambda req: PlanApprovalDecision(approved=True))),
+        HandleDeferredToolCalls(plan_approval_ask(approve)),
     ],
 )
 ```

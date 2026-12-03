@@ -171,13 +171,14 @@ def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = N
     return ApprovalHandler[AgentDepsT](ask)
 
 
-def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
+def is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
+    """Whether `capability` is an `AbstractCapability` rather than a dynamic capability callable."""
     return isinstance(capability, AbstractCapability)
 
 
 def has_approval_handler(supplied: Sequence[AgentCapability[AgentDepsT]]) -> bool:
     """Whether `supplied` binds an `ApprovalHandler`, directly or inside a `WrapperCapability`."""
-    return any(_is_approval_handler(capability) for capability in supplied if _is_capability(capability))
+    return any(_is_approval_handler(capability) for capability in supplied if is_capability(capability))
 
 
 def unattended_only(
@@ -226,7 +227,7 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
 
 def call_approval_question(call: ToolCallPart) -> AskUserRequest:
     """A held call `Permissions` does not hold, as a question: approve it once, or deny it; a typed answer denies."""
-    text = _printable(f'Run {call.tool_name}({call.args_as_json_str()})?')
+    text = printable(f'Run {call.tool_name}({call.args_as_json_str()})?')
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 2] + '…?'
     return AskUserRequest(
@@ -280,8 +281,8 @@ def shown_in_full(request: PermissionRequest) -> bool:
 
 def _question_text(request: PermissionRequest) -> str:
     if request.action == 'command':
-        return _printable(f'{request.reason} Run this command?\n{request.subject}')
-    return _printable(f'{request.reason} Write {request.subject}?')
+        return printable(f'{request.reason} Run this command?\n{request.subject}')
+    return printable(f'{request.reason} Write {request.subject}?')
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:
@@ -332,7 +333,7 @@ def proposed_diff(request: PermissionRequest) -> str | None:
     return diff or None
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     """`text` with only what a question accepts: printable characters, spaces, and line breaks; tabs become spaces."""
     text = text.replace('\t', '    ')
     return ''.join(char for char in text if char == '\n' or char.isprintable() or unicodedata.category(char) == 'Zs')

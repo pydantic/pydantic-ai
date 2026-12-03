@@ -5,6 +5,7 @@ import stat
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import cast
 
 import anyio
 import pytest
@@ -47,6 +48,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
 from pydantic_ai_pax.runtime.permissions import (
     PLAN_UNANSWERED,
+    ApprovalHandler,
     approval_handler,
     ask_call_approvals,
 )
@@ -57,6 +59,7 @@ from pydantic_ai_pax.runtime.plan_mode import (
     USAGE,
     SessionPlanMode,
     has_plan_mode_guard,
+    has_planning_capability,
     plan_approval_decision,
     plan_approval_question,
     plan_summary_shown_in_full,
@@ -71,8 +74,6 @@ from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
-
-pytestmark = pytest.mark.anyio
 
 
 def _streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
@@ -327,6 +328,36 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
     )
     plugin = load_plugin(WebPlugin, host)
     assert len(plugin.capabilities) == 4
+    assert isinstance(plugin.plugin, WebPlugin)
+    assert isinstance(plugin.capabilities[2], ApprovalHandler)
+    handler = cast(ApprovalHandler[None], plugin.capabilities[2])
+
+    from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDenied
+
+    web_answerer = plugin.plugin.service.answerer
+
+    async def answer_web(choice: str | None = None, custom: str | None = None) -> None:
+        await anyio.sleep(0)
+        req_id = web_answerer.questions[0].id
+        selected = (choice,) if choice is not None else ()
+        web_answerer.reply(req_id, [AskUserAnswer(header='Approve plan?', selected=selected, custom_answer=custom)])
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    approved_results: DeferredToolResults | None = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(answer_web, APPROVE)
+        approved_results = await handler.handle_deferred_tool_calls(ctx, requests=held_plan)
+    assert approved_results is not None
+    assert isinstance(approved_results.approvals['p1'], ToolApproved)
+
+    denied_results: DeferredToolResults | None = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(answer_web, None, 'Split step 2')
+        denied_results = await handler.handle_deferred_tool_calls(ctx, requests=held_plan)
+    assert denied_results is not None
+    denied = denied_results.approvals['p1']
+    assert isinstance(denied, ToolDenied)
+    assert 'Split step 2' in denied.message
 
 
 async def _fail_call() -> PermissionDecision:  # pragma: no cover
@@ -530,13 +561,17 @@ async def test_headless_denies_unanswered_plan_approval_and_terminal_agent_gets_
 
     # 2. `pax --agent` on a terminal (`load_plugins=False`, `is_terminal=True`) binds terminal plan approval fallback
     # both when `/plan on` is used and when the supplied agent carries its own `PlanMode`.
-    tty_console = Console(file=io.StringIO(), force_terminal=True, color_system=None)
-    own_plan_agent = Agent(TestModel(), deps_type=type(None), capabilities=[PlanMode(planning=False)])
-    tty_shell, _ = _shell(tmp_path / 'tty', own_plan_agent, console=tty_console)
-    bound = tty_shell.run_plugins()
     from pydantic_ai.capabilities import HandleDeferredToolCalls
 
-    assert any(isinstance(cap, HandleDeferredToolCalls) for cap in bound)
+    tty_console = Console(file=io.StringIO(), force_terminal=True, color_system=None)
+    plain_tty_shell, _ = _shell(tmp_path / 'tty_slash', Agent(TestModel()), console=tty_console)
+    assert not any(isinstance(cap, HandleDeferredToolCalls) for cap in plain_tty_shell.run_plugins())
+    await plain_tty_shell.commands.execute_async('/plan on')
+    assert any(isinstance(cap, HandleDeferredToolCalls) for cap in plain_tty_shell.run_plugins())
+
+    own_plan_agent = Agent(TestModel(), deps_type=type(None), capabilities=[PlanMode(planning=False)])
+    tty_shell, _ = _shell(tmp_path / 'tty_own', own_plan_agent, console=tty_console)
+    assert any(isinstance(cap, HandleDeferredToolCalls) for cap in tty_shell.run_plugins())
 
 
 async def test_clear_resets_plan_mode(tmp_path: Path) -> None:
@@ -574,8 +609,9 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
 
     calls = [
         ToolCallPart('run_code', {'code': snippet}),
-        ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}),
+        ToolCallPart(f'pm_{EXIT_PLAN_MODE_TOOL_NAME}', {'summary': 'plan'}),
         ToolCallPart('write_file', {'path': 'after.txt', 'content': 'ok'}),
+        ToolCallPart('run_code', {'code': snippet}),
     ]
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -617,8 +653,6 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
             LocalWorkspace(tmp_path),
         ],
     )
-    # Use the prefixed tool name in the call list.
-    calls[1] = ToolCallPart(f'pm_{EXIT_PLAN_MODE_TOOL_NAME}', {'summary': 'plan'})
     result = await agent.run('go')
     returns = [
         part
@@ -628,29 +662,44 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
         if isinstance(part, ToolReturnPart)
     ]
     assert 'blocked' in str(returns[0].content)
-    assert secret.read_text() == 'original'
     # `exit_plan_mode` stayed native outside `run_code`.
     assert f'pm_{EXIT_PLAN_MODE_TOOL_NAME}' in seen_tools[0]
-    # Native `write_file` succeeded immediately after plan approval in the same run.
+    # Both native `write_file` and `run_code` `pathlib` writes succeed immediately after plan approval in the same run.
     assert (tmp_path / 'after.txt').read_text() == 'ok'
-    # Guidance stayed `'read-only'` across the run (matching the run's frozen mount).
-    assert all('mounted read-only' in text for text in seen_instructions)
+    assert 'wrote' in str(returns[3].content)
+    assert secret.read_text() == 'hacked'
 
-    # Next run with plan mode off mounts `'read-write'`.
-    next_instructions: list[str] = []
+    # Mid-turn `/plan on` (via `pending_on` -> read-only permissions) immediately downgrades a writable sandbox mount.
+    secret.write_text('guarded')
+    shell, _ = _shell(tmp_path / 'mid_turn_cm', settings=Settings(model=None, code_mode=True))
+    step = 0
 
-    def respond_next(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages
-        next_instructions.append(info.instructions or '')
+    def mid_turn_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        nonlocal step
+        step += 1
+        if step == 1:
+            shell.plan_mode.set_active(True)
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
         return ModelResponse(parts=[TextPart('done')])
 
-    next_agent = Agent(
-        _streamed(respond_next),
+    mid_sandbox = speculative_capabilities(SpeculationCounters(), [file_system, *shell.permissions], speculate=False)
+    mid_agent = Agent(
+        _streamed(mid_turn_respond),
         deps_type=type(None),
-        capabilities=[file_system, plan_mode, *sandbox, LocalWorkspace(tmp_path)],
+        capabilities=[file_system, *shell.permissions, *mid_sandbox, LocalWorkspace(tmp_path)],
     )
-    await next_agent.run('next')
-    assert 'mounted read-write' in next_instructions[0]
+    with shell.plan_mode.turn(bound=False):
+        mid_result = await mid_agent.run('go')
+    mid_returns = [
+        part
+        for msg in mid_result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert 'blocked' in str(mid_returns[0].content)
+    assert secret.read_text() == 'guarded'
 
 
 async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path: Path) -> None:
@@ -672,3 +721,5 @@ async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path:
 
     assert has_plan_mode_guard([_cap_fn, PrefixTools(PlanMode[None](planning=False), prefix='pm')]) is True
     assert has_plan_mode_guard([_cap_fn]) is False
+    assert has_planning_capability([_cap_fn, PrefixTools(Planning[None](), prefix='p')]) is True
+    assert has_planning_capability([_cap_fn]) is False

@@ -54,7 +54,7 @@ class _TrackedRun:
 
 
 @dataclass
-class _PlanPanels(AbstractCapability[DepsT]):
+class PlanPanels(AbstractCapability[DepsT]):
     """Bind each shown-conversation plan change to its tool call id, and drop state when the run ends."""
 
     fallback_conversation: Callable[[], str | None] | None = None
@@ -140,7 +140,7 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         database = host.settings_database
         self._database = None if database is None else database.with_name(PLAN_DATABASE)
         self._planning = Planning[DepsT](store_resolver=self._store)
-        self._panels = _PlanPanels[DepsT]()
+        self._panels = PlanPanels[DepsT]()
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self._planning, self._panels)

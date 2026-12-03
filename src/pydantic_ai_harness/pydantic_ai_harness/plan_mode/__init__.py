@@ -11,11 +11,13 @@ from ._capability import (
     PlanApprovalRequest,
     PlanApprover,
     PlanMode,
+    PlanModeGuard,
     ask_plan_approval,
     is_plan_mode_active,
     plan_approval_ask,
     plan_approval_requests,
     plan_denial_message,
+    plan_mode_guards,
 )
 
 __all__ = [
@@ -29,9 +31,11 @@ __all__ = [
     'PlanApprovalRequest',
     'PlanApprover',
     'PlanMode',
+    'PlanModeGuard',
     'ask_plan_approval',
     'is_plan_mode_active',
     'plan_approval_ask',
     'plan_approval_requests',
     'plan_denial_message',
+    'plan_mode_guards',
 ]

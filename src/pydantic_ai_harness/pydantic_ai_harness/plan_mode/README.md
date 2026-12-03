@@ -9,12 +9,12 @@ Explore and plan with read-only tools and bundled `Planning` until a person appr
 
 ## Overview
 
-`PlanMode` is a combined capability pairing a read-only planning guard with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
+`PlanMode` is a combined capability pairing a read-only planning guard (`PlanModeGuard`) with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
 
-- **Read-only enforcement**: denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), and `SubAgents` delegations (or `message_task` calls) targeting delegates not marked `read_only=True`.
+- **Read-only enforcement**: denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. `CodeMode` mounts are downgraded to `'read-only'` on every feed while active, and `exit_plan_mode` stays native outside `run_code`.
 - **Planning**: bundles `Planning()` by default (or accepts a configured `Planning(...)`, or `planning=False`).
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
-- **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it turns plan mode off and lets the same run continue immediately under normal permissions; declining stays in plan mode and forwards optional feedback so the model can revise.
+- **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it turns plan mode off for the rest of the conversation (recorded in history metadata for follow-up turns and durable replay) and lets the same run continue immediately under normal permissions; declining stays in plan mode and forwards optional feedback so the model can revise.
 
 ## Quick start
 
@@ -50,20 +50,29 @@ Without a `HandleDeferredToolCalls` handler, the run pauses and returns the `exi
 
 ## Dynamic toggling and `Permissions`
 
-Pass a callable to `active` and an optional `on_approve` callback to drive plan mode from session state (as Pax does with `/plan` and `Shift+Tab`):
+Pass a callable to `active` and an optional `on_approve` callback to drive plan mode from session state (as Pax does with `/plan` and `Shift+Tab`), allowing a conversation to re-enter plan mode on later turns:
 
 ```python
+from pydantic_ai import RunContext
+from pydantic_ai_harness import PlanMode
+
 state = {'planning': True}
+
+
+def leave_plan_mode(ctx: RunContext[None]) -> None:
+    del ctx
+    state['planning'] = False
+
 
 plan_mode = PlanMode(
     active=lambda ctx: state['planning'],
-    on_approve=lambda ctx: state.__setitem__('planning', False),
+    on_approve=leave_plan_mode,
 )
 ```
 
 `PlanMode` orders itself outside [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) so active plan-mode denials happen before permission prompts, and normal permissions take over automatically once approved.
 
-`PlanMode` checks `FileSystem` writes, shell-declared commands, and `SubAgents` delegations. Custom tools with their own side effects are not inspected automatically; gate them with `requires_approval=True`, a `ToolGuardrail`, or a read-only workspace when hard isolation is required.
+`PlanMode` guards `FileSystem` writes, shell-declared commands, `CodeMode` mounts, `IPythonCodeMode`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, `Permissions` rules, a `ToolGuardrail`, or a read-only workspace when hard isolation is required.
 
 ## Telemetry
 
@@ -72,5 +81,5 @@ On the open `execute_tool` span, `PlanMode` records:
 | Attribute | Values |
 |---|---|
 | `plan_mode.active` | `True` when a guard decision fires |
-| `plan_mode.decision` | `'deny'`, `'ask'`, or `'approve'` |
+| `plan_mode.decision` | `'deny'` or `'approve'` |
 | `plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |

@@ -9,22 +9,17 @@ into an `ask_user` question shared by the terminal picker, composer, and web UI.
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generic, TypeGuard, TypeVar
+from typing import Generic, TypeVar
 
 from rich.console import RenderableType
 
 from pydantic_ai import AgentStreamEvent, FunctionToolResultEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
-from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode
-from pydantic_ai_harness.plan_mode._capability import _PlanModeGuard  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, plan_mode_guards
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, PlanStore, SqlitePlanStore
-from pydantic_ai_pax.builtin_plugins.planning import (
-    _PlanPanels,  # pyright: ignore[reportPrivateUsage]
-    clear_plan,
-    render_plan_panel,
-)
-from pydantic_ai_pax.runtime.permissions import _printable  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.planning import PlanPanels, clear_plan, render_plan_panel
+from pydantic_ai_pax.runtime.permissions import is_capability, printable
 
 DepsT = TypeVar('DepsT')
 
@@ -34,7 +29,6 @@ SUBCOMMANDS = ('on', 'off', 'status')
 HEADER = 'Approve plan?'
 APPROVE = 'Approve and start implementing'
 REVISE = 'Keep planning'
-UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer plan summary is printed in full before the picker."""
 
@@ -72,8 +66,8 @@ def plan_summary_shown_in_full(request: PlanApprovalRequest) -> bool:
 
 def _question_text(request: PlanApprovalRequest) -> str:
     if request.summary:
-        return _printable(f'{request.reason}\n\n{request.summary}')
-    return _printable(request.reason)
+        return printable(f'{request.reason}\n\n{request.summary}')
+    return printable(request.reason)
 
 
 def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:
@@ -87,10 +81,6 @@ def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:
     return PlanApprovalDecision(approved=picked == APPROVE)
 
 
-def _is_capability(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
-    return isinstance(capability, AbstractCapability)
-
-
 def flatten_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
     """Every `AbstractCapability` inside `capabilities`, flattening `CombinedCapability` and `WrapperCapability`."""
     leaves: list[AbstractCapability[DepsT]] = []
@@ -101,14 +91,14 @@ def flatten_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list
             capability.wrapped.apply(visit)
 
     for capability in capabilities:
-        if _is_capability(capability):
+        if is_capability(capability):
             capability.apply(visit)
     return leaves
 
 
 def has_plan_mode_guard(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
     """Whether `capabilities` already binds harness `PlanMode` (e.g. via `pax --agent`)."""
-    return any(isinstance(leaf, _PlanModeGuard) for leaf in flatten_capabilities(capabilities))
+    return bool(plan_mode_guards([capability for capability in capabilities if is_capability(capability)]))
 
 
 def has_planning_capability(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
@@ -117,8 +107,8 @@ def has_planning_capability(capabilities: Sequence[AgentCapability[DepsT]]) -> b
 
 
 def has_plan_panels(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
-    """Whether `capabilities` already binds `_PlanPanels` (from the `planning` built-in plugin)."""
-    return any(isinstance(leaf, _PlanPanels) for leaf in flatten_capabilities(capabilities))
+    """Whether `capabilities` already binds `PlanPanels` (from the `planning` built-in plugin)."""
+    return any(isinstance(leaf, PlanPanels) for leaf in flatten_capabilities(capabilities))
 
 
 class SessionPlanMode(Generic[DepsT]):
@@ -139,7 +129,7 @@ class SessionPlanMode(Generic[DepsT]):
         self._in_turn = False
         self._bound_for_turn = False
         self._memory_stores: dict[str, InMemoryPlanStore] = {}
-        self._panels = _PlanPanels[DepsT](fallback_conversation=conversation_id, database=database)
+        self._panels = PlanPanels[DepsT](fallback_conversation=conversation_id, database=database)
         self._planning = Planning[DepsT](store_resolver=self._store)
         self._with_planning = PlanMode[DepsT](
             active=lambda _ctx: self.active,
