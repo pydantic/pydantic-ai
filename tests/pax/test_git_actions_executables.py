@@ -118,9 +118,9 @@ async def test_workspace_gone_during_process_start(
     monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
 
     async def start(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        workspace.rmdir()
+        await anyio.to_thread.run_sync(workspace.rmdir)
         if replaced_by_file:
-            workspace.touch()
+            await anyio.to_thread.run_sync(workspace.touch)
         raise FileNotFoundError
 
     run = AsyncMock(side_effect=start)
