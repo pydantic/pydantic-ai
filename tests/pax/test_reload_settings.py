@@ -58,6 +58,8 @@ class Case:
     """What the project file sets, all of it safe display keys, which apply without approval."""
     request_limit: int | None = None
     """A cap the caller passes in `usage_limits` instead of the settings' `run.request_limit`."""
+    usage_limits: bool = True
+    """Whether the caller passes `usage_limits` at all, as Pax's CLI does and a library caller need not."""
 
 
 CASES = [
@@ -75,6 +77,13 @@ CASES = [
     ),
     Case(
         id='config-set-request-limit-applies',
+        commands=['/config set run.request_limit 7'],
+        read=_request_limit,
+        expected=7,
+    ),
+    Case(
+        id='config-set-request-limit-applies-without-usage-limits',
+        usage_limits=False,
         commands=['/config set run.request_limit 7'],
         read=_request_limit,
         expected=7,
@@ -130,7 +139,9 @@ async def test_reload_applies_saved_settings(
     await app.chat(
         Agent(TestModel()),
         deps=None,
-        usage_limits=UsageLimits(request_limit=case.request_limit or settings.request_limit),
+        usage_limits=UsageLimits(request_limit=case.request_limit or settings.request_limit)
+        if case.usage_limits
+        else None,
         settings=settings,
         settings_for=settings_for,
         console=Console(file=io.StringIO()),
