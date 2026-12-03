@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     )
     from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
+    from .convert_files import ConvertFiles
 
     # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
     from .current_time import CurrentTime as CurrentTime  # pyright: ignore[reportDeprecated]
@@ -148,6 +149,7 @@ __all__ = [
     'CompactOnRequest',
     'ComputerUse',
     'ConversationSearch',
+    'ConvertFiles',
     'DEFAULT_CROSS_MODEL_NOTICE',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS',
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS',
@@ -287,6 +289,7 @@ _LAZY_EXPORTS = {
     'CompactOnRequest': 'compaction',
     'ComputerUse': 'computer_use',
     'ConversationSearch': 'conversation_search',
+    'ConvertFiles': 'convert_files',
     'DayAI': 'day_ai',
     'DaytonaSandbox': 'daytona_sandbox',
     'DaytonaSandboxBackend': 'daytona_sandbox',
