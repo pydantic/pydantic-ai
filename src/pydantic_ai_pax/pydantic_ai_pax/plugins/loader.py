@@ -196,6 +196,7 @@ class SessionPlugins(Generic[DepsT]):
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
         wake: Callable[[], bool] | None = None,
+        can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -243,6 +244,7 @@ class SessionPlugins(Generic[DepsT]):
         self._submit_prompt = submit_prompt
         self._send_input = send_input
         self._wake = wake
+        self._can_wake = can_wake
         self._interrupt = interrupt
         self._sessions = sessions
         self._setting = setting
@@ -276,6 +278,7 @@ class SessionPlugins(Generic[DepsT]):
             submit_prompt=submit_prompt,
             send_input=send_input,
             wake=wake,
+            can_wake=can_wake,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -579,6 +582,7 @@ class SessionPlugins(Generic[DepsT]):
             if process and send_input
             else send_input,
             wake=(lambda: here().wake()) if process and wake else wake,
+            can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=self._commands,
             sessions=self._sessions,

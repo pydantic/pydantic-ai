@@ -617,6 +617,7 @@ def create_shell(
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
         wake=None if headless else (lambda: shell.wake()),
+        can_wake=None if headless else (lambda: shell.can_wake),
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
         setting=context.setting,
@@ -1259,9 +1260,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._inbox.put(QueuedPrompt(text))
         self.live_session.changed()
 
+    @property
+    def can_wake(self) -> bool:
+        """Whether this runtime can wake an idle prompt loop (`False` when reading a line-mode prompt)."""
+        if self.terminal is not None and self.terminal.lines:
+            return False
+        return not (self.prompt is not None and self.editor is None)
+
     def wake(self) -> bool:
         """Wake an idle prompt loop for an automated turn; `False` when reading a line-mode prompt."""
-        if self.prompt is not None and self.editor is None:
+        if not self.can_wake:
             return False
         self._wake_requested = True
         if self.editor is not None:

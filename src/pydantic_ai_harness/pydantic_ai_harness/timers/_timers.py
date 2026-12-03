@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import uuid4
@@ -12,12 +13,13 @@ from uuid import uuid4
 import anyio
 import anyio.abc
 
+from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority, PendingMessageQueue
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import DataCapabilityPart, ModelSource
 
 register_tag('scheduled_wakeup')
 
-_EnqueuePart = Callable[['TimerFiredPart'], str | None]
+_EnqueuePart = Callable[['TimerFiredPart', PendingMessagePriority], str | None]
 """Callback that enqueues a fired wake-up part into an active run, returning its enqueue ID or `None` if closed."""
 
 
@@ -111,6 +113,28 @@ class _ActiveTimer:
     scope: anyio.CancelScope
 
 
+@dataclass(frozen=True, kw_only=True)
+class TimerRunBinding:
+    """Internal run-scoped handle binding an active agent run to a `TimerRegistry`."""
+
+    registry: TimerRegistry
+    acknowledge: Callable[[str], None]
+    wait_for_change: Callable[[Sequence[PendingMessage] | None], Awaitable[None]]
+
+
+def _threadsafe_event_setter(event: anyio.Event) -> Callable[[], None]:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # pragma: no cover
+        return event.set
+
+    def _set() -> None:
+        if not loop.is_closed():  # pragma: no branch
+            loop.call_soon_threadsafe(event.set)
+
+    return _set
+
+
 class TimerRegistry:
     """In-process owner for scheduled timers and their pending wake-up messages.
 
@@ -155,12 +179,24 @@ class TimerRegistry:
         self._active.clear()
 
     @contextmanager
+    def bind_run(self, *, conversation_id: str | None, enqueue: _EnqueuePart) -> Generator[TimerRunBinding]:
+        """Attach an active run to this registry; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`."""
+        with self._receiving(conversation_id=conversation_id, enqueue=enqueue):
+            yield TimerRunBinding(
+                registry=self,
+                acknowledge=self._acknowledge,
+                wait_for_change=lambda pending_messages: self._wait_for_change(
+                    conversation_id=conversation_id, pending_messages=pending_messages
+                ),
+            )
+
+    @contextmanager
     def _receiving(self, *, conversation_id: str | None, enqueue: _EnqueuePart) -> Generator[None]:
         """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
         self._receivers[conversation_id] = enqueue
         queued = self._pending.pop(conversation_id, [])
         for part in queued:
-            self._enqueue_or_pend(conversation_id, part, enqueue)
+            self._enqueue_or_pend(conversation_id, part, enqueue, priority='asap')
         try:
             yield
         finally:
@@ -232,7 +268,7 @@ class TimerRegistry:
         return bool(self._pending.get(conversation_id))
 
     def cancel(self, timer_id: str, *, conversation_id: str | None = None, all_conversations: bool = False) -> bool:
-        """Cancel a pending timer and drop any queued undelivered wake-up for it; returns `True` if matched."""
+        """Cancel a pending timer and drop any queued or unacknowledged wake-up for it; returns `True` if matched."""
         matched = False
         active = self._active.get(timer_id)
         if active is not None and (all_conversations or active.record.conversation_id == conversation_id):
@@ -242,10 +278,12 @@ class TimerRegistry:
             matched = True
         if self._drop_pending(timer_id, conversation_id=conversation_id, all_conversations=all_conversations):
             matched = True
+        if self._drop_in_flight(timer_id, conversation_id=conversation_id, all_conversations=all_conversations):
+            matched = True
         return matched
 
     def cancel_all(self, *, conversation_id: str | None = None, all_conversations: bool = False) -> int:
-        """Cancel all pending timers and drop queued wake-ups for `conversation_id`; returns active timers cancelled."""
+        """Cancel all pending timers and drop queued/in-flight wake-ups for `conversation_id`; returns active timers cancelled."""
         matching = [
             timer_id
             for timer_id, active in self._active.items()
@@ -255,17 +293,30 @@ class TimerRegistry:
             self.cancel(timer_id, all_conversations=True)
         if all_conversations:
             self._pending.clear()
+            self._in_flight.clear()
         else:
             self._pending.pop(conversation_id, None)
+            for enqueue_id in [eid for eid, (cid, _part) in self._in_flight.items() if cid == conversation_id]:
+                self._in_flight.pop(enqueue_id, None)
         return len(matching)
 
-    async def _wait_for_change(self, *, conversation_id: str | None = None) -> None:
-        """Suspend until a timer fires or is cancelled for `conversation_id`."""
+    async def _wait_for_change(
+        self,
+        *,
+        conversation_id: str | None = None,
+        pending_messages: Sequence[PendingMessage] | None = None,
+    ) -> None:
+        """Suspend until a timer fires/cancels or a message is appended to `pending_messages`."""
         event = anyio.Event()
         waiters = self._waiters.setdefault(conversation_id, [])
         waiters.append(event)
         try:
-            await event.wait()
+            with ExitStack() as stack:
+                if isinstance(pending_messages, PendingMessageQueue):  # pragma: no branch
+                    stack.enter_context(pending_messages.watch_append(_threadsafe_event_setter(event)))
+                    if pending_messages:  # pragma: no cover
+                        return
+                await event.wait()
         finally:
             if event in waiters:  # pragma: no branch
                 waiters.remove(event)
@@ -314,7 +365,7 @@ class TimerRegistry:
 
     def _deliver(self, conversation_id: str | None, part: TimerFiredPart) -> None:
         receiver = self._receivers.get(conversation_id)
-        if receiver is not None and self._enqueue_or_pend(conversation_id, part, receiver):
+        if receiver is not None and self._enqueue_or_pend(conversation_id, part, receiver, priority='when_idle'):
             self._notify_waiters(conversation_id)
             return
         if receiver is None:
@@ -323,8 +374,15 @@ class TimerRegistry:
         if self.on_wakeup is not None:
             self.on_wakeup(conversation_id)
 
-    def _enqueue_or_pend(self, conversation_id: str | None, part: TimerFiredPart, enqueue: _EnqueuePart) -> bool:
-        enqueue_id = enqueue(part)
+    def _enqueue_or_pend(
+        self,
+        conversation_id: str | None,
+        part: TimerFiredPart,
+        enqueue: _EnqueuePart,
+        *,
+        priority: PendingMessagePriority,
+    ) -> bool:
+        enqueue_id = enqueue(part, priority)
         if enqueue_id is not None:
             self._in_flight[enqueue_id] = (conversation_id, part)
             return True
@@ -356,6 +414,16 @@ class TimerRegistry:
                 else:
                     del self._pending[cid]
         return dropped
+
+    def _drop_in_flight(self, timer_id: str, *, conversation_id: str | None, all_conversations: bool) -> bool:
+        matching = [
+            enqueue_id
+            for enqueue_id, (cid, part) in self._in_flight.items()
+            if part.timer_id == timer_id and (all_conversations or cid == conversation_id)
+        ]
+        for enqueue_id in matching:
+            self._in_flight.pop(enqueue_id, None)
+        return bool(matching)
 
     def _notify_waiters(self, conversation_id: str | None) -> None:
         for event in list(self._waiters.get(conversation_id, ())):

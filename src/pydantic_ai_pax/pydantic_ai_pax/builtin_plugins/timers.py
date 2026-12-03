@@ -125,13 +125,14 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             return f'Cancelled timer {target}.'
         raise ValueError('Usage: /timers [cancel <id|all>]')
 
-    def _for_run(self, _ctx: RunContext[DepsT]) -> Timers[DepsT]:
+    def _for_run(self, _ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
+        if not self.host.can_wake:
+            return None
         conversation_id = self.host.conversation.conversation_id
         return Timers[DepsT](
             registry=self.timers if self.timers.is_open else None,
             conversation_id=conversation_id,
             keep_run_alive=False,
-            priority='asap' if self.timers.waiting(conversation_id=conversation_id) else 'when_idle',
             max_timers=self.settings.max_timers,
             max_recurring_fires=self.settings.max_recurring_fires,
             min_delay_seconds=self.settings.min_delay_seconds,

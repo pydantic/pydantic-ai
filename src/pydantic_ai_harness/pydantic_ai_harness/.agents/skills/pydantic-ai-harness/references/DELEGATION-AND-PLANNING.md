@@ -542,7 +542,7 @@ agent = Agent('test', capabilities=[Timers()])
   `ctx.enqueue()`.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
   `keep_run_alive` defaults to `False` so turns end normally and the host wakes idle sessions with
-  `agent.run(None, ...)` and `Timers(..., priority='asap')`.
+  `agent.run(None, ...)`.
 - Does not support durable execution (`UserError` at `Agent(...)` construction).
 
 ## See also

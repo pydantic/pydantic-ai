@@ -7,10 +7,11 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Self
 
 import anyio
 
+from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UserError
@@ -23,6 +24,7 @@ from pydantic_ai_harness.timers._timers import (
     ScheduledTimer,
     TimerFiredPart,
     TimerRegistry,
+    TimerRunBinding,
     format_duration_seconds,
 )
 
@@ -40,9 +42,7 @@ to inspect or stop pending timers.\
 """
 
 
-def _enqueue_while_open(
-    ctx: RunContext[object], part: TimerFiredPart, *, priority: Literal['asap', 'when_idle']
-) -> str | None:
+def _enqueue_while_open(ctx: RunContext[object], part: TimerFiredPart, priority: PendingMessagePriority) -> str | None:
     """Enqueue `part` into `ctx` if the run is still open, returning `None` once closed."""
     try:
         return ctx.enqueue(part, priority=priority)
@@ -74,8 +74,6 @@ class Timers(AbstractCapability[AgentDepsT]):
     Defaults to `True` when `registry` is `None` (single-run mode) and `False` when an external `registry`
     is supplied (multi-turn host mode).
     """
-    priority: Literal['asap', 'when_idle'] = 'when_idle'
-    """Queue priority for wake-ups delivered during a run (`'asap'` for automated wake-up turns)."""
     max_timers: int = 10
     """Maximum number of concurrent pending timers per conversation."""
     max_recurring_fires: int | None = 10
@@ -90,7 +88,7 @@ class Timers(AbstractCapability[AgentDepsT]):
     """Async sleep function used when creating a run-local `TimerRegistry`."""
     id: str | None = 'timers'
 
-    _active_registry: TimerRegistry | None = field(default=None, init=False, repr=False, compare=False)
+    _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
@@ -148,17 +146,17 @@ class Timers(AbstractCapability[AgentDepsT]):
             else:
                 registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
                 await stack.enter_async_context(registry.opened())
-            self._active_registry = registry
-            stack.enter_context(
-                registry._receiving(  # pyright: ignore[reportPrivateUsage]
+            binding = stack.enter_context(
+                registry.bind_run(
                     conversation_id=self.conversation_id,
-                    enqueue=lambda part: _enqueue_while_open(ctx, part, priority=self.priority),
+                    enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
                 )
             )
+            self._binding = binding
             try:
                 return await handler()
             finally:
-                self._active_registry = None
+                self._binding = None
 
     async def after_node_run(
         self,
@@ -169,27 +167,27 @@ class Timers(AbstractCapability[AgentDepsT]):
     ) -> NodeResult[AgentDepsT]:
         from pydantic_graph import End
 
-        registry = self._active_registry
-        if registry is None or not self._should_keep_run_alive:
+        binding = self._binding
+        if binding is None or not self._should_keep_run_alive:
             return result
         while (
             isinstance(result, End)
             and not ctx.pending_messages
             and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
-            and registry.has_active(conversation_id=self.conversation_id)
+            and binding.registry.has_active(conversation_id=self.conversation_id)
         ):
-            await registry._wait_for_change(conversation_id=self.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            await binding.wait_for_change(ctx.pending_messages)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
-        if self._active_registry is not None:  # pragma: no branch
-            self._active_registry._acknowledge(event.enqueue_id)  # pyright: ignore[reportPrivateUsage]
+        if self._binding is not None:  # pragma: no branch
+            self._binding.acknowledge(event.enqueue_id)
 
     def _require_registry(self) -> TimerRegistry:
-        if self._active_registry is None:
+        if self._binding is None:
             raise UserError('Timer tools require an active run wrapped by `Timers`.')
-        return self._active_registry
+        return self._binding.registry
 
 
 class _TimersToolset(FunctionToolset[AgentDepsT]):

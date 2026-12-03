@@ -943,6 +943,7 @@ class PluginHost(Generic[DepsT]):
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
         wake: Callable[[], bool] | None = None,
+        can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         commands: Commands | None = None,
         sessions: SessionCatalog | None = None,
@@ -993,6 +994,7 @@ class PluginHost(Generic[DepsT]):
         self._submit_prompt = submit_prompt
         self._send_input = send_input
         self._wake = wake
+        self._can_wake = can_wake
         self._interrupt = interrupt
         self._commands = commands
         self.sessions = sessions
@@ -1087,7 +1089,7 @@ class PluginHost(Generic[DepsT]):
     @property
     def can_wake(self) -> bool:
         """Whether this host has an interactive prompt loop that `wake()` can trigger."""
-        return self._wake is not None
+        return self._wake is not None and (self._can_wake is None or self._can_wake())
 
     def wake(self) -> bool:
         """Wake an idle prompt loop to run an automated turn with no user prompt.
