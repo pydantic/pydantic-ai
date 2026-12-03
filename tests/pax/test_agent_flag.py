@@ -406,7 +406,7 @@ def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypat
             'typed.json',
             '{"model": 3}',
             ValueError,
-            r'^--agent typed\.json: not a valid agent spec: 1 validation error for AgentSpec\nmodel',
+            r'^--agent typed\.json: not a valid agent spec: 2 validation errors for AgentSpec\nmodel\.str\n',
         ),
         (
             'unknown.yaml',
