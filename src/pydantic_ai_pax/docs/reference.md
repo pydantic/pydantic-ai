@@ -147,7 +147,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser; on Windows, its program comes from absolute `PATH` directories other than Pax's working directory |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory; MCP server sign-in starts it through FastMCP without that lookup |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
