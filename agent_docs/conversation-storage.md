@@ -117,7 +117,8 @@ A reviewer of a PR in this area verifies:
 7. A backend change passes `ConversationStoreContract` on every backend it touches, and states in its docstring and README what `delete` removes.
 8. A `Conversation` that was serialized, windowed with `load(limit=)`, or copied still saves without spurious branches. Check the `new_message_index` path and the compare path both.
 9. Docs: `docs/persistence.md`, the harness README and `docs/harness/conversation-store.md` say the same thing, and the skill reference `KNOWLEDGE-AND-MEMORY.md` is updated for a user-visible change.
-10. The canary rule below holds.
+10. Related work: a proposal for new public API or a new store, search or session feature says how it relates to work already in flight, searched by its API words across open issues and PRs, the area docs and the notes. It names what it connects to, or says none was found and what was searched. Flag a PR that duplicates or ignores it. Known neighbours: capability state (#15797, #10141, #9004), `StepPersistence` and its sessions importer, compaction's record of what it dropped (#13989, #16164), `ConversationSearch` and cross-session search (#9173, #10786), UI adapters' `conversation_store=` (#11031, #14803), the user-facing conversation (#14377), and run-level `user_id` (#15986).
+11. The canary rule below holds.
 
 ## What needs a human
 
