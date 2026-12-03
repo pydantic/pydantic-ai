@@ -9,9 +9,10 @@
       --muted: #6b6b76;
       --line: #e4e4e9;
       --code: #f6f8fa;
+      --code-title: #eceff2;
     }
     @media (prefers-color-scheme: dark) {
-      :root { --muted: #a0a0ab; --line: #34343c; --code: #161b22; }
+      :root { --muted: #a0a0ab; --line: #34343c; --code: #1f1f25; --code-title: #29292f; }
     }
     body {
       width: 560px;
@@ -31,11 +32,11 @@
     .command { margin: 10px 0 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
     .command header {
       justify-content: space-between; padding: 4px 6px 4px 10px;
-      background: var(--code); border-bottom: 1px solid var(--line);
+      background: var(--code-title); border-bottom: 1px solid var(--line);
       color: var(--muted); font-weight: 500; font-size: 12px;
     }
     .command pre {
-      margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+      margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--code);
       font: 11px/1.6 ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
     }
     .command button {
