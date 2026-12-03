@@ -261,11 +261,11 @@ class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
     """Pure authorization-code + PKCE context for the OpenAI Codex public client.
 
     The public client's redirect URI is pinned to `localhost:1455` (probed exact-match). For a machine
-    without a browser, use [`OpenAICodexDeviceOAuthFlow`][pydantic_ai.providers.openai_codex.OpenAICodexDeviceOAuthFlow]
-    instead. Construction does no I/O: build the context anywhere,
-    send the user to `authorization_url()`, then let `exchange_code_from_callback()` receive the
-    redirect on localhost and exchange its code. The browser and credential storage stay
-    caller-owned.
+    without a browser, use
+    [`OpenAICodexDeviceOAuthFlow`][pydantic_ai.providers.openai_codex.OpenAICodexDeviceOAuthFlow]
+    instead. Construction does no I/O: build the context anywhere, send the user to
+    `authorization_url()`, then let `exchange_code_from_callback()` receive the redirect on localhost
+    and exchange its code. The browser and credential storage stay caller-owned.
     """
 
     def __init__(self, *, redirect_uri: str = _REDIRECT_URI, state: str | None = None) -> None:
