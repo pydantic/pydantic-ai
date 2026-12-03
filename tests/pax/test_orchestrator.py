@@ -620,10 +620,13 @@ def workspace_view(monkeypatch: pytest.MonkeyPatch) -> tuple[WorkspaceTools, Ses
 async def test_tool_approvals_wait_for_the_human(
     workspace_view: tuple[WorkspaceTools, SessionView], with_metadata: bool, choice: str | None
 ) -> None:
-    """Pin the routing policy without running the represented action or asking any model."""
+    """The orchestrator hides and refuses approval choices while browser replies remain available.
+
+    This is local UI routing, which a provider recording cannot exercise.
+    """
     tools, view = workspace_view
     answerer = tools.service.answerer
-    # Only metadata is passed to the real card producers; no represented tool exists or runs.
+    # Exercise both kinds of approval card through their producers.
     call = ToolCallPart('example', {}, tool_call_id='human-only-request')
     responses: list[PermissionDecision] = []
     human_answer = AskUserAnswer(header=APPROVAL_HEADER, selected=(APPROVE,))
@@ -667,7 +670,7 @@ async def test_tool_approvals_wait_for_the_human(
         assert answerer.questions == [questions]
         assert view.questions == {request.id: questions}
 
-        # The human route can still answer the same inert card.
+        # The browser can still answer the pending request.
         tools.service.default().answer(request.id, [human_answer])
     assert responses == [PermissionDecision(approved=True)]
     assert answerer.questions == []
@@ -676,7 +679,7 @@ async def test_tool_approvals_wait_for_the_human(
 async def test_ordinary_questions_still_work_beside_an_approval(
     workspace_view: tuple[WorkspaceTools, SessionView],
 ) -> None:
-    """Pin mixed pending-card routing directly; no provider response or model turn participates."""
+    """An ordinary question stays answerable beside a held approval; provider recordings do not exercise UI routing."""
     tools, view = workspace_view
     answerer = tools.service.answerer
     held = Questions(
@@ -719,7 +722,7 @@ async def test_ordinary_questions_still_work_beside_an_approval(
 
 
 async def test_held_call_keeps_the_terminal_answer_path() -> None:
-    """Pin the human terminal fallback with inert metadata, which needs no model or represented tool."""
+    """A held call accepts a human terminal denial; provider recordings do not exercise this UI answer path."""
 
     async def terminal(request: AskUserRequest) -> AskUserResponse:
         assert request.questions[0].header == APPROVAL_HEADER
@@ -732,7 +735,10 @@ async def test_held_call_keeps_the_terminal_answer_path() -> None:
 
 
 async def test_workspace_approval_uses_its_session_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise the plugin handler and real workspace stream with metadata, without a model turn or tool execution."""
+    """Approval cards follow the workspace session context, not the default session.
+
+    This local handler and transport boundary is independent of provider responses.
+    """
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     async with parent(tmp_path) as made:
         checkout = tmp_path / 'checkout'
