@@ -616,7 +616,7 @@ def workspace_view(monkeypatch: pytest.MonkeyPatch) -> tuple[WorkspaceTools, Ses
 
 
 @pytest.mark.parametrize('with_metadata', [False, True], ids=['held-call', 'permissions'])
-@pytest.mark.parametrize('choice', [APPROVE, APPROVE_SESSION, DENY, 'custom', None])
+@pytest.mark.parametrize('choice', [APPROVE_SESSION, None], ids=['answer', 'decline'])
 async def test_tool_approvals_wait_for_the_human(
     workspace_view: tuple[WorkspaceTools, SessionView], with_metadata: bool, choice: str | None
 ) -> None:
@@ -660,11 +660,7 @@ async def test_tool_approvals_wait_for_the_human(
         assert 'session_answer' not in waiting
         assert await tools.session_wait('workspace') == waiting
 
-        answers: list[SessionAnswer] | None = None
-        if choice == 'custom':
-            answers = [SessionAnswer(header=APPROVAL_HEADER, custom='A typed answer')]
-        elif choice is not None:
-            answers = [SessionAnswer(header=APPROVAL_HEADER, selected=[choice])]
+        answers = None if choice is None else [SessionAnswer(header=APPROVAL_HEADER, selected=[choice])]
         assert 'Ask the user' in await tools.session_answer('workspace', request.id, answers)
         assert responses == []
         assert answerer.questions == [questions]

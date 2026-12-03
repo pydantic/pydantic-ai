@@ -163,7 +163,7 @@ class Questions:
     asker: str | None = None
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
-    """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    """Details for a call held by Permissions. Other held calls set `tool_approval` instead."""
     tool_approval: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """Server-set marker for a held tool call without `ApprovalInfo`. Omitted on the wire when false."""
 
