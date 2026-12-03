@@ -8651,9 +8651,10 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
 
     The first request has no recorded window, so it measures with the one the model reports and warns once. Its step
     records the window on its response, and the tool call it made reported 880 tokens of a 1000-token window, past the
-    default 85%, so the run compacts before its next request. Recovering from that request after the model's window
-    changed decides the same, from the recorded window: the recorded compaction step is replayed rather than called
-    again, and the steps are the same.
+    default 85%, so the run compacts before its next request. Recovering from the compaction step after the model's
+    window changed replays the first request from the journal and decides again before the compaction: with the
+    recorded window it still compacts, so the steps are the same. Measured with the window the model reports now, it
+    wouldn't compact.
     """
     compactions: list[int] = []
 
@@ -8709,10 +8710,12 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
 
     # Another release or pricing data reports another window: measured with it, 880 tokens would be far under 85%.
     monkeypatch.setattr(CompactingModel, 'context_window', property(lambda self: 100_000))
-    request_step = max(step['function_id'] for step in steps)
-    handle = await DBOS.fork_workflow_async(wfid, request_step)
+    compaction_step = next(
+        step['function_id'] for step in steps if step['function_name'].endswith('model.compact_messages')
+    )
+    handle = await DBOS.fork_workflow_async(wfid, compaction_step)
     assert await handle.get_result() == [('threshold', 'native')]
-    assert compactions == [1]
+    assert compactions == [1, 1]
     forked = await dbos.list_workflow_steps_async(handle.workflow_id)
     assert [step['function_name'] for step in forked] == [step['function_name'] for step in steps]
 
