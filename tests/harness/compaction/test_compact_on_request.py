@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
@@ -21,11 +22,14 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai_harness.compaction import (
     CompactOnRequest,
     SlidingWindowCompaction,
+    SummarizingCompaction,
     TieredCompaction,
     estimate_token_count,
 )
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+from .._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
@@ -177,6 +181,34 @@ class TestCompactOnRequest:
         await agent.run('again')
         assert strategy.calls == [None, None]
 
+    async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self) -> None:
+        """Each run's copy contributes the toolset the engine registered, and still counts its own requests."""
+        strategy = Tail()
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+                ModelResponse(parts=[_compact('c3')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        durability = FunctionToolsetRejectingDurability()
+        agent = Agent(
+            script.model(),
+            name='durable',
+            deps_type=type(None),
+            capabilities=[CompactOnRequest(strategy, max_per_run=1), durability],
+        )
+
+        first = await agent.run('continue', message_history=_history())
+        await agent.run('again')
+
+        assert strategy.calls == [None, None]
+        assert _returns(first.all_messages())[-1] == (
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.'
+        )
+
     async def test_a_second_call_in_one_response_is_refused(self) -> None:
         strategy = Tail()
         script = Script(
@@ -211,6 +243,44 @@ class TestCompactOnRequest:
         assert strategy.calls == []
         # A dropped request does not use up `max_per_run`.
         assert _returns(result.all_messages())[-1] == SCHEDULED
+
+    async def test_durable_strategy_summarizes_with_its_own_model_beside_a_same_id_summarizer(self) -> None:
+        """Both summarizers default to one `id`; the strategy still runs as itself, inline in the `compact` unit."""
+        summarized_by: list[str] = []
+
+        def summarizer(label: str) -> FunctionModel:
+            def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                summarized_by.append(label)
+                return ModelResponse(parts=[TextPart(f'summary by {label}')])
+
+            return FunctionModel(summarize)
+
+        script = Script([ModelResponse(parts=[_compact()]), ModelResponse(parts=[TextPart('done')])])
+        strategy = SummarizingCompaction(
+            summarizer('strategy'), max_messages=1, keep_messages=2, preserve_first_user_message=False
+        )
+        agent = Agent(
+            script.model(),
+            name='same_id_summarizers',
+            capabilities=[
+                SummarizingCompaction(summarizer('direct'), max_messages=10_000),
+                CompactOnRequest(strategy),
+                RecordingDurability(),
+            ],
+        )
+
+        await agent.run('continue', message_history=_history())
+
+        assert summarized_by == ['strategy']
+        durability = RecordingDurability.from_agent(agent)
+        assert durability is not None
+        assert [name for name, _ in durability.calls] == snapshot(
+            [
+                'same_id_summarizers__model.request',
+                'same_id_summarizers__capability__compact_on_request.compact',
+                'same_id_summarizers__model.request',
+            ]
+        )
 
     def test_rejects_non_positive_guards(self) -> None:
         with pytest.raises(ValueError, match='min_tokens must be positive'):
