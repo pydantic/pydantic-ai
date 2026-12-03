@@ -1994,7 +1994,7 @@ card that names a workspace has an **Open** button that shows that session in th
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer) or the session asks something |
 | `session_interrupt(workspace)` | stop the running turn |
-| `session_answer(workspace, request, answers=None)` | answer a question request; no `answers` declines |
+| `session_answer(workspace, request, answers=None)` | answer an ordinary question request; no `answers` declines; tool approvals need the user |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
 | `sessions_archive(ids)` | archive them, reporting each one archived and each refused (the current session, running ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
@@ -2012,6 +2012,11 @@ never the terminal, so the model cannot give the answer itself.
 session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
 it and the model asks you to type it yourself. A settings dialog you open in the page never
 shows to the orchestrator.
+
+**Tool approvals stay with you.** When a workspace session waits for approval, the orchestrator
+asks you to open that session and answer its approval card. Its `session_read` and `session_wait`
+tools omit approval choices, and `session_answer` refuses approvals, including declines.
+Ordinary questions still reach the orchestrator and can be answered with `session_answer`.
 
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.

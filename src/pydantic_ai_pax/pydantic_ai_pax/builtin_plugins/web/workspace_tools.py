@@ -21,10 +21,11 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, T
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
-from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged
+from pydantic_ai_pax.builtin_plugins.web.protocol import Item, Questions, SessionsChanged
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import works_in
+from pydantic_ai_pax.runtime.permissions import HEADER as APPROVAL_HEADER
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.builtin_plugins.web.service import WebService
@@ -34,6 +35,7 @@ CONNECT_TIMEOUT = 15.0
 MAX_WAIT = 3600.0
 ITEM_CHARS = 600
 ANSWER_CHARS = 4000
+_HUMAN_APPROVAL = 'Waiting on a tool approval. Ask the user to answer it in the workspace session.'
 
 
 class SessionAnswer(BaseModel):
@@ -68,6 +70,8 @@ def summarize(item: Item) -> str:
 def _asked(view: SessionView) -> str:
     lines: list[str] = []
     for request in view.questions.values():
+        if _is_approval(request):
+            continue
         lines.append(f'Question request {request.id}:')
         lines += [
             f'  - {question.header}: {question.question} Options: '
@@ -75,6 +79,11 @@ def _asked(view: SessionView) -> str:
             for question in request.questions
         ]
     return '\n'.join(lines)
+
+
+def _is_approval(request: Questions) -> bool:
+    # Held calls outside `Permissions` use the approval header without `ApprovalInfo`.
+    return request.approval is not None or any(question.header == APPROVAL_HEADER for question in request.questions)
 
 
 _PICKED: TypeAdapter[dict[str, list[str]]] = TypeAdapter(dict[str, list[str]])
@@ -270,6 +279,8 @@ class WorkspaceTools:
             )
         if asked := _asked(view):
             lines.append(asked)
+        if any(_is_approval(request) for request in view.questions.values()):
+            lines.append(_HUMAN_APPROVAL)
         shown = items[-last:] if last > 0 else []
         lines.append(f'Last {len(shown)} of {len(items)} items:')
         lines += [summarize(item) for item in shown]
@@ -280,7 +291,12 @@ class WorkspaceTools:
         view = await self.view(workspace)
         outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
         if outcome == 'asking':
-            return f'Workspace {workspace} asks:\n{_asked(view)}\nAnswer with `session_answer`.'
+            lines: list[str] = []
+            if asked := _asked(view):
+                lines.append(f'Workspace {workspace} asks:\n{asked}\nAnswer with `session_answer`.')
+            if any(_is_approval(request) for request in view.questions.values()):
+                lines.append(_HUMAN_APPROVAL)
+            return '\n'.join(lines)
         if outcome == 'timeout':
             return f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
         if outcome == 'closed':
@@ -301,10 +317,13 @@ class WorkspaceTools:
         return 'Interrupted.' if stopped else 'Nothing was running.'
 
     async def session_answer(self, workspace: str, request: str, answers: list[SessionAnswer] | None = None) -> str:
-        """Answer a question request the session asks with `answers`, one per question; none declines them all."""
+        """Answer ordinary questions with `answers`, one per question; none declines them. Tool approvals need the user."""
         view = await self.view(workspace)
-        if request not in view.questions:
+        questions = view.questions.get(request)
+        if questions is None:
             return f'Workspace {workspace} has no open question {request!r}.'
+        if _is_approval(questions):
+            return _HUMAN_APPROVAL
         given = None if answers is None else [_answer(answer) for answer in answers]
         await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'
