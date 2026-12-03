@@ -361,7 +361,7 @@ We settle each metric from its definition, not from the severity label it produc
 
 ## Keeping this model current
 
-Update this document in the PR that adds an input path, transfers authority, changes a trust or disclosure default, or changes an execution backend's guarantee. Keep option-level details in their canonical component documentation.
+Update this document in the PR that adds an input path, transfers authority, changes a trust or disclosure default, or changes an execution backend's guarantee. Keep option-level details in their canonical component documentation. Only a maintainer may change this file or `SECURITY.md`, and `Gate: .github changes by a maintainer` fails any other PR that does. A contributor without write access proposes the update in the PR description or a comment, and a maintainer carries it forward.
 
 A documented security guarantee is what reports are judged against. A PR that adds or strengthens one, in this file or in component documentation, needs a maintainer's sign-off on the claim itself: wording that a control blocks, refuses, isolates, redacts, or prevents something. Prefer describing what a control checks over promising what it stops.
 
