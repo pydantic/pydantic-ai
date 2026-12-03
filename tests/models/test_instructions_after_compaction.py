@@ -104,7 +104,11 @@ async def test_a_compaction_this_model_cant_read_isnt_followed_by_a_restatement(
 
 
 async def test_a_history_ending_in_its_compaction_is_sent_as_it_is(allow_model_requests: None):
-    """With no request after the compaction item, there's nowhere to restate the instructions, so nothing changes."""
+    """With no request after the compaction item, there's nowhere to restate the instructions, so nothing changes.
+
+    Checked on `prepare_messages` directly: every `Agent` run appends a request after the history, so a history that
+    ends in its compaction item can't be sent through a recorded exchange.
+    """
     client = MockOpenAIResponses.create_mock(_reply())
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client))
     compaction = CompactionPart(
