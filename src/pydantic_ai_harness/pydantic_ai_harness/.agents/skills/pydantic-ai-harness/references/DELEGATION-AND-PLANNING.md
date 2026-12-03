@@ -249,7 +249,8 @@ orchestrator = Agent(
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
-- Non-`self` delegations run in an activity on Temporal and inline in the workflow on DBOS. To keep a delegate's
+- Without `include_self`, `dynamic_agents`, or `task_control`, delegations run in a tool activity on Temporal and
+  inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
   Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
