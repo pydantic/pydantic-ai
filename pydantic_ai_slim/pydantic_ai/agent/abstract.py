@@ -2326,16 +2326,14 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
             # returns `None` only when no Python frame outside the agent called the entry point.
             return  # pragma: no cover
-        for name, item in parent_frame.f_locals.items():
-            if item is self:
-                self.name = name
-                return
-        if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+        found = next((name for name, item in parent_frame.f_locals.items() if item is self), None)
+        if found is None and parent_frame.f_locals != parent_frame.f_globals:
             # if we couldn't find the agent in locals and globals are a different dict, try globals
-            for name, item in parent_frame.f_globals.items():
-                if item is self:
-                    self.name = name
-                    return
+            found = next((name for name, item in parent_frame.f_globals.items() if item is self), None)
+        # Another thread's run can also name the agent while this one reads its caller's frame. Checking again keeps
+        # that name; the check and the assignment are not atomic, so only that last window remains.
+        if found is not None and self.name is None:
+            self.name = found
 
     def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
         """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
