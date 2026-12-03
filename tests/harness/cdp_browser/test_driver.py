@@ -652,7 +652,7 @@ class TestCDPDriver:
             return ModelResponse(parts=[TextPart(content='ok')])
 
         await Agent(FunctionModel(model), capabilities=[browser]).run('go')
-        assert ("don't read the result of a click in the same expression" in (seen[0] or '')) is staged
+        assert ('click in the same expression' in (seen[0] or '')) is staged
 
     async def test_staged_clicks_are_asked_for_from_javascript_and_not_for_real_input(self, chrome: FakeChrome) -> None:
         """The page stages `el.click()` in a script; real input is announced from here instead."""
