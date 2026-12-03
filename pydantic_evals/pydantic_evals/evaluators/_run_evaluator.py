@@ -96,7 +96,7 @@ async def run_evaluator(
             'Calling evaluator: {evaluator_name}',
             evaluator_name=evaluator_name,
             _span_name='evaluator: {evaluator_name}',
-        ):
+        ) as evaluator_span:
             try:
                 raw_results = await evaluate(ctx)
 
@@ -125,9 +125,11 @@ async def run_evaluator(
                 if include_content:
                     raise
                 # An exception leaving the span is recorded with its message and stack trace, so record its type here.
-                span = get_current_span()
-                record_exception(span, e, include_content=False)
-                set_error_status(span, e, include_content=False)
+                # Without `logfire`, `logfire-api` opens no span, and the current span is someone else's.
+                if evaluator_span.is_recording():
+                    span = get_current_span()
+                    record_exception(span, e, include_content=False)
+                    set_error_status(span, e, include_content=False)
                 error = e
     except Exception as e:
         error = e
