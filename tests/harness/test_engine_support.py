@@ -1,8 +1,7 @@
 """The engines' support tables: every engine runs `DurableEngineSuite` or is pending, and every cell names a real one.
 
-Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass
-checks them: `TestDBOS` in `tests/harness/test_durable_tool_io.py`, `TestTemporal` in
-`tests/harness/test_durable_temporal_replay.py`. `scripts/durable_exec_support.py` renders them into the docs.
+Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass,
+which `SUITES` names, checks them. `scripts/durable_exec_support.py` renders them into the docs.
 """
 
 from __future__ import annotations
