@@ -674,16 +674,19 @@ class TestRetryAfter:
 
         assert strategy(error, 1) == RetryDecision.retry(Duration(seconds=7))
 
-    def test_tool_steps_keep_their_config(self) -> None:
-        agent = build_agent(lambda: 'sunny')
+    def test_tool_steps_keep_their_strategy_delay(self) -> None:
+        agent = build_agent(lambda: 'sunny', step_config={'retry_strategy': RetryPresets.fixed(Duration(seconds=7))})
         ctx = FakeDurableContext()
 
         run_durable(lambda: agent.run('go'), context=ctx)
 
         configs = {operation.name: operation.config for operation in ctx.operations}
-        assert configs['a__function_toolset__<agent>.call_tool:act'] is None
+        tool_config = configs['a__function_toolset__<agent>.call_tool:act']
+        assert tool_config is not None and tool_config.retry_strategy is not None
+        assert tool_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=7))
         model_config = configs['a__model.request']
         assert model_config is not None and model_config.retry_strategy is not None
+        assert model_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=30))
 
 
 class TestNesting:
@@ -1099,7 +1102,6 @@ class TestBridgeFailureModes:
         with pytest.raises(Suspend):
             run_durable(lambda: agent.run('go'), context=ctx)
 
-    @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_a_dead_agent_loop_fails_the_step_instead_of_blocking_forever(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1111,12 +1113,18 @@ class TestBridgeFailureModes:
         monkeypatch.setattr(_bridge, '_agent_loop', loops)
         monkeypatch.setattr(_bridge, '_LOOP_LIVENESS_POLL_SECONDS', 0.05)
 
+        step_tasks: list[asyncio.Task[Any]] = []
+
         async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            # Stop the loop from inside the step body, then suspend: the task never completes, so
-            # the done-callback that would resolve the handler thread's future can never run.
+            # Stop the loop from inside the step body, then let the step finish: the done-callback that
+            # would resolve the handler thread's future is queued for an iteration that never runs. A
+            # step left pending would be destroyed by a garbage collection, possibly on another thread,
+            # and unwinding it there raises in whichever test is running by then.
+            task = asyncio.current_task()
+            assert task is not None
+            step_tasks.append(task)
             asyncio.get_running_loop().stop()
-            await asyncio.Event().wait()
-            return ModelResponse(parts=[TextPart('unreachable')])  # pragma: no cover - never resumed
+            return ModelResponse(parts=[TextPart('never delivered')])
 
         agent = Agent(FunctionModel(model_fn), name='a', capabilities=[AWSLambdaDurability()])
         ctx = FakeDurableContext()
@@ -1126,7 +1134,8 @@ class TestBridgeFailureModes:
             run_durable(lambda: agent.run('go'), context=ctx, cancel_timeout=0.05)
 
         assert dead.is_closed()
-        gc.collect()
+        (step_task,) = step_tasks
+        assert step_task.done()
 
     @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_an_agent_loop_closed_before_step_scheduling_fails_instead_of_blocking(

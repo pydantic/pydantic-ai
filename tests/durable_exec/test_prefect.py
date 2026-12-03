@@ -111,6 +111,7 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelFeatureUnsupportedError,
     ModelHTTPError,
@@ -171,6 +172,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
@@ -555,6 +557,43 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         UserError, match='Workspaces are not supported inside a Prefect flow through the deprecated wrapper agent'
     ):
         await run_agent()
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await run_agent()
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello')
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with simple_prefect_agent.override(
+            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+        ):
+            await run_agent()
 
 
 async def test_prefect_agent_rejects_cancellation_token() -> None:
@@ -2763,6 +2802,25 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keys_leave_out_a_responses_request_timing():
+    """A response's `request_timestamp` and `duration` vary per run like its `timestamp`, so they stay out of the key.
+
+    Its key is the one pinned before the fields existed, so a flow retried across the upgrade still hits.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1')],
+            request_timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+            duration=timedelta(seconds=1.5),
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_weather', content='sunny', tool_call_id='call_1')]),
+    ]
+    key = cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': history}, flow_parameters={})
+    assert key == snapshot('b738f0514ffcdc82afbe3d15062093a1')
 
 
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
@@ -5518,6 +5576,21 @@ async def test_prefect_durability_structured_output_after_preamble_text_in_flow(
     assert await structured_output_after_preamble_text_flow() == await plain_run_and_stream()
 
 
+async def test_prefect_durability_fallback_model_structured_output_after_preamble_text_in_flow() -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the flow leaves `'auto'` to the candidate, so the task returns the mode the
+    candidate that answered resolved it to with the response, and the flow prepares the replay's parameters with it.
+    """
+    agents = preamble_text_agents(PrefectDurability, fallback=True)
+
+    @flow
+    async def fallback_structured_output_after_preamble_text_flow() -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in agents]
+
+    assert await fallback_structured_output_after_preamble_text_flow() == await plain_run_and_stream()
+
+
 async def test_prefect_durability_event_stream_handler() -> None:
     events_in_boundary: list[tuple[AgentStreamEvent, bool]] = []
 
@@ -6361,6 +6434,12 @@ async def test_prefect_with_non_retryable_errors_condition() -> None:
     ):
         assert await condition(None, None, _State(error)) is False
     assert await condition(None, None, _State(RuntimeError('boom'))) is True
+    # A fallback chain is refused only when every model in it failed with an error a retry can't fix.
+    unfixable_chain = FallbackExceptionGroup('all models failed', [UserError('bad'), UsageLimitExceeded('over')])
+    assert await condition(None, None, _State(unfixable_chain)) is False
+    rate_limited = ModelHTTPError(429, 'model', 'rate limited')
+    fixable_chain = FallbackExceptionGroup('all models failed', [UserError('bad'), rate_limited])
+    assert await condition(None, None, _State(fixable_chain)) is True
 
     def deny(task: Any, task_run: Any, state: Any) -> bool:
         return False

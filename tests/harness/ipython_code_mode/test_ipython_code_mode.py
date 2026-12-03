@@ -44,6 +44,11 @@ from pydantic_ai_harness import WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
 from tests.harness.conftest import IsDatetime, IsStr
 
 from .._recording_durability import RecordingDurability
@@ -676,6 +681,18 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
         with pytest.raises(UserError, match='`IPythonCodeMode` is not supported under durable execution'):
             await agent.run('Hi')
+
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(_scripted('1'), name='ipython_legacy', capabilities=[IPythonCodeMode()])
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`IPythonCodeMode` does not support durable execution, so the deprecated `{wrapper}` cannot wrap '
+                "an agent that uses it: a kernel's state cannot be replayed"
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
 
 @pytest.mark.subprocess(reason='checks the lifecycle of the kernel process the capability launches')
