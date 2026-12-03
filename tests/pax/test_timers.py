@@ -8,10 +8,12 @@ from pathlib import Path
 
 import anyio
 import pytest
+from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.timers import TimerFiredPart
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin, TimersSettings
@@ -25,8 +27,10 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     load_plugin,
 )
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, PromptWakeup, QueuedPrompt
+from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.terminal import Terminal
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -45,7 +49,8 @@ def _streaming_model(
                         tool_call_id=part.tool_call_id,
                     )
                 }
-            elif isinstance(part, TextPart):
+            else:
+                assert isinstance(part, TextPart)
                 yield part.content
 
     return FunctionModel(respond, stream_function=stream)
@@ -74,8 +79,7 @@ class FakeClock:
         try:
             await event.wait()
         finally:
-            if entry in self.waiters:
-                self.waiters.remove(entry)
+            self.waiters.remove(entry)
 
     async def advance(self, seconds: float) -> None:
         self.now += seconds
@@ -84,6 +88,28 @@ class FakeClock:
                 event.set()
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
+
+
+def _timers_plugin(shell: SessionRuntime[None, str]) -> TimersPlugin[None]:
+    entry = next(entry for entry in shell.loader.entries() if entry.name == 'timers')
+    assert entry.loaded is not None
+    assert isinstance(entry.loaded.plugin, TimersPlugin)
+    return entry.loaded.plugin
+
+
+async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
+    idle = anyio.Event()
+
+    def _check() -> None:
+        if not shell.turning and not shell.handling:
+            idle.set()
+
+    unsubscribe = shell.process.live.subscribe(_check)
+    try:
+        _check()
+        await idle.wait()
+    finally:
+        unsubscribe()
 
 
 def test_timers_in_default_plugins() -> None:
@@ -150,9 +176,8 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     with pytest.raises(ValueError, match='Usage:'):
         cmd.handler(['unknown'])
 
-    t1 = plugin.timers.schedule(
-        prompt='Check build', delay_seconds=60, conversation_id=host.conversation.conversation_id
-    )
+    raw_prompt = 'Check \x1b]52;c;aWQ=\x1b\\build\nforged'
+    t1 = plugin.timers.schedule(prompt=raw_prompt, delay_seconds=60, conversation_id=host.conversation.conversation_id)
     assert status_fn() == '1 timer'
     t2 = plugin.timers.schedule(
         prompt='Poll deploy',
@@ -164,8 +189,12 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     assert status_fn() == '2 timers'
     listed = cmd.handler([])
     assert isinstance(listed, str)
-    assert t1.id in listed and 'one-shot' in listed and 'Check build' in listed
+    assert '\x1b' not in listed
+    assert len(listed.splitlines()) == 2
+    assert '\\x1b]52;c;aWQ=\\x1b\\build\\x0aforged' in listed
+    assert t1.id in listed and 'one-shot' in listed
     assert t2.id in listed and 'recurring every 1m, fired 0/3' in listed
+    assert plugin.timers.list_timers(conversation_id=host.conversation.conversation_id)[0].prompt == raw_prompt
 
     assert cmd.handler(['cancel', t1.id]) == f'Cancelled timer {t1.id}.'
     assert status_fn() == '1 timer'
@@ -173,11 +202,21 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     assert status_fn() == ''
 
     plugin.timers.schedule(prompt='Wake active', delay_seconds=10, conversation_id=host.conversation.conversation_id)
+    plugin.timers.schedule(prompt='Later', delay_seconds=60, conversation_id=host.conversation.conversation_id)
     plugin.timers.schedule(prompt='Wake other', delay_seconds=10, conversation_id='other-conv')
     await clock.advance(10)
     assert wakes == 1
+    assert len(plugin.timers.list_timers(conversation_id=host.conversation.conversation_id)) == 1
+    await clock.advance(1)
+    assert wakes == 1
 
+    await plugin.on_conversation_changed(
+        ConversationChanged(conversation_id=host.conversation.conversation_id, title='Same')
+    )
+    assert wakes == 1
     await plugin.on_conversation_changed(ConversationChanged(conversation_id='other-conv', title='Other'))
+    assert wakes == 2
+    await plugin.on_conversation_changed(ConversationChanged(conversation_id='idle-conv', title='Idle'))
     assert wakes == 2
 
     await plugin.on_session_end(SessionEnd(reason='exit'))
@@ -198,14 +237,6 @@ async def test_timers_plugin_disabled_in_headless_mode() -> None:
 
 async def test_timers_plugin_disabled_in_line_mode(tmp_path: Path) -> None:
     """Line-mode sessions (non-TTY prompt without LivePrompt editor) cannot wake and expose no timer tools."""
-    from prompt_toolkit.history import InMemoryHistory
-
-    from pydantic_ai.models.test import TestModel
-    from pydantic_ai.tools import RunContext
-    from pydantic_ai.usage import RunUsage
-    from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
-    from pydantic_ai_pax.ui.prompt.terminal import Terminal
-
     store = SettingsStore(tmp_path / 'settings.db')
     timers_decl = PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers')
     shell = create_shell(
@@ -221,14 +252,12 @@ async def test_timers_plugin_disabled_in_line_mode(tmp_path: Path) -> None:
         workspace=tmp_path,
         signals=False,
     )
+    shell.shown_in(None)
     await shell.loader.load_all()
-    loaded = shell.loader._loaded['timers']  # pyright: ignore[reportPrivateUsage]
-    plugin = loaded.plugin
-    assert isinstance(plugin, TimersPlugin)
+    plugin = _timers_plugin(shell)
     assert shell.can_wake is True
     assert plugin.host.can_wake is True
 
-    # Attach a non-TTY Terminal (terminal.lines is True, no LivePrompt editor).
     terminal: Terminal[None, str] = Terminal(
         console=Console(file=StringIO()),
         transcript=TranscriptBuffer(),
@@ -240,8 +269,12 @@ async def test_timers_plugin_disabled_in_line_mode(tmp_path: Path) -> None:
     assert shell.wake() is False
     assert plugin.host.can_wake is False
     assert plugin.get_capabilities() == ()
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    assert plugin._for_run(ctx) is None  # pyright: ignore[reportPrivateUsage]
+
+    model = TestModel(call_tools=[])
+    probe_agent = Agent(model, deps_type=None, capabilities=shell.run_plugins())
+    await probe_agent.run('hello')
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.function_tools == []
     await shell.close('exit')
 
 
@@ -282,9 +315,7 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
     )
     shell.shown_in(None)
     await shell.loader.load_all()
-    loaded = shell.loader._loaded['timers']  # pyright: ignore[reportPrivateUsage]
-    plugin = loaded.plugin
-    assert isinstance(plugin, TimersPlugin)
+    plugin = _timers_plugin(shell)
     plugin.timers.clock = clock
     plugin.timers.sleep = clock.sleep
 
@@ -293,12 +324,10 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
             shell.send_input('check later')
             await clock.timer_scheduled.wait()
             await first_turn_done.wait()
-            while shell.turning or shell.handling:
-                await anyio.lowlevel.checkpoint()
+            await _wait_until_idle(shell)
             await clock.advance(30)
             await woken_done.wait()
-            while shell.turning or shell.handling:
-                await anyio.lowlevel.checkpoint()
+            await _wait_until_idle(shell)
             assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
             assert not plugin.timers.has_active(conversation_id=shell.session.summary.id)
             shell.send_input('/exit')
@@ -352,26 +381,22 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     )
     shell.shown_in(None)
     await shell.loader.load_all()
-    loaded = shell.loader._loaded['timers']  # pyright: ignore[reportPrivateUsage]
-    plugin = loaded.plugin
-    assert isinstance(plugin, TimersPlugin)
+    plugin = _timers_plugin(shell)
     plugin.timers.clock = clock
     plugin.timers.sleep = clock.sleep
 
+    # Fire a real timer while idle so the plugin calls host.wake(), then queue a user prompt
+    # before the prompt loop reads either entry.
+    plugin.timers.schedule(prompt='Background check', delay_seconds=10, conversation_id=shell.session.summary.id)
+    await clock.advance(10)
+    shell.send_input('user message')
+
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            # Let a real timer fire while idle so plugin calls host.wake(), then queue a user prompt
-            # before the loop consumes the wake.
-            plugin.timers.schedule(
-                prompt='Background check', delay_seconds=10, conversation_id=shell.session.summary.id
-            )
-            await clock.advance(10)
-            shell.send_input('user message')
             await first_turn_done.wait()
-            while shell.turning or shell.handling:
-                await anyio.lowlevel.checkpoint()
-            # Give the loop a chance to dequeue any lingering PromptWakeup before exiting.
-            for _ in range(10):
+            await _wait_until_idle(shell)
+            # Yield so the prompt loop processes the leftover PromptWakeup before /exit arrives.
+            for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
             shell.send_input('/exit')

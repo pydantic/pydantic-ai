@@ -13,7 +13,6 @@ import anyio
 
 from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
@@ -25,13 +24,14 @@ from pydantic_ai_harness.timers._timers import (
     TimerFiredPart,
     TimerRegistry,
     TimerRunBinding,
+    bind_timer_run,
     format_duration_seconds,
 )
 
 if TYPE_CHECKING:
     from pydantic_ai import AgentRunResult
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.agent import AbstractAgent
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 _INSTRUCTIONS = """\
 Use `schedule_timer` when you need to wait and check again later (for example, polling CI or a deployment) \
@@ -116,16 +116,9 @@ class Timers(AbstractCapability[AgentDepsT]):
             return self.keep_run_alive
         return self.registry is None
 
-    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
-        """Reject durable execution: in-process timers are not recorded across replay boundaries."""
-        siblings: list[AbstractCapability[AgentDepsT]] = []
-        agent.root_capability.apply(siblings.append)
-        if any(isinstance(sibling, BaseDurabilityCapability) for sibling in siblings):
-            raise UserError(
-                'Timers does not support durable execution: in-process timers are not recorded '
-                'across replay or process boundaries.'
-            )
-        return self
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: in-process timers are not recorded across replay or process boundaries."""
+        return f'in-process timers cannot survive {spec.durable_unit_noun} replay or worker restart'
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
         """Start each run with its own run-local timer binding."""
@@ -147,9 +140,11 @@ class Timers(AbstractCapability[AgentDepsT]):
                 registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
                 await stack.enter_async_context(registry.opened())
             binding = stack.enter_context(
-                registry.bind_run(
+                bind_timer_run(
+                    registry,
                     conversation_id=self.conversation_id,
                     enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
+                    dequeue=ctx.dequeue,
                 )
             )
             self._binding = binding

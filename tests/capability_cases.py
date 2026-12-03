@@ -208,6 +208,8 @@ class Calls:
     registers a workflow before launch. A toolset it builds has an `id`, which Temporal names its activities by."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    durable: bool = True
+    """Whether the capability supports durable execution; `False` excludes it from `DURABLE_DBOS` and `DURABLE_TEMPORAL`."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
@@ -896,12 +898,9 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-_TIMERS_NOT_DURABLE = 'Timers rejects durable execution at agent construction because in-process timers are not recorded across replay boundaries'
-
 DURABLE_DBOS = Contract(
     'durable_dbos',
-    applies=lambda _, case: case.calls is not None,
-    exempt={'Timers': Exempt(_TIMERS_NOT_DURABLE)},
+    applies=lambda _, case: case.calls is not None and case.calls.durable,
 )
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
@@ -912,7 +911,7 @@ workspace call is made again on every recovery.
 
 DURABLE_TEMPORAL = Contract(
     'durable_temporal',
-    applies=lambda _, case: case.calls is not None,
+    applies=lambda _, case: case.calls is not None and case.calls.durable,
     exempt={
         'BrowserUse': Exempt(
             'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
@@ -923,7 +922,6 @@ DURABLE_TEMPORAL = Contract(
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
-        'Timers': Exempt(_TIMERS_NOT_DURABLE),
     },
 )
 """D1: in a Temporal workflow, a case's calls schedule the activities its `durable_steps.temporal` lists, and a

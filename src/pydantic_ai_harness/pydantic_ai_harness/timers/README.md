@@ -41,6 +41,7 @@ def on_wakeup(conversation_id: str | None) -> None:
 
 registry = TimerRegistry(on_wakeup=on_wakeup)
 
+
 async def run_session() -> None:
     async with registry.opened():
         agent = Agent(

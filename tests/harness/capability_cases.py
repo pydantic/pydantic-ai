@@ -1149,7 +1149,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(max_timers=5), cls(max_timers=10)),
         ),
         build=lambda _: Timers(),
-        calls=Calls((('list_timers', {}),), lambda _: Timers()),
+        calls=Calls((('list_timers', {}),), lambda _: Timers(), durable=False),
     ),
     'Shell': CapabilityCase(
         Collides(

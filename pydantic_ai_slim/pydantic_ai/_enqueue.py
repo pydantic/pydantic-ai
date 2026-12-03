@@ -468,8 +468,7 @@ class PendingMessageQueue(list[PendingMessage]):
             yield
         finally:
             with self._lock:
-                if callback in self._on_append:  # pragma: no branch
-                    self._on_append.remove(callback)
+                self._on_append.remove(callback)
 
     def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
         """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.

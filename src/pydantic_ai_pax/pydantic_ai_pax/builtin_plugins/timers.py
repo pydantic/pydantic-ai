@@ -18,6 +18,7 @@ from pydantic_ai_harness.timers import TimerRegistry, Timers
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, SessionEnd, SessionStart
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
 class TimersSettings(BaseModel):
@@ -46,6 +47,7 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: TimersSettings) -> None:
         super().__init__(host, settings)
         self.timers = TimerRegistry(on_wakeup=self._on_wakeup)
+        self._conversation_id = host.conversation.conversation_id
         self._stop: anyio.Event | None = None
         self._runner: asyncio.Task[None] | None = None
 
@@ -92,6 +94,9 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
                 await runner
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        if event.conversation_id == self._conversation_id:
+            return
+        self._conversation_id = event.conversation_id
         if self.timers.waiting(conversation_id=event.conversation_id):
             self.host.wake()
 
@@ -112,7 +117,7 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             if not records:
                 return 'No pending timers.'
             now = self.timers.clock()
-            return '\n'.join(record.describe(now=now) for record in records)
+            return '\n'.join(terminal_text(record.describe(now=now), keep='') for record in records)
         if args[0] == 'cancel' and len(args) == 2:
             target = args[1]
             if target == 'all':

@@ -2,32 +2,37 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     DeferredToolRequests,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     PendingModelResponse,
+    RunContext,
     TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai._enqueue import PendingMessagePriority
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableOperationBackend
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import RetryPromptPart  # pyright: ignore[reportDeprecated]
+from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
+from tests.harness._recording_durability import RecordingDurability
+from tests.harness.conftest import IsStr
 
 
 def _streaming_model(
@@ -44,10 +49,27 @@ def _streaming_model(
                         tool_call_id=part.tool_call_id,
                     )
                 }
-            elif isinstance(part, TextPart):
+            else:
+                assert isinstance(part, TextPart)
                 yield part.content
 
     return FunctionModel(respond, stream_function=stream)
+
+
+class _SuspendingFunctionModel(FunctionModel):
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 1.0
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        response = await self.request(messages, model_settings, model_request_parameters)
+        yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters)
 
 
 class FakeClock:
@@ -71,8 +93,7 @@ class FakeClock:
         try:
             await event.wait()
         finally:
-            if entry in self.waiters:
-                self.waiters.remove(entry)
+            self.waiters.remove(entry)
 
     async def advance(self, seconds: float) -> None:
         self.now += seconds
@@ -269,14 +290,11 @@ async def test_tool_validation_and_formatting() -> None:
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal step
-        if messages:
-            last = messages[-1]
-            if isinstance(last, ModelRequest):
-                for part in last.parts:
-                    if isinstance(part, ToolReturnPart):
-                        tool_outcomes.append(('return', str(part.content)))
-                    elif isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
-                        tool_outcomes.append(('retry', str(part.content)))
+        last = messages[-1]
+        assert isinstance(last, ModelRequest)
+        for part in last.parts:
+            if isinstance(part, ToolReturnPart):
+                tool_outcomes.append((part.outcome, str(part.content)))
         if step < len(calls):
             name, args = calls[step]
             step += 1
@@ -290,31 +308,50 @@ async def test_tool_validation_and_formatting() -> None:
     )
     result = await agent.run('test validations')
     assert result.output == 'done'
-    assert len(tool_outcomes) == len(calls)
-    assert tool_outcomes[0] == ('return', 'No pending timers.')
-    assert tool_outcomes[1] == ('retry', '`prompt` must not be empty.')
-    assert tool_outcomes[2] == (
-        'retry',
-        'Provide `delay_seconds` for a one-shot timer or `interval_seconds` for a recurring one.',
-    )
-    assert tool_outcomes[3] == ('retry', '`delay_seconds` must be between 1 and 86400 seconds.')
-    assert tool_outcomes[4] == ('retry', '`delay_seconds` must be between 1 and 86400 seconds.')
-    assert tool_outcomes[5] == ('retry', '`max_fires` must be at least 1.')
-    assert tool_outcomes[6] == ('retry', '`max_fires` must be at most 10.')
-    assert tool_outcomes[7] == ('retry', '`max_fires` only applies to recurring timers with `interval_seconds`.')
-    assert tool_outcomes[8][0] == 'return' and 'in 1h 1m 5s.' in tool_outcomes[8][1]
-    assert tool_outcomes[9][0] == 'return' and 'in 1h.' in tool_outcomes[9][1]
-    assert tool_outcomes[10][0] == 'return' and 'every 1m (first in 2m, up to 3 times).' in tool_outcomes[10][1]
-    assert tool_outcomes[11] == (
-        'retry',
-        'Timer limit reached (3 pending). Cancel an existing timer with `cancel_timer` first.',
-    )
-    assert tool_outcomes[12][0] == 'return'
-    assert 'one-shot' in tool_outcomes[12][1]
-    assert 'recurring every 1m, fired 0/3' in tool_outcomes[12][1]
-    assert tool_outcomes[13] == (
-        'retry',
-        "No pending timer 'nonexistent'. Call `list_timers` to see active timers.",
+    assert tool_outcomes == snapshot(
+        [
+            ('success', 'No pending timers.'),
+            ('retried', '`prompt` must not be empty.'),
+            ('retried', 'Provide `delay_seconds` for a one-shot timer or `interval_seconds` for a recurring one.'),
+            ('retried', '`delay_seconds` must be between 1 and 86400 seconds.'),
+            ('retried', '`delay_seconds` must be between 1 and 86400 seconds.'),
+            ('retried', '`max_fires` must be at least 1.'),
+            ('retried', '`max_fires` must be at most 10.'),
+            ('retried', '`max_fires` only applies to recurring timers with `interval_seconds`.'),
+            (
+                'success',
+                IsStr(
+                    regex=r'^Scheduled timer [0-9a-f]{8} in 1h 1m 5s\. '
+                    r'End your response or continue other work; you will be woken when it fires\.$'
+                ),
+            ),
+            (
+                'success',
+                IsStr(
+                    regex=r'^Scheduled timer [0-9a-f]{8} in 1h\. '
+                    r'End your response or continue other work; you will be woken when it fires\.$'
+                ),
+            ),
+            (
+                'success',
+                IsStr(
+                    regex=r'^Scheduled timer [0-9a-f]{8} every 1m \(first in 2m, up to 3 times\)\. '
+                    r'End your response or continue other work; you will be woken when it fires\.$'
+                ),
+            ),
+            ('retried', 'Timer limit reached (3 pending). Cancel an existing timer with `cancel_timer` first.'),
+            (
+                'success',
+                IsStr(
+                    regex=(
+                        r'^[0-9a-f]{8} \(in 2m, recurring every 1m, fired 0/3\): recurring capped\n'
+                        r'[0-9a-f]{8} \(in 1h, one-shot\): exact hour\n'
+                        r'[0-9a-f]{8} \(in 1h 1m 5s, one-shot\): one-shot hour$'
+                    )
+                ),
+            ),
+            ('retried', "No pending timer 'nonexistent'. Call `list_timers` to see active timers."),
+        ]
     )
 
 
@@ -356,7 +393,6 @@ async def test_multi_turn_external_registry_wakes_between_turns() -> None:
         assert woken == ['conv-1']
         assert registry.waiting(conversation_id='conv-1')
 
-        # Automated wake-up turn with no user prompt automatically receives TimerFiredPart at 'asap' priority.
         async def turn2(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             rendered = _rendered_wakeup_texts(messages)
             assert len(rendered) == 1
@@ -423,7 +459,6 @@ async def test_cancel_drops_in_flight_wakeup_before_failed_run_requeues() -> Non
 
         async def failing_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             await clock.advance(10)
-            # Both timers have fired and are in-flight (not yet acknowledged).
             assert registry.cancel(t1.id, conversation_id='c1') is True
             assert registry.cancel_all(conversation_id='c1') == 0
             assert not registry.cancel(t2.id, conversation_id='c1')
@@ -436,6 +471,34 @@ async def test_cancel_drops_in_flight_wakeup_before_failed_run_requeues() -> Non
         with pytest.raises(RuntimeError, match='aborted'):
             await agent.run('hi')
 
+        assert not registry.waiting(conversation_id='c1')
+        assert woken == []
+
+
+async def test_cancel_dequeues_in_flight_wakeup_in_active_run() -> None:
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+    steps = 0
+
+    async with registry.opened():
+        t1 = registry.schedule(prompt='Dropped mid-run', delay_seconds=10, conversation_id='c1')
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal steps
+            steps += 1
+            await clock.advance(10)
+            assert registry.cancel(t1.id, conversation_id='c1') is True
+            return ModelResponse(parts=[TextPart('Finished without cancelled wake-up.')])
+
+        agent = Agent(
+            _streaming_model(respond),
+            capabilities=[Timers(registry=registry, conversation_id='c1')],
+        )
+        res = await agent.run('hi')
+        assert res.output == 'Finished without cancelled wake-up.'
+        assert steps == 1
+        assert _timer_wakeups(res.all_messages()) == []
         assert not registry.waiting(conversation_id='c1')
         assert woken == []
 
@@ -473,25 +536,38 @@ async def test_requeued_stale_wakeup_does_not_overwrite_newer_fire() -> None:
     async with registry.opened():
         t1 = registry.schedule(prompt='Poll', delay_seconds=10, interval_seconds=10, max_fires=2, conversation_id='c1')
 
-        calls = 0
-
-        def flaky_enqueue(part: TimerFiredPart, priority: PendingMessagePriority) -> str | None:
-            nonlocal calls
-            calls += 1
-            return 'enq-1' if calls == 1 else None
-
-        with registry.bind_run(conversation_id='c1', enqueue=flaky_enqueue):
+        # Fire 1 lands in-flight while the run pauses on PendingModelResponse (closing the queue without
+        # acknowledging fire 1). Fire 2 fires in after_run while the queue is closed and lands in pending;
+        # when wrap_run exits, requeueing unacknowledged fire 1 must not overwrite fire 2.
+        async def pause_after_first_fire(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             await clock.advance(10)
+            return ModelResponse(parts=[TextPart('working')], state='suspended', provider_response_id='job-1')
+
+        async def fire_second_after_close(
+            ctx: RunContext[None], *, result: AgentRunResult[str | PendingModelResponse]
+        ) -> AgentRunResult[str | PendingModelResponse]:
             await clock.advance(10)
+            return result
+
+        agent1 = Agent(
+            _SuspendingFunctionModel(pause_after_first_fire),
+            output_type=[str, PendingModelResponse],
+            capabilities=[
+                Timers(registry=registry, conversation_id='c1'),
+                Hooks(after_run=fire_second_after_close),
+            ],
+        )
+        paused = await agent1.run('Start')
+        assert isinstance(paused.output, PendingModelResponse)
 
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('Done.')])
 
-        agent = Agent(
+        agent2 = Agent(
             _streaming_model(respond),
             capabilities=[Timers(registry=registry, conversation_id='c1')],
         )
-        res = await agent.run(None)
+        res = await agent2.run(None)
         wakeups = _timer_wakeups(res.all_messages())
         assert [(p.timer_id, p.fire_count, p.schedule) for p in wakeups] == [(t1.id, 2, 'one_shot')]
 
@@ -572,7 +648,6 @@ async def test_external_enqueue_wakes_waiting_run_without_clock_advance() -> Non
         if step == 2:
             step2_done.set()
             return ModelResponse(parts=[TextPart('Waiting on 5m timer.')])
-        # Cancel the long timer once woken by the external message so the run can finish.
         registry.cancel_all()
         return ModelResponse(parts=[TextPart('Handled urgent message!')])
 
@@ -629,10 +704,6 @@ async def test_pending_model_response_does_not_block_on_pending_timer() -> None:
     clock = FakeClock()
     step = 0
 
-    class _SuspendingFunctionModel(FunctionModel):
-        def continuation_delay(self, response: ModelResponse) -> float | None:
-            return 1.0 if response.state == 'suspended' else None
-
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal step
         step += 1
@@ -640,22 +711,8 @@ async def test_pending_model_response_does_not_block_on_pending_timer() -> None:
             return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Later', 'delay_seconds': 60})])
         return ModelResponse(parts=[TextPart('working')], state='suspended', provider_response_id='job-1')
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        response = await respond(messages, info)
-        for index, part in enumerate(response.parts):
-            if isinstance(part, ToolCallPart):
-                yield {
-                    index: DeltaToolCall(
-                        name=part.tool_name,
-                        json_args=part.args_as_json_str(),
-                        tool_call_id=part.tool_call_id,
-                    )
-                }
-            elif isinstance(part, TextPart):
-                yield part.content
-
     agent = Agent(
-        _SuspendingFunctionModel(respond, stream_function=stream),
+        _SuspendingFunctionModel(respond),
         output_type=[str, PendingModelResponse],
         capabilities=[Timers(clock=clock, sleep=clock.sleep)],
     )
@@ -699,41 +756,20 @@ def test_constructor_validation_and_durability() -> None:
 
     assert Timers.get_serialization_name() is None
 
-    @dataclass
-    class _FakeDurability(BaseDurabilityCapability[None]):
-        def get_durable_operation_backend(self) -> DurableOperationBackend[None]:
-            raise NotImplementedError  # pragma: no cover
-
-        @property
-        def in_durable_context(self) -> bool:
-            return False  # pragma: no cover
-
-    with pytest.raises(UserError, match='does not support durable execution'):
-        Agent('test', deps_type=None, capabilities=[Timers[None](), _FakeDurability()])
+    with pytest.raises(UserError, match='`Timers` does not support durable execution'):
+        Agent('test', capabilities=[Timers(), RecordingDurability()])
 
 
 async def test_timer_toolset_outside_wrap_run_raises_user_error() -> None:
-    cap = Timers[None]()
-    toolset = cap.get_toolset()
+    toolset = Timers[None]().get_toolset()
     assert toolset is not None
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('list_timers', {})])
+
+    agent = Agent(_streaming_model(respond), deps_type=None, toolsets=[toolset])
     with pytest.raises(UserError, match='active run'):
-        await toolset.tools['list_timers'].function()  # type: ignore[attr-defined]
-
-
-async def test_enqueue_while_open_handles_closed_context() -> None:
-    from pydantic_ai import ModelSource
-    from pydantic_ai.tools import RunContext
-    from pydantic_ai_harness.timers._capability import _enqueue_while_open  # pyright: ignore[reportPrivateUsage]
-
-    class _ClosedCtx(RunContext[object]):
-        def __init__(self) -> None:
-            pass
-
-        def enqueue(self, *items: object, priority: PendingMessagePriority = 'asap', **kwargs: object) -> str:
-            raise UserError('closed')
-
-    part = TimerFiredPart(content='x', source=ModelSource('timers'), timer_id='t1')
-    assert _enqueue_while_open(_ClosedCtx(), part, 'when_idle') is None
+        await agent.run('list')
 
 
 async def test_zero_delay_timer_delivers_during_active_run() -> None:
