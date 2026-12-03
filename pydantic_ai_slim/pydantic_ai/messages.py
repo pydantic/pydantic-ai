@@ -2479,20 +2479,6 @@ def _tool_result_provenance_tags(tool_name: str, tool_call_id: str, file_identif
     return frame_tags(TOOL_RESULT_TAG, tool_name=tool_name, tool_call_id=tool_call_id, file_id=file_identifier)
 
 
-def _is_item_sequence(content: object) -> TypeGuard[list[Any] | tuple[Any, ...]]:
-    """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
-
-    A tuple without a file stays one value, rendered as a single JSON array: see
-    https://github.com/pydantic/pydantic-ai/issues/16039.
-    """
-    if isinstance(content, list):
-        return True
-    if not isinstance(content, tuple):
-        return False
-    items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
-    return any(is_multi_modal_content(item) for item in items)
-
-
 @dataclass(repr=False)
 class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co]):
     """Base class for tool return parts.
@@ -2608,6 +2594,20 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             return cast(MetadataT_co, self.metadata)
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    def _is_item_sequence(content: object) -> TypeGuard[list[Any] | tuple[Any, ...]]:
+        """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
+
+        A tuple without a file stays one value, rendered as a single JSON array: see
+        https://github.com/pydantic/pydantic-ai/issues/16039.
+        """
+        if isinstance(content, list):
+            return True
+        if not isinstance(content, tuple):
+            return False
+        items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
+        return any(is_multi_modal_content(item) for item in items)
+
     def _split_content(self) -> tuple[list[Any], list[MultiModalContent], bool]:
         """Split content into non-file and file parts.
 
@@ -2617,7 +2617,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif _is_item_sequence(self.content):
+        elif self._is_item_sequence(self.content):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
             for p in self.content:
@@ -2682,7 +2682,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if _is_item_sequence(self.content):
+        if self._is_item_sequence(self.content):
             items = list(self.content)
             was_list = True
         else:
