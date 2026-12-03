@@ -24,7 +24,9 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     Hooks,
     LocalWorkspace,
+    Toolset,
     ValidatedToolArgs,
+    WrapperCapability,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -41,8 +43,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
+from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
@@ -51,7 +54,8 @@ from pydantic_ai_harness.code_mode import (
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.permissions import PermissionMode, Permissions
+from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_pax import Session, StreamRenderer
 from pydantic_ai_pax.app import create_stock_agent
@@ -448,6 +452,53 @@ def judge(tools: ToolSelector[None] = 'all') -> ToolCallJudge[None]:
     return ToolCallJudge[None](TestModel(), question='Is this call risky?', tools=tools)
 
 
+class ApprovalCoder(WrapperCapability[object]):
+    """A wrapper around `Coder` whose combined toolset requires approval via `.approval_required()`."""
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        declared = self.wrapped.get_toolset()
+        assert declared is not None and not callable(declared)
+        return declared.approval_required(lambda ctx, tool_def, args: tool_def.name in ('write_file', 'edit_file'))
+
+
+class RequireWriteApproval(AbstractCapability[object]):
+    """A capability whose wrapper toolset gates file writes via `.approval_required()`."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return toolset.approval_required(lambda ctx, tool_def, args: tool_def.name in ('write_file', 'edit_file'))
+
+
+async def run_pathlib_probe(
+    tmp_path: Path,
+    capabilities: Sequence[AbstractCapability[object]],
+    *,
+    toolsets: Sequence[AbstractToolset[object]] = (),
+) -> tuple[list[object], list[str | None], str]:
+    """Run `PATHLIB_SNIPPET` in code mode and return `(tool_returns, instructions, file_text)`."""
+    secret = tmp_path.resolve() / '.env'
+    secret.write_text('original')
+    calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
+    returned: list[object] = []
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        returned.extend(
+            part.content
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+        )
+        return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+    await Agent(
+        streamed(respond),
+        capabilities=[*capabilities, LocalWorkspace(tmp_path)],
+        toolsets=toolsets,
+    ).run('go')
+    return returned, instructions, secret.read_text()
+
+
 class OpaqueAgent(WrapperAgent[None, str]):
     """A custom agent that does not expose its capability tree."""
 
@@ -785,6 +836,201 @@ class TestWorkspaceMount:
         assert returned == ['FileNotFoundError FileNotFoundError']
         assert secret.read_text() == 'original'
         assert guidance('remote').strip() in (instructions[0] or '')
+
+    @pytest.mark.parametrize(
+        ('rule', 'expected'),
+        [
+            (PermissionRule[None]('deny', tools=['write_file']), 'read-only'),
+            (PermissionRule[None]('ask', tools=['write_file']), 'read-only'),
+            (PermissionRule[None]('deny', tools=['edit_file']), 'read-only'),
+            (PermissionRule[None]('ask', tools=['edit_file'], args={'path': '*.py'}), 'read-only'),
+            (PermissionRule[None]('deny', tools='write_file'), 'read-only'),
+            (PermissionRule[None]('deny', tools=['run_code']), 'read-only'),
+            (PermissionRule[None]('deny', tools=['shell']), 'read-only'),
+            (PermissionRule[None]('deny', tools=['read_file']), None),
+            (PermissionRule[None]('ask', tools=['read_file'], args={'path': '.env'}), None),
+            (PermissionRule[None]('deny'), None),
+            (PermissionRule[None]('deny', args={'path': '.env'}), None),
+            (PermissionRule[None]('deny', tools={'kind': 'write'}), None),
+            (PermissionRule[None]('ask', tools=selects), None),
+            (PermissionRule[None]('allow', tools=['write_file']), 'read-write'),
+            (PermissionRule[None]('deny', tools=['grep']), 'read-write'),
+            (PermissionRule[None]('deny', command='rm -rf'), 'read-write'),
+            (PermissionRule[None]('ask', command='git push'), 'read-write'),
+        ],
+        ids=[
+            'deny_write',
+            'ask_write',
+            'deny_edit',
+            'ask_edit_path',
+            'deny_write_str',
+            'deny_run_code',
+            'deny_shell',
+            'deny_read',
+            'ask_read_path',
+            'deny_all',
+            'deny_all_path',
+            'deny_metadata',
+            'ask_function',
+            'allow_write',
+            'deny_other',
+            'deny_command',
+            'ask_command',
+        ],
+    )
+    def test_permission_rules_limit_the_mount(self, rule: PermissionRule[None], expected: str | None) -> None:
+        """Ask/deny `Permissions` rules on file tools restrict the mount; allow, unrelated, and command rules do not."""
+        coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
+        permissions = Permissions[None]('full', rules=[rule])
+        assert mount([coder, permissions]) == expected
+        assert mount([CombinedCapability[None]([coder, permissions])]) == expected
+
+    @pytest.mark.parametrize(
+        ('rule', 'seen', 'phrase', 'kept'),
+        [
+            (
+                PermissionRule[object]('deny', tools=['write_file']),
+                'original PermissionError',
+                'mounted read-only',
+                True,
+            ),
+            (
+                PermissionRule[object]('ask', tools=['write_file']),
+                'original PermissionError',
+                'mounted read-only',
+                True,
+            ),
+            (
+                PermissionRule[object]('deny', tools=['read_file']),
+                'FileNotFoundError FileNotFoundError',
+                'No host directory is mounted',
+                True,
+            ),
+            (PermissionRule[object]('deny', command='rm -rf'), 'original', 'mounted read-write', False),
+        ],
+        ids=['deny_write', 'ask_write', 'deny_read', 'deny_command'],
+    )
+    async def test_permission_rules_are_honoured_by_pathlib(
+        self, tmp_path: Path, rule: PermissionRule[object], seen: str, phrase: str, kept: bool
+    ) -> None:
+        """`pathlib` in `run_code` cannot bypass a `Permissions` deny or ask rule on file tools."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        permissions = Permissions[object]('full', rules=[rule])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, permissions, *sandbox])
+        assert returned == [seen]
+        assert all(phrase in (text or '') for text in instructions)
+        assert content == ('original' if kept else 'overwritten')
+
+    @pytest.mark.parametrize(
+        ('rule', 'seen', 'phrase'),
+        [
+            (PermissionRule[object]('deny', tools=['write_file']), 'original PermissionError', 'mounted read-only'),
+            (
+                PermissionRule[object]('deny', tools=['read_file']),
+                'FileNotFoundError FileNotFoundError',
+                'No host directory is mounted',
+            ),
+        ],
+        ids=['deny_write', 'deny_read'],
+    )
+    async def test_direct_permissions_rules_limit_the_mount(
+        self, tmp_path: Path, rule: PermissionRule[object], seen: str, phrase: str
+    ) -> None:
+        """`Permissions` rules passed directly to `WorkspaceCodeMode`/`SpeculativeExecution` still restrict the mount."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        permissions = Permissions[object]('full', rules=[rule])
+        sandbox = [
+            replace(capability, permissions=permissions)
+            if isinstance(capability, WorkspaceCodeMode | SpeculativeExecution)
+            else capability
+            for capability in speculative_capabilities(SpeculationCounters(), [file_system])
+        ]
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, permissions, *sandbox])
+        assert returned == [seen]
+        assert all(phrase in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_on_file_system_toolset_leaves_nothing_mounted(self, tmp_path: Path) -> None:
+        """A `Coder` wrapped with `.approval_required()` has an opaque predicate, so nothing is mounted."""
+        coder = ApprovalCoder(Coder[object](unrestricted_filesystem=True, repo_context=False))
+        sandbox = speculative_capabilities(SpeculationCounters(), (coder,))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [coder, *sandbox])
+        assert returned == ['FileNotFoundError FileNotFoundError']
+        assert all('No host directory is mounted' in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_wrapper_capability_leaves_nothing_mounted(self, tmp_path: Path) -> None:
+        """A `get_wrapper_toolset` applying `.approval_required()` wraps `FileSystem` at run time."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        wrapper = RequireWriteApproval()
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, wrapper))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, wrapper, *sandbox])
+        assert returned == ['FileNotFoundError FileNotFoundError']
+        assert all('No host directory is mounted' in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_requires_approval_on_write_or_read_file_limits_the_mount(self, tmp_path: Path) -> None:
+        """`requires_approval=True` on `write_file` mounts read-only; on `read_file` leaves nothing mounted."""
+        write_gated = FileSystem[object](read_only_patterns=[])
+        write_toolset = write_gated.get_toolset()
+        assert isinstance(write_toolset, FunctionToolset)
+        write_toolset.tools['write_file'].requires_approval = True
+        sandbox = speculative_capabilities(SpeculationCounters(), (write_gated,))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [write_gated, *sandbox])
+        assert returned == ['original PermissionError']
+        assert all('mounted read-only' in (text or '') for text in instructions)
+        assert content == 'original'
+
+        read_gated = FileSystem[object](read_only_patterns=[])
+        read_toolset = read_gated.get_toolset()
+        assert isinstance(read_toolset, FunctionToolset)
+        read_toolset.tools['read_file'].requires_approval = True
+        [speculative] = [
+            cap
+            for cap in speculative_capabilities(SpeculationCounters(), (read_gated,))
+            if isinstance(cap, SpeculativeExecution)
+        ]
+        assert speculative.mount is None
+
+    async def test_approval_required_on_shell_mounts_read_only(self, tmp_path: Path) -> None:
+        """`.approval_required()` on a write-only toolset (`Shell`) keeps reads mounted and blocks writes."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        shell = Toolset[object](Shell[object](tools=['shell'], denied_commands=[]).get_toolset().approval_required())
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, shell))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, shell, *sandbox])
+        assert returned == ['original PermissionError']
+        assert all('mounted read-only' in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_on_unrelated_toolset_keeps_read_write_mount(self, tmp_path: Path) -> None:
+        """`.approval_required()` on an unrelated or external toolset does not restrict the workspace mount."""
+        unrelated = FunctionToolset[object]([Tool(lambda: 'ok', name='publish')]).approval_required()
+        external = ExternalToolset[object](
+            [ToolDefinition(name='ext_op', return_schema={'type': 'string'})]
+        ).approval_required()
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        returned, instructions, content = await run_pathlib_probe(
+            tmp_path, [file_system, *sandbox], toolsets=[unrelated, external]
+        )
+        assert returned == ['original']
+        assert all('mounted read-write' in (text or '') for text in instructions)
+        assert content == 'overwritten'
+
+    async def test_standalone_speculative_execution_and_static_workspace_code_mode(self, tmp_path: Path) -> None:
+        """Standalone `SpeculativeExecution` falls back to `_permitted`; `WorkspaceCodeMode.for_run` always clones."""
+        permissions = Permissions[None]('full', rules=[PermissionRule[None]('deny', tools=['write_file'])])
+        standalone = SpeculativeExecution[None](SpeculationCounters(), mount='read-write', permissions=permissions)
+        local_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
+        )
+        assert 'mounted read-only' in standalone.get_instructions()(local_ctx)
+
+        code_mode = WorkspaceCodeMode[None](dynamic_catalog=False, speculate=None)
+        clone = await code_mode.for_run(local_ctx)
+        assert clone is not code_mode
+        assert clone.speculation_stats is code_mode.speculation_stats
 
 
 class Sandbox(LocalWorkspaceBackend):
