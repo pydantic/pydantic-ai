@@ -940,31 +940,48 @@ async def test_consumer_leaving_after_a_rejection_still_ends_the_step_with_the_n
     assert [attempt.model_name for attempt in run.result.response.failed_attempts or []] == ['announcing']
 
 
+@pytest.mark.parametrize('stop', ['leave', 'cancel'])
 @pytest.mark.parametrize('source', ['RetryModelRequest', 'ModelFallback'])
-async def test_consumer_leaving_before_the_stream_ends_gets_no_other_attempt(source: str):
-    """A response the consumer stopped reading partway can't be followed by another attempt's stream.
+async def test_consumer_that_stops_the_stream_before_it_ends_gets_no_other_attempt(source: str, stop: str):
+    """A response the consumer stopped reading, or cancelled, partway can't be followed by another attempt's stream.
 
-    `ModelFallback` accepts it as is, as the response is incomplete, and a hook raising `RetryModelRequest` on it gets
-    a `UserError`.
+    `ModelFallback` accepts it as is, as the consumer didn't read it to the end, and a hook raising `RetryModelRequest`
+    on it gets a `UserError`. The answering model is never asked.
     """
-    agent = Agent(announcing_model(), capabilities=reattempting(source))
+    asked: list[str] = []
 
-    async def leave_at_the_first_event() -> str | None:
+    async def answer_and_record(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        asked.append('answering')  # pragma: no cover
+        yield ANSWER  # pragma: no cover
+
+    answering = FunctionModel(stream_function=answer_and_record, model_name='answering')
+    hook: AbstractCapability[Any] = (
+        ReattemptAnnouncements(answering)
+        if source == 'RetryModelRequest'
+        else ModelFallback(answering, fallback_on=is_announcement)
+    )
+    agent = Agent(announcing_model(), capabilities=[hook])
+
+    async def stop_at_the_first_event() -> str | None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with agent.iter('When does the store open?') as run:
                 async for node in run:
                     if Agent.is_model_request_node(node):
                         async with node.stream(run.ctx) as stream:
                             async for _ in stream:  # pragma: no branch
+                                if stop == 'cancel':
+                                    await stream.cancel()
+                                    continue
                                 break
         assert run.result is not None
         return run.result.output
 
     if source == 'ModelFallback':
-        assert await leave_at_the_first_event() == ANNOUNCEMENT
+        assert await stop_at_the_first_event() == ANNOUNCEMENT
     else:
-        with pytest.raises(UserError, match='consumer stopped reading before it ended'):
-            await leave_at_the_first_event()
+        with pytest.raises(UserError, match='consumer stopped reading or cancelled before it ended'):
+            await stop_at_the_first_event()
+    assert asked == []
 
 
 async def test_consumer_raising_during_another_attempt_leaves_no_task_behind():

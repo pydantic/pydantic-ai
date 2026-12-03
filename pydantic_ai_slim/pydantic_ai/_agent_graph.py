@@ -3071,7 +3071,7 @@ async def _after_streamed_model_request(
     """Run `after_model_request` on a streamed response.
 
     Another attempt streams to the consumer after the rejected response, so a `RetryModelRequest` can only make one
-    when the consumer streamed the response to the end and waits for the verdict on it (`awaited`).
+    when the consumer streamed the response to the end, without cancelling it, and waits for the verdict (`awaited`).
     """
     try:
         with _after_model_request_load_window(run_context, response):
@@ -3083,8 +3083,8 @@ async def _after_streamed_model_request(
             raise
         raise exceptions.UserError(
             '`RetryModelRequest` cannot be raised from `after_model_request` on a streamed response that the '
-            'consumer stopped reading before it ended: there is no stream left to send another attempt to. '
-            'Check `response.state`, which is `incomplete` for such a response.'
+            'consumer stopped reading or cancelled before it ended: no other attempt can be streamed to it. '
+            "Check `response.state`, which is `'incomplete'` or `'interrupted'` for such a response."
         ) from retry
 
 
@@ -3216,8 +3216,8 @@ streamed, whether it was cut short and the attempt that streamed it, for the eve
 rejected, if it was."""
 
 
-class StreamedAttempt(NamedTuple):
-    """The stream of another attempt at a request step, which a hook made after rejecting the response streamed before."""
+class OpenedStream(NamedTuple):
+    """An attempt's open stream, with what the step's `AgentStream` needs to read it as the step's response."""
 
     stream: models.StreamedResponse
     model_request_parameters: models.ModelRequestParameters
@@ -3226,9 +3226,9 @@ class StreamedAttempt(NamedTuple):
     attempt: int
 
 
-NextStreamedAttempt: TypeAlias = Callable[[], Awaitable[StreamedAttempt | None]]
+NextOpenedStream: TypeAlias = Callable[[], Awaitable[OpenedStream | None]]
 """Awaited by a request step's `AgentStream` once it reported that its finished stream's response was rejected, for the
-stream of the attempt the request step makes instead, if it makes one."""
+open stream of the attempt the request step makes instead, if it makes one."""
 
 
 @dataclasses.dataclass
@@ -3253,10 +3253,10 @@ class _HandlerVerdict:
     """The event reporting that the current attempt's response was rejected, until the stream reports it."""
     rejected: bool = False
     """Whether the handler rejected a streamed response, so the request step goes on past the stream it handed over."""
-    next_attempt: StreamedAttempt | None = None
-    """The stream of the attempt made after a rejection, until the consumer takes it over."""
+    next_stream: OpenedStream | None = None
+    """The open stream of the attempt made after a rejection, until the consumer takes it over."""
     handed_over: anyio.Event = field(default_factory=anyio.Event)
-    """Set once `next_attempt` is ready for the consumer."""
+    """Set once `next_stream` is ready for the consumer."""
 
     async def track(self, handler: Awaitable[_messages.ModelResponse]) -> _messages.ModelResponse:
         """Await `handler`, recording how it finished."""
@@ -3270,7 +3270,7 @@ class _HandlerVerdict:
             self.decided.set()
 
     def reject(self, event: _messages.ModelResponseRejectedEvent) -> None:
-        """Report that the current attempt's response was rejected, and wait for the verdict on the next attempt's."""
+        """Report that the current attempt's response was rejected, and start the next attempt's verdict afresh."""
         decided, self.decided = self.decided, anyio.Event()
         self.stream_done = anyio.Event()
         self.rejection = event
@@ -3282,14 +3282,14 @@ class _HandlerVerdict:
         rejection, self.rejection = self.rejection, None
         return rejection
 
-    def hand_over(self, attempt: StreamedAttempt) -> None:
-        self.next_attempt = attempt
+    def hand_over(self, opened: OpenedStream) -> None:
+        self.next_stream = opened
         self.handed_over.set()
 
-    def take_next_attempt(self) -> StreamedAttempt | None:
-        attempt, self.next_attempt = self.next_attempt, None
+    def take_next_stream(self) -> OpenedStream | None:
+        opened, self.next_stream = self.next_stream, None
         self.handed_over = anyio.Event()
-        return attempt
+        return opened
 
 
 async def _read_left_attempts(
@@ -3307,9 +3307,9 @@ async def _read_left_attempts(
         pass
 
 
-async def _next_streamed_attempt(
+async def _next_opened_stream(
     handoff: _StreamHandoff, verdict: _HandlerVerdict, wrap_task: asyncio.Task[Any]
-) -> StreamedAttempt | None:
+) -> OpenedStream | None:
     """The stream of the attempt made after the consumer's stream's response was rejected, once it's open.
 
     Runs in the consuming task, which primes the stream the attempt loop offers, as it does before the first attempt's
@@ -3321,7 +3321,7 @@ async def _next_streamed_attempt(
         await _serve_stream_offers(handoff, ready_waiter, wrap_task)
     finally:
         await cancel_and_drain(ready_waiter)
-    return verdict.take_next_attempt()
+    return verdict.take_next_stream()
 
 
 def _rejected_response_event(
@@ -3595,7 +3595,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         agent_stream_holder,
                         handler_verdict,
                         rejection=rejection,
-                        next_attempt=next_attempt,
+                        next_stream=next_stream,
                     )
                     # Already set once the first attempt's stream was handed over: the consumer takes the next ones over.
                     stream_ready.set()
@@ -3672,8 +3672,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
             return self._stream_rejection(ctx, streamed, cut_short, attempt, handler=handler_verdict, wrap=wrap)
 
-        def next_attempt() -> Awaitable[StreamedAttempt | None]:
-            return _next_streamed_attempt(handoff, handler_verdict, wrap.task)
+        def next_stream() -> Awaitable[OpenedStream | None]:
+            return _next_opened_stream(handoff, handler_verdict, wrap.task)
 
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short.
@@ -3970,7 +3970,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         model_id: str | None = None,
         rejection: ResponseRejection | None = None,
-        next_attempt: NextStreamedAttempt | None = None,
+        next_stream: NextOpenedStream | None = None,
         attempt: int = 1,
     ) -> result.AgentStream[DepsT, T]:
         """Build an AgentStream from the given stream response and context.
@@ -3980,7 +3980,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         return result.AgentStream[DepsT, T](
             _raw_stream_response=stream_response,
             _rejection=rejection,
-            _next_attempt=next_attempt,
+            _next_stream=next_stream,
             _output_schema=ctx.deps.output_schema,
             _model_request_parameters=model_request_parameters,
             _output_validators=ctx.deps.output_validators,
@@ -4035,27 +4035,27 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         verdict: _HandlerVerdict,
         *,
         rejection: ResponseRejection,
-        next_attempt: NextStreamedAttempt,
+        next_stream: NextOpenedStream,
     ) -> result.AgentStream[DepsT, T]:
         """Hand an attempt's open stream to the consumer, returning the step's `AgentStream` that reads it.
 
         The first attempt's stream gets an `AgentStream` of its own, kept in `holder`. That stream reads the stream of an
         attempt made after a rejection next, so it's handed to it through `verdict`.
         """
-        attempt = StreamedAttempt(
+        opened = OpenedStream(
             stream_response, request_context.model_request_parameters, self._serving_model_id, request_context.attempt
         )
         if holder:
-            verdict.hand_over(attempt)
+            verdict.hand_over(opened)
             return holder[0]
         agent_stream = self._build_agent_stream(
             ctx,
             stream_response,
-            attempt.model_request_parameters,
-            model_id=attempt.model_id,
+            opened.model_request_parameters,
+            model_id=opened.model_id,
             rejection=rejection,
-            next_attempt=next_attempt,
-            attempt=attempt.attempt,
+            next_stream=next_stream,
+            attempt=opened.attempt,
         )
         holder.append(agent_stream)
         return agent_stream
@@ -4084,8 +4084,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         start = self._attempt_start
         assert start is not None
         try:
+            # A stream the consumer cancelled reached its end too, but the consumer wants no other attempt.
             return await _after_streamed_model_request(
-                ctx.deps.root_capability, run_context, request_context, response, awaited=verdict.awaited
+                ctx.deps.root_capability,
+                run_context,
+                request_context,
+                response,
+                awaited=verdict.awaited and response.state != 'interrupted',
             )
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)

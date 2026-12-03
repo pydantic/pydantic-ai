@@ -152,7 +152,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
 
                 Response handlers judge a streamed response once the consumer has read it to the end, and
                 the next model's response streams after the rejected one. A stream the consumer stopped
-                reading before it ended is accepted as is. A stream that fails to open, or whose provider
+                reading or cancelled before it ended is accepted as is. A stream that fails to open, or whose provider
                 reports an error before its first event, still falls back. A streamed refusal or cut-off
                 response is accepted: only response handlers judge a streamed response.
             sticky: Whether a conversation that fell back keeps using the candidate that answered,
@@ -299,8 +299,9 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if request_context.streaming and response.state == 'incomplete':
-            # The consumer stopped reading the stream before it ended, so no other attempt can be streamed to it.
+        if request_context.streaming and response.state in ('incomplete', 'interrupted'):
+            # The consumer stopped reading the stream, or cancelled it, before it ended, so no other attempt can be
+            # streamed to it.
             return response
         # A streamed response is judged once the consumer has read it, and the next model's response streams after it.
         if not await self._chain.falls_back(response, streamed=request_context.streaming):

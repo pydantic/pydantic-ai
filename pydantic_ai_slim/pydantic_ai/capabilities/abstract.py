@@ -1383,8 +1383,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         and make another attempt, optionally on another model, as `ModelFallback` does. The rejected
         response is not added to message history, but its usage is still counted. A streamed response
         has already reached the consumer, so the stream reports its rejection and then streams the next
-        attempt. Raising `RetryModelRequest` for a response the consumer stopped reading before it ended,
-        whose `state` is `'incomplete'`, is a `UserError`.
+        attempt. Raising `RetryModelRequest` for a response the consumer stopped reading or cancelled
+        before it ended, whose `state` is `'incomplete'` or `'interrupted'`, is a `UserError`.
         """
         return response
 

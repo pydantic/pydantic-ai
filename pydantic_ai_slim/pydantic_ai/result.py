@@ -46,7 +46,7 @@ from .usage import RunUsage, UsageLimits
 from .workspaces import Workspace, WorkspaceRef
 
 if TYPE_CHECKING:
-    from ._agent_graph import GraphAgentState, NextStreamedAttempt, ResponseRejection, StreamedAttempt
+    from ._agent_graph import GraphAgentState, NextOpenedStream, OpenedStream, ResponseRejection
     from ._appended_messages import AppendedMessages
     from .capabilities.abstract import AbstractCapability
     from .run import AgentRunResult
@@ -97,7 +97,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _rejection: ResponseRejection | None = field(default=None, repr=False)
     """Awaited once the model stream has finished or been abandoned, with what it streamed and whether it was cut
     short, for the event reporting that its response was rejected, if it was."""
-    _next_attempt: NextStreamedAttempt | None = field(default=None, repr=False)
+    _next_stream: NextOpenedStream | None = field(default=None, repr=False)
     """Awaited once a rejection of the finished model stream's response was reported, for the stream of the attempt
     the request step makes instead, which this stream then reads."""
 
@@ -603,21 +603,21 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                     pass
         return event
 
-    async def _next_streamed_attempt(self) -> StreamedAttempt | None:
+    async def _next_opened_stream(self) -> OpenedStream | None:
         """The stream of the attempt the request step makes instead of the rejected response, if it makes one."""
-        if self._next_attempt is None:
+        if self._next_stream is None:
             return None
-        return await self._next_attempt()
+        return await self._next_stream()
 
-    def _read_attempt(self, attempt: StreamedAttempt) -> None:
-        """Read `attempt`'s stream from here on, as the request step's response.
+    def _read_attempt(self, opened: OpenedStream) -> None:
+        """Read another attempt's `opened` stream from here on, as the request step's response.
 
         The rejected response's usage is already in the run's, so the usage snapshot is taken again.
         """
-        self._raw_stream_response = attempt.stream
-        self._model_request_parameters = attempt.model_request_parameters
-        self._model_id = attempt.model_id
-        self._attempt = attempt.attempt
+        self._raw_stream_response = opened.stream
+        self._model_request_parameters = opened.model_request_parameters
+        self._model_id = opened.model_id
+        self._attempt = opened.attempt
         self._origin = None
         self._model_stream_finished = False
         self._response_usage_recorded = False
@@ -659,9 +659,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             if not (rejected := await self._rejected(self.response, cut_short=False)):
                 return
             yield rejected
-            if (attempt := await self._next_streamed_attempt()) is None:
+            if (opened := await self._next_opened_stream()) is None:
                 return
-            self._read_attempt(attempt)
+            self._read_attempt(opened)
             events = aiter(self._raw_stream_response)
 
         streamed = self.response
