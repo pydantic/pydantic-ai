@@ -77,7 +77,8 @@ def pin_tool_call(call: _ToolCallT, result: _ToolReturnT) -> tuple[_ToolCallT, _
     Returns copies of *call* and *result* with the pin marker added to both parts' `metadata`,
     leaving any existing metadata keys intact. Every shipped strategy preserves the pair verbatim
     and never splits the call from its result; in-place strategies (`ClearToolResults`,
-    `DeduplicateFileReads`, `ClampOversizedMessages`, `PruneToolResults`) leave both parts alone.
+    `DeduplicateFileReads`, `ClampOversizedMessages`, `PruneToolResults`, and
+    `RelevanceCompaction` truncation) leave both parts alone.
 
     Raises:
         ValueError: If *call* and *result* do not share a non-empty `tool_call_id` and `tool_name`,
@@ -194,19 +195,35 @@ def _leading_context_len(messages: Sequence[ModelMessage]) -> int:
     return count
 
 
-def _pin_insert_index(
+def _pair_insert_index(
     compacted: Sequence[ModelMessage],
     *,
-    has_pairs: bool,
-    protected_tail: int,
+    leading: int,
+    limit: int,
     insert_at: int | None,
 ) -> int:
-    limit = len(compacted) - protected_tail
+    """Where reconstructed pinned tool pairs (`ModelResponse` -> `ModelRequest`) are inserted in *compacted*.
+
+    Unlike text pins (which sit in a `ModelRequest` and merge cleanly with adjacent requests), a
+    reinjected pair starts with a `ModelResponse`, so three extra placement rules apply:
+
+    1. An explicit *insert_at* (used by `ResetCompaction` and `RelevanceCompaction`) is honored,
+       clamped to *limit* (`len(compacted) - protected_tail`).
+    2. When a summary `CompactionPart` sits in the leading run of `ModelRequest`s (such as
+       `SummarizingCompaction` with `preserve_first_user_message=True`, or a wrapper like
+       `TieredCompaction` / `FallbackCompaction` / `CompactOnRequest`), pairs go after the last
+       such summary (`last_summary + 1`). Putting a `ModelResponse` ahead of the summary would
+       break the request run that opens `post_compaction_window`, leaving the call outside the
+       window while its return sits inside it.
+    3. Otherwise, when a preserved leading user request precedes later messages (such as
+       `SlidingWindowCompaction` with `preserve_first_user_message=True`), pairs go after the
+       leading request run (`leading_requests`), capped at `len(compacted) - 1` so the history
+       still starts on the preserved user request and ends on the request being answered.
+    """
     if insert_at is not None:
         return min(insert_at, limit)
-    leading = _leading_context_len(compacted)
-    if not has_pairs or not compacted:
-        return min(leading, limit)
+    if not compacted:
+        return 0
     leading_requests = 0
     last_summary = -1
     for index in range(limit):
@@ -233,13 +250,14 @@ def reinject_pinned(
     """Re-inject any pinned parts or tool pairs from *original* that *compacted* dropped.
 
     Pinned user parts and pinned tool call/return pairs already present in *compacted* are left
-    where they are. Missing user pins are gathered into a single `ModelRequest`, and missing
-    pinned tool pairs are reconstructed as `ModelResponse` -> `ModelRequest` exchanges (keeping
-    parallel calls from the same original response together) placed right after leading context
-    messages, so they sit near the top of the surviving history without splitting any pair. A
-    no-op when *original* has no pins or all pins survived, so it is always safe to call.
+    where they are. Missing user pins are gathered into a single `ModelRequest` placed right after
+    any leading system/summary messages. Missing pinned tool pairs are reconstructed as
+    `ModelResponse` -> `ModelRequest` exchanges (keeping parallel calls from the same original
+    response together) placed after any leading request run containing a summary or preserved
+    first user message, so they stay inside `post_compaction_window` without splitting any pair.
+    A no-op when *original* has no pins or all pins survived, so it is always safe to call.
     `protected_tail` bounds insertion to the prefix before that many unchanged trailing messages.
-    `insert_at` places the recovered pins at that index instead, for a strategy whose leading
+    `insert_at` places all recovered pins at that index instead, for a strategy whose leading
     messages must stay as they were.
     """
     pinned_parts = collect_pinned(original)
@@ -254,15 +272,16 @@ def reinject_pinned(
     )
     if not missing_parts and not missing_pairs:
         return compacted
-    reinjected: list[ModelMessage] = []
-    if missing_parts:
-        reinjected.append(ModelRequest(parts=missing_parts))
-    if missing_pairs:
-        reinjected.extend(_pair_messages(original, missing_pairs))
-    index = _pin_insert_index(
-        compacted,
-        has_pairs=bool(missing_pairs),
-        protected_tail=protected_tail,
-        insert_at=insert_at,
+    leading = _leading_context_len(compacted)
+    limit = len(compacted) - protected_tail
+    text_index = min(leading if insert_at is None else insert_at, limit)
+    pair_index = (
+        _pair_insert_index(compacted, leading=leading, limit=limit, insert_at=insert_at) if missing_pairs else 0
     )
-    return [*compacted[:index], *reinjected, *compacted[index:]]
+    result = list(compacted)
+    if missing_parts:
+        result.insert(text_index, ModelRequest(parts=missing_parts))
+        pair_index += 1
+    if missing_pairs:
+        result[pair_index:pair_index] = _pair_messages(original, missing_pairs)
+    return result

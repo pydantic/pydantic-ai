@@ -400,7 +400,7 @@ capability to see post-compaction usage, before it to see what triggered compact
   `ModelRequest` in history; `pin_tool_call(call, result)` returns a marked `(ToolCallPart, ToolReturnPart)`
   pair whose `metadata` carries the pin marker. Every strategy preserves or re-injects both verbatim
   (never splitting a pinned tool pair), and in-place strategies (`ClearToolResults`, `DeduplicateFileReads`,
-  `ClampOversizedMessages`, `PruneToolResults`) leave pinned pairs alone. `Planning` does not need pinning.
+  `ClampOversizedMessages`, `PruneToolResults`, and `RelevanceCompaction` truncation) leave pinned pairs alone. `Planning` does not need pinning.
   Pass `source='tool'` or `source='model'` to `pin()` for content the user didn't write, so it reaches the
   model as `<pinned source="...">` data rather than as the user's words.
 - `SummarizingCompaction`, `SlidingWindowCompaction` and `RelevanceCompaction` keep on-demand capabilities

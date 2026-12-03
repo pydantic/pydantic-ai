@@ -995,12 +995,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             preserved = without_legacy_summaries(without_summaries(preserved))
         before, after = ([], extra) if self.keep_user_messages else (extra, [])
         result: list[ModelMessage] = [*standing, *before, summary_message, *after, *preserved]
-        result = reinject_pinned(
-            messages,
-            result,
-            protected_tail=len(preserved) if self.keep_tokens else 0,
-            insert_at=len(standing) + len(before) + 1,
-        )
+        result = reinject_pinned(messages, result, protected_tail=len(preserved) if self.keep_tokens else 0)
         result = keep_loaded_state(
             messages,
             result,

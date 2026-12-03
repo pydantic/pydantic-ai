@@ -4475,18 +4475,22 @@ async def test_tool_call_part_metadata():
         plain_response
     )
 
-    # Provider serialization ignores `ToolCallPart.metadata`.
-    if openai_import_successful():
-        model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
-        with_meta: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
-            ModelResponse(parts=[call], timestamp=t),
-            ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
-        ]
-        without_meta: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
-            ModelResponse(parts=[replace(call, metadata=None)], timestamp=t),
-            ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
-        ]
-        params = ModelRequestParameters()
-        assert await model._map_messages(with_meta, params) == await model._map_messages(without_meta, params)  # pyright: ignore[reportPrivateUsage]
+
+@pytest.mark.skipif(not openai_import_successful(), reason='openai not installed')
+async def test_tool_call_part_metadata_invisible_to_openai():
+    """Provider request serialization ignores `ToolCallPart.metadata`."""
+    call = ToolCallPart('lookup', {'id': 1}, tool_call_id='c1', metadata={'pin': True, 'tag': 'v1'})
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
+    t = datetime(2026, 1, 1, tzinfo=UTC)
+    with_meta: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
+        ModelResponse(parts=[call], timestamp=t),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
+    ]
+    without_meta: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
+        ModelResponse(parts=[replace(call, metadata=None)], timestamp=t),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
+    ]
+    params = ModelRequestParameters()
+    assert await model._map_messages(with_meta, params) == await model._map_messages(without_meta, params)  # pyright: ignore[reportPrivateUsage]

@@ -51,8 +51,6 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
-pytestmark = pytest.mark.anyio
-
 _PIN_KEY = 'pydantic-ai-harness.compaction.pin.v1'
 _T1 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 _T2 = datetime(2026, 1, 1, 12, 1, 0, tzinfo=UTC)
@@ -120,6 +118,13 @@ def _assert_valid_tool_pairing(messages: list[ModelMessage]) -> None:
 
 
 class TestPinToolCall:
+    """Behavior and unit tests for pinning tool call/return pairs.
+
+    Unit tests in this class are not VCR tests because the pin marker lives in model-invisible
+    `metadata` and `reinject_pinned`'s placement is internal history state that no provider
+    recording can assert.
+    """
+
     def test_pin_tool_call_marks_both_parts_and_preserves_metadata(self) -> None:
         call = ToolCallPart('load_schema', {'table': 'orders'}, tool_call_id='c1', metadata={'trace': 'abc'})
         ret = ToolReturnPart('load_schema', 'CREATE TABLE orders', tool_call_id='c1', metadata={'source': 'db'})
@@ -610,6 +615,58 @@ class TestPinToolCall:
         )
         assert _all_calls(sent) == [huge_call]
         assert _all_returns(sent) == [huge_ret]
+
+    @pytest.mark.parametrize('with_system', [True, False])
+    async def test_summarizing_compaction_preserves_legacy_text_pin_position(self, with_system: bool) -> None:
+        """Plain text pins keep their pre-pair placement under `preserve_first_user_message=True`,
+        while pinned tool pairs land after the summary request so they stay inside `post_compaction_window`.
+        """
+        text_pin = pin('durable note')
+        pinned_call, pinned_ret = pin_tool_call(
+            ToolCallPart('load_plan', {'id': 'p1'}, tool_call_id='p1'),
+            ToolReturnPart('load_plan', 'PLAN VERBATIM', tool_call_id='p1'),
+        )
+        prefix: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Be concise.')])] if with_system else []
+        history: list[ModelMessage] = [
+            *prefix,
+            _user('initial request'),
+            ModelRequest(parts=[text_pin]),
+            ModelResponse(parts=[pinned_call], timestamp=_T1),
+            ModelRequest(parts=[pinned_ret]),
+            _assistant('chatter'),
+            _user('latest prompt'),
+        ]
+        comp = SummarizingCompaction(
+            model=TestModel(custom_output_text='summary'),
+            keep_messages=1,
+            preserve_first_user_message=True,
+            bridge_prefix=False,
+        )
+
+        # Text pin alone lands at index 1 (after system) or 0 (without system), ahead of first_user + summary.
+        text_only_history = [m for m in history if not _all_calls([m]) and not _all_returns([m])]
+        text_only_result = await compact_now(comp, text_only_history, model=TestModel())
+        expected_pin_index = 1 if with_system else 0
+        pin_msg = text_only_result[expected_pin_index]
+        assert isinstance(pin_msg, ModelRequest) and pin_msg.parts == [text_pin]
+        assert text_only_result[expected_pin_index + 1] == _user('initial request')
+
+        # With both a text pin and a pinned tool pair, the text pin keeps its original position and the pair
+        # lands after the summary request (inside post_compaction_window).
+        both_result = await compact_now(comp, history, model=TestModel())
+        _assert_valid_tool_pairing(both_result)
+        both_pin_msg = both_result[expected_pin_index]
+        assert isinstance(both_pin_msg, ModelRequest) and both_pin_msg.parts == [text_pin]
+        assert both_result[expected_pin_index + 1] == _user('initial request')
+        summary_msg = both_result[expected_pin_index + 2]
+        assert isinstance(summary_msg, ModelRequest) and any(isinstance(p, CompactionPart) for p in summary_msg.parts)
+        assert isinstance(both_result[expected_pin_index + 3], ModelResponse)
+        assert both_result[expected_pin_index + 3].parts == [pinned_call]
+        assert isinstance(both_result[expected_pin_index + 4], ModelRequest)
+        assert both_result[expected_pin_index + 4].parts == [pinned_ret]
+        window = post_compaction_window(both_result)
+        assert _all_calls(window) == [pinned_call]
+        assert _all_returns(window) == [pinned_ret]
 
     async def test_relevance_compaction_truncation_and_summarizer_modes(self) -> None:
         pinned_call, pinned_ret = pin_tool_call(
