@@ -288,18 +288,20 @@ async def test_which_filled_values_a_batch_file_hook_takes_on_windows(
     assert isinstance(loaded, HooksPlugin)
     listed = name if on_path else str(program)
     command = HookCommand(command=[listed, '{path}', '{line}', '{missing}&'])
-    plain = 'src\\Ünïcode file_1-2.3,4:5/6@7+8=9.py'
+    plain = 'src\\Plain file_1-2.3:4/5@6+7.py'
     done = await loaded.run(event, command, {}, args={'path': plain, 'line': -3}, tool='write_note')
     assert done.outcome == 'ok'
     assert (tmp_path / 'marked.txt').read_text() == f'{plain}\n-3\n{{missing}}&\n', 'only filled values are checked'
     (tmp_path / 'marked.txt').unlink()
-    done = await loaded.run(event, command, {}, args={'path': 'a&b', 'line': 3}, tool='write_note')
-    assert done.outcome == outcome and not (tmp_path / 'marked.txt').exists()
     refusal = (
-        f'The hook cannot take these arguments: {listed} is a batch file, which takes only letters, digits,'
-        ' spaces and _-.,:/\\@+= in a filled value, and {path} has others.'
+        f'The hook cannot take these arguments: {listed} is a batch file, which takes only ASCII letters, digits,'
+        ' spaces and _-.:/\\@+ in a filled value, and {path} has others.'
     )
-    assert done.stderr == refusal and refusal in ' '.join(output.getvalue().split()), 'the warning wraps'
+    for value in ['a&b', 'a,b', 'a=b', 'Ünïcode.py']:
+        done = await loaded.run(event, command, {}, args={'path': value, 'line': 3}, tool='write_note')
+        assert done.outcome == outcome and done.stderr == refusal, value
+    assert not (tmp_path / 'marked.txt').exists()
+    assert refusal in ' '.join(output.getvalue().split()), 'the warning wraps'
 
 
 @pytest.mark.parametrize(('platform', 'name'), [('win32', 'mark.sh'), ('linux', 'mark.cmd')])

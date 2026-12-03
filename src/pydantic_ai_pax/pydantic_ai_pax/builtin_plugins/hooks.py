@@ -41,7 +41,7 @@ RESULT_CHARS = 4000
 SHOWN_CHARS = 1000
 """How much of a command, with its filled arguments, a warning or span shows."""
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
-_BATCH_VALUE = re.compile(r'[\w ,.:/\\@+=-]*')
+_BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program may hold on Windows."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
@@ -235,7 +235,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
                     return HookRun(
                         outcome=refused,
                         stderr=f'The hook cannot take these arguments: {argv[0]} is a batch file, which takes only'
-                        f' letters, digits, spaces and _-.,:/\\@+= in a filled value, and {{{name}}} has others.',
+                        f' ASCII letters, digits, spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
                     )
         program = Path(argv[0])
         if str(program) not in self.programs:
