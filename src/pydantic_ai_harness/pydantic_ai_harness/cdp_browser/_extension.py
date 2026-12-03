@@ -145,8 +145,11 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tup
     """
     if sys.platform == 'win32' and browser_dirs:  # pragma: no cover
         raise ExtensionError('--browser-dir is not available on Windows, where browsers read the registry.')
-    # The browser starts the wrapper from another directory, with a minimal `PATH`.
-    python = str(Path(shutil.which(python) or python).absolute()) if python else find_python()
+    if python is None:
+        python = find_python()
+    elif (found := shutil.which(python)) or os.sep in python:
+        # The browser starts the wrapper from another directory, with a minimal `PATH`.
+        python = str(Path(found or python).absolute())
     directory = state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copy(RELAY_SOURCE, directory / 'cdp_relay.py')

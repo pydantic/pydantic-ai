@@ -138,9 +138,9 @@ Then click the extension's toolbar button to check that it is connected.
         self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str], failure: str
     ):
         setattr(checks, failure, 1)
-        assert cli(['install-extension', '--browser-dir', str(tmp_path / 'profile'), '--python', '/py']) == 1
+        assert cli(['install-extension', '--browser-dir', str(tmp_path / 'profile'), '--python', 'no-such-python']) == 1
         assert capsys.readouterr().err == snapshot(
-            'Not installed: /py could not run the relay. Choose a Python 3.11 or later with --python.\n'
+            'Not installed: no-such-python could not run the relay. Choose a Python 3.11 or later with --python.\n'
         )
         assert not (tmp_path / 'profile').exists()
 
