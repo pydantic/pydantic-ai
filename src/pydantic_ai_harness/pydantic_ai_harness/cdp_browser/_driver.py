@@ -8,7 +8,6 @@ into an input field, and breaking close ties when the decision model is split be
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -83,6 +82,13 @@ A `UserError`, such as an unknown model name, is a mistake in the code and propa
 
 BROWSER_ERRORS = (CDPError, TimeoutError, *CLOSED_ERRORS)
 """What talking to the tab can fail with; the drive reports it instead of failing the outer run."""
+
+
+def _page_state(value: dict[str, object]) -> StructuredContent:
+    """The page and goal for a language model, framed as data in `<page_state>` so page text can't close the frame."""
+    return StructuredContent(
+        value=value, tag='page_state', format='json', description='The goal and the web page it is pursued on.'
+    )
 
 
 _AnswerT = TypeVar('_AnswerT', bound=BaseModel)
@@ -409,7 +415,7 @@ class PageDriver:
             model_settings=self._settings_for(model),
         )
         agent.instrument = self._instrument
-        payload = json.dumps(
+        state = _page_state(
             {
                 'goal': self.goal,
                 'url': snapshot.url,
@@ -417,11 +423,10 @@ class PageDriver:
                 'text': snapshot.text[:4000],
                 'history': self._history[-10:],
                 'options': narrowed,
-            },
-            ensure_ascii=False,
+            }
         )
         try:
-            result = await self._run_nested(agent, payload)
+            result = await self._run_nested(agent, [state])
         except MODEL_ERRORS:
             # Fall back to the decision model's top choice instead of aborting the whole drive.
             return None
@@ -443,7 +448,7 @@ class PageDriver:
             model_settings=self._settings_for(model),
         )
         agent.instrument = self._instrument
-        payload = json.dumps(
+        state = _page_state(
             {
                 'goal': self.goal,
                 'field': describe_element(el),
@@ -451,10 +456,9 @@ class PageDriver:
                 'title': snapshot.title,
                 'text': snapshot.text[:3000],
                 'history': self._history[-10:],
-            },
-            ensure_ascii=False,
+            }
         )
-        result = await self._run_nested(agent, payload)
+        result = await self._run_nested(agent, [state])
         return result.output
 
     async def _type(self, el: Element, snapshot: Snapshot) -> str:

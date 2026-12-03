@@ -5,7 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from pydantic_ai import AgentRunResult
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StructuredContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 Respond = Callable[[list[ModelMessage], AgentInfo], ModelResponse]
@@ -106,3 +115,17 @@ def drive_report(result: AgentRunResult[str]) -> str:
         if isinstance(part, ToolReturnPart) and part.tool_name == 'drive'
     ]
     return report
+
+
+def page_state(messages: list[ModelMessage]) -> StructuredContent:
+    """The one `<page_state>` item in the prompt of a text or tiebreak run."""
+    [state] = [
+        item
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+        if isinstance(item, StructuredContent) and item.tag == 'page_state'
+    ]
+    return state

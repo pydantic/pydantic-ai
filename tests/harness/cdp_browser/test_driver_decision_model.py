@@ -7,20 +7,18 @@ resolved to `jev-1.14.0`. Chrome stays `FakeChrome`.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver
 from tests.conftest import try_import
-from tests.harness.cdp_browser._driver_helpers import base_snapshot, drive_report, outer_agent_model
+from tests.harness.cdp_browser._driver_helpers import base_snapshot, drive_report, outer_agent_model, page_state
 from tests.harness.cdp_browser._fake_chrome import FakeChrome
 
 with try_import() as imports_successful:
@@ -50,9 +48,7 @@ async def test_a_split_pick_from_jev_goes_to_the_tiebreak(
     offered: list[list[str]] = []
 
     def tiebreak(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        [prompt] = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)]
-        assert isinstance(prompt, str)
-        offered.append(sorted(json.loads(prompt)['options']))
+        offered.append(sorted(page_state(messages).value['options']))
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'click_2'})])
 
     jev = _Recorded(TypeSafeModel('jev-latest', provider=TypeSafeProvider(api_key=typesafe_api_key)))
