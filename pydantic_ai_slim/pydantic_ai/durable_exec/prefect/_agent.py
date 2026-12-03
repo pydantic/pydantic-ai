@@ -57,6 +57,7 @@ from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
     reject_durable_unsupported_capabilities,
+    reject_durable_unsupported_run_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
@@ -1255,6 +1256,9 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             )
 
         if FlowRunContext.get() is not None:
+            reject_durable_unsupported_run_capabilities(
+                self.wrapped, capabilities, wrapper='PrefectAgent', container_noun='Prefect flow'
+            )
             capabilities = [*(capabilities or ()), _reject_workspace_in_flow]
         with self._prefect_overrides(toolsets):
             async with super().iter(
