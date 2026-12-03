@@ -588,7 +588,25 @@ in the reference for the details.
 
 ## Legacy CLI
 
-Pydantic AI also ships [`clai`](https://pydantic.dev/docs/ai/integrations/cli/), the legacy
-CLI that came before Pax. It still works, and it is still what serves the
-[Web Chat UI](https://pydantic.dev/docs/ai/guides/web/) with `clai web` and what
-`agent.to_cli_sync()` opens from your own code. New work in the terminal belongs in Pax.
+Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
+**New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
+three things: it serves the [Web Chat UI](https://pydantic.dev/docs/ai/guides/web/) with `clai web`, it is what
+`agent.to_cli_sync()` opens from your own code, and it is a smaller thing to reach for when you only
+want to ask a model a question.
+
+Run it without installing anything:
+
+```bash
+uvx clai
+```
+
+It starts an interactive session, or answers a single prompt if you pass one. Inside a session,
+`/exit`, `/markdown`, `/multiline`, `/cp` and `/usage` do what their names suggest. It streams by
+default and shows each tool call as it runs.
+
+Where Pax differs: Pax is a coding agent with a workspace, permissions, sub-agents and sessions,
+and it runs any agent you write with `pax --agent`. `clai` is a chat prompt with tools. If you are
+choosing between them for something new, choose Pax.
+
+**[The Legacy CLI page](https://pydantic.dev/docs/ai/integrations/cli/) is the reference**: every flag, choosing a model, loading MCP
+servers from a configuration file, running a custom agent, and reusing message history.

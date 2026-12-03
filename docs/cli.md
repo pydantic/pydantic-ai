@@ -4,10 +4,10 @@ description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy
 
 # Legacy CLI
 
-Pydantic AI's legacy command line interface is `clai` (pronounced "clay"). You can use it to chat with various LLMs and quickly get answers, right from the command line, or spin up a uvicorn server to chat with your Pydantic AI agents from your browser.
-
-!!! note "Start new terminal work in Pax"
-    [Pax](harness/pax.md) is a coding agent TUI that runs any Pydantic AI agent with `--agent`, and a headless mode, `pax -p "..."`, for one prompt and one answer. `clai` is still how you serve the [Web Chat UI](web.md) with `clai web` and what [`to_cli_sync()`](#custom-agents) opens from your own code. New work in the terminal belongs in Pax.
+**This is the reference for `clai`.** What it is, when you would still use it and how to start it are
+on [the Pax page](harness/pax.md#legacy-cli), which is where terminal work starts now. Everything
+below is the detail: every flag, choosing a model, loading MCP servers from a configuration file,
+running a custom agent, and reusing message history.
 
 ## Installation
 
