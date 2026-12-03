@@ -5465,10 +5465,14 @@ class TestSequentialExecution:
                 events.append(f'click:{selector}')
                 await super().click(selector, timeout=timeout)
 
+        looked_up: list[str] = []
+
         async def resolve_async(host: str) -> tuple[str, ...]:
+            looked_up.append(host)
             await anyio.lowlevel.checkpoint()
             return ('93.184.216.34',)
 
+        egress_module.resolution_cache.clear()
         monkeypatch.setattr(egress_module, 'getaddrinfo', resolve_async)
         page = _OrderPage()
         _install_fake_driver(monkeypatch, page)
@@ -5486,6 +5490,7 @@ class TestSequentialExecution:
         agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser()])
         result = await agent.run('open and click')
         assert result.output == 'done'
+        assert looked_up == ['example.com']
         assert events == ['goto:https://example.com/', 'click:button#go']
 
     async def test_read_only_tools_stay_concurrent(self, monkeypatch: pytest.MonkeyPatch) -> None:
