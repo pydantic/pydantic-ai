@@ -68,6 +68,9 @@ class TestModel(InMemoryBatchModel):
     This will (by default) call all tools in the agent, then return a tool response if possible,
     otherwise a plain response.
 
+    Honors `model_settings={'tool_choice': 'none'}` (and `[]`) by skipping function tool calls while
+    still allowing structured output tools; other `tool_choice` forms are not enforced.
+
     How useful this model is will vary significantly.
 
     Apart from `__init__` derived by the `dataclass` decorator, all methods are private or match those

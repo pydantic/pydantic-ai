@@ -1609,7 +1609,7 @@ async def test_work_log_ignores_ephemeral_turns_and_keeps_tools(tmp_path: Path) 
 
 
 async def test_work_log_ephemeral_reads_grounded_conversation_across_multi_conversation_history() -> None:
-    """When grounding history spans conversations A and B and `conversation_id='B'` is passed, `WorkLog` reads B's log."""
+    """When grounding history spans conversations A and B, an isolated side turn reads B's log via grounding ID."""
     mem_store = InMemoryWorkLogStore()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1629,13 +1629,13 @@ async def test_work_log_ephemeral_reads_grounded_conversation_across_multi_conve
     assert [e['content'] for e in entries_a] == ['reply:alpha']
     assert [e['content'] for e in entries_b] == ['reply:beta']
 
-    # Passing `side_conversation_id='conv-b'` matches B's grounding messages; `_target()` must still read B's log, not A's.
+    # Default isolated side conversation ID differs from `'conv-b'`, so reading B's log requires grounding-ID targeting.
     side = await agent.run_ephemeral(
         'Check beta',
         message_history=turn_b.all_messages(),
-        side_conversation_id='conv-b',
         tools='all',
     )
+    assert side.side_conversation_id not in ('conv-a', 'conv-b')
     tool_returns = [
         part
         for msg in side.ephemeral_messages()
@@ -1649,3 +1649,4 @@ async def test_work_log_ephemeral_reads_grounded_conversation_across_multi_conve
     assert 'reply:beta' in search_result['matches'][0]['excerpt']
     assert await mem_store.read('conv-a') == entries_a
     assert await mem_store.read('conv-b') == entries_b
+    assert await mem_store.read(side.side_conversation_id) == []

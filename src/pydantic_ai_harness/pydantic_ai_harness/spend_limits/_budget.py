@@ -230,7 +230,11 @@ def bucket(window: Window, ctx: RunContext[Any] | None, now: datetime) -> str | 
         case 'run':
             return None if ctx is None else _run_identity(ctx.run_id, 'run')
         case 'conversation':
-            return None if ctx is None else _run_identity(ctx.conversation_id, 'conversation')
+            return (
+                None
+                if ctx is None
+                else _run_identity(ctx.ephemeral_grounding_conversation_id or ctx.conversation_id, 'conversation')
+            )
         case 'day':
             return now.date().isoformat()
         case 'month':

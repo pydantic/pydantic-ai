@@ -192,8 +192,8 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # Projected only when set, so the keys of normal runs are unchanged.
         **({'ephemeral': True} if value.ephemeral else {}),
         **(
-            {'_ephemeral_grounding_conversation_id': value._ephemeral_grounding_conversation_id}  # pyright: ignore[reportPrivateUsage]
-            if value._ephemeral_grounding_conversation_id is not None  # pyright: ignore[reportPrivateUsage]
+            {'ephemeral_grounding_conversation_id': value.ephemeral_grounding_conversation_id}
+            if value.ephemeral_grounding_conversation_id is not None
             else {}
         ),
     }

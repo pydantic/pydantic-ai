@@ -2319,7 +2319,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             messages=state.message_history,
             run_step=0,
             ephemeral=ephemeral,
-            _ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
+            ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,

@@ -20,7 +20,6 @@ from .tools import AgentDepsT, ToolSelector
 
 if TYPE_CHECKING:
     from .conversation import Conversation
-    from .tools import RunContext
     from .toolsets import AbstractToolset
 
 _T = TypeVar('_T')
@@ -32,7 +31,6 @@ __all__ = (
     'PreparedEphemeralInputs',
     'build_ephemeral_note',
     'claim_ephemeral_run',
-    'ephemeral_grounding_conversation_id',
     'ephemeral_run',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
@@ -212,14 +210,6 @@ def in_ephemeral_run() -> bool:
         return True
     ambient = get_current_run_context()
     return ambient is not None and ambient.ephemeral
-
-
-def ephemeral_grounding_conversation_id(ctx: RunContext[Any] | None = None) -> str | None:
-    """Return the durable conversation ID the current ephemeral run is grounded on, if any."""
-    run_ctx = ctx if ctx is not None else get_current_run_context()
-    if run_ctx is not None:
-        return run_ctx._ephemeral_grounding_conversation_id  # pyright: ignore[reportPrivateUsage]
-    return None
 
 
 @contextmanager

@@ -17,7 +17,6 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._ephemeral import ephemeral_grounding_conversation_id
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability, durable_operation
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
@@ -337,7 +336,7 @@ async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagat
 
     @agent.tool
     async def read_item(ctx: RunContext[object]) -> str:
-        observed_in_tool.append((ctx.ephemeral, ephemeral_grounding_conversation_id(ctx)))
+        observed_in_tool.append((ctx.ephemeral, ctx.ephemeral_grounding_conversation_id))
         return 'read-ok'
 
     @agent.tool_plain

@@ -1237,7 +1237,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
         'ephemeral',  # set on ephemeral side turns (`run_ephemeral()`); defaults to `False` otherwise
-        '_ephemeral_grounding_conversation_id',  # set on grounded ephemeral side turns; defaults to `None` otherwise
+        'ephemeral_grounding_conversation_id',  # set on grounded ephemeral side turns; defaults to `None` otherwise
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))

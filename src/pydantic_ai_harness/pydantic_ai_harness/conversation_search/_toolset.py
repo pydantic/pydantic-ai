@@ -402,13 +402,14 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             # Fail closed. Filtering on `conversation_id is None` would match every
             # unlabelled run in the store, which is the exposure the scope exists to
             # prevent, so an unlabelled run searches nothing rather than everything.
-            if ctx.conversation_id is None:
+            target_conversation_id = ctx.ephemeral_grounding_conversation_id or ctx.conversation_id
+            if target_conversation_id is None:
                 return (
                     'Conversation-scoped search needs a conversation id, and this run has none. '
                     'Pass `conversation_id=` to `Agent.run(...)` so the search can tell this '
                     "conversation's history from other conversations in the same store."
                 )
-            conversation_id = ctx.conversation_id
+            conversation_id = target_conversation_id
 
         sections, total_messages = await self._load_sections(run_id, conversation_id)
         if run_id is not None and not sections:

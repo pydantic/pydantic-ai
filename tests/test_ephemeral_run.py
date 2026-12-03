@@ -7,6 +7,7 @@ propagation, driven deterministically with `FunctionModel` and `TestModel`.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -803,24 +804,24 @@ def test_durable_run_context_ephemeral_serialization():
     normal_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized_normal = DurableRunContext.serialize_run_context(normal_ctx)
     assert 'ephemeral' not in serialized_normal
-    assert '_ephemeral_grounding_conversation_id' not in serialized_normal
+    assert 'ephemeral_grounding_conversation_id' not in serialized_normal
     restored_normal = DurableRunContext.deserialize_run_context(serialized_normal, deps=None)
     assert restored_normal.ephemeral is False
-    assert restored_normal._ephemeral_grounding_conversation_id is None  # pyright: ignore[reportPrivateUsage]
+    assert restored_normal.ephemeral_grounding_conversation_id is None
 
     ephemeral_ctx = RunContext(
         deps=None,
         model=TestModel(),
         usage=RunUsage(),
         ephemeral=True,
-        _ephemeral_grounding_conversation_id='conv-parent',
+        ephemeral_grounding_conversation_id='conv-parent',
     )
     serialized_ephemeral = DurableRunContext.serialize_run_context(ephemeral_ctx)
     assert serialized_ephemeral['ephemeral'] is True
-    assert serialized_ephemeral['_ephemeral_grounding_conversation_id'] == 'conv-parent'
+    assert serialized_ephemeral['ephemeral_grounding_conversation_id'] == 'conv-parent'
     restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
     assert restored_ephemeral.ephemeral is True
-    assert restored_ephemeral._ephemeral_grounding_conversation_id == 'conv-parent'  # pyright: ignore[reportPrivateUsage]
+    assert restored_ephemeral.ephemeral_grounding_conversation_id == 'conv-parent'
 
 
 async def test_ephemeral_inherits_from_ambient_durable_run_context():
@@ -894,3 +895,57 @@ async def test_ephemeral_failure_exports_do_not_expose_side_turn_conversation():
             )
     assert cancel_exc.value.conversation is None
     assert captured_cancel.conversation is None
+
+    # 4. External task cancellation on `run_ephemeral` and on an ephemeral `run_stream_events` (`_attach_run_state`)
+    sub_started = asyncio.Event()
+    sub_agent = Agent(TestModel())
+
+    @sub_agent.tool_plain
+    async def wait_forever() -> str:
+        sub_started.set()
+        await asyncio.Event().wait()
+        return 'never'  # pragma: no cover
+
+    async def stream_sub() -> str:
+        async with sub_agent.run_stream_events('Wait') as events:
+            async for _ in events:
+                pass
+        return 'done'  # pragma: no cover
+
+    ephemeral_stream_exc: list[asyncio.CancelledError] = []
+
+    def call_delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('delegate_and_record', {}, tool_call_id='d1')])
+
+    async def run_ephemeral_nested_stream() -> None:
+        async def delegate_and_record() -> str:
+            try:
+                return await stream_sub()
+            except asyncio.CancelledError as exc:
+                ephemeral_stream_exc.append(exc)
+                raise
+
+        holder = Agent(FunctionModel(call_delegate))
+        holder.tool_plain(delegate_and_record)
+        await holder.run_ephemeral('Side stream', conversation=turn1.conversation, tools=['delegate_and_record'])
+
+    ephemeral_task = asyncio.create_task(run_ephemeral_nested_stream())
+    await sub_started.wait()
+    ephemeral_task.cancel()
+    with pytest.raises(asyncio.CancelledError) as outer_exc:
+        await ephemeral_task
+    outer_cancelled = RunCancelled.from_cancellation(outer_exc.value)
+    assert outer_cancelled is not None and outer_cancelled.conversation is None
+    assert len(ephemeral_stream_exc) == 1
+    inner_cancelled = RunCancelled.from_cancellation(ephemeral_stream_exc[0])
+    assert inner_cancelled is not None and inner_cancelled.conversation is None
+
+    # Parallel non-ephemeral `run_stream_events` external cancellation still attaches its conversation.
+    sub_started.clear()
+    durable_task = asyncio.create_task(stream_sub())
+    await sub_started.wait()
+    durable_task.cancel()
+    with pytest.raises(asyncio.CancelledError) as durable_exc:
+        await durable_task
+    durable_cancelled = RunCancelled.from_cancellation(durable_exc.value)
+    assert durable_cancelled is not None and durable_cancelled.conversation is not None
