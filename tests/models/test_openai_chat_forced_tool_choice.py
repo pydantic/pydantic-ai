@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, ModelFeatureUnsupportedError, ModelHTTPError, RunContext, ToolOutput
 from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
@@ -45,10 +46,12 @@ class AutoOnlyApi:
         self,
         rejection_message: str = 'only "auto" is supported for tool_choice',
         *,
+        status_code: int = 400,
         accepts_allowed_tools_in_auto_mode: bool = False,
     ) -> None:
         self.bodies: list[dict[str, Any]] = []
         self.rejection_message = rejection_message
+        self.status_code = status_code
         self.accepts_allowed_tools_in_auto_mode = accepts_allowed_tools_in_auto_mode
 
     def _accepts(self, tool_choice: Any) -> bool:
@@ -61,7 +64,7 @@ class AutoOnlyApi:
         self.bodies.append(body)
         if not self._accepts(body.get('tool_choice')):
             error = {'message': self.rejection_message, 'type': 'invalid_request_error', 'code': None}
-            return httpx2.Response(400, json={'error': error})
+            return httpx2.Response(self.status_code, json={'error': error})
         if any(message['role'] == 'tool' for message in body['messages']):
             name, arguments = 'final_result', {'name': 'apple'}
         else:
@@ -188,6 +191,33 @@ async def test_rejected_unrelated_400_is_not_sent_again(allow_model_requests: No
         await agent.run('Weather?')
 
     assert not isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert api.tool_choices == ['required']
+
+
+async def test_rejected_context_window_400_naming_tool_choice_is_not_sent_again(allow_model_requests: None) -> None:
+    """A context-window 400 keeps its own category even when its message also names `tool_choice`."""
+    api = AutoOnlyApi(
+        rejection_message="This model's maximum context length is 8 tokens; reduce the length of the messages and tool_choice"
+    )
+    agent = _weather_agent(api.model())
+
+    with pytest.raises(ModelContextWindowExceededError) as exc_info:
+        await agent.run('Weather?')
+
+    assert not isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert api.tool_choices == ['required']
+
+
+async def test_rejected_forced_tool_choice_with_a_422_is_not_sent_again(allow_model_requests: None) -> None:
+    """Only a 400 rejecting forcing is classified as one: another status naming `tool_choice` keeps its own."""
+    api = AutoOnlyApi(status_code=422)
+    agent = _weather_agent(api.model())
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Weather?')
+
+    assert not isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.status_code == 422
     assert api.tool_choices == ['required']
 
 
