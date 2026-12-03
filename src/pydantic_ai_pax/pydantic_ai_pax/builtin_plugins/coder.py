@@ -45,6 +45,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
@@ -82,6 +83,9 @@ DELEGATE_MODELS_FEATURE = 'coder-delegate-models'
 
 REVIEW_AGENT_FEATURE = 'coder-review-agent'
 """Builds without the Review specialist ignore its saved opt-in."""
+
+REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
+"""Builds without required verification ignore its saved opt-in."""
 
 
 class DelegateModel(BaseModel):
@@ -177,6 +181,10 @@ class CoderSettings(BaseModel):
     disabled_skills: list[str] = Field(
         default_factory=list,
         description='Skill names hidden from the model and from the /commands, in every project.',
+    )
+    require_verification: bool = Field(
+        default=False,
+        description='Send the model back to run tests, lint, type checks, or a build when it finishes after editing code.',
     )
 
     @field_validator('agent_folders', 'skill_folders')
@@ -314,6 +322,14 @@ class CoderSource(Generic[DepsT]):
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
+            FieldRow(
+                key='require_verification',
+                label='Require verification',
+                description=CoderSettings.model_fields['require_verification'].description or '',
+                default='false',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
         )
 
     def current(self, row: FieldRow) -> str:
@@ -322,6 +338,7 @@ class CoderSource(Generic[DepsT]):
             'unrestricted_filesystem': settings.unrestricted_filesystem,
             'sub_agents': settings.sub_agents,
             'review_agent': settings.review_agent,
+            'require_verification': settings.require_verification,
             'agent_folders': list[JsonValue](settings.agent_folders),
             'skill_folders': list[JsonValue](settings.skill_folders),
             'disabled_skills': list[JsonValue](settings.disabled_skills),
@@ -430,6 +447,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             'disabled_skills': [DISABLED_SKILLS_FEATURE],
             'delegate_models': [DELEGATE_MODELS_FEATURE],
             'review_agent': [REVIEW_AGENT_FEATURE],
+            'require_verification': [REQUIRE_VERIFICATION_FEATURE],
         }
         return cls(host, host.settings(CoderSettings, requires=requires))
 
@@ -566,6 +584,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             coder,
             _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
         ]
+        if settings.require_verification:
+            capabilities.append(RequireVerification[DepsT]())
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
