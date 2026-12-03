@@ -971,11 +971,13 @@ ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output',
 
 
 class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
-    """Raised by Pydantic AI before sending a request that asks for something this model can't do, but another model might.
+    """Raised when a request asks for something this model can't do, but another model might.
 
-    The model's profile or class says it doesn't support the
-    [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like Native
-    Output on a model without JSON schema output, so the request is never sent. As a
+    Pydantic AI usually raises it before sending the request, when the model's profile or class says it doesn't
+    support the [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like
+    Native Output on a model without JSON schema output, so the request is never sent. A model class can also raise
+    it for an API's rejection of a feature, like `OpenAIChatModel` for a 400 that rejects a forced `tool_choice`: that
+    error is also a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], with the status and body. As a
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError],
     [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and
     [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] fall back on it by default, to a model that may
@@ -986,7 +988,7 @@ class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
     """
 
     feature: ModelFeature | str
-    """The feature the request asks for that this model doesn't support.
+    """The feature the request asks for that this model, or its API, doesn't support.
 
     One of the [`ModelFeature`][pydantic_ai.exceptions.ModelFeature] values, or one specific to a model class.
     """

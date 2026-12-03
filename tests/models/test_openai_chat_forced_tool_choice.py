@@ -19,6 +19,7 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     from openai import AsyncOpenAI
+    from openai.types.chat import ChatCompletionToolChoiceOptionParam
 
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.models.openai._chat_model import _forces_a_tool_call  # pyright: ignore[reportPrivateUsage]
@@ -34,6 +35,8 @@ class Fruit(BaseModel):
 
 class AutoOnlyApi:
     """A mock Chat Completions API that rejects any forced `tool_choice` with Meta's message, and answers `'auto'`.
+
+    It stands in for a cassette because no provider we can record from rejects forcing on demand.
 
     It calls `get_weather` until the conversation has its result, then `final_result` (the output tool).
     """
@@ -217,7 +220,10 @@ async def test_rejected_allowed_tools_choice_in_auto_mode_is_not_feature_unsuppo
 
 
 def test_feature_unsupported_is_not_a_for_category_category() -> None:
-    """`ModelHTTPError.for_category` has no `feature` to give a feature rejection, so it refuses the category."""
+    """`ModelHTTPError.for_category` has no `feature` to give a feature rejection, so it refuses the category.
+
+    A unit test rather than a recorded one: `for_category` is a constructor, called without any provider exchange.
+    """
     with pytest.raises(TypeError, match='ModelFeatureUnsupportedError is not an error category'):
         ModelHTTPError.for_category(
             ModelFeatureUnsupportedError,
@@ -242,6 +248,10 @@ def test_feature_unsupported_is_not_a_for_category_category() -> None:
         ),
     ],
 )
-def test_which_tool_choices_force_a_call(tool_choice: Any, forces: bool) -> None:
-    """Only a `tool_choice` that requires a call is one an API rejecting forcing can be refusing."""
+def test_which_tool_choices_force_a_call(tool_choice: ChatCompletionToolChoiceOptionParam | None, forces: bool) -> None:
+    """Only a `tool_choice` that requires a call is one an API rejecting forcing can be refusing.
+
+    A unit test rather than a recorded one: this is a pure classifier with no provider exchange, and the mock API above
+    can't make a run send the unset, `'none'` or named choices while forcing is rejected.
+    """
     assert _forces_a_tool_call(tool_choice) is forces
