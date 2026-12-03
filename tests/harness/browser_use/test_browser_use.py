@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, TypeVar, overload
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 # `browser_use.Agent` is imported from its defining module: the test package
@@ -34,11 +35,13 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import AbstractModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.browser_use import (
     BrowserAgent,
@@ -50,6 +53,7 @@ from pydantic_ai_harness.browser_use import (
     PydanticAIChatModel,
     default_browser_agent,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 T = TypeVar('T', bound=BaseModel)
 
@@ -1726,6 +1730,83 @@ class TestSessionScope:
     def test_toolset_is_cached(self) -> None:
         capability = BrowserUse[None]()
         assert capability.get_toolset() is capability.get_toolset()
+
+    async def test_agent_scope_tool_is_sequential_and_call_scope_is_concurrent(self) -> None:
+        agent_tools = await BrowserUse[None](session_scope='agent').get_toolset().get_tools(_ctx())
+        call_tools = await BrowserUse[None](session_scope='call').get_toolset().get_tools(_ctx())
+        assert agent_tools['browse_web'].tool_def.sequential is True
+        assert call_tools['browse_web'].tool_def.sequential is False
+
+    async def test_agent_scope_runs_multiple_calls_in_one_response_in_order(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        factory = _success_factory()
+        hooks: Hooks[object] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def yield_before_first(
+            ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if args.get('task') == 'first':
+                await anyio.lowlevel.checkpoint()
+            return args
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browse_web', {'task': 'first'}),
+                        ToolCallPart('browse_web', {'task': 'second'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        async with BrowserUse(session_scope='agent', browser_agent=factory) as browser:
+            agent = Agent(FunctionModel(respond), capabilities=[browser, hooks])
+            result = await agent.run('do two tasks in order')
+
+        assert result.output == 'done'
+        assert [request.task for request in factory.requests] == ['first', 'second']
+
+    async def test_call_scope_runs_multiple_calls_in_one_response_concurrently(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        first_running = anyio.Event()
+        second_running = anyio.Event()
+
+        class _RendezvousAgent:
+            def __init__(self, task: str) -> None:
+                self._task = task
+
+            async def run(self, max_steps: int = 500) -> _FakeHistory:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    if self._task == 'first':
+                        first_running.set()
+                        await second_running.wait()
+                    else:
+                        second_running.set()
+                        await first_running.wait()
+                return _FakeHistory(result=self._task, success=True)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browse_web', {'task': 'first'}),
+                        ToolCallPart('browse_web', {'task': 'second'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        browser = BrowserUse(
+            session_scope='call',
+            browser_agent=lambda request: _RendezvousAgent(request.task),
+        )
+        agent = Agent(FunctionModel(respond), capabilities=[browser])
+        result = await agent.run('browse two sites in parallel')
+
+        assert result.output == 'done'
+        assert first_running.is_set() and second_running.is_set()
 
 
 class TestBrowserUse:

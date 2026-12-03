@@ -45,7 +45,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
     durable_operation,
 )
-from pydantic_ai.capabilities.abstract import AgentModel
+from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, leaf_capabilities
 from pydantic_ai.durable_exec import DurabilityEngineSpec, ModelRequestParams
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import (
@@ -60,7 +60,7 @@ from pydantic_ai.durable_exec._capability_operation import (
 )
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
 from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, OperationConfigRole
-from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
+from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, in_durable_unit
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import ToolConfig
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
@@ -88,8 +88,8 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext, Tool
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.tools import RunContext, Tool, ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
@@ -3615,3 +3615,472 @@ async def test_prefect_file_understanding_text_downloads_share_one_total(
         assert str(exc_info.value) == error
 
     assert in_flight == [1] * 11
+
+
+# --- Leaf toolsets a capability's `get_wrapper_toolset` adds (#14508) ---
+
+
+def _where_tool_ran() -> str:
+    return 'unit' if in_durable_unit() else 'container'
+
+
+def _call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(' '.join(f'{part.tool_name}={part.content}' for part in returns))])
+    return ModelResponse(parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools])
+
+
+class AddsWrapperTool(AbstractCapability[None]):
+    """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
+
+    def __init__(self, toolset_id: str | None = 'wrapper-tool', tool_name: str = 'wrapper_tool') -> None:
+        self.toolset_id = toolset_id
+        self.tool_name = tool_name
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        added = FunctionToolset([Tool(_where_tool_ran, name=self.tool_name)], id=self.toolset_id)
+        return CombinedToolset([toolset, added])
+
+
+class OutermostAddsWrapperTool(AddsWrapperTool):
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+
+class WrapperLeafRecordingDurability(RecordingDurability):
+    _records_wrapper_toolset_leaves = True
+
+
+class TransparentWrapperLeafRecordingDurability(WrapperLeafRecordingDurability):
+    @property
+    def in_durable_context(self) -> bool:
+        return False
+
+
+class FunctionsInContainerDurability(WrapperLeafRecordingDurability):
+    """Wraps no function toolsets, like DBOS."""
+
+    engine_spec = DurabilityEngineSpec(
+        engine_name='recording',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+        wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+    )
+
+
+def _wrapper_tool_agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(_call_every_tool),
+        name='wrapper_leaves',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
+        capabilities=list(capabilities),
+    )
+
+
+def _units(agent: Agent[None, str], engine: type[RecordingDurability] = WrapperLeafRecordingDurability) -> list[str]:
+    durability = engine.from_agent(agent)
+    assert durability is not None
+    return [name for name, _ in durability.calls]
+
+
+async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
+    """A tool a capability's wrapper adds runs in a durable unit, matched by `id` to the leaf registered at setup."""
+    adds = AddsWrapperTool()
+    agent = _wrapper_tool_agent(adds, WrapperLeafRecordingDurability())
+    # Called once at setup, around a placeholder, to find the leaf to register.
+    assert adds.wrapper_calls == 1
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+    assert adds.wrapper_calls == 2
+    assert _units(agent) == snapshot(
+        [
+            'wrapper_leaves__model.request',
+            'wrapper_leaves__function_toolset__agent-tools.call_tool:agent_tool',
+            'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool',
+            'wrapper_leaves__model.request',
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'adds',
+    [
+        pytest.param(lambda: [CombinedCapability([AddsWrapperTool()]).prefix_tools('p')], id='wrapper-around-group'),
+        pytest.param(
+            lambda: [CombinedCapability([AddsWrapperTool()], id='group', description='Group.', defer_loading=True)],
+            id='deferred-group',
+        ),
+    ],
+)
+async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_unit(
+    adds: Callable[[], list[AbstractCapability[None]]],
+) -> None:
+    """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
+    capabilities = adds()
+    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
+    added = [
+        capability for capability in leaf_capabilities(agent.root_capability) if isinstance(capability, AddsWrapperTool)
+    ]
+    assert [capability.wrapper_calls for capability in added] == [1]
+
+    await agent.run('go')
+
+    assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)
+
+
+@pytest.mark.parametrize(
+    ('capabilities', 'engine', 'output'),
+    [
+        pytest.param(
+            [AddsWrapperTool(toolset_id=None)],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='without-an-id',
+        ),
+        pytest.param(
+            [AddsWrapperTool(toolset_id='agent-tools')],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='under-an-agent-toolset-id',
+        ),
+        pytest.param(
+            [AddsWrapperTool(toolset_id='shared'), AddsWrapperTool(toolset_id='shared', tool_name='other_tool')],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit other_tool=container wrapper_tool=container'),
+            id='id-shared-by-two-leaves',
+        ),
+        pytest.param(
+            [AddsWrapperTool()],
+            FunctionsInContainerDurability,
+            snapshot('agent_tool=container wrapper_tool=container'),
+            id='kind-the-engine-does-not-wrap',
+        ),
+        pytest.param(
+            [OutermostAddsWrapperTool()],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='added-by-an-outermost-capability',
+        ),
+        pytest.param(
+            [AddsWrapperTool()],
+            RecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='engine-that-does-not-record-wrapper-leaves',
+        ),
+    ],
+)
+async def test_wrapper_toolset_leaves_that_keep_running_in_the_container(
+    capabilities: list[AbstractCapability[None]], engine: type[RecordingDurability], output: str
+) -> None:
+    """A leaf without an `id` that names it alone, or one the engine doesn't wrap or record, runs where it did before."""
+    agent = _wrapper_tool_agent(*capabilities, engine())
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    assert not any(name.endswith((':wrapper_tool', ':other_tool')) for name in _units(agent, engine))
+
+
+async def test_recorded_and_unrecorded_wrapper_toolset_leaves_in_one_run() -> None:
+    """Only the registered leaves are swapped; one without an `id` beside them keeps running in the container."""
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(), AddsWrapperTool(toolset_id=None, tool_name='other_tool'), WrapperLeafRecordingDurability()
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit other_tool=container wrapper_tool=unit')
+
+
+async def test_wrapper_toolset_leaf_outside_the_durable_context_runs_directly() -> None:
+    agent = _wrapper_tool_agent(AddsWrapperTool(), TransparentWrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=container')
+    assert _units(agent, TransparentWrapperLeafRecordingDurability) == []
+
+
+async def test_wrapped_engine_keeps_wrapper_toolset_leaf_in_the_container() -> None:
+    """An engine inside a wrapper capability can't have the companion that swaps the leaves in composed around it."""
+    agent = _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability().prefix_tools('p'))
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=container')
+
+
+async def test_get_wrapper_toolset_is_called_per_run_only_without_an_engine_that_records_wrapper_leaves() -> None:
+    plain = AddsWrapperTool()
+    agent = _wrapper_tool_agent(plain)
+    assert plain.wrapper_calls == 0
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=container')
+    assert plain.wrapper_calls == 1
+
+    not_recording = AddsWrapperTool()
+    _wrapper_tool_agent(not_recording, RecordingDurability())
+    assert not_recording.wrapper_calls == 0
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+async def test_prefect_wrapper_toolset_leaf_runs_in_a_task(prefect_test_server: None) -> None:
+    from prefect.context import TaskRunContext
+
+    def where() -> str:
+        return 'task' if TaskRunContext.get() is not None else 'flow'
+
+    class AddsPrefectTool(AbstractCapability[None]):
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return CombinedToolset([toolset, FunctionToolset([Tool(where, name='wrapper_tool')], id='wrapper-tool')])
+
+    agent = Agent(
+        FunctionModel(_call_every_tool),
+        name='prefect_wrapper_leaves',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(where, name='agent_tool')], id='agent-tools')],
+        capabilities=[AddsPrefectTool(), PrefectDurability()],
+    )
+
+    @flow
+    async def run() -> str:
+        return (await agent.run('go')).output
+
+    assert await run() == snapshot('agent_tool=task wrapper_tool=task')
+
+
+def _rebuilt_wrapper_leaf_message(unit: str, container: str) -> str:
+    return (
+        "A toolset a capability's `get_wrapper_toolset` added under the `id` 'wrapper-tool' isn't the one it added "
+        f"when the agent was constructed. The `id` identifies which registered toolset's {unit} a tool call is "
+        f"dispatched to inside the {container}, so this run would have called the construction-time toolset's tools "
+        'instead. Under durable execution, a toolset a wrapper adds under an `id` must not change per run: rebuild a '
+        '`FunctionToolset` with the same functions (or methods of the same object) and the same settings each time, '
+        'or return a toolset the capability holds. Or give it no `id`.'
+    )
+
+
+class AddsPerRunClosureTool(AbstractCapability[None]):
+    """Adds a tool built as a new closure each call, like one bound to the run's tenant."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        def wrapper_tool() -> str:
+            return 'closure'
+
+        return CombinedToolset([toolset, FunctionToolset([wrapper_tool], id='wrapper-tool')])
+
+
+def _wrapper_dynamic_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+    return FunctionToolset([Tool(_where_tool_ran, name='wrapper_tool')])  # pragma: no cover
+
+
+class AddsNewDynamicToolset(AbstractCapability[None]):
+    """Adds a new `DynamicToolset` each call: only the same instance counts as the registered one."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return CombinedToolset([toolset, DynamicToolset(_wrapper_dynamic_toolset, id='wrapper-tool')])
+
+
+class AddsHeldTool(AbstractCapability[None]):
+    """Adds the toolset it holds, whatever its tools are."""
+
+    def __init__(self) -> None:
+        self.toolset = FunctionToolset[None]([Tool(lambda: _where_tool_ran(), name='wrapper_tool')], id='wrapper-tool')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return CombinedToolset([toolset, self.toolset])
+
+
+@pytest.mark.parametrize(
+    'adds',
+    [
+        pytest.param(AddsPerRunClosureTool, id='function-toolset-with-a-per-run-closure'),
+        pytest.param(AddsNewDynamicToolset, id='new-dynamic-toolset-instance'),
+    ],
+)
+async def test_wrapper_toolset_leaf_rebuilt_per_run_is_refused(adds: Callable[[], AbstractCapability[None]]) -> None:
+    """Swapping a rebuilt leaf for the registered one would silently run the construction-time tools."""
+    agent = _wrapper_tool_agent(adds(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+async def test_wrapper_toolset_leaf_rebuilt_per_run_runs_unchanged_outside_the_durable_context() -> None:
+    agent = _wrapper_tool_agent(AddsPerRunClosureTool(), TransparentWrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=closure')
+
+
+async def test_held_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
+    """A toolset the capability holds is the registered one, so its tools needn't be module-level functions."""
+    agent = _wrapper_tool_agent(AddsHeldTool(), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+async def test_run_capability_rebuilding_a_registered_wrapper_leaf_is_refused() -> None:
+    """A capability passed for a run that adds a different toolset under a registered `id` is refused too."""
+    agent = _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go', capabilities=[AddsPerRunClosureTool()])
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+@pytest.mark.parametrize('per_run', [False, True])
+async def test_prefect_wrapper_toolset_leaf_rebuilt_per_run_is_refused(
+    prefect_test_server: None, per_run: bool
+) -> None:
+    constructed: AbstractCapability[None] = AddsWrapperTool() if per_run else AddsPerRunClosureTool()
+    agent = _wrapper_tool_agent(constructed, PrefectDurability())
+    run_capabilities: list[AbstractCapability[None]] = [AddsPerRunClosureTool()] if per_run else []
+
+    @flow
+    async def run() -> str:
+        return (await agent.run('go', capabilities=run_capabilities)).output
+
+    with pytest.raises(UserError) as exc_info:
+        await run()
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('task', 'flow')
+
+
+async def _hide_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return None  # pragma: no cover
+
+
+class AddsConfiguredTool(AbstractCapability[None]):
+    """Adds a configured toolset anew each call, changing `per_run_change` from the one built at construction."""
+
+    def __init__(self, per_run_change: str | None = None) -> None:
+        self.per_run_change = per_run_change
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        change = self.per_run_change if self.wrapper_calls > 1 else None
+        tool = Tool(
+            _where_tool_ran,
+            name='wrapper_tool',
+            metadata={'tenant': 'a'},
+            prepare=_hide_tool if change == 'prepare' else None,
+        )
+        added = FunctionToolset(
+            [tool],
+            id='wrapper-tool',
+            max_retries=3,
+            metadata={'source': 'wrapper'},
+            instructions='Use the wrapper tool.',
+            requires_approval=change == 'requires_approval',
+        )
+        return CombinedToolset([toolset, added])
+
+
+async def test_wrapper_toolset_leaf_rebuilt_with_the_same_functions_and_settings_runs_in_a_durable_unit() -> None:
+    """The option-A case: a new `FunctionToolset` each call, with the same module-level functions and settings."""
+    agent = _wrapper_tool_agent(AddsConfiguredTool(), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+@pytest.mark.parametrize('per_run_change', ['requires_approval', 'prepare'])
+async def test_wrapper_toolset_leaf_rebuilt_with_different_settings_is_refused(per_run_change: str) -> None:
+    """A setting the run changes, like turning on approval for a tenant, would be lost in the swap."""
+    agent = _wrapper_tool_agent(AddsConfiguredTool(per_run_change), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+class AddsBoundMethodTool(AbstractCapability[None]):
+    """Adds its own method as a tool, a new bound-method object each call."""
+
+    def __init__(self, with_prepare: bool = False) -> None:
+        self.with_prepare = with_prepare
+
+    def where(self) -> str:
+        return _where_tool_ran()
+
+    async def prepare_where(self, ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+        return tool_def
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        tool = Tool(self.where, name='wrapper_tool', prepare=self.prepare_where if self.with_prepare else None)
+        return CombinedToolset([toolset, FunctionToolset([tool], id='wrapper-tool')])
+
+
+class AddsBoundMethodToolOfANewInstance(AddsBoundMethodTool):
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        return AddsBoundMethodToolOfANewInstance(self.with_prepare)
+
+
+@pytest.mark.parametrize('with_prepare', [False, True])
+async def test_wrapper_toolset_leaf_of_methods_of_the_same_object_runs_in_a_durable_unit(with_prepare: bool) -> None:
+    """Methods of the same capability instance are rebuilt as new method objects that compare equal."""
+    agent = _wrapper_tool_agent(AddsBoundMethodTool(with_prepare), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+async def test_wrapper_toolset_leaf_of_methods_of_a_per_run_instance_is_refused() -> None:
+    """Methods of the instance `for_run` returns would be swapped for those of the construction-time instance."""
+    agent = _wrapper_tool_agent(AddsBoundMethodToolOfANewInstance(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+def _schema_tool(**kwargs: str) -> str:
+    return 'schema'  # pragma: no cover
+
+
+class AddsSchemaTool(AbstractCapability[None]):
+    """Adds a tool with a JSON schema it supplies, a different one for each run after construction."""
+
+    def __init__(self) -> None:
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        parameter = 'query' if self.wrapper_calls == 1 else 'tenant_query'
+        json_schema = {'type': 'object', 'properties': {parameter: {'type': 'string'}}}
+        tool = Tool.from_schema(_schema_tool, name='wrapper_tool', description=None, json_schema=json_schema)
+        return CombinedToolset([toolset, FunctionToolset([tool], id='wrapper-tool')])
+
+
+async def test_wrapper_toolset_leaf_rebuilt_with_a_different_json_schema_is_refused() -> None:
+    """The model would be sent the construction-time parameter schema."""
+    agent = _wrapper_tool_agent(AddsSchemaTool(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')

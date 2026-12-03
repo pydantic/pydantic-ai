@@ -17,7 +17,7 @@ The [`Agent`][pydantic_ai.Agent] class has full API documentation, but conceptua
 | [Function tool(s)](tools.md) and [toolsets](toolsets.md)  | Functions that the LLM may call to get information while generating a response.                           |
 | [Structured output type](output.md)                       | The structured datatype the LLM must return at the end of a run, if specified.                            |
 | [Dependency type constraint](dependencies.md)             | Dynamic instruction functions, tools, and output functions may all use dependencies when they're run.          |
-| [LLM model](api/models/base.md)                           | Optional default LLM model associated with the agent. Can also be specified when running the agent.       |
+| [LLM model](api/models/base.md)                           | Optional default LLM model associated with the agent. Can also be specified when running the agent. Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from your coding agent's memory: see [Choosing a model](models/overview.md#choosing-a-model). |
 | [Model Settings](#additional-configuration)               | Optional default model settings to help fine tune requests. Can also be specified when running the agent. |
 | [Capabilities](capabilities/overview.md)                           | Reusable bundles of tools, hooks, instructions, and model settings that extend agent behavior.            |
 

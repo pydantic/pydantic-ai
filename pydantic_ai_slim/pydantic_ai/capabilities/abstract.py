@@ -983,6 +983,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset],
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
+
+        Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
+        capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
+        the durable units of the toolsets it adds. That call is on the instance passed to the agent, before any
+        [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so this must work on that instance, and be
+        repeatable and free of side effects. Calls to tools in a toolset it adds are recorded only when the toolset has
+        an explicit, stable `id`, which names its durable units; any other tool it adds runs in the workflow or flow.
+        The recorded tools are those of the toolset added at construction, so it can't depend on the toolset this
+        wraps, and the toolset added for a run must match it: a `FunctionToolset` rebuilt with the same functions (or
+        methods of the same object) and the same settings, or otherwise the same instance. If it doesn't, the run
+        raises a [`UserError`][pydantic_ai.exceptions.UserError].
         """
         return None
 
@@ -1429,6 +1440,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         **Raise** the original `error` (or a different exception) to propagate it.
         **Return** a [`ModelResponse`][pydantic_ai.messages.ModelResponse] to suppress
         the error and use the response as if the model call succeeded.
+        Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError].
         **Raise** [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to retry the model request
         with a retry prompt instead of recovering or propagating.
         **Raise** [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to make another

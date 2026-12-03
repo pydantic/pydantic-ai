@@ -674,16 +674,19 @@ class TestRetryAfter:
 
         assert strategy(error, 1) == RetryDecision.retry(Duration(seconds=7))
 
-    def test_tool_steps_keep_their_config(self) -> None:
-        agent = build_agent(lambda: 'sunny')
+    def test_tool_steps_keep_their_strategy_delay(self) -> None:
+        agent = build_agent(lambda: 'sunny', step_config={'retry_strategy': RetryPresets.fixed(Duration(seconds=7))})
         ctx = FakeDurableContext()
 
         run_durable(lambda: agent.run('go'), context=ctx)
 
         configs = {operation.name: operation.config for operation in ctx.operations}
-        assert configs['a__function_toolset__<agent>.call_tool:act'] is None
+        tool_config = configs['a__function_toolset__<agent>.call_tool:act']
+        assert tool_config is not None and tool_config.retry_strategy is not None
+        assert tool_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=7))
         model_config = configs['a__model.request']
         assert model_config is not None and model_config.retry_strategy is not None
+        assert model_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=30))
 
 
 class TestNesting:

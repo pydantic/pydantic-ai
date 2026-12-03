@@ -223,6 +223,8 @@ def test_public_engine_builder_exports() -> None:
         'record_durable_unit',
         'replay_scope',
         'model_error_retry_after',
+        'NON_RETRYABLE_ERRORS',
+        'is_non_retryable',
     ]
     assert all(getattr(durable_exec, name) is not None for name in durable_exec.__all__)
 
