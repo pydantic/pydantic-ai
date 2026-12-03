@@ -41,7 +41,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._pinning import collect_pinned_pairs, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
     discover_transcript_handle,
@@ -456,14 +456,19 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
 
     def _truncated(self, messages: Sequence[ModelMessage]) -> list[ModelMessage]:
         """*messages* with each tool result cut to `truncated_result_chars` characters and a note."""
+        pinned_returns = {pair.return_position for pair in collect_pinned_pairs(messages)}
         out: list[ModelMessage] = []
-        for message in messages:
+        for message_index, message in enumerate(messages):
             if isinstance(message, ModelResponse):
                 out.append(message)
                 continue
             parts: list[ModelRequestPart] = []
-            for part in message.parts:
-                if isinstance(part, ToolReturnPart) and not _was_cleared(part):
+            for part_index, part in enumerate(message.parts):
+                if (
+                    isinstance(part, ToolReturnPart)
+                    and not _was_cleared(part)
+                    and (message_index, part_index) not in pinned_returns
+                ):
                     text = tool_return_text(part)
                     removed = len(text) - self.truncated_result_chars
                     if removed > 0:

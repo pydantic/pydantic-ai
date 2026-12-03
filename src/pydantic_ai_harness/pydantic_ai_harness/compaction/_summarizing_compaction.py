@@ -66,7 +66,12 @@ from pydantic_ai_harness._warn import (
     stacklevel_past_positional_shim,
 )
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
-from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
+from pydantic_ai_harness.compaction._pinning import (
+    collect_pinned_pairs,
+    is_pinned,
+    is_pinned_user_part,
+    reinject_pinned,
+)
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
     discover_transcript_handle,
@@ -78,6 +83,7 @@ from pydantic_ai_harness.compaction._receipts import (
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
+    PartPosition,
     compact_if_smaller,
     compact_with_span,
     context_for_request,
@@ -439,7 +445,7 @@ def _extract_system_prompts(messages: list[ModelMessage]) -> list[SystemPromptPa
         for part in message.parts:
             if isinstance(part, SystemPromptPart) and not is_legacy_summary(part):
                 parts.append(part)
-            elif is_pinned(part) or is_receipt_part(part):
+            elif is_pinned_user_part(part) or is_receipt_part(part):
                 continue
             else:
                 return parts
@@ -559,25 +565,46 @@ def _without_bridge_prefix(summary: str) -> str:
     return summary.removeprefix(f'{_BRIDGE_PREFIX}\n\n')
 
 
-def _adds_nothing_to_summarize(message: ModelMessage, kept: Sequence[ModelMessage]) -> bool:
+def _nothing_to_summarize(to_summarize: Sequence[ModelMessage], kept: Sequence[ModelMessage]) -> bool:
+    """Whether every message in *to_summarize* adds nothing the compacted history will not already hold."""
+    pinned_positions = {
+        position
+        for pair in collect_pinned_pairs(to_summarize)
+        for position in (pair.call_position, pair.return_position)
+    }
+    return all(
+        _adds_nothing_to_summarize(message, index, kept, pinned_positions) for index, message in enumerate(to_summarize)
+    )
+
+
+def _adds_nothing_to_summarize(
+    message: ModelMessage,
+    message_index: int,
+    kept: Sequence[ModelMessage],
+    pinned_positions: set[PartPosition],
+) -> bool:
     """Whether summarizing *message* would add nothing the compacted history does not already hold.
 
     That is a message kept verbatim alongside the summary, a load record (left out of the transcript, and
-    recorded again when still needed), or a request made up only of system prompts (prompts
-    copied into the new summary request, or a summary from an earlier release), pins (reinjected), receipts
-    (replaced), and earlier summaries.
+    recorded again when still needed), a pinned tool call/return pair (reinjected verbatim), or a request
+    made up only of system prompts (prompts copied into the new summary request, or a summary from an
+    earlier release), pins (reinjected), receipts (replaced), and earlier summaries.
     """
     if any(message is retained for retained in kept):
         return True
     if isinstance(message, ModelResponse):
-        return bool(message.parts) and all(is_load_part(part) for part in message.parts)
+        return bool(message.parts) and all(
+            is_load_part(part) or (message_index, part_index) in pinned_positions
+            for part_index, part in enumerate(message.parts)
+        )
     return all(
         isinstance(part, SystemPromptPart)
-        or is_pinned(part)
+        or is_pinned_user_part(part)
         or is_receipt_part(part)
         or is_summary_part(part)
         or is_load_part(part)
-        for part in message.parts
+        or (message_index, part_index) in pinned_positions
+        for part_index, part in enumerate(message.parts)
     )
 
 
@@ -935,7 +962,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ):
             extra = [_kept_first_user_message(first_user_message, system_parts)]
 
-        if self.keep_tokens and all(_adds_nothing_to_summarize(message, extra) for message in to_summarize):
+        if self.keep_tokens and _nothing_to_summarize(to_summarize, extra):
             # A large message can keep the retained token floor and the summary above the trigger;
             # re-summarizing only the earlier summary would then cost a model call on every request.
             return messages

@@ -472,6 +472,7 @@ CASES = [
                         'id': None,
                         'provider_name': None,
                         'provider_details': None,
+                        'metadata': None,
                         'part_kind': 'tool-call',
                     }
                 ],
@@ -500,6 +501,7 @@ CASES = [
                         'id': None,
                         'provider_name': None,
                         'provider_details': None,
+                        'metadata': None,
                         'part_kind': 'tool-call',
                     }
                 ],

@@ -20,12 +20,11 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolResultSource,
-    ToolReturnPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._pinning import is_pinned_pair, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import receipt_capability_id
 from pydantic_ai_harness.compaction._shared import (
     compact_with_span,
@@ -361,15 +360,32 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
                 source = ToolResultSource(tool_name=name if isinstance(name, str) else 'restate')
                 state = CurrentStatePart(content=state, source=source)
             parts.append(state)
+        notice_index = len(head)
         compacted = reinject_pinned(
-            messages, [*head, ModelRequest(parts=parts), *turns, *tail], insert_at=len(head) + 1
+            messages, [*head, ModelRequest(parts=parts), *turns, *tail], insert_at=notice_index + 1
         )
+        self._sync_kept_responses(compacted, notice_index, kept_responses)
         return keep_loaded_state(
             messages,
             compacted,
             kept_from=len(compacted) - len(tail) - len(turns),
             deferred_ids=deferred_capability_ids(ctx),
             preserve=self.preserve_loaded_capabilities,
+        )
+
+    @staticmethod
+    def _sync_kept_responses(compacted: list[ModelMessage], notice_index: int, kept_responses: int) -> None:
+        """Update `ResetNoticePart.kept_responses` when `reinject_pinned` added responses for pinned tool pairs."""
+        total_responses = sum(isinstance(message, ModelResponse) for message in compacted)
+        if total_responses == kept_responses:
+            return
+        notice_request = compacted[notice_index]
+        assert isinstance(notice_request, ModelRequest)
+        notice_part = notice_request.parts[0]
+        assert isinstance(notice_part, ResetNoticePart)
+        compacted[notice_index] = replace(
+            notice_request,
+            parts=[replace(notice_part, kept_responses=total_responses), *notice_request.parts[1:]],
         )
 
     async def _work_log_incomplete(
@@ -388,10 +404,11 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         cleared = messages[:cutoff]
         calls: list[tuple[str | None, str, str]] = []
         for pair in iter_tool_pairs(cleared):
-            message, part_index = cleared[pair.return_position[0]], pair.return_position[1]
-            returned = message.parts[part_index]
+            if is_pinned_pair(pair):
+                continue
+            message = cleared[pair.return_position[0]]
             # The work log never records its own calls, and a denied call never ran.
-            denied = isinstance(returned, ToolReturnPart) and returned.outcome == 'denied'
+            denied = pair.return_part.outcome == 'denied'
             if not denied and pair.call_part.tool_kind not in (WORK_LOG_SEARCH_KIND.id, WORK_LOG_READ_KIND.id):
                 calls.append((message.run_id, pair.tool_call_id, pair.tool_name))
         # A native tool's result is in the response that made the call.

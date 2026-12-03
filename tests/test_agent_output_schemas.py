@@ -731,6 +731,11 @@ async def test_deferred_output_json_schema():
                             'default': None,
                             'title': 'Provider Details',
                         },
+                        'metadata': {
+                            'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}],
+                            'default': None,
+                            'title': 'Metadata',
+                        },
                         'part_kind': {
                             'const': 'tool-call',
                             'default': 'tool-call',
@@ -863,6 +868,11 @@ async def test_deferred_output_json_schema():
                             'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}],
                             'default': None,
                             'title': 'Provider Details',
+                        },
+                        'metadata': {
+                            'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}],
+                            'default': None,
+                            'title': 'Metadata',
                         },
                         'part_kind': {
                             'const': 'tool-call',

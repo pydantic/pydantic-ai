@@ -4589,6 +4589,14 @@ class BaseToolCallPart(Generic[ArgsT_co]):
     When this field is set, `provider_name` is required to identify the provider that generated this data.
     """
 
+    metadata: dict[str, Any] | None = None
+    """Additional data that can be accessed programmatically by the application but is not sent to the model.
+
+    Like [`SystemPromptPart.metadata`][pydantic_ai.messages.SystemPromptPart.metadata], it stays with the part
+    through [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter] round trips and is never
+    sent to providers or included in history digests.
+    """
+
     def __post_init__(self) -> None:
         # Per-instance attribute populated by the instrumentation layer from
         # `ToolDefinition.metadata` to drive OTel rendering hints (e.g. syntax highlighting).

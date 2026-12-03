@@ -1211,6 +1211,9 @@ POLICY: dict[type, Fields | Dropped] = {
             'id': _CONVERSATION,
             'provider_name': _CONVERSATION,
             'provider_details': _CONVERSATION,
+            'metadata': Keep(
+                'Data for the application, not sent to the model. Kept as `BaseToolReturnPart.metadata` is.'
+            ),
         }
     ),
     ToolCallPart: Fields({'part_kind': _KIND}),
@@ -1391,6 +1394,7 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
                 id='item-1',
                 provider_name='openai',
                 provider_details={'k': 1},
+                metadata={'m': 1},
             ),
             ToolSearchCallPart(args={'queries': ['look']}, tool_call_id='call-2'),
             LoadCapabilityCallPart('call-3', args={'id': 'skills'}),

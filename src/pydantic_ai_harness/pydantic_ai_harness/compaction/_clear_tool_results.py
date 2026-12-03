@@ -12,6 +12,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._pinning import is_pinned_pair
 from pydantic_ai_harness.compaction._shared import (
     PartPosition,
     ToolPair,
@@ -203,7 +204,11 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         clear_return_positions: set[PartPosition] = set()
         clear_input_positions: set[PartPosition] = set()
         for pair in clearable:
-            if pair.tool_name in self.exclude_tools or (self.tools is not None and pair.tool_name not in self.tools):
+            if (
+                is_pinned_pair(pair)
+                or pair.tool_name in self.exclude_tools
+                or (self.tools is not None and pair.tool_name not in self.tools)
+            ):
                 continue
             clear_return_positions.add(pair.return_position)
             if self.clear_tool_inputs:
