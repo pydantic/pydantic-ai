@@ -573,7 +573,9 @@ def test_a_policy_allows_targets_its_patterns_match(write_module: ModuleWriter):
         capability_policy=CapabilityPolicy(allow=['ns_policy_*:Greeting', 'pydantic_ai.capabilities:*']),
     )
 
-    assert [type(c).__name__ for c in _loaded(agent)] == ['Greeting', 'Thinking']
+    loaded = _loaded(agent)
+    assert type(loaded[0]).__module__ == module
+    assert isinstance(loaded[1], Thinking)
 
 
 def test_a_policy_pattern_star_stays_within_one_part_of_the_target():
@@ -861,7 +863,9 @@ def test_a_policy_checks_a_re_exported_target_the_same_way_every_time(write_modu
         capability_policy=CapabilityPolicy(allow=[f'{package}:*', 'pydantic_ai.capabilities:PrefixTools']),
     )
 
-    assert [type(c).__name__ for c in _loaded(agent)] == ['Greeting', 'PrefixTools']
+    loaded = _loaded(agent)
+    assert isinstance(loaded[1], PrefixTools)
+    assert type(loaded[0]).__module__ == implementation
 
 
 class _CodeModeOnly(BaseModel):
