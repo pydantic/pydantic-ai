@@ -55,6 +55,16 @@ You rarely write these tools yourself: [`Coder`](harness/coder.md), [`Shell`](ha
 [`FileSystem`](harness/filesystem.md) from the Pydantic AI Harness give the model file, search and shell
 tools that work in whatever workspace the run has.
 
+!!! warning "`LocalWorkspace(root)` does not confine commands to `root`"
+    `LocalWorkspace(root)` sets where commands start and where relative paths resolve; it isolates nothing, so
+    commands run on your machine as you and can reach paths outside `root`. With
+    `capabilities=[LocalWorkspace(root), Coder()]`, [`Coder`](harness/coder.md)'s file tools (`read_file`,
+    `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root`, while its `shell` tool does not. When
+    you need confinement, use a [sandbox workspace](#supported-workspaces) for isolation, add
+    [`Permissions`](harness/permissions.md) to require approval or rules for `shell` calls, or compose
+    [`FileSystem`](harness/filesystem.md) without [`Shell`](harness/shell.md) to limit the agent to file tools
+    scoped to `root`.
+
 ## Run it in a sandbox
 
 <span id="move-it-into-a-sandbox"></span>

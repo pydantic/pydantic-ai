@@ -25,8 +25,10 @@ from .abstract import AbstractCapability
 class LocalWorkspace(AbstractCapability[AgentDepsT]):
     """Gives runs a [workspace](../workspace.md) on this machine: host subprocesses and the host filesystem.
 
-    This isolates nothing: tools reach anywhere on the host this process can. Use it for trusted local
-    work, and a container- or VM-based workspace for untrusted code.
+    This isolates nothing: `working_dir` sets where commands start and where relative paths resolve, not a
+    boundary, so commands reach anywhere on the host this process can. With Harness `Coder`, only the file tools
+    stay inside `working_dir`; `shell` commands do not. When you need confinement, use a sandbox workspace for
+    isolation, `Permissions` to gate `shell` calls, or `FileSystem` without `Shell`.
 
     ```python
     from pydantic_ai import Agent
