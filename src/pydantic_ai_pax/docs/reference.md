@@ -899,6 +899,10 @@ does the same, with a file list and the drafts to edit first. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
 by them, and Pax says so.
 
+On Windows, Pax finds `git.exe` and `gh.exe` only in absolute `PATH` directories
+outside its working directory. Install Git and the GitHub CLI there for these
+commands and the web UI's repository views.
+
 First select `openai-codex:gpt-6-astra` with `/model`, then open `/model settings openai-codex:gpt-6-astra`
 (or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol,
 GPT-6.1 Sol, and GPT-6 Astra, the Codex models that offer

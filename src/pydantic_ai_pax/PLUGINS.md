@@ -2068,6 +2068,8 @@ token's own permissions still limit what any of these settings can reach.
 GitHub's hosted MCP server does not support dynamic client registration, so an
 MCP client can only use OAuth with an OAuth App registered to that client. Pax
 doesn't register one. Instead it uses the GitHub CLI (`gh`), which has its own.
+On Windows, `gh.exe` must be installed in an absolute `PATH` directory outside
+Pax's working directory, as with `git.exe`.
 Choosing **GitHub CLI (browser)** under Sign-in runs
 `gh auth login --hostname HOST --web --clipboard`. A waiting screen shows the
 one-time code (`gh` also copies it to your clipboard) and the link to

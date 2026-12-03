@@ -13,6 +13,7 @@ import anyio
 from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
+from pydantic_ai_pax.runtime.processes import native_executable
 
 FILE_LIMIT = 20_000
 """Most files read from one folder, so the picker answers quickly in a huge one."""
@@ -66,7 +67,16 @@ async def _git_files(folder: Path) -> list[str] | None:
     """The first `FILE_LIMIT` files Git tracks or would add in `folder`, stopping Git there; `None` outside a checkout."""
     try:
         process = await anyio.open_process(
-            ['git', '-C', str(folder), 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+            [
+                await to_thread.run_sync(native_executable, 'git'),
+                '-C',
+                str(folder),
+                'ls-files',
+                '--cached',
+                '--others',
+                '--exclude-standard',
+                '-z',
+            ],
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

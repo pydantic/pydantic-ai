@@ -9,13 +9,14 @@ from uuid import uuid4
 from weakref import ref
 
 import logfire
-from anyio import move_on_after, run_process
+from anyio import move_on_after, run_process, to_thread
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, SpanContext, get_current_span
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, WrapRunHandler
 from pydantic_ai_pax.plugins import SessionEndReason
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.ui.telemetry import SCOPE, parent_span
 
 _TRACINGS: list[ref['SessionTracing']] = []
@@ -204,7 +205,11 @@ async def git_email(*, cwd: Path) -> str | None:
     """Read the Git author email configured for `cwd`, without making telemetry depend on Git."""
     with move_on_after(2):
         try:
-            result = await run_process(['git', 'config', '--get', 'user.email'], cwd=cwd, check=False)
+            result = await run_process(
+                [await to_thread.run_sync(native_executable, 'git'), 'config', '--get', 'user.email'],
+                cwd=cwd,
+                check=False,
+            )
         except OSError:
             return None
         if result.returncode == 0:

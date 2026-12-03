@@ -26,6 +26,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Tool
 from pydantic_ai_harness.file_system import EditFileCallPart, ReplacementArgs, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web.protocol import Diff
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.session import STEERING
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
@@ -426,7 +427,8 @@ async def _run_git(workspace: Path, *args: str, input: bytes | None = None, inde
 
     With `index`, Git uses that index file instead of the repository's own.
     """
-    command = ['git', '--no-optional-locks', '-c', 'core.quotepath=off', *args]
+    executable = await to_thread.run_sync(native_executable, 'git')
+    command = [executable, '--no-optional-locks', '-c', 'core.quotepath=off', *args]
     # In English, so a missing repository can be told by its message.
     env = {**os.environ, 'LC_ALL': 'C'}
     if index is not None:

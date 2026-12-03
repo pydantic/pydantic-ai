@@ -26,6 +26,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_pax import gh_cli
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 GIT_TIMEOUT = 60.0
@@ -102,6 +103,8 @@ async def _run(
     the output reaches Git again unchanged; otherwise they are replaced, for text a person or model reads.
     """
     try:
+        if args[0] == 'git':
+            args = (await to_thread.run_sync(native_executable, 'git'), *args[1:])
         with anyio.fail_after(timeout):
             result = await anyio.run_process(
                 list(args),
@@ -315,7 +318,7 @@ async def _pull_request_problem(remote: str | None, *, branch: str | None, on_de
         return 'origin is not a GitHub remote.'
     if on_default:
         return f'{branch} is the default branch: open a pull request from another branch.'
-    if gh_cli.gh_command() is None:
+    if await to_thread.run_sync(gh_cli.gh_command) is None:
         return f'The GitHub CLI (gh) is not installed. {gh_cli.INSTALL}'
     try:
         token = await to_thread.run_sync(gh_cli.gh_token, host)
@@ -458,7 +461,7 @@ async def open_pull_request(workspace: Path, *, title: str, body: str) -> str:
     # `gh pr create --head` pushes nothing: the branch must be on origin under its own name, up to date.
     if status.upstream != f'origin/{status.branch}' or status.ahead:
         await _git(root, 'push', '--set-upstream', 'origin', f'refs/heads/{status.branch}', timeout=LONG_TIMEOUT)
-    gh = gh_cli.gh_command()
+    gh = await to_thread.run_sync(gh_cli.gh_command)
     assert gh is not None  # `pull_request` said why otherwise.
     ran = await _run(
         root,

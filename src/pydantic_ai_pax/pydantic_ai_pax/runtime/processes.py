@@ -1,4 +1,4 @@
-"""Process-tree cleanup shared by shell commands and plugin installation."""
+"""Native executable selection and process-tree cleanup for Pax-owned commands."""
 
 import asyncio
 import ntpath
@@ -7,6 +7,30 @@ import signal
 import subprocess
 import sys
 from contextlib import suppress
+from pathlib import Path
+from typing import Literal
+
+
+def native_executable(program: Literal['git', 'gh'], *, windows: bool = os.name == 'nt') -> str:
+    """Resolve Windows' native executable from absolute PATH directories outside the working directory.
+
+    Bare executable names, and `shutil.which` before Python 3.12, search the working directory first.
+    Keep POSIX's existing PATH lookup unchanged.
+    """
+    if not windows:
+        return program
+    current = Path.cwd().resolve()
+    for directory in os.get_exec_path():
+        path = Path(directory)
+        if not path.is_absolute() or not path.is_dir():
+            continue
+        path = path.resolve()
+        if path == current:
+            continue
+        executable = path / f'{program}.exe'
+        if executable.is_file():
+            return str(executable)
+    raise FileNotFoundError(f'{program}.exe was not found in an absolute PATH directory outside the working directory.')
 
 
 def taskkill_path() -> str:

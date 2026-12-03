@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from anyio import to_thread
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.runtime.processes import native_executable
 
 INSTALL = 'Install the GitHub CLI from https://cli.github.com, or use a token saved in /keys.'
 _TOKEN_VARIABLES = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
@@ -31,9 +32,12 @@ CODE_TIMEOUT = 30.0
 """Seconds `gh auth login` may take to show its one-time code."""
 
 
-def gh_command() -> list[str] | None:
+def gh_command(*, windows: bool = os.name == 'nt') -> list[str] | None:
     """How to run `gh`, or `None` when it is not installed."""
-    path = shutil.which('gh')
+    try:
+        path = native_executable('gh', windows=True) if windows else shutil.which('gh')
+    except FileNotFoundError:
+        return None
     return None if path is None else [path]
 
 
