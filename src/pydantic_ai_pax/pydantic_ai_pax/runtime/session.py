@@ -953,10 +953,15 @@ class Session(Generic[DepsT, OutputT]):
             source = self.summary
             copied = list(self._messages[:count])
             truncated = count < len(self._messages)
+            title = (
+                source.title
+                if not title_suffix or source.title.endswith(title_suffix)
+                else f'{source.title}{title_suffix}'
+            )
             copy = ConversationSummary(
                 id=conversation_id or str(uuid4()),
                 workspace=self.workspace,
-                title=f'{source.title}{title_suffix}',
+                title=title,
                 subtitle=source.subtitle,
                 tags=source.tags,
                 title_source=source.title_source,

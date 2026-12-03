@@ -377,7 +377,6 @@ class MarkdownBlock(io.StringIO):
     def abort(self) -> None:
         """Freeze a cancelled part, keeping its preview: nothing will replace it now."""
         self._stream.keep_preview()
-        self.streaming = False
         self.freeze()
 
     def _lines(self, *, width: int) -> list[_Line]:
@@ -649,13 +648,8 @@ class TranscriptBuffer:
     def printed(self, *, width: int) -> str:
         """Completed output not yet in the terminal's scrollback, unwrapped, with links; marks it printed."""
         start = max(self._first, self._printed)
-        completed: list[_Item] = []
-        for item in list(self._items)[start - self._first :]:
-            if isinstance(item, MarkdownBlock) and item.streaming:
-                break
-            completed.append(item)
-        text = ''.join(item.printed(width=width) for item in completed)
-        self._printed = start + len(completed)
+        text = ''.join(item.printed(width=width) for item in list(self._items)[start - self._first :])
+        self.mark_printed()
         return text
 
     def frame(self, *, width: int, height: int) -> TranscriptFrame:

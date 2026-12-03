@@ -1094,6 +1094,8 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     forked_repl.write_bytes(b'branch-b-repl')
     full_fork = await session.fork(explicit_id, title_suffix=' (fork)')
     assert full_fork.id == explicit_id
+    assert full_fork.title == forked.title
+    assert not full_fork.title.endswith(' (fork) (fork)')
     assert session.messages == fork_saved.messages
     explicit_repl = session.repl_states.path(explicit_id)
     assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
