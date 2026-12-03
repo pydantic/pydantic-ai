@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
-from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
+from pydantic_ai._deferred_capabilities import (
+    DEFERRED_CAPABILITY_CATALOG_ID,
+    CapabilityNoun,
+    render_loader_text,
+    resolve_capability_noun,
+)
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
@@ -22,17 +28,17 @@ from .abstract import (
 from .instrumentation import Instrumentation
 
 DEFERRED_CAPABILITY_CATALOG_PREFIX = (
-    'The following capabilities are deferred and can be loaded using the `{tool_name}` tool. '
-    "A capability's tools stay hidden until it is loaded:"
+    'The following {plural} are deferred and can be loaded using the `{tool_name}` tool. '
+    "{A_singular}'s tools stay hidden until it is loaded:"
 )
 DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH = (
-    'The following capabilities are deferred and can be loaded using the `{tool_name}` tool. '
-    "A capability's tools stay hidden until it is loaded — load the capability first rather than searching for its tools:"
+    'The following {plural} are deferred and can be loaded using the `{tool_name}` tool. '
+    "{A_singular}'s tools stay hidden until it is loaded — load the {singular} first rather than searching for its tools:"
 )
 
 
 async def _render_deferred_capability_catalog(
-    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry], tool_name: str
+    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry], tool_name: str, noun: CapabilityNoun
 ) -> str:
     # Deliberately lists EVERY deferred capability on every turn, including ones the model
     # has already loaded — do not filter by load state here.
@@ -66,9 +72,11 @@ async def _render_deferred_capability_catalog(
         tool_def.tool_kind == 'tool-search' or (tool_def.defer_loading and tool_def.capability_id is None)
         for tool_def in ctx.tools.values()
     )
-    prefix = (
-        DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH if has_search_surface else DEFERRED_CAPABILITY_CATALOG_PREFIX
-    ).format(tool_name=tool_name)
+    prefix = render_loader_text(
+        DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH if has_search_surface else DEFERRED_CAPABILITY_CATALOG_PREFIX,
+        noun,
+        tool_name=tool_name,
+    )
     return f'{prefix}\n{entries}'
 
 
@@ -77,26 +85,49 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
     """Configures the tool the model loads [on-demand capabilities](../capabilities/on-demand.md) with.
 
     The agent adds one with the defaults whenever a capability has `defer_loading=True`, so you only pass this
-    in `capabilities=[...]` to rename the tool or reword its description, for example when your application
-    already uses "capability" for something else. The catalog of loadable capabilities that the framework adds
-    to the instructions refers to the tool by the name you choose; the rest of its wording stays as is.
-    A loader with nothing deferred adds neither the tool nor the catalog.
+    in `capabilities=[...]` to rename the tool or call capabilities something else, for example when your
+    application already uses "capability" for something else. `noun` is what the model-facing text calls a
+    capability: the tool's name and description, the id parameter, the catalog of loadable capabilities the
+    framework adds to the instructions, and the messages the tool returns. A loader with nothing deferred adds
+    neither the tool nor the catalog.
 
-    The tool name is part of the cached prompt prefix, so keep it the same across an agent's runs.
-    Histories recorded under another name keep working, as loads are recognised by the kind of tool,
-    not by its name.
+    The tool name and noun are part of the cached prompt prefix, so keep them the same across an agent's runs.
+    Histories recorded under another name or noun keep working, as loads are recognised by the kind of tool,
+    not by its name or wording.
     """
 
-    tool_name: str = LOAD_CAPABILITY_TOOL_NAME
-    """The name of the tool the model calls to load a capability. Must not collide with another tool's name."""
+    tool_name: str | None = None
+    """The name of the tool the model calls to load a capability, `load_<noun>` unless set. Must not collide with another tool's name."""
 
-    tool_description: str = LOAD_CAPABILITY_TOOL_DESCRIPTION
-    """The description the model reads for that tool."""
+    noun: str | CapabilityNoun = 'capability'
+    """What the model-facing text calls a capability.
+
+    A string is the singular, and the plural adds an `s`: `'playbook'` gives `'playbooks'`. Pass a
+    [`CapabilityNoun`][pydantic_ai.capabilities.CapabilityNoun] for a plural that doesn't. The default
+    `'capability'` is already known to pluralize as `'capabilities'`.
+    """
+
+    DEFAULT_TOOL_DESCRIPTION: ClassVar[str] = LOAD_CAPABILITY_TOOL_DESCRIPTION
+    """The description of the tool the model calls to load a capability, with `{singular}` standing in for the noun.
+
+    The other wording follows the same pattern for `noun`; this is the text to see what a noun replaces:
+    `CapabilityLoader.DEFAULT_TOOL_DESCRIPTION.format(singular='playbook')`.
+    """
 
     _step: tuple[str | None, int] | None = field(default=None, init=False, repr=False)
     _catalog: list[DeferredCapabilityEntry] = field(
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
+
+    @property
+    def resolved_noun(self) -> CapabilityNoun:
+        """The singular and plural `noun` stands for."""
+        return resolve_capability_noun(self.noun)
+
+    @property
+    def resolved_tool_name(self) -> str:
+        """The name of the load tool: `tool_name`, or `load_` and the singular noun."""
+        return self.tool_name if self.tool_name is not None else f'load_{self.resolved_noun["singular"]}'
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
@@ -106,7 +137,7 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
         if not catalog:
             # An explicit loader with nothing deferred has no tool, so no catalog pointing at one either.
             return None
-        return await _render_deferred_capability_catalog(ctx, catalog, self.tool_name)
+        return await _render_deferred_capability_catalog(ctx, catalog, self.resolved_tool_name, self.resolved_noun)
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
@@ -148,5 +179,8 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         return DeferredCapabilityLoaderToolset(
-            wrapped=toolset, tool_name=self.tool_name, tool_description=self.tool_description
+            wrapped=toolset,
+            tool_name=self.resolved_tool_name,
+            noun=self.resolved_noun,
+            name_from_noun=self.tool_name is None and self.resolved_tool_name != LOAD_CAPABILITY_TOOL_NAME,
         )

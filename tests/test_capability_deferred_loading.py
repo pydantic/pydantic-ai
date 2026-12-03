@@ -24,12 +24,19 @@ from pydantic_ai import (
     ModelRequestNode,
     capture_run_messages,
 )
-from pydantic_ai._deferred_capabilities import LoadExchanges, parse_loaded_capabilities
+from pydantic_ai._deferred_capabilities import (
+    DEFAULT_CAPABILITY_NOUN,
+    LoadExchanges,
+    parse_loaded_capabilities,
+    render_loader_text,
+)
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, EndStrategy
+from pydantic_ai.agent.spec import load_capability_from_nested_spec
 from pydantic_ai.capabilities import (
     Capability,
     CapabilityLoader,
+    CapabilityNoun,
     ModelFallback,
     NativeTool,
     ProcessHistory,
@@ -2825,8 +2832,11 @@ async def test_load_capability_for_already_available_capability_is_a_no_op() -> 
         instructions='Deferred instructions.',
         defer_loading=True,
     )
-    expected_message = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
-        capability_id='always-on', tool_name=LOAD_CAPABILITY_TOOL_NAME
+    expected_message = render_loader_text(
+        LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+        DEFAULT_CAPABILITY_NOUN,
+        capability_id='always-on',
+        tool_name=LOAD_CAPABILITY_TOOL_NAME,
     )
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -2876,8 +2886,11 @@ async def test_load_capability_repeated_load_of_loaded_capability_is_a_no_op() -
         instructions='Deferred instructions.',
         defer_loading=True,
     )
-    expected_no_op = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
-        capability_id='deferred', tool_name=LOAD_CAPABILITY_TOOL_NAME
+    expected_no_op = render_loader_text(
+        LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+        DEFAULT_CAPABILITY_NOUN,
+        capability_id='deferred',
+        tool_name=LOAD_CAPABILITY_TOOL_NAME,
     )
     load_calls = 0
 
@@ -2907,7 +2920,11 @@ async def test_load_capability_repeated_load_of_loaded_capability_is_a_no_op() -
         if isinstance(part, LoadCapabilityReturnPart)
     ]
     assert [ret.content for ret in load_returns] == [
-        {'message': LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id='deferred')},
+        {
+            'message': render_loader_text(
+                LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE, DEFAULT_CAPABILITY_NOUN, capability_id='deferred'
+            )
+        },
         {'message': expected_no_op},
         {'message': expected_no_op},
         {'message': expected_no_op},
@@ -2976,8 +2993,11 @@ async def test_load_capability_reload_after_loading_another_does_not_restate_ins
     # The reload itself is still the success-shaped no-op, not a retry.
     load_returns = [part for part in iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)]
     assert load_returns[-1].content == {
-        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
-            capability_id='first', tool_name=LOAD_CAPABILITY_TOOL_NAME
+        'message': render_loader_text(
+            LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+            DEFAULT_CAPABILITY_NOUN,
+            capability_id='first',
+            tool_name=LOAD_CAPABILITY_TOOL_NAME,
         )
     }
     assert parse_loaded_capabilities(messages) == {'first', 'second'}
@@ -3102,8 +3122,11 @@ async def test_load_capability_called_twice_in_one_response_loads_once(mode: Par
     assert loaded_instructions(messages, 'dyn') == 'Dyn runbook.'
     assert loaded_instructions(messages, 'other') == 'Other runbook.'
     assert isinstance(duplicate, ToolReturnPart) and duplicate.outcome == 'retried'
-    assert duplicate.content == LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(
-        capability_id='dyn', tool_name=LOAD_CAPABILITY_TOOL_NAME
+    assert duplicate.content == render_loader_text(
+        LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE,
+        DEFAULT_CAPABILITY_NOUN,
+        capability_id='dyn',
+        tool_name=LOAD_CAPABILITY_TOOL_NAME,
     )
     assert parse_loaded_capabilities(messages) == {'dyn', 'other'}
 
@@ -4505,11 +4528,8 @@ def _refunds_capability() -> Capability[object]:
     return refunds
 
 
-_READ_SKILL_DESCRIPTION = 'Read a listed skill whenever it is plausibly relevant.'
-
-
 def _read_skill_loader() -> CapabilityLoader[object]:
-    return CapabilityLoader[object](tool_name='read_skill', tool_description=_READ_SKILL_DESCRIPTION)
+    return CapabilityLoader[object](tool_name='read_skill')
 
 
 async def test_capability_loader_renames_the_load_tool_end_to_end() -> None:
@@ -4531,7 +4551,14 @@ async def test_capability_loader_renames_the_load_tool_end_to_end() -> None:
 
     assert result.output == 'Done.'
     tools, instructions = seen[0]
-    assert tools == snapshot([('read_skill', 'Read a listed skill whenever it is plausibly relevant.')])
+    assert tools == snapshot(
+        [
+            (
+                'read_skill',
+                'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+            )
+        ]
+    )
     assert instructions == snapshot(
         '<pyai:context id="capability:deferred_capabilities">\n'
         "The following capabilities are deferred and can be loaded using the `read_skill` tool. A capability's tools stay hidden until it is loaded:\n"
@@ -4668,17 +4695,26 @@ async def test_loader_messages_name_the_configured_tool() -> None:
         part.tool_call_id: part for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
     }
     assert returns['a'].content == {
-        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
-            capability_id='always-on', tool_name='read_skill'
+        'message': render_loader_text(
+            LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+            DEFAULT_CAPABILITY_NOUN,
+            capability_id='always-on',
+            tool_name='read_skill',
         )
     }
-    assert 'read_skill' in LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
-        capability_id='x', tool_name='read_skill'
+    assert 'read_skill' in render_loader_text(
+        LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+        DEFAULT_CAPABILITY_NOUN,
+        capability_id='x',
+        tool_name='read_skill',
     )
     duplicate = returns['c']
     assert duplicate.outcome == 'retried'
-    assert duplicate.content == LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(
-        capability_id='gated', tool_name='read_skill'
+    assert duplicate.content == render_loader_text(
+        LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE,
+        DEFAULT_CAPABILITY_NOUN,
+        capability_id='gated',
+        tool_name='read_skill',
     )
     assert duplicate.content == snapshot(
         "Capability 'gated' is already being loaded by an earlier `read_skill` call in this response; do not call `read_skill` for it again."
@@ -4777,3 +4813,256 @@ def test_vercel_round_trip_keeps_the_load_kind_under_a_custom_name() -> None:
     assert (call.tool_name, call.tool_kind) == ('read_skill', 'capability-load')
     assert (load_return.tool_name, load_return.tool_kind) == ('read_skill', 'capability-load')
     assert parse_loaded_capabilities(loaded) == {'refunds'}
+
+
+_LOAD_NOUN_CASES = [
+    pytest.param(
+        'playbook',
+        'load_playbook',
+        'playbooks',
+        'Playbook',
+        'A playbook',
+        id='string',
+    ),
+    pytest.param(
+        {'singular': 'story', 'plural': 'stories'},
+        'load_story',
+        'stories',
+        'Story',
+        'A story',
+        id='irregular-plural',
+    ),
+    pytest.param(
+        {'singular': 'agent', 'plural': 'agents'},
+        'load_agent',
+        'agents',
+        'Agent',
+        'An agent',
+        id='article',
+    ),
+]
+
+
+@pytest.mark.parametrize(('noun', 'tool_name', 'plural', 'Singular', 'A_singular'), _LOAD_NOUN_CASES)
+async def test_noun_replaces_capability_in_every_model_facing_text(
+    noun: str | CapabilityNoun, tool_name: str, plural: str, Singular: str, A_singular: str
+) -> None:
+    """The tool, its `id` parameter, the catalog and the tool's messages all call a capability by the noun."""
+    singular = tool_name.removeprefix('load_')
+    always_on = Capability[object](id='always-on', instructions='On.')
+    gated = Capability[object](id='gated', description='Gated.', defer_loading=True)
+
+    @gated.tool_plain
+    def gated_tool() -> str:  # pragma: no cover
+        return 'gated'
+
+    group = CombinedCapability[object](
+        [Capability[object](id='member')], id='group', description='Group.', defer_loading=True
+    )
+    seen: list[ToolDefinition] = []
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        if len(messages) == 1:
+            seen.extend(info.function_tools)
+            instructions.append(request.instructions)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name, {'id': 'nope'}, tool_call_id='unknown'),
+                    ToolCallPart(tool_name, {'id': 'always-on'}, tool_call_id='active'),
+                    ToolCallPart(tool_name, {'id': 'member'}, tool_call_id='member'),
+                    ToolCallPart(tool_name, {'id': 'gated'}, tool_call_id='loaded'),
+                    ToolCallPart(tool_name, {'id': 'gated'}, tool_call_id='duplicate'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    loader = CapabilityLoader[object](noun=noun)
+    agent = Agent(FunctionModel(respond), capabilities=[always_on, gated, group, loader])
+    result = await agent.run('hi')
+
+    [load_tool] = seen
+    assert load_tool.name == tool_name
+    assert load_tool.description == (
+        f'Load a listed {singular} whenever it is plausibly relevant to the task.'
+        f' Loading makes the {singular} instructions and any tools it provides available.'
+    )
+    assert load_tool.parameters_json_schema['properties']['id']['description'] == f'The id of the {singular} to load.'
+    [catalog] = instructions
+    assert catalog is not None
+    assert (
+        f'The following {plural} are deferred and can be loaded using the `{tool_name}` tool. '
+        f"{A_singular}'s tools stay hidden until it is loaded:\n"
+        '- gated: Gated.\n'
+        '- group: Group.'
+    ) in catalog
+    assert 'capabilit' not in catalog.replace('capability:deferred_capabilities', '')
+    returns = {
+        part.tool_call_id: part.content
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+    }
+    assert returns == {
+        'unknown': f"No {singular} found with id 'nope'. Available {singular} ids: 'gated', 'group'.",
+        'active': {
+            'message': f"{Singular} 'always-on' is already active. Use its existing instructions and any tools it provides; do not call `{tool_name}` for it again."
+        },
+        'member': f"{Singular} 'member' is part of deferred {singular} 'group' and loads with it. Load 'group' instead.",
+        'loaded': {'message': f"{Singular} 'gated' loaded. Its instructions, if any, follow."},
+        'duplicate': f"{Singular} 'gated' is already being loaded by an earlier `{tool_name}` call in this response; do not call `{tool_name}` for it again.",
+    }
+
+
+async def test_noun_names_the_capability_in_the_not_available_retry_the_search_catalog_and_the_code_load() -> None:
+    gated = Capability[object](id='gated', description='Gated.', defer_loading=True)
+
+    @gated.tool_plain
+    def gated_tool() -> str:  # pragma: no cover
+        return 'gated'
+
+    group = CombinedCapability[object](
+        [Capability[object](id='member')], id='group', description='Group.', defer_loading=True
+    )
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        instructions.append(request.instructions)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gated_tool', {}, tool_call_id='hidden')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[gated, group, ToolSearch(), CapabilityLoader[object](noun='playbook')],
+    )
+
+    @agent.tool_plain(defer_loading=True)
+    def searchable() -> str:  # pragma: no cover
+        return 'searchable'
+
+    result = await agent.run('hi')
+
+    [refusal] = iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+    assert refusal.content == (
+        "Tool 'gated_tool' is not available yet: it belongs to playbook 'gated'. Call `load_playbook` for it first, "
+        "then call the tool again once you've read the playbook's instructions."
+    )
+    [first_instructions, *_] = instructions
+    assert first_instructions is not None
+    assert (
+        "A playbook's tools stay hidden until it is loaded — load the playbook first rather than searching for its tools:"
+    ) in first_instructions
+
+    coded = Agent(TestModel(call_tools=['open_case']), capabilities=[group, CapabilityLoader[object](noun='playbook')])
+
+    @coded.tool
+    def open_case(ctx: RunContext[object]) -> str:
+        ctx.load_capability('member')
+        return 'unreachable'  # pragma: no cover
+
+    with pytest.raises(UserError) as exc_info:
+        await coded.run('hi')
+    assert str(exc_info.value) == (
+        "Playbook 'member' is part of deferred playbook 'group' and loads with it. Load 'group' instead."
+    )
+
+
+def test_noun_is_what_the_default_wording_renders_for() -> None:
+    assert CapabilityLoader.DEFAULT_TOOL_DESCRIPTION.format(singular='capability') == (
+        'Load a listed capability whenever it is plausibly relevant to the task.'
+        ' Loading makes the capability instructions and any tools it provides available.'
+    )
+    assert CapabilityLoader[object]().resolved_noun == {'singular': 'capability', 'plural': 'capabilities'}
+    assert CapabilityLoader[object](noun='capability').resolved_noun == {
+        'singular': 'capability',
+        'plural': 'capabilities',
+    }
+    assert CapabilityLoader[object]().resolved_tool_name == 'load_capability'
+    assert CapabilityLoader[object](noun='playbook').resolved_noun == {'singular': 'playbook', 'plural': 'playbooks'}
+
+
+async def test_tool_name_overrides_the_name_derived_from_the_noun() -> None:
+    seen: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    loader = CapabilityLoader[object](noun='playbook', tool_name='read_playbook')
+    await Agent(FunctionModel(respond), capabilities=[_refunds_capability(), loader]).run('hi')
+
+    assert seen == [['read_playbook']]
+
+
+async def test_a_name_derived_from_the_noun_that_another_tool_uses_says_to_pass_tool_name() -> None:
+    agent = Agent(TestModel(), capabilities=[_refunds_capability(), CapabilityLoader[object](noun='skill')])
+
+    @agent.tool_plain
+    def load_skill() -> str:  # pragma: no cover
+        return 'clash'
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+    assert str(exc_info.value) == (
+        "`CapabilityLoader(noun='skill')` names its tool 'load_skill', which another tool already uses "
+        "(such as the `Skills` capability's). Pass `tool_name=` to choose another name."
+    )
+
+
+@pytest.mark.parametrize(('recorded', 'resumed'), [('capability', 'playbook'), ('playbook', 'capability')])
+async def test_loads_recorded_under_another_noun_still_count(recorded: str, resumed: str) -> None:
+    """History recorded under one noun keeps the capability loaded on an agent configured with another."""
+
+    def loader(noun: str) -> CapabilityLoader[object]:
+        return CapabilityLoader[object](noun=noun)
+
+    def load_then_finish(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(f'load_{recorded}', {'id': 'refunds'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    first = await Agent(FunctionModel(load_then_finish), capabilities=[_refunds_capability(), loader(recorded)]).run(
+        'Load it.'
+    )
+    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+
+    loaded: list[set[str]] = []
+    tool_names: list[list[str]] = []
+
+    def resume(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tool_names.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('Resumed.')])
+
+    spy = Hooks[object]()
+
+    @spy.on.before_model_request
+    async def record_loaded(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        loaded.append(set(ctx.loaded_capability_ids))
+        return request_context
+
+    await Agent(FunctionModel(resume), capabilities=[_refunds_capability(), loader(resumed), spy]).run(
+        'Again.', message_history=history
+    )
+
+    assert [part.tool_name for part in iter_message_parts(history, ModelResponse, LoadCapabilityCallPart)] == [
+        f'load_{recorded}'
+    ]
+    assert loaded == [{'refunds'}]
+    assert tool_names == [[f'load_{resumed}', 'refund_status']]
+
+
+def test_the_noun_round_trips_through_an_agent_spec() -> None:
+    by_string = load_capability_from_nested_spec({'CapabilityLoader': {'noun': 'playbook'}})
+    by_dict = load_capability_from_nested_spec(
+        {'CapabilityLoader': {'noun': {'singular': 'story', 'plural': 'stories'}, 'tool_name': 'read_story'}}
+    )
+
+    assert isinstance(by_string, CapabilityLoader) and isinstance(by_dict, CapabilityLoader)
+    assert by_string.resolved_tool_name == 'load_playbook'
+    assert (by_dict.resolved_noun, by_dict.resolved_tool_name) == (
+        {'singular': 'story', 'plural': 'stories'},
+        'read_story',
+    )

@@ -527,6 +527,27 @@ class TestCapabilityLoadsAcrossCompaction:
             ]
         )
 
+    async def test_the_unloaded_note_uses_the_loaders_noun_and_tool_name(self) -> None:
+        history = await _first_turn_history()
+        original = [*history, ModelRequest(parts=[UserPromptPart('And in Oslo?')])]
+        compacted = [original[0], original[-1]]
+
+        result = keep_capability_loads(
+            original,
+            compacted,
+            kept_from=1,
+            deferred_ids={'weather'},
+            preserve=False,
+            load_tool_name='load_story',
+            noun={'singular': 'story', 'plural': 'stories'},
+        )
+
+        assert _shape(result)[1] == (
+            "request: user \"Compacting the conversation unloaded these stories: 'weather'. "
+            'Their instructions and tools are no longer available. '
+            'Call `load_story` for any you still need before using its tools."'
+        )
+
     async def test_compact_now_records_loads_without_a_run(self) -> None:
         history = await _first_turn_history()
         next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])

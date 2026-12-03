@@ -21,7 +21,12 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
+from pydantic_ai._deferred_capabilities import (
+    DEFAULT_CAPABILITY_NOUN,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    render_loader_text,
+)
 from pydantic_ai._instrumentation import get_instructions
 from pydantic_ai.capabilities import (
     BatchModelRequests,
@@ -1595,8 +1600,11 @@ async def test_loading_an_already_loaded_capability_is_a_no_op() -> None:
     results = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
     assert [part.outcome for part in results] == ['success', 'success']
     assert results[1].content == {
-        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
-            capability_id='weather', tool_name='load_capability'
+        'message': render_loader_text(
+            LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+            DEFAULT_CAPABILITY_NOUN,
+            capability_id='weather',
+            tool_name='load_capability',
         )
     }
     assert _sent_groups(connection) == [UpdateTools, ToolResult, ToolResult]

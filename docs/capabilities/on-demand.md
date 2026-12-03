@@ -75,11 +75,11 @@ Loading activates the whole bundle, not just instructions: the capability's func
 
 ## Renaming the loader tool {#renaming-the-loader-tool}
 
-If your application already uses "capability" for something else, such as skills or knowledge sources, the model may be confused by a tool called `load_capability`. Pass a [`CapabilityLoader`][pydantic_ai.capabilities.CapabilityLoader] to choose the tool's name and description:
+If your application already uses "capability" for something else, such as playbooks or knowledge sources, the model may be confused by a tool called `load_capability`. Pass a [`CapabilityLoader`][pydantic_ai.capabilities.CapabilityLoader] with a `noun` to call them something else:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Capability, CapabilityLoader
+from pydantic_ai.capabilities import Capability, CapabilityLoader, CapabilityNoun
 
 refunds = Capability(
     id='refunds',
@@ -90,19 +90,33 @@ refunds = Capability(
 
 agent = Agent(
     'openai-responses:{{ openai:medium.name }}',
-    capabilities=[
-        refunds,
-        CapabilityLoader(
-            tool_name='read_skill',
-            tool_description='Read a listed skill whenever it is plausibly relevant to the task.',
-        ),
-    ],
+    capabilities=[refunds, CapabilityLoader(noun='playbook')],
+)
+
+# A plural that doesn't just add an `s` is spelled out with a `CapabilityNoun`
+stories_agent = Agent(
+    'openai-responses:{{ openai:medium.name }}',
+    capabilities=[refunds, CapabilityLoader(noun=CapabilityNoun(singular='story', plural='stories'))],
 )
 ```
 
-The model now calls `read_skill(id='refunds')`, and the catalog line the framework adds to the instructions says "can be loaded using the `read_skill` tool". The rest of the catalog wording stays as it is, so introduce the entries as skills in your own instructions if you like. The name must not collide with another tool's, and should stay the same across an agent's runs, as it is part of the cached prompt prefix: changing it costs one cache miss.
+The model now calls `load_playbook(id='refunds')`, and everything the framework says to the model calls a capability a playbook: the tool's name, description and `id` parameter, the catalog of loadable playbooks it adds to the instructions, the messages the tool returns (such as "Playbook 'refunds' loaded."), the note that tells the model a tool belongs to a playbook it has to load first, and the note a compaction leaves when it unloads some. A string noun is the singular and its plural adds an `s`; pass a [`CapabilityNoun`][pydantic_ai.capabilities.CapabilityNoun] for any other plural. Both forms work in [agent specs](../agent-spec.md), as `noun: playbook` or `noun: {singular: story, plural: stories}`.
 
-Loads are recognized by the kind of tool, not its name, so conversations recorded under `load_capability` keep their loaded capabilities when resumed on an agent with a different name, and the other way around. Without a `CapabilityLoader`, the agent uses `load_capability` with the default description.
+The tool is named `load_` and the singular noun. Pass `tool_name` to choose another name, such as `CapabilityLoader(noun='playbook', tool_name='read_playbook')`. The name must not collide with another tool's, and neither it nor the noun should change across an agent's runs, as both are part of the cached prompt prefix: changing one costs one cache miss.
+
+The default wording is available to see what a noun replaces. The tool's description is a template with the noun as `{singular}`:
+
+```python
+from pydantic_ai.capabilities import CapabilityLoader
+
+print(CapabilityLoader.DEFAULT_TOOL_DESCRIPTION.format(singular='playbook'))
+#> Load a listed playbook whenever it is plausibly relevant to the task. Loading makes the playbook instructions and any tools it provides available.
+```
+
+Loads are recognized by the kind of tool, not its name or wording, so conversations recorded under `load_capability` keep their loaded capabilities when resumed on an agent with a different name or noun, and the other way around. Without a `CapabilityLoader`, the agent uses `load_capability` with the default wording.
+
+!!! note "`noun='skill'` and the `Skills` capability"
+    The harness [`Skills`](../harness/skills.md) capability has a `load_skill` tool of its own, which is what `noun='skill'` would name the loader's tool as well, so using both raises an error asking you to pass `tool_name`. Even then the model would have two things called skills, the capability's and yours. Pick a different noun, or pass `tool_name` and accept the overlap.
 
 ## What you can defer
 

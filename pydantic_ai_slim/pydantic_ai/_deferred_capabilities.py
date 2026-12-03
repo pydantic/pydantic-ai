@@ -56,6 +56,62 @@ class LoadCapabilityReturn(TypedDict):
     """
 
 
+class CapabilityNoun(TypedDict):
+    """What the model-facing text of the [capability loader](../capabilities/on-demand.md#renaming-the-loader-tool) calls a capability.
+
+    A plain string noun, such as `'playbook'`, is the singular, and its plural adds an `s`. Pass this
+    when the plural isn't regular: `{'singular': 'story', 'plural': 'stories'}`.
+    """
+
+    singular: str
+    """The noun for one capability, such as `'playbook'`."""
+
+    plural: str
+    """The noun for several capabilities, such as `'playbooks'`."""
+
+
+DEFAULT_CAPABILITY_NOUN = CapabilityNoun(singular='capability', plural='capabilities')
+
+
+def resolve_capability_noun(noun: str | CapabilityNoun) -> CapabilityNoun:
+    """The singular and plural of `noun`: a string adds an `s`, except the default `'capability'`."""
+    if isinstance(noun, str):
+        return DEFAULT_CAPABILITY_NOUN if noun == 'capability' else CapabilityNoun(singular=noun, plural=f'{noun}s')
+    return noun
+
+
+def _capitalized(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def capability_noun_fields(noun: CapabilityNoun) -> dict[str, str]:
+    """The `str.format` fields the loader's text templates take for `noun`.
+
+    `singular` and `plural` as given, `Singular` and `Plural` with a capital first letter for the start of
+    a sentence, and `A_singular` for the singular with its indefinite article, `A capability` or `An agent`.
+    """
+    singular = noun['singular']
+    article = 'An' if singular[:1].lower() in ('a', 'e', 'i', 'o', 'u') else 'A'
+    return {
+        'singular': singular,
+        'plural': noun['plural'],
+        'Singular': _capitalized(singular),
+        'Plural': _capitalized(noun['plural']),
+        'A_singular': f'{article} {singular}',
+    }
+
+
+LOAD_CAPABILITY_NOT_AVAILABLE_MESSAGE_TEMPLATE = (
+    'Tool {tool_name!r} is not available yet: it belongs to {singular} {capability_id!r}. '
+    "Call `{load_tool_name}` for it first, then call the tool again once you've read the {singular}'s instructions."
+)
+
+
+def render_loader_text(template: str, noun: CapabilityNoun, **fields: object) -> str:
+    """Render a loader text template for `noun`, with the template's own `fields`."""
+    return template.format(**capability_noun_fields(noun), **fields)
+
+
 DEFERRED_CAPABILITY_CATALOG_ID = 'deferred_capabilities'
 """The source key of the deferred capability catalog's instruction block, whose id is `capability:deferred_capabilities`."""
 

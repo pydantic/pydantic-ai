@@ -107,7 +107,12 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import capability_load_tool_name, deferred_capability_ids, keep_loaded_state
+from ._capability_loads import (
+    capability_load_noun,
+    capability_load_tool_name,
+    deferred_capability_ids,
+    keep_loaded_state,
+)
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -1283,6 +1288,7 @@ def _keep_capability_loads(
         kept_from=kept_from,
         deferred_ids=deferred_capability_ids(run_context),
         load_tool_name=capability_load_tool_name(run_context),
+        noun=capability_load_noun(run_context),
     )
     if messages is compacted:
         return compacted, kept_from

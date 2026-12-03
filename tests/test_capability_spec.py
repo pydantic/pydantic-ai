@@ -860,6 +860,16 @@ def test_model_json_schema_with_capabilities():
                     'title': 'CacheConfig',
                     'type': 'object',
                 },
+                'CapabilityNoun': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'singular': {'title': 'Singular', 'type': 'string'},
+                        'plural': {'title': 'Plural', 'type': 'string'},
+                    },
+                    'required': ['singular', 'plural'],
+                    'title': 'CapabilityNoun',
+                    'type': 'object',
+                },
                 'CodeExecutionTool': {
                     'properties': {
                         'kind': {'default': 'code_execution', 'title': 'Kind', 'type': 'string'},
@@ -2126,8 +2136,8 @@ def test_model_json_schema_with_capabilities():
                 'spec_params_CapabilityLoader': {
                     'additionalProperties': False,
                     'properties': {
-                        'tool_name': {'title': 'Tool Name', 'type': 'string'},
-                        'tool_description': {'title': 'Tool Description', 'type': 'string'},
+                        'tool_name': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Tool Name'},
+                        'noun': {'anyOf': [{'type': 'string'}, {'$ref': '#/$defs/CapabilityNoun'}], 'title': 'Noun'},
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},

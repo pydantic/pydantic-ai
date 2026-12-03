@@ -449,6 +449,23 @@ class TestUntrustedWorkspaces:
         assert listed not in (requests[0].instructions or '')
         assert _tool_results(requests) == [{'skills': {listed: f'{listed.capitalize()} help.'}}]
 
+    async def test_a_loader_noun_of_skill_names_the_tool_skills_already_has(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'run' / 'skills', 'project')
+        _write_skill(tmp_path / 'app' / 'skills', 'packaged')
+        app = LocalWorkspaceBackend(tmp_path / 'app')
+        model, _, _ = _calling()
+
+        with pytest.raises(UserError) as exc_info:
+            await Agent(
+                model,
+                capabilities=[Skills('skills'), Skills('skills', workspace=app), CapabilityLoader(noun='skill')],
+            ).run('go', workspace=untrusted(tmp_path / 'run'))
+
+        assert str(exc_info.value) == (
+            "`CapabilityLoader(noun='skill')` names its tool 'load_skill', which another tool already uses "
+            "(such as the `Skills` capability's). Pass `tool_name=` to choose another name."
+        )
+
     async def test_skills_passed_to_the_run_replace_the_agents(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'agent', 'alpha', description='Alpha help.')
         _write_skill(tmp_path / 'run', 'beta', description='Beta help.')

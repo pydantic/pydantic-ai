@@ -6,7 +6,12 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING
 
-from pydantic_ai._capability_loads import capability_load_tool_name, deferred_capability_ids, keep_loaded_state
+from pydantic_ai._capability_loads import (
+    capability_load_noun,
+    capability_load_tool_name,
+    deferred_capability_ids,
+    keep_loaded_state,
+)
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -370,6 +375,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             kept_from=len(compacted) - len(tail) - len(turns),
             deferred_ids=deferred_capability_ids(ctx),
             load_tool_name=capability_load_tool_name(ctx),
+            noun=capability_load_noun(ctx),
             preserve=self.preserve_loaded_capabilities,
         )
 

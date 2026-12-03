@@ -13,8 +13,9 @@ import pydantic_core
 from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
-from ._capability_loads import capability_load_tool_name
+from ._capability_loads import capability_load_noun, capability_load_tool_name
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._deferred_capabilities import LOAD_CAPABILITY_NOT_AVAILABLE_MESSAGE_TEMPLATE, render_loader_text
 from ._output import (
     OutputSchema,
     OutputToolset,
@@ -943,10 +944,12 @@ class ToolManager(Generic[AgentDepsT]):
         if (capability_id := tool_def.capability_id) is not None and (
             capability_id not in self.ctx.active_capability_ids
         ):
-            return (
-                f'Tool {tool_def.name!r} is not available yet: it belongs to capability '
-                f'{capability_id!r}. Call `{capability_load_tool_name(self.ctx)}` for it first, then call the tool again '
-                "once you've read the capability's instructions."
+            return render_loader_text(
+                LOAD_CAPABILITY_NOT_AVAILABLE_MESSAGE_TEMPLATE,
+                capability_load_noun(self.ctx),
+                tool_name=tool_def.name,
+                capability_id=capability_id,
+                load_tool_name=capability_load_tool_name(self.ctx),
             )
         return (
             f'Tool {tool_def.name!r} is not available yet: search for it first, then call it again '

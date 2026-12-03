@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, Ty
 # `AgentSpec` schema resolves against this module's globals.
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import (
+    capability_load_noun,
     capability_load_tool_name,
     deferred_capability_ids,
     is_load_part,
@@ -937,6 +938,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             kept_from=len(result) - len(preserved),
             deferred_ids=deferred_capability_ids(ctx),
             load_tool_name=capability_load_tool_name(ctx),
+            noun=capability_load_noun(ctx),
             preserve=self.preserve_loaded_capabilities,
         )
         if self.receipts:

@@ -118,7 +118,7 @@ Initial request:
   `load_capability` (or code called `ctx.load_capability()`), `active` means the contributions are in force. `ctx.active_capability_ids` is
   non-deferred ∪ loaded, so an always-on capability is in it while never appearing in
   `ctx.loaded_capability_ids`
-- the framework adds `load_capability` if any deferred capability exists; pass `CapabilityLoader(tool_name='read_skill', tool_description=...)` in `capabilities=[...]` to rename it or reword its description (the catalog line names the configured tool, loads are recognized by `tool_kind='capability-load'` so histories under either name keep working, and the name should stay stable per agent for the prompt cache)
+- the framework adds `load_capability` if any deferred capability exists; pass `CapabilityLoader(noun='playbook')` in `capabilities=[...]` to have all model-facing text (tool name `load_playbook`, description, `id` parameter, catalog, return and retry messages, the compaction note) call capabilities playbooks. A string noun's plural adds an `s`; use `CapabilityNoun(singular=..., plural=...)` for other plurals. `tool_name=` overrides the derived name. `CapabilityLoader.DEFAULT_TOOL_DESCRIPTION` is the default description template (`{singular}`). Loads are recognized by `tool_kind='capability-load'` so histories under either name or noun keep working, and name and noun should stay stable per agent for the prompt cache. `noun='skill'` derives `load_skill`, which the harness `Skills` capability already uses: pass another noun or `tool_name=`
 
 When `load_capability` succeeds:
 
@@ -187,7 +187,7 @@ account_capability = AccountCapability(id='account-management', defer_loading=Tr
 
 - Capability `id` values must be unique in a run.
 - Deferred capability ids must be explicit and stable; auto-generated ids are rejected because history replay cannot rely on them.
-- `load_capability` (or the `CapabilityLoader` `tool_name`) is reserved when any deferred capability exists.
+- `load_capability` (or the name a `CapabilityLoader` sets with `tool_name` or derives from `noun`) is reserved when any deferred capability exists.
 - Deferred capability instructions and model settings activate only after the capability is loaded.
 - Both function and native tools defer with the capability. Deferring a native tool delays its definition entering the request, which breaks the prompt-cache prefix on load — only worth it for tools that materially bloat the prompt.
 - A deferred capability cannot contain another deferred capability; pass the inner one to the agent separately if the model should load it on its own.
