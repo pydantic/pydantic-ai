@@ -20,11 +20,11 @@ from pydantic import BaseModel, ConfigDict
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.grain import Grain
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
@@ -48,7 +48,9 @@ KEY_ACCOUNT = 'grain'
 """The credential-store account holding the name of the chosen `/keys` entry, never the token."""
 
 
-_KEY_SLOT = KeySlot(KEY_ACCOUNT, default_name=KEY_NAME, service='Grain', setup='Choose a key again with /grain key.')
+_KEY_SLOT = builtin_key_slot(
+    KEY_ACCOUNT, default_name=KEY_NAME, service='Grain', setup='Choose a key again with /grain key.'
+)
 
 
 class KeyChoice(BaseModel):
@@ -163,6 +165,11 @@ class GrainPlugin(Plugin[GrainSettings]):
             during_turn=True,
         )
 
+    @property
+    def command(self) -> Command:
+        """The `/grain` command registered by this plugin."""
+        return self._command
+
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (self.connection.capability,)
 
@@ -201,9 +208,7 @@ def _resolve(reference: KeyReference, _ctx: RunContext[None]) -> str:
 
 async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
     """Open the settings menu, report the token source, choose a `/keys` token, sign in, or sign out."""
-    result = plugin._command.handler(args)  # pyright: ignore[reportPrivateUsage]
-    assert not isinstance(result, str)
-    return await result
+    return await plugin.command.run(args)
 
 
 async def _grain_key(*, plugin: GrainPlugin) -> str:

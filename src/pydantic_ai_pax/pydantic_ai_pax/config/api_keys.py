@@ -15,10 +15,12 @@ from termflow.tui.menu import Menu
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.credential_store import (
+    PLUGIN_KEY_PREFIX,
     credential_lock,
     credentials_path,
     delete_credentials,
     load_codex_credentials,
+    plugin_key_accounts,
     profile_accounts,
     save_codex_credentials,
 )
@@ -68,13 +70,12 @@ class SavedKey:
         return keys[self.name].get_secret_value()
 
 
-def save_key_connection(*, account: str, token: SecretStr | KeyReference, value: str) -> None:
+def save_key_connection(*, account: str, token: SecretStr | KeyReference, value: str, setup: str | None = None) -> None:
     """Validate references and save atomically with respect to key renames and deletions."""
     with key_transaction():
         if isinstance(token, KeyReference) and token.name not in _load_keys():
-            raise UserError(
-                f'The selected API key no longer exists. Select a saved key again through {_setup(account)}.'
-            )
+            guidance = setup if setup is not None else f'Select a saved key again through {_setup(account)}.'
+            raise UserError(f'The selected API key no longer exists. {guidance}')
         save_codex_credentials(account=account, value=value)
 
 
@@ -185,22 +186,49 @@ def _setup(account: str) -> str:
 
 class _Credential(BaseModel):
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
+    setup: str | None = None
+
+
+class _PluginSlotCredential(BaseModel):
+    token: KeyReference
+    setup: str | None = None
+
+
+def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> tuple[str, str | None] | None:
+    """Inspect one credential account for a reference to `name`, failing closed if invalid."""
+    raw = load_codex_credentials(account=account)
+    if raw is None:
+        return None
+    model = _PluginSlotCredential if is_plugin_slot else _Credential
+    try:
+        credential = model.model_validate_json(raw)
+    except ValidationError:
+        if is_plugin_slot:
+            slot = account.removeprefix(PLUGIN_KEY_PREFIX)
+            raise UserError(f'Reconfigure the invalid {slot} plugin key slot first.') from None
+        raise UserError(f'Reconfigure the invalid {account} connection through {_setup(account)} first.') from None
+    if isinstance(credential.token, KeyReference) and credential.token.name == name:
+        label = f'plugin {account.removeprefix(PLUGIN_KEY_PREFIX)}' if is_plugin_slot else account
+        return (label, credential.setup)
+    return None
+
+
+def _key_users_with_setup(*, name: str) -> list[tuple[str, str | None]]:
+    """Find saved provider and plugin references without exposing inline credentials, with any stored setup hint."""
+    candidates = [
+        *((account, False) for account in (*_KEY_CONSUMERS, *profile_accounts())),
+        *((account, True) for account in plugin_key_accounts()),
+    ]
+    users: list[tuple[str, str | None]] = []
+    for account, is_plugin_slot in candidates:
+        if (entry := _key_user_entry(account=account, is_plugin_slot=is_plugin_slot, name=name)) is not None:
+            users.append(entry)
+    return users
 
 
 def key_users(*, name: str) -> list[str]:
     """Find saved provider and plugin references without exposing their inline credentials."""
-    users: list[str] = []
-    for account in [*_KEY_CONSUMERS, *profile_accounts()]:
-        command = _setup(account)
-        raw = load_codex_credentials(account=account)
-        if raw is not None:
-            try:
-                credential = _Credential.model_validate_json(raw)
-            except ValidationError:
-                raise UserError(f'Reconfigure the invalid {account} connection through {command} first.') from None
-            if isinstance(credential.token, KeyReference) and credential.token.name == name:
-                users.append(account)
-    return users
+    return [user for user, _ in _key_users_with_setup(name=name)]
 
 
 def rename_key(*, name: str, new_name: str) -> str:
@@ -214,9 +242,12 @@ def rename_key(*, name: str, new_name: str) -> str:
             return 'API key unchanged.'
         if new_name in keys:
             raise ValueError('That key name already exists.')
-        users = key_users(name=name)
+        users = _key_users_with_setup(name=name)
         if users:
-            raise ValueError(f'Key is used by {", ".join(users)}. Reconfigure those connections before renaming.')
+            names = ', '.join(user for user, _ in users)
+            setups = ' '.join(dict.fromkeys(setup for _, setup in users if setup))
+            suffix = f' {setups}' if setups else ''
+            raise ValueError(f'Key is used by {names}. Reconfigure those connections before renaming.{suffix}')
         keys[new_name] = keys.pop(name)
         _save_keys(keys=keys)
     telemetry.record('key renamed', key_name=name, new_key_name=new_name)

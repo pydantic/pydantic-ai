@@ -3694,14 +3694,17 @@ the menu's worker thread.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
 plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(account, *, default_name, service, setup)`
-wraps that slot in the shape `/keys` checks before renaming: `.load()` reads the
-saved `KeyReference | None`, `.resolve()` resolves its current value (failing
-closed with `UserError` if deleted from `/keys`), `.save(ref)` saves a reference
-under the `/keys` lock, `.clear()` forgets the reference without touching `/keys`,
-`await .choose(dialogs)` runs `choose_key` and saves the picked reference, and
-`.note(unset=...)` returns a short status string for a settings menu `FieldRow`
-(`unset`, defaulting to `''`, when none is chosen, empty when present in `/keys`,
-or noting a missing, invalid, or unreadable key).
+stores it under its own `plugin-key-<account>` credential-store slot (isolated from
+provider logins and built-in slots; `account` accepts letters, digits, hyphens, and
+underscores) so `/keys` discovers it, refuses to rename a key in use, and surfaces
+`setup` in save and rename errors: `.load()` reads the saved `KeyReference | None`,
+`.resolve()` resolves its current value (failing closed with `UserError` if deleted
+from `/keys`), `.save(ref)` saves a reference under the `/keys` lock, `.clear()`
+forgets the reference without touching `/keys`, `await .choose(dialogs)` runs
+`choose_key` and saves the picked reference, and `.note(unset=...)` returns a short
+status string for a settings menu `FieldRow` (`unset`, defaulting to `''`, when none
+is chosen, empty when present in `/keys`, or noting a missing, invalid, or unreadable
+key).
 
 ### Sign in only when the user asks: `plugins.sign_in`
 
@@ -3733,8 +3736,9 @@ menu or a command, and runs use only what is already stored.
   `run_subcommand(method, args)` handles the same words inside a command that has
   more of its own.
 - In `on_session_start`, `await warn_if_signed_out(method, host.console)` prints
-  how to sign in. Return a per-run capability factory that returns `None` while
-  `method.signed_in()` is false, so signing in applies to the next prompt.
+  how to sign in. Return `method.for_run(build)` (or a per-run capability factory
+  that returns `None` while `await is_signed_in(method)` is false) from
+  `get_capabilities`, so signing in applies to the next prompt.
 
 The built-in `day_ai` plugin is a short, complete example.
 

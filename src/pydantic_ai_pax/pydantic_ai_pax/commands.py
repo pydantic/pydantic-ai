@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypedDict, Unpack
+from typing import TYPE_CHECKING, Self, Unpack
 
 from pydantic import JsonValue, TypeAdapter
 from termflow.tui.completion import (
@@ -16,6 +16,7 @@ from termflow.tui.completion import (
     Completion,
     Document,
 )
+from typing_extensions import TypedDict
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
@@ -154,6 +155,11 @@ class Command:
     web UI shows this one in the page instead, so its edits must save and apply as the command's do.
     Built each time it is shown.
     """
+
+    async def run(self, args: list[str]) -> str:
+        """Invoke `handler(args)`, awaiting the result when it is asynchronous."""
+        result = self.handler(args)
+        return result if isinstance(result, str) else await result
 
     @classmethod
     def subcommands(

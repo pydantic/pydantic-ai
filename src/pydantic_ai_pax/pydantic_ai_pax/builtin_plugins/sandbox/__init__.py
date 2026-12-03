@@ -448,9 +448,7 @@ class SandboxPlugin(Plugin):
                 raise ValueError(f'Usage: /sandbox [{" | ".join(PROVIDERS)} | delete]')
 
     async def computer_use_command(self, args: list[str]) -> str:
-        result = self._computer_use_cmd.handler(args)
-        assert not isinstance(result, str)
-        return await result
+        return await self._computer_use_cmd.run(args)
 
     async def _toggle_computer_use(self) -> str:
         on = self._armed() if self.current() is None else self._on()

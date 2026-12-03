@@ -6,6 +6,7 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 
 import asyncio
 import concurrent.futures
+import re
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import partial
@@ -24,7 +25,7 @@ from pydantic_ai_pax.config.api_keys import (
     save_key,
     save_key_connection,
 )
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_codex_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
@@ -37,18 +38,24 @@ _ENTER = 'enter'
 """The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
 
 
+_SLOT_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]*$')
+"""Filename-safe slot names, distinct from `PROVIDER@PROFILE` accounts."""
+
+
 class _SavedKeyRef(BaseModel):
     """The credential-store JSON shape `api_keys.key_users` expects: `{"token": {"name": "..."}}`."""
 
     token: KeyReference
+    setup: str | None = None
 
 
 @dataclass(frozen=True)
 class KeySlot:
     """One plugin's named `/keys` reference in the credential store, never the secret itself.
 
-    Stores `{"token": {"name": "..."}}` under `account` in the shape `api_keys.key_users` reads,
-    so `/keys` refuses to rename a key while the plugin uses it.
+    Stores `{"token": {"name": "..."}}` under a dedicated `plugin-key-<account>` account in the
+    credential store (isolated from provider logins and built-in slots), so `/keys` discovers it,
+    refuses to rename a key while the plugin uses it, and surfaces `setup` in save and rename errors.
     """
 
     account: str
@@ -56,9 +63,20 @@ class KeySlot:
     service: str = field(kw_only=True)
     setup: str = field(kw_only=True)
 
+    def __post_init__(self) -> None:
+        if _SLOT_NAME.fullmatch(self.account) is None:
+            raise ValueError(
+                f'Invalid KeySlot account {self.account!r}: use letters, digits, hyphens, and underscores.'
+            )
+
+    @property
+    def storage_account(self) -> str:
+        """The credential-store account holding this slot's reference."""
+        return f'{PLUGIN_KEY_PREFIX}{self.account}'
+
     def load(self) -> KeyReference | None:
         """The saved `/keys` reference, or `None` when none has been chosen. Blocking."""
-        raw = load_codex_credentials(account=self.account)
+        raw = load_codex_credentials(account=self.storage_account)
         if raw is None:
             return None
         try:
@@ -78,11 +96,14 @@ class KeySlot:
 
     def save(self, ref: KeyReference) -> None:
         """Remember `ref` in the credential store under the `/keys` lock so it cannot race a rename. Blocking."""
-        save_key_connection(account=self.account, token=ref, value=_SavedKeyRef(token=ref).model_dump_json())
+        storage = self.storage_account
+        setup = self.setup if storage.startswith(PLUGIN_KEY_PREFIX) else None
+        payload = _SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
+        save_key_connection(account=storage, token=ref, value=payload, setup=setup)
 
     def clear(self) -> None:
         """Forget the saved key reference; the key itself stays in `/keys`. Blocking."""
-        forget_connection(account=self.account)
+        forget_connection(account=self.storage_account)
 
     async def choose(
         self,

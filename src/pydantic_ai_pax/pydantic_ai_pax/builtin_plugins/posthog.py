@@ -33,11 +33,11 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.posthog import PostHog
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn, http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
@@ -135,7 +135,7 @@ class PostHogSettings(BaseModel):
         return value
 
 
-_KEY_SLOT = KeySlot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
+_KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
 
 
 def saved_key() -> KeyReference | None:

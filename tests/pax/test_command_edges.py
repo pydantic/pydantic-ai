@@ -311,6 +311,8 @@ async def test_command_subcommands_dispatch_completion_and_validation() -> None:
     registry.register(required)
     assert await registry.execute_async('/svc start') == 'started'
     assert await registry.execute_async('/svc stop') == 'stopped'
+    assert await required.run(['start']) == 'started'
+    assert await required.run(['stop']) == 'stopped'
     with pytest.raises(ValueError, match=r'Usage: /svc <start \| stop>'):
         await registry.execute_async('/svc')
     with pytest.raises(ValueError, match=r'Usage: /svc <start \| stop>'):

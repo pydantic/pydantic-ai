@@ -23,10 +23,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_pax import slack_app
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart, TurnStart
-from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in
+from pydantic_ai_pax.plugins.keys import browser_sign_in
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.menus.field_menu import first_error
@@ -36,7 +37,7 @@ TOKEN_NAME = 'SLACK_USER_TOKEN'
 SETUP = 'Run /plugins configure slack to choose its user token from /keys.'
 
 _ACCOUNT = 'slack'
-_KEY_SLOT = KeySlot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
+_KEY_SLOT = builtin_key_slot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
 
 
 class SlackSettings(BaseModel):

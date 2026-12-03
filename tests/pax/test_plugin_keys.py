@@ -11,7 +11,7 @@ from termflow.tui.textinput import TextInput, TextInputResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import delete_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
 from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
@@ -210,23 +210,54 @@ async def test_key_slot_lifecycle_and_notes() -> None:
     assert await to_thread.run_sync(slot.resolve) == 'secret-value'
     assert await to_thread.run_sync(slot.note) == ''
 
+    # `/keys` discovers third-party slots, refuses to rename a key in use, and surfaces `setup`.
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == ['plugin demo-slot']
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_TOKEN')) == []
+    with pytest.raises(ValueError, match=r'used by plugin demo-slot.*Run /demo setup\.'):
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='DEMO_TOKEN', new_name='RENAMED'))
+
     # Deleting the key from `/keys` makes resolve fail closed and note report missing.
     await to_thread.run_sync(lambda: api_keys.delete_key(name='DEMO_TOKEN'))
     assert await to_thread.run_sync(slot.note) == 'missing from /keys'
     with pytest.raises(UserError, match='DEMO_TOKEN is missing'):
         await to_thread.run_sync(slot.resolve)
+    # Saving a missing key surfaces the slot's `setup` instead of `/login`.
+    with pytest.raises(UserError, match=r'The selected API key no longer exists\. Run /demo setup\.'):
+        await to_thread.run_sync(slot.save, KeyReference(name='DEMO_TOKEN'))
 
     # Corrupt `/keys` bundle is reported by `note()` without raising; restore it afterwards.
     await to_thread.run_sync(lambda: save_codex_credentials(account='api-keys', value='not-json'))
     assert await to_thread.run_sync(slot.note) == '/keys is unreadable'
     await to_thread.run_sync(lambda: delete_credentials(account='api-keys'))
 
-    # Clearing removes only the slot reference.
+    # Clearing removes only the slot reference (and lets `/keys` rename freely again).
     await to_thread.run_sync(slot.clear)
     assert await to_thread.run_sync(slot.load) is None
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == []
 
-    # Corrupt slot payload raises `UserError` on `load()` and reports invalid in `note()`.
-    await to_thread.run_sync(lambda: save_codex_credentials(account='demo-slot', value='{"token": "inline-secret"}'))
+    # Corrupt slot payload raises `UserError` on `load()`, reports invalid in `note()`, and blocks `/keys` rename.
+    await to_thread.run_sync(
+        lambda: save_codex_credentials(account=slot.storage_account, value='{"token": "inline-secret"}')
+    )
     assert await to_thread.run_sync(slot.note) == 'invalid; choose again'
     with pytest.raises(UserError, match=r'The saved Demo key choice is invalid\. Run /demo setup\.'):
         await to_thread.run_sync(slot.load)
+    with pytest.raises(UserError, match=r'Reconfigure the invalid demo-slot plugin key slot first\.'):
+        await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN'))
+    await to_thread.run_sync(slot.clear)
+
+
+async def test_key_slot_isolates_namespace_and_validates_account() -> None:
+    for bad in ('', '../escape', 'a/b', 'openai@work', 'foo.bar', '-leading'):
+        with pytest.raises(ValueError, match='Invalid KeySlot account'):
+            KeySlot(bad, default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+
+    # A plugin choosing a provider name as its slot account cannot overwrite or clear that provider login.
+    await to_thread.run_sync(lambda: save_codex_credentials(account='openai', value='{"token": "provider-login"}'))
+    await to_thread.run_sync(lambda: api_keys.save_key(name='DEMO_TOKEN', value='plugin-secret'))
+    slot = KeySlot('openai', default_name='DEMO_TOKEN', service='My Plugin', setup='Run /my-plugin key.')
+    assert slot.storage_account == 'plugin-key-openai'
+    await to_thread.run_sync(slot.save, KeyReference(name='DEMO_TOKEN'))
+    assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
+    await to_thread.run_sync(slot.clear)
+    assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
