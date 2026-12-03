@@ -24,6 +24,7 @@ import weakref
 from collections.abc import Callable, Generator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1438,6 +1439,33 @@ class TestMCPToolsetIntegration:
                 await agent.run('Hello', usage_limits=UsageLimits(output_tokens_limit=50), usage=usage)
         assert sampled == snapshot(['sampled', 'sampled'])
         assert usage == snapshot(RunUsage(output_tokens=82, input_tokens=4, requests=4, tool_calls=1))
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_cost_counts_against_the_cost_limit(self, sampling_server: FastMCP[None]):
+        """A sampling response is priced like the run's own, so its cost counts in the run's usage and `cost_limit`."""
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_three_times', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(sampling_server))
+        # Named after a priced model, so the sampling responses get a cost.
+        toolset.set_sampling_model(FunctionModel(sample, model_name='gpt-4o'))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match='cost_limit'):
+                await agent.run('Hello', usage_limits=UsageLimits(cost_limit=Decimal('0.001')), usage=usage)
+        assert sampled == snapshot(['sampled', 'sampled'])
+        assert usage.cost == snapshot(Decimal('0.00130'))
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
