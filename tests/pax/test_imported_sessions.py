@@ -1638,8 +1638,8 @@ async def test_startup_flags_import_through_chat_and_headless(
 def imported_project(tmp_path: Path, source: str) -> tuple[Path, Path, str]:
     """A session of `source` saved in a project with a project file, and another directory to start Pax in."""
     project, other = tmp_path / 'project', tmp_path / 'other'
-    (project / '.clai').mkdir(parents=True)
-    (project / '.clai' / 'settings.json').write_text('{}', encoding='utf-8')
+    (project / '.pax').mkdir(parents=True)
+    (project / '.pax' / 'settings.json').write_text('{}', encoding='utf-8')
     other.mkdir()
     if source == 'claude':
         claude_session(project)
@@ -1731,7 +1731,7 @@ async def test_terminal_resume_of_an_import_pax_cannot_move_to(
 ) -> None:
     """A project file that does not load leaves the session here: the browser continues it, `/resume claude ID` says why."""
     project, other, native_id = imported_project(tmp_path, 'claude')
-    (project / '.clai' / 'settings.json').write_text('{', encoding='utf-8')
+    (project / '.pax' / 'settings.json').write_text('{', encoding='utf-8')
     shell = terminal_shell(tmp_path, other)
     await shell.loader.load_all()
     if browse:

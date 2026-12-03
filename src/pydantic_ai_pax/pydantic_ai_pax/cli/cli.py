@@ -390,7 +390,7 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
 
-    Like `open_stock_agent`, it reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    Like `open_stock_agent`, it reads no `.pax/settings.json`: each ACP session opens a folder of its own.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
