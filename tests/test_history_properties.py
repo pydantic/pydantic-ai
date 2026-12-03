@@ -999,7 +999,9 @@ async def test_earlier_messages_render_the_same_in_every_later_request(
 
 @pytest.mark.parametrize(('history_case', 'case'), history_case_params())
 async def test_round_trip_renders_the_same_request(history_case: HistoryCase, case: MapperCase[Any]):
-    """A history dumped and loaded with `ModelMessagesTypeAdapter` renders the same request bytes."""
+    """A history dumped and loaded with `ModelMessagesTypeAdapter` prepares the same messages and renders the same
+    request body: its system prompt and its messages."""
     history = await history_case.history()
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+    assert await case.body(loaded) == await case.body(history)
     assert await _render(case, loaded) == await _render(case, history)
