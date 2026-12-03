@@ -1,5 +1,4 @@
 import re
-from typing import Any
 
 import httpx2
 import pytest
@@ -64,19 +63,19 @@ def test_vercel_pass_openai_client() -> None:
     assert provider.client == openai_client
 
 
-_ON_OPENAI_SCHEMA: dict[str, Any] = {'json_schema_transformer': OpenAIJsonSchemaTransformer}
+_ON_OPENAI_SCHEMA = ModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer)
 
 
-def _vercel_profile(model_name: str) -> dict[str, Any]:
+def _vercel_profile(model_name: str) -> ModelProfile:
     """Vercel's profile for the name, with the fields it sets on top of the OpenAI transformer baseline."""
     profile = VercelProvider.model_profile(model_name)
     assert profile is not None
-    return {**profile}
+    return profile
 
 
-def _family_fields(family_profile: ModelProfile | None) -> dict[str, Any]:
+def _family_fields(family_profile: ModelProfile | None) -> ModelProfile:
     """The fields the family profile sets, on top of the OpenAI transformer baseline Vercel starts from."""
-    return {**_ON_OPENAI_SCHEMA, **(family_profile or {})}
+    return {**_ON_OPENAI_SCHEMA, **(family_profile or ModelProfile())}
 
 
 @pytest.mark.parametrize(
@@ -176,7 +175,7 @@ def _family_fields(family_profile: ModelProfile | None) -> dict[str, Any]:
         ),
     ],
 )
-def test_vercel_provider_model_profile(model_name: str, family_profile: ModelProfile | None, pinned: dict[str, Any]):
+def test_vercel_provider_model_profile(model_name: str, family_profile: ModelProfile | None, pinned: ModelProfile):
     """A `vendor/model` name gets the family profile for that vendor, on top of Vercel's OpenAI transformer baseline.
 
     `pinned` holds fields the family profile sets differently from the unknown-vendor fallback, so a route that
@@ -184,22 +183,22 @@ def test_vercel_provider_model_profile(model_name: str, family_profile: ModelPro
     """
     profile = _vercel_profile(model_name)
     expected = _family_fields(family_profile)
-    assert {key: profile[key] for key in expected} == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert {key: profile.get(key) for key in expected} == expected
     assert {key: profile.get(key) for key in pinned} == pinned
     fallback = _vercel_profile('unknown/model')
     assert {key: fallback.get(key) for key in pinned} != pinned
 
 
 def test_vercel_provider_family_transformers():
-    assert _vercel_profile('vertex/gemini-1.5-pro')['json_schema_transformer'] == GoogleJsonSchemaTransformer
-    assert _vercel_profile('google/gemini-3-pro')['json_schema_transformer'] == GoogleJsonSchemaTransformer
-    assert _vercel_profile('bedrock/anthropic.claude-sonnet-4-5')['json_schema_transformer'] == (
+    assert _vercel_profile('vertex/gemini-1.5-pro').get('json_schema_transformer') == GoogleJsonSchemaTransformer
+    assert _vercel_profile('google/gemini-3-pro').get('json_schema_transformer') == GoogleJsonSchemaTransformer
+    assert _vercel_profile('bedrock/anthropic.claude-sonnet-4-5').get('json_schema_transformer') == (
         InlineDefsJsonSchemaTransformer
     )
-    assert _vercel_profile('amazon/nova-pro')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
-    assert _vercel_profile('alibaba/qwen3-max')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
-    assert _vercel_profile('minimax/minimax-m2')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
-    assert _vercel_profile('meta/llama-4-scout')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('amazon/nova-pro').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('alibaba/qwen3-max').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('minimax/minimax-m2').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('meta/llama-4-scout').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
 
 
 def test_vercel_with_http_client():
