@@ -1177,15 +1177,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         While the terminal shows another session, the request waits to be shown, printing nothing and reading no
         keys meanwhile: a browser racing it can still answer it. `None` too unless `input.questions` chooses the
-        composer, so questions and approvals keep the picker by default.
+        composer, so questions and approvals keep the picker by default, but only once the session is shown: the
+        picker reads the terminal's keys, which are typed for the session it shows.
         """
-        if self.context.settings.question_placement != 'composer':
-            return None
         if self.editor is None and (self.terminal is not None or not self.process.live.composer):
             # Shown before its editor opens, or in a Pax whose terminal, if any, never opens one.
             return None
         while self.editor is None:
             await self._editor_bound.wait()
+        if self.context.settings.question_placement != 'composer':
+            return None
         return await self.questions.ask(request, approval=approval, preamble=preamble)
 
     @contextmanager

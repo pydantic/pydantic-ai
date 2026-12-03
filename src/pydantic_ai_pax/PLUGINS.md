@@ -3315,7 +3315,9 @@ not show keeps the request until the terminal shows it, so race it with another 
 answer, as the `web` plugin does, and cancel the call once that one answers. It returns
 `None` when no composer serves the session, as while the user keeps questions in the picker
 (`input.questions`, the default), on a host built outside the shell, before the editor opens, or in a
-Pax with no terminal or one that reads lines: ask in a picker of your own then.
+Pax with no terminal or one that reads lines: ask in a picker of your own then. With the picker, a session
+the terminal does not show gets `None` only once the terminal shows it, so your picker never reads keys
+typed for another session.
 `TerminalAnswerer(full_screen=..., console=..., composer=self.host.ask_in_composer)`
 does all of this.
 

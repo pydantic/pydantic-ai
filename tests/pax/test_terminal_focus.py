@@ -559,6 +559,36 @@ async def test_questions_keep_the_picker_unless_the_composer_is_chosen(
     assert await desk.run(body) == 'exit'
 
 
+async def test_a_hidden_sessions_picker_waits_to_be_shown(tmp_path: Path) -> None:
+    """With the default picker, a session the terminal does not show asks only once shown: the picker reads the
+    terminal's keys, which are typed for the session it shows."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (recorder,) = [
+            entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'recorder'
+        ]
+        await settle(lambda: terminal.editor is not None)
+        b = await desk.live.new(workspace=desk.folder('b'))
+        await terminal.show(desk.runtimes[b.id])
+        responses: list[AskUserResponse | None] = []
+
+        async def ask() -> None:
+            responses.append(await recorder.host.ask_in_composer(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert responses == [], 'the picker would read keys typed for the session shown'
+            await terminal.show(home)
+            await settle(lambda: bool(responses))
+        assert responses == [None], 'once shown, the picker asks'
+        home.live_session.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
 @pytest.mark.parametrize('answered_in', ['browser', 'terminal'])
 async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_can_answer(
     tmp_path: Path, answered_in: str

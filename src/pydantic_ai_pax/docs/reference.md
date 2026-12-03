@@ -2487,6 +2487,9 @@ and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow key
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
 not submit an answer or select choices. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
+A question from a session the terminal does not show, such as one the browser opened, waits until
+you show that session there with `/resume` before the picker opens, so keys you type for the session
+on screen never answer it; the web UI can answer it meanwhile.
 
 Set `input.questions` to `composer`, in `/input` or with `/set`, to keep typing instead. A pending
 question then appears above the composer without taking focus, leaving your cursor, undo history,
@@ -2522,9 +2525,9 @@ shows how to put a different one, a web form for instance, in its place.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. With `input.questions=composer`, the approval waits above the composer
-instead: F2 focuses it before an option can authorize the call, and a call held in a session the terminal
-does not show waits until the terminal shows it, or the web UI answers it. Generic send, steering, queued
+picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
+instead: F2 focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI shows the mode as a chip by the
