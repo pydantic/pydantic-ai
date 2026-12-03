@@ -3020,6 +3020,7 @@ class TestPlaywrightBrowserLifecycle:
         [
             pytest.param('iframe >> internal:control=enter-frame >> p', id='enter_frame'),
             pytest.param('internal:control=any-frame >> p', id='any_frame'),
+            pytest.param('iframe >> Internal:Control=enter-frame >> p', id='other_case'),
         ],
     )
     @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])

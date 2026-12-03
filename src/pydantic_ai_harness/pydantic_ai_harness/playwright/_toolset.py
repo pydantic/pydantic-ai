@@ -119,8 +119,7 @@ together when it changed. Pinned in the `[playwright]` extra as
   `scripts/playwright_smoke.py`.
 - A selector moves into a child frame only through a top-level step of the
   `internal:control` engine (`enter-frame`, `any-frame`), which is how frame
-  locators serialize. Engine names match case-sensitively, and a nested
-  selector that enters a frame is rejected. Verified 2026-12-03 against 1.65.2
+  locators serialize, and a nested selector that enters a frame is rejected. Verified 2026-12-03 against 1.65.2
   (`parseSelectorString` and `splitSelectorByFrame` in the bundled driver's
   `coreBundle.js`). Re-check: grep the driver bundle for `splitSelectorByFrame`.
 """
@@ -1828,7 +1827,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         There, the frames a tool reaches are the ones the session shows, and an `aria-ref=` handle
         from `snapshot` is how a tool targets an element inside one.
         """
-        return self._session.cdp_context == 'default' and selector is not None and _FRAME_SWITCH_ENGINE in selector
+        return (
+            self._session.cdp_context == 'default' and selector is not None and _FRAME_SWITCH_ENGINE in selector.lower()
+        )
 
     def _frame_budget(self, timeout_ms: int | None) -> int:
         """Return the deadline for the child-frame sweep.

@@ -306,8 +306,8 @@ default CDP context is left out of what tools report and act on: page text,
 `wait_for` and `network_requests` leave it out, and while a tab holds it, that
 tab's console messages, page errors and dialogs are left out of
 `console_messages` and its `alert`, `confirm` and `prompt` dialogs are
-dismissed. Selectors that switch frames
-(`internal:control`) are refused in this mode. The next call drops the tab.
+dismissed. Selectors that switch frames (`internal:control`) are refused in this
+mode. The next call drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
 the browser's download and emulation settings unchanged. Playwright routes

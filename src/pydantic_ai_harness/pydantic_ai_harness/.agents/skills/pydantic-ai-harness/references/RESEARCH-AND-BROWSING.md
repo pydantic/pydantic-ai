@@ -363,10 +363,10 @@ moves to one or gets such a frame, the call that finds it returns an error namin
 the agent stops using that tab, which stays open in the browser. A frame that appears during a call can still be
 captured by that call's `snapshot` or `screenshot_on_navigate` image, but in the default CDP context is left out of what
 tools report and act on: page text, `wait_for` and `network_requests` leave it out, a tab holding it has its console
-messages, page errors and dialogs left out of `console_messages` and its `alert`, `confirm` and `prompt` dialogs dismissed,
-and selectors that switch frames (`internal:control`) are refused; the next call drops the tab. Loaded tabs and frames must pass the egress policy
-(each document once, at most five seconds per call; a call that runs out asks the model to retry), and new service-worker
-registrations are refused; downloads follow the browser's settings.
+messages, page errors and dialogs left out of `console_messages` and its `alert`, `confirm` and `prompt` dialogs
+dismissed, and selectors that switch frames (`internal:control`) are refused; the next call drops the tab. Loaded tabs
+and frames must pass the egress policy (each document once, at most five seconds per call; a call that runs out asks
+the model to retry), and new service-worker registrations are refused; downloads follow the browser's settings.
 Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
