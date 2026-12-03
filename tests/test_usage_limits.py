@@ -20,6 +20,8 @@ from pydantic_ai import (
     BinaryImage,
     CostCalculationFailedWarning,
     CostNotFoundWarning,
+    DeferredToolRequests,
+    DeferredToolResults,
     FilePart,
     ModelMessage,
     ModelRequest,
@@ -36,7 +38,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
-from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapModelRequestHandler
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -1217,6 +1219,37 @@ async def test_parallel_tool_calls_limit_enforced():
 
     # Only the first batch of 5 tools should have executed
     assert len(executed_tools) == 5
+
+
+async def test_tool_calls_limit_counts_calls_approved_inline():
+    """Calls a `HandleDeferredToolCalls` handler approves count against `tool_calls_limit` before they run.
+
+    Approving on resume with `deferred_tool_results` already counted them, and calls without `requires_approval`
+    are counted before any runs, so none of the approved calls run either.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Deleted.')])  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id=f'call_{i}') for i in range(3)])
+
+    def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(approve_all)])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 2 (tool_calls=3).'),
+    ):
+        await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert executed == []
 
 
 def test_usage_unknown_provider():
