@@ -20,6 +20,7 @@ from collections.abc import (
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
+    ExitStack,
     asynccontextmanager,
     contextmanager,
 )
@@ -1992,35 +1993,37 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
         # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.
         with claim_compaction_only_run() as compaction_only:
-            prepared = await self._prepare_run(
-                user_prompt,
-                output_type=output_type,
-                message_history=message_history,
-                deferred_tool_results=deferred_tool_results,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                conversation_revision=conversation_revision,
-                conversation_unsaved=conversation_unsaved,
-                conversation_unchecked=conversation_unchecked,
-                conversation_deferred_tool_requests=conversation.deferred_tool_requests if conversation else None,
-                run_id=run_id,
-                model=model,
-                instructions=instructions,
-                deps=deps,
-                model_settings=model_settings,
-                usage_limits=usage_limits,
-                cancellation_token=cancellation_token,
-                timeout=timeout,
-                usage=usage,
-                metadata=metadata,
-                retries=retries,
-                toolsets=toolsets,
-                capabilities=capabilities,
-                workspace=workspace,
-                compact=compact,
-                compaction_only=compaction_only,
-                spec=spec,
-            )
+            # `for_run()` hooks run during preparation, before the run's state exists.
+            with _run_user.bind_user_id(_run_user.resolve_user_id(user_id)):
+                prepared = await self._prepare_run(
+                    user_prompt,
+                    output_type=output_type,
+                    message_history=message_history,
+                    deferred_tool_results=deferred_tool_results,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    conversation_revision=conversation_revision,
+                    conversation_unsaved=conversation_unsaved,
+                    conversation_unchecked=conversation_unchecked,
+                    conversation_deferred_tool_requests=conversation.deferred_tool_requests if conversation else None,
+                    run_id=run_id,
+                    model=model,
+                    instructions=instructions,
+                    deps=deps,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                    cancellation_token=cancellation_token,
+                    timeout=timeout,
+                    usage=usage,
+                    metadata=metadata,
+                    retries=retries,
+                    toolsets=toolsets,
+                    capabilities=capabilities,
+                    workspace=workspace,
+                    compact=compact,
+                    compaction_only=compaction_only,
+                    spec=spec,
+                )
             async with prepared.open() as agent_run:
                 yield agent_run
 
@@ -4683,7 +4686,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             if lifecycle_state is not None:
                 # As for a classic run: nothing the session records is credited to an enclosing run's span.
                 session_stack.enter_context(_usage_attribution.accumulate(None))
-                session_stack.enter_context(_run_user.bind_user_id(user_id))
                 assert cancellation is not None
                 # Setup-time `for_run` callbacks have the same context contract as a classic run:
                 # cancellation becomes available only once the run lifecycle has an owning task.
@@ -5402,8 +5404,11 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # `Instrumentation.wrap_run`), so an uninstrumented run started from inside an
             # instrumented one doesn't report its usage on the caller's span.
             stack.enter_context(_usage_attribution.accumulate(None))
-            # A run this one starts without a `user_id` of its own inherits this run's.
-            stack.enter_context(_run_user.bind_user_id(state.user_id))
+            # A run that setup hooks and the run lifecycle hooks start without a `user_id` of its own inherits this
+            # run's. Only until the run is handed to its caller: bound across the yield, interleaved runs would
+            # leak their `user_id` to each other, so afterwards each node and tool call binds its own run's.
+            setup_user = stack.enter_context(ExitStack())
+            setup_user.enter_context(_run_user.bind_user_id(state.user_id))
 
             # Bind the run's cancellation controller to this task and register the token BEFORE any
             # potentially-blocking setup (the concurrency limiter, model entry): a run queued behind
@@ -5528,6 +5533,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 # Enter toolset AFTER context vars are propagated so that toolset
                 # __aenter__/__aexit__ run inside the run span context.
                 await stack.enter_async_context(self.toolset)
+                setup_user.close()
                 try:
                     yield agent_run
                 finally:

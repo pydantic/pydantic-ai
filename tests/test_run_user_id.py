@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+
+import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.test import TestModel
 
 
@@ -163,3 +167,61 @@ async def test_wrapper_agent_forwards_user_id():
         async for _ in agent_run:
             pass
     assert seen == ['u-w', 'u-w']
+
+
+def _delegating_agent(seen: list[tuple[str | None, str | None]]) -> Agent[None, str]:
+    """An agent whose tool starts a nested run without a `user_id`, recording who each run is."""
+    inner = Agent(TestModel(call_tools=['read_user']), name='inner')
+
+    @inner.tool
+    def read_user(ctx: RunContext[None]) -> str:
+        seen.append(('inner', ctx.user_id))
+        return 'ok'
+
+    outer = Agent(TestModel(call_tools=['delegate']), name='outer')
+
+    @outer.tool
+    async def delegate(ctx: RunContext[None]) -> str:
+        await inner.run('delegated')
+        return 'done'
+
+    return outer
+
+
+@pytest.mark.parametrize('advance_first', ['alice', 'bob'])
+async def test_interleaved_runs_start_nested_runs_as_their_own_user(advance_first: str):
+    seen: list[tuple[str | None, str | None]] = []
+    agent = _delegating_agent(seen)
+
+    async with agent.iter('hi', user_id='alice') as alice, agent.iter('hi', user_id='bob') as bob:
+        runs = {'alice': alice, 'bob': bob}
+        order = [advance_first, 'bob' if advance_first == 'alice' else 'alice']
+        for name in order:
+            async for _ in runs[name]:
+                pass
+            seen.append((name, runs[name].ctx.state.user_id))
+
+    inner_users = [user for kind, user in seen if kind == 'inner']
+    assert sorted(inner_users, key=str) == ['alice', 'bob']
+    # Each nested run belongs to the run being advanced, not the one opened last.
+    assert [user for kind, user in seen if kind == advance_first][:1] == [advance_first]
+    assert seen.index(('inner', advance_first)) < seen.index((advance_first, advance_first))
+    # Nothing stays bound once both runs are done.
+    after: list[str | None] = []
+    await _recording_agent(after).run('hi')
+    assert after == [None]
+
+
+async def test_for_run_hook_starting_a_run_inherits_user_id():
+    seen: list[str | None] = []
+    inner = _recording_agent(seen)
+
+    @dataclass
+    class StartsRun(AbstractCapability[None]):
+        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+            await inner.run('from for_run')
+            return self
+
+    agent = Agent(TestModel(), capabilities=[StartsRun()])
+    await agent.run('hi', user_id='u-hook')
+    assert seen == ['u-hook']
