@@ -895,7 +895,15 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 `/pr` shows a pull request title and description the model drafts from the
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
-does the same, with a file list and the drafts to edit first. A plugin's own
+does the same, with a file list and the drafts to edit first. Pax's own Git
+calls (the git chip, web Changes and file pickers, `/sandbox` seeding, and
+worktree exit checks) pass `-c core.fsmonitor=false`,
+`-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
+`/commit`, `/push`, and worktree creation still run repository hooks); clean
+and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+`/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
+repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
+unconverted diffs in those views. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
 by them, and Pax says so.
 
