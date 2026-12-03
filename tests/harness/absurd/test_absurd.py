@@ -614,7 +614,7 @@ class TestToolResults:
             tool_calls['calls'] += 1  # the side effect, before asking for a retry
             if tool_calls['calls'] == 1:
                 raise ModelRetry('nope, try again')
-            return 'fine'  # pragma: no cover - the retry is served from the checkpoint on replay, then this runs live
+            return 'fine'  # pragma: no cover - only a replay that runs the recorded call again gets here
 
         model = _tool_calling_model(ToolCallPart('flaky'), counter=model_calls)
         agent = Agent(model, name='retry', toolsets=[toolset], capabilities=[AbsurdDurability()])
