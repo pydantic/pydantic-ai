@@ -1169,6 +1169,80 @@ async def test_event_stream_response_boundary_hooks():
     )
 
 
+async def test_event_stream_response_start_closes_the_open_part_and_response_of_the_previous_one():
+    """A response that starts before the previous one ended closes its open part, then its response turn."""
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+
+    async def event_generator():
+        yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello'))
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '<text follows_text=False>Hel',
+            '</text followed_by_text=False>',
+            '</response>',
+            '<response>',
+            '<text follows_text=False>Hello',
+            '</text followed_by_text=False>',
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_rejected_response_ends_the_part_it_left_open():
+    """A rejection that arrives mid-part ends the part before its turn does."""
+    rejected_text = TextPart(content='Hel')
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=rejected_text)
+        yield ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[rejected_text]),
+            reason=RetryFeedbackPart(content='Try again.', retry=RetryInfo(cause='model_retry')),
+            run_step=1,
+            attempt=1,
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '<text follows_text=False>Hel',
+            '</text followed_by_text=False>',
+            '<rejected run_step=1 attempt=1 />',
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_error_leaves_a_private_output_call_unanswered():
+    """A stream that errors after its final result named a `'private'` output call has nothing to close for it."""
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield FinalResultEvent(tool_name='final_result', tool_call_id='private_call')
+        raise RuntimeError('boom')
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    event_stream = DummyUIEventStream(run_input=request, default_ui_visibility='private')
+    events = [event async for event in event_stream.transform_stream(event_generator())]
+
+    assert not any(event.startswith('<output-tool-result') for event in events)
+    assert "<error type='RuntimeError'>boom</error>" in events
+
+
 async def test_run_stream_output_tool():
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo

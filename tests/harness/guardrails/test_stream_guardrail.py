@@ -774,6 +774,20 @@ class TestStreamGuardrail:
         assert isinstance(end, ModelResponseEndEvent)
         assert end.error == 'UnexpectedModelBehavior'
 
+    async def test_a_superseded_response_end_passes_through_without_a_response(self):
+        """A `'superseded'` end carries no response, so there are no parts to screen."""
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        superseded = ModelResponseEndEvent(origin=origin, status='superseded', response=None)
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield superseded
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+
+        assert released == [superseded]
+
     async def test_a_redacted_response_end_drops_what_can_quote_the_original_parts(self):
         """A copy with a part replaced keeps neither the digest of the parts as sent nor the provider details.
 

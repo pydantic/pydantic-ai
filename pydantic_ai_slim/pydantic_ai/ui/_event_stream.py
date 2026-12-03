@@ -464,7 +464,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             case ModelResponseEndEvent():
                 async for e in self._end_response(event):
                     yield e
-            case ModelResponseRejectedEvent():
+            # The cases cover the event union, so the match never falls through.
+            case ModelResponseRejectedEvent():  # pragma: no branch
                 async for e in self._end_rejected_response():
                     yield e
 

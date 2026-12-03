@@ -4061,8 +4061,8 @@ async def _error_while_streaming(*parts: ToolCallPart) -> AsyncIterator[PartStar
     raise RuntimeError('The model provider is down.')
 
 
-async def _error_closeout_events(*parts: ToolCallPart) -> list[Any]:
-    event_stream = VercelAIEventStream[None, Any](sdk_version=6)
+async def _error_closeout_events(*parts: ToolCallPart, sdk_version: Literal[5, 6] = 6) -> list[Any]:
+    event_stream = VercelAIEventStream[None, Any](sdk_version=sdk_version)
     return [
         json.loads(event.removeprefix('data: '))
         async for event in event_stream.encode_stream(event_stream.transform_stream(_error_while_streaming(*parts)))
@@ -4084,6 +4084,51 @@ async def test_run_stream_error_closeout_of_redacted_call_warns_a_client_holding
     with pytest.warns(UserWarning, match="`manage_message_history='server'`") as record:
         [_ async for _ in event_stream.encode_stream(event_stream.transform_stream(_error_while_streaming(part)))]
     assert len(record) == 1
+
+
+async def test_run_stream_error_closeout_of_public_call_sends_the_interrupted_text():
+    """A public call cut off by a run error is closed with `tool-input-error` and the synthetic closeout text.
+
+    A unit test of the stream: a run's failed response ends and answers the call before the error, so only a stream
+    without response boundaries, like one built by hand, reaches the stream's own closeout.
+    """
+    part = ToolCallPart('lookup_order', {'order_id': 'o_1'}, tool_call_id='call_1')
+
+    events = await _error_closeout_events(part)
+
+    assert [event for event in events if event['type'] == 'tool-input-error'] == snapshot(
+        [
+            {
+                'type': 'tool-input-error',
+                'toolCallId': 'call_1',
+                'toolName': 'lookup_order',
+                'input': {'order_id': 'o_1'},
+                'errorText': 'Tool execution was interrupted by an error.',
+            }
+        ]
+    )
+
+
+async def test_run_stream_error_closeout_on_v5_makes_the_call_available():
+    """AI SDK v5 has no `tool-input-error`, so a call cut off by a run error is closed with `tool-input-available`.
+
+    A unit test of the stream: a run's failed response ends and answers the call before the error, so only a stream
+    without response boundaries, like one built by hand, reaches the stream's own closeout.
+    """
+    part = ToolCallPart('lookup_order', {'order_id': 'o_1'}, tool_call_id='call_1')
+
+    events = await _error_closeout_events(part, sdk_version=5)
+
+    assert [event for event in events if event['type'] == 'tool-input-available'] == snapshot(
+        [
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'call_1',
+                'toolName': 'lookup_order',
+                'input': {'order_id': 'o_1'},
+            }
+        ]
+    )
 
 
 async def test_run_stream_error_closeout_of_redacted_call_sends_the_placeholder():
