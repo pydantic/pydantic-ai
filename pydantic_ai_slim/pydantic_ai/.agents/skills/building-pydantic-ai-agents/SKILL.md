@@ -494,6 +494,7 @@ Load only the most relevant reference first. Read additional references only if 
 | Coordinate multiple agents or build graph workflows | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md#coordinate-multiple-agents) |
 | Call the model directly, expose A2A, use durable execution, embeddings, image generation, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
 | Compare abstractions, output modes, decorators, or model-string patterns | [Architecture and Decision Guide](./references/ARCHITECTURE.md) |
+| Serve an agent to a chat frontend (Vercel AI SDK, AG-UI), including `sdk_version`, tool approval, server-side history and the client trust model | [Going to Production](./references/PRODUCTION.md#serve-it-to-a-frontend) |
 | Ship an agent: decide what a crash costs, bound cost and loops, keep conversation state, survive a provider outage, place API keys, or answer a platform team | [Going to Production](./references/PRODUCTION.md) |
 | See how open source projects structure a large Pydantic AI system, or find a library that builds on Pydantic AI | [Built with Pydantic AI](https://pydantic.dev/docs/ai/overview/built-with/): each entry says what the project runs on Pydantic AI, grouped by kind of system |
 | Use Pydantic AI Harness capabilities (compaction strategies, spend limits, step persistence, sandboxes, sub-agents, memory, skills) | The `pydantic-ai-harness` skill, which ships with the `pydantic-ai-harness` package |
