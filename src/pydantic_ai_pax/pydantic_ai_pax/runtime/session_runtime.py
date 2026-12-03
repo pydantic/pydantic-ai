@@ -5,7 +5,7 @@ import math
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -42,9 +42,10 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
-from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff
+from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff, running
 from pydantic_ai_pax.cli.shell_passthrough import (
     HELP as SHELL_HELP,
     run_shell_command,
@@ -119,6 +120,7 @@ from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
+from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.key_menu import keys_command, keys_menu
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
@@ -147,7 +149,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.usage_report import cost_line, session_usage
+from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
@@ -184,6 +186,7 @@ def _process(
     process: ClaiProcess[DepsT] | None,
     store: SettingsStore | None,
     builtin_plugins: Sequence[PluginSettings],
+    only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
 ) -> ClaiProcess[DepsT]:
     """The process a session joins: `process`, else a new one over `store` with `builtin_plugins` and `launch_plugins`."""
@@ -192,6 +195,7 @@ def _process(
     return process or ClaiProcess[DepsT].open(
         store,
         builtin_plugins=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in builtin_plugins),
+        only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
 
@@ -204,10 +208,13 @@ def _check_launch(
     load_plugins: bool,
     console: Console,
 ) -> None:
-    """Fail on `launch_plugins` a session can't load: unknown, only the project's, or with plugins off."""
-    if not names:
+    """Fail on `launch_plugins` a session can't load: unknown, only the project's, or with plugins off.
+
+    Fail too on an `only_plugins` name no declaration has, which would otherwise hold off nothing it means to keep.
+    """
+    if not names and process.plugins.only is None:
         return
-    if not load_plugins:
+    if names and not load_plugins:
         raise ValueError('`launch_plugins` needs `load_plugins=True`: a session without plugins loads none of them.')
     process.plugins.check_launch(canonical_plugin_declarations(project.plugins), console=console)
 
@@ -301,6 +308,7 @@ def create_shell(
     process: ClaiProcess[DepsT] | None = None,
     signals: bool = True,
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
+    only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     trust: WorkspaceTrust | None = None,
 ) -> 'SessionRuntime[DepsT, OutputT]':
@@ -308,7 +316,8 @@ def create_shell(
 
     `workspace` is the directory the session works in, by default the current one. `process` holds
     what the session shares with the others in this Pax, its built-in plugins included; without one,
-    it gets its own over `store`, `builtin_plugins` and `launch_plugins`, which are otherwise unused.
+    it gets its own over `store`, `builtin_plugins` and `launch_plugins`, which are otherwise unused, limited to
+    `only_plugins`.
     `signals` lets Ctrl+C cancel this session's turns; only the session the terminal shows takes it.
     `settings_for` gives the settings Pax starts with beside a project file, which `/project` applies from.
     A `launch_plugins` name that no plugin has, or one only `project` declares, raises `ValueError`, as does
@@ -320,7 +329,13 @@ def create_shell(
         if settings is not None
         else Settings(model=None)
     )
-    process = _process(process=process, store=store, builtin_plugins=builtin_plugins, launch_plugins=launch_plugins)
+    process = _process(
+        process=process,
+        store=store,
+        builtin_plugins=builtin_plugins,
+        only_plugins=only_plugins,
+        launch_plugins=launch_plugins,
+    )
     _check_launch(launch_plugins, process=process, project=project, load_plugins=load_plugins, console=console)
     store, conversations = process.store, process.conversations
     session = Session(
@@ -560,13 +575,13 @@ def create_shell(
     commands.register(
         Command(
             name='cost',
-            description='Show retained history cost and tokens',
-            handler=lambda _: cost_line(session_usage(session.messages)),
+            description='Show retained history and auxiliary cost and tokens',
+            handler=lambda _: sessions.cost(),
             during_turn=True,
         )
     )
     commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
-    updates = Updates(channel=lambda: context.settings.update_channel)
+    updates = Updates(channel=lambda: context.settings.update_channel, current=running())
 
     commands.register(
         Command(
@@ -633,16 +648,24 @@ def create_shell(
         forks=lambda: shell.forks.listing(),
     )
     session.on_change = _ConversationFooter(
-        status=status, fire=loader.fire, shown=session.conversation_id, history=lambda: session.messages
+        status=status,
+        fire=loader.fire,
+        shown=session.conversation_id,
+        history=lambda: session.messages,
+        refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     ).changed
+    session.on_delete = loader.fire
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
     updates.serving = lambda: web_serving(loader)
+    # Deliberately no `--session-id` for an unsaved conversation, unlike `relaunch`: it has nothing to resume yet.
+    updates.resume = lambda: _saved_id(shell.session)
     models.plugins = loader.model_providers
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(store, model))
+    session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
         Command(
@@ -702,7 +725,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Run a copy of this conversation in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -784,11 +807,23 @@ def _show_in_terminal(
         TranscriptBuffer.rebind(transcript)
 
 
+def _saved_id(session: Session[DepsT, OutputT]) -> str | None:
+    """The conversation's ID once it is saved: only then can `--resume` open it, as `relaunch` resumes it."""
+    return session.summary.id if session.summary.revision else None
+
+
 def web_serving(loader: SessionPlugins[DepsT]) -> WebHandoff | None:
     """The port and token of the web UI the `web` plugin serves now; `None` while it serves none."""
     from pydantic_ai_pax.cli.web import serving
 
     return serving(loader)
+
+
+def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], session: Session[DepsT, OutputT]) -> None:
+    """Update `status`'s cost fields from `messages` plus `session`'s recorded auxiliary usage."""
+    total = session_usage(messages, auxiliary=session.auxiliary_usage).total
+    status.cost = total.cost
+    status.cost_is_lower_bound = bool(total.unmeasured_requests)
 
 
 @dataclass(kw_only=True)
@@ -799,6 +834,7 @@ class _ConversationFooter:
     fire: Callable[[ConversationChanged], Awaitable[None]]
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
+    refresh_cost: Callable[[], None] = lambda: None
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
@@ -806,6 +842,7 @@ class _ConversationFooter:
             self.shown = event.conversation_id
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
+            self.refresh_cost()
         await self.fire(event)
 
 
@@ -989,7 +1026,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """End this session's plugins and leave the process's live sessions."""
         self.process.live.leaving(self)
         try:
-            await self.loader.close(reason)
+            try:
+                await self.session.save_unsaved_turn()
+            finally:
+                await self.loader.close(reason)
         finally:
             self.sessions.close()
             self.tasks.close()
@@ -1016,11 +1056,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         summary = self.session.summary
         return Relaunch(
             executable=executable,
-            session_id=summary.id if summary.revision else None,
+            session_id=_saved_id(self.session),
             # A conversation named with `--session-id` keeps its ID until its first prompt saves it.
             new_session_id=summary.id if not summary.revision and self.sessions.chosen else None,
             web=web,
             launch_plugins=sorted(self.process.plugins.launch),
+            only_plugins=self.process.plugins.only,
             # A terminal session moves into a resumed Claude Code or Codex session's directory, and stays there.
             workspace=self.session.workspace if self.sessions.follow_imports is not None else None,
         )
@@ -1073,10 +1114,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             spawn=self.fork_session,
             fire=self.loader.fire,
             models=self.context.store.models,
+            branch=lambda: fork_conversation(self.session),
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
+        self.session.on_usage_changed = self.refresh_cost
+        self.refresh_cost()
         self.permissions = session_permissions(lambda: self.context.settings.permissions)
+
+    def refresh_cost(self) -> None:
+        """Update the footer cost from the retained history and recorded auxiliary usage."""
+        _refresh_status_cost(self.status, self.session.messages, self.session)
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
@@ -2048,13 +2096,17 @@ async def _run_prompt(
         if status.context_window is None:
             status.context_window = window
 
-    def usage(messages: Sequence[ModelMessage]) -> None:
-        total = session_usage(messages).total
-        status.cost = total.cost
-        status.cost_is_lower_bound = bool(total.unmeasured_requests)
+    active_messages: Sequence[ModelMessage] = session.messages
 
+    def usage(messages: Sequence[ModelMessage]) -> None:
+        nonlocal active_messages
+        active_messages = messages
+        _refresh_status_cost(status, messages, session)
+
+    previous_usage_changed = session.on_usage_changed
     session.on_context_usage = context_usage
     session.on_usage = usage
+    session.on_usage_changed = lambda: usage(active_messages)
     session.on_context_window = context_window
 
     session.on_stream_event = _run_events(observe, tasks)
@@ -2102,5 +2154,6 @@ async def _run_prompt(
         usage(session.messages)
         session.on_context_usage = None
         session.on_usage = None
+        session.on_usage_changed = previous_usage_changed
         session.on_context_window = None
         await renderer.finish()

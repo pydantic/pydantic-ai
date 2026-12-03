@@ -361,7 +361,8 @@ non-web frame other than an inline `srcdoc`/`data:`/`blob:` one, such as an exte
 `chrome-extension://` UI (use a profile whose extensions do not inject frames); for a tracked tab that
 moves to one or gets such a frame, the call that finds it returns an error naming the page by its scheme and host only, and
 the agent stops using that tab, which stays open in the browser. A frame that appears during a call can still be
-captured by that call's `snapshot` or `screenshot_on_navigate` image; the next call drops the tab. Loaded tabs and frames must pass the egress policy
+captured by that call's `snapshot` or `screenshot_on_navigate` image, but in the default CDP context is left out of the page
+text a tool returns; the next call drops the tab. Loaded tabs and frames must pass the egress policy
 (each document once, at most five seconds per call; a call that runs out asks the model to retry), and new service-worker
 registrations are refused; downloads follow the browser's settings.
 Playwright routes service-worker requests through the guards unless
@@ -470,7 +471,8 @@ such as 100 images on Claude models with a 200k-token context.
 Reading a run: each call is a `ComputerCallPart`, with its `actions`. Each result is a `ComputerReturnPart`, with
 `result` (a `ComputerResult`) and `screenshot`. Both come from `pydantic_ai.computer_use`. Find them with `isinstance`,
 not by the tool name. Each call that finishes with a screenshot sends an `ActionsPerformedEvent` in the `computer_use`
-namespace. Its `result` is the call's `ComputerResult`.
+namespace. Its `result` is the call's `ComputerResult`. When the display restarted, losing its windows, a
+`DisplayRestartedEvent` comes just before it, and the `result` has `display_restarted`. The model isn't told.
 
 A workspace backend with a screen implements `SupportsDisplay`: a `display` property that returns a `Display`, or
 `None` without a screen. `Display` and the optional `SupportsZoom` and `SupportsCursorPosition` are in
