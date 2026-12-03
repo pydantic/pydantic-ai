@@ -67,6 +67,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
@@ -88,6 +89,7 @@ with try_import() as otel_sdk_installed:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 
 def test_tool_no_ctx():
@@ -2264,6 +2266,79 @@ def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
     sibling_span_start = sibling_span_starts[0]
     assert sibling_span_start is not None
     assert denial_event_times[0] <= sibling_span_start
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_approvals_recorded_for_whole_batch():
+    """Approving every call in a batch runs them all and records each approval on its own span."""
+    exporter = InMemorySpanExporter()
+    executed: list[str] = []
+    agent = _approval_batch_test_agent(exporter, executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved(), 'call-2': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert sorted(executed) == ['my_tool', 'other_tool']
+    events = _approval_decision_events(exporter)
+    assert len(events) == 2
+    assert (
+        'execute_tool my_tool',
+        {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': True},
+    ) in events
+    assert (
+        'execute_tool other_tool',
+        {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'approved': True},
+    ) in events
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_approval_decision_not_recorded_when_span_is_not_recording():
+    """With a sampler that records nothing, an approved call still runs; no span carries its decision."""
+    executed: list[bool] = []
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=TracerProvider(sampler=ALWAYS_OFF)))
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == [True]
+
+
+def test_supplied_denials_skipped_without_run_context():
+    """A batch's supplied denials are recorded on the run context's tracer; without one, there is nothing to record on."""
+    from pydantic_ai._tool_execution import _record_supplied_denials  # pyright: ignore[reportPrivateUsage]
+
+    tool_manager = ToolManager(toolset=FunctionToolset())
+    assert tool_manager.ctx is None
+    call = ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')
+    _record_supplied_denials(tool_manager, [call], {'call-1': ToolDenied()})
 
 
 def _deny_all_deferred(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:

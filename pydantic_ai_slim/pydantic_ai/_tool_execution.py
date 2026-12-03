@@ -528,6 +528,26 @@ async def process_tool_calls(
         output_final_result.append(processor.final_result)
 
 
+def _record_supplied_denials(
+    tool_manager: ToolManager[DepsT],
+    tool_calls: list[_messages.ToolCallPart],
+    tool_call_results: dict[str, DeferredToolResult],
+) -> None:
+    """Record the denial of every call in a batch that its supplied result denies.
+
+    The results supplied with the batch — on resume, or from an inline
+    `HandleDeferredToolCalls` handler — are the decisions for these calls, and they
+    are applied before any call in the batch runs. Record each denial now: a denied
+    call never executes, so nothing later would record it, and recording after the
+    batch would let a sibling's failure drop the event and would timestamp it only
+    once the other calls had finished.
+    """
+    if run_ctx := tool_manager.ctx:
+        for call in tool_calls:
+            if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
+                record_denied_tool_call(run_ctx.tracer, call, run_ctx.instrumentation_version)
+
+
 @dataclasses.dataclass
 class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     """Executes one model response's tool calls for a single step, honoring the `end_strategy`.
@@ -1114,16 +1134,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         deferred_metadata: dict[str, dict[str, Any]],
         deferred_validated_args: dict[str, dict[str, Any]],
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
-        # The results supplied with the batch — on resume, or from an inline
-        # `HandleDeferredToolCalls` handler — are the decisions for these calls, and they
-        # are applied before any call in the batch runs. Record each denial now: a denied
-        # call never executes, so nothing later would record it, and recording after the
-        # batch would let a sibling's failure drop the event and would timestamp it only
-        # once the other calls had finished.
-        if run_ctx := self.tool_manager.ctx:
-            for call in tool_calls:
-                if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
-                    record_denied_tool_call(run_ctx.tracer, call, run_ctx.instrumentation_version)
+        # Record the batch's supplied denials before any call in the batch runs.
+        _record_supplied_denials(self.tool_manager, tool_calls, tool_call_results)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()
         ordered_events = mode == 'parallel_ordered_events'
