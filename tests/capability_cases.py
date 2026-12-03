@@ -775,7 +775,6 @@ _SKILLS_ID = (
     "has an id of its own, so a durable engine names their activities apart from `read_skill_file`'s"
 )
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
-_TOOLSET_WITHOUT_ID = f'its toolset has no id, so a durable engine refuses it: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
 _NO_DURABLE_TOOLSET_ID = (
@@ -812,7 +811,7 @@ UNSET_ID = Contract(
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
+        'BrowserUse': Exempt(_NO_DEFAULT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
@@ -830,8 +829,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
-        'BrowserUse': Exempt(_TOOLSET_WITHOUT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
@@ -967,9 +964,6 @@ It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a
 UNTESTED_ISSUE = 12291
 """Tracks running `DurableEngineSuite` under every engine."""
 
-ID_LESS_TOOLSETS = ('BrowserUse', 'PydanticAIDocs')
-"""The cases whose toolset has no id, which Temporal and Prefect refuse."""
-
 
 Scenario = Literal[
     'BackgroundTools.runs_in_background',
@@ -1067,8 +1061,8 @@ DURABLE_TEMPORAL = Contract(
 (`tests/harness/test_durable_temporal_replay.py`) checks it. Its exemptions are the cases Temporal's support table
 marks `refused` or `broken`.
 
-Temporal runs a function tool in an activity named after its toolset's `id`, so an agent with an id-less toolset is
-refused, and what replays is the workflow code around it: hooks, instructions and workflow-side tools.
+Temporal runs a function tool in an activity named after its toolset's `id`, which every case's toolset has, so what
+replays is the workflow code around it: hooks, instructions and workflow-side tools.
 """
 
 DURABLE_PREFECT = Contract(
