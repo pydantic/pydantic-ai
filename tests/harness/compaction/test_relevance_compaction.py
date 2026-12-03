@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, get_type_hints
 
 import httpx2
@@ -369,7 +369,7 @@ class TestRelevanceCompaction:
                 messages: list[ModelMessage],
                 previous_summary: str | None,
                 *,
-                inherited_settings: dict[str, Any] | None = None,
+                inherited_settings: Mapping[str, object] | None = None,
             ) -> str:
                 return 'recorded summary'
 

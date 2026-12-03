@@ -1,7 +1,7 @@
 """Pin the summary provenance used by Pax's conservative rewind boundary check."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
 
 import pytest
 
@@ -81,7 +81,7 @@ class _RecordedBeforeTheTimeWasKept(SummarizingCompaction[None]):
         ctx: RunContext[None],
         *,
         previous_summary: str | None = None,
-        inherited_settings: dict[str, Any] | None = None,
+        inherited_settings: Mapping[str, object] | None = None,
     ) -> str:
         return 'recorded summary'
 

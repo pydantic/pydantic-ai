@@ -16,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import anyio
 from pydantic import BaseModel, Field
@@ -647,7 +647,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         messages: list[ModelMessage],
         previous_summary: str | None,
         *,
-        inherited_settings: dict[str, Any] | None = None,
+        inherited_settings: dict[str, object] | None = None,
     ) -> WrittenSummary | str:
         """The summarizer's summary of the reduced steps, as a durable operation of this capability.
 

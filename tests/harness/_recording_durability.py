@@ -4,7 +4,7 @@ import asyncio
 import contextvars
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
-from typing import Any, Literal
+from typing import Literal, TypeAlias
 
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
@@ -144,11 +144,14 @@ class FunctionToolsetRejectingDurability(RecordingDurability):
     engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
+_SerializedRunContext: TypeAlias = dict[str, object]
+
+
 class SerializedContextDurability(RecordingDurability):
     """Rebuilds `RunContext` through `DurableRunContext`, as Temporal and Hatchet do."""
 
     def _durable_run_context(self, ctx: RunContext[object]) -> RunContext[object]:
         serialized = JSON_CODEC.load(
-            dict[str, Any], JSON_CODEC.dump(dict[str, Any], DurableRunContext.serialize_run_context(ctx))
+            _SerializedRunContext, JSON_CODEC.dump(_SerializedRunContext, DurableRunContext.serialize_run_context(ctx))
         )
         return DurableRunContext.restore(serialized, deps=ctx.deps, agent=ctx.agent, engine_spec=self.engine_spec)

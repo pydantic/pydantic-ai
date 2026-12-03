@@ -1175,7 +1175,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         *,
         previous_summary: str | None = None,
-        inherited_settings: dict[str, Any] | None = None,
+        inherited_settings: dict[str, object] | None = None,
     ) -> WrittenSummary | str:
         """Generate a summary for the given messages using the configured model.
 
@@ -1231,13 +1231,13 @@ def _unwrap_model(model: AbstractModel) -> AbstractModel:
 
 def inherit_run_model_settings(
     ctx_settings: ModelSettings | RealtimeModelSettings | None,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Copy allowlisted data-handling settings from the run for a `model=None` summary."""
     if not ctx_settings:
         return None
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
-    inherited: dict[str, Any] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
+    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
     # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
     # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
     tool_choice = raw.get('tool_choice')
@@ -1305,9 +1305,8 @@ async def write_summary(
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
     if summarizer.model is None and inherited_settings:
-        # Every key was allowlisted by `inherit_run_model_settings` before crossing any durable boundary.
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
-            ctx.model, cast('ModelSettings', inherited_settings), summarizer.model_settings
+            ctx.model, ModelSettings(**inherited_settings), summarizer.model_settings
         )
     else:
         model_settings = summarizer.model_settings
