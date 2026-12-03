@@ -156,7 +156,7 @@ A namespace decides which classes a spec can name, not which arguments it can gi
 
 ### Limiting what a spec may load
 
-A namespace says what each name means; a [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy] in `capability_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `CapabilityPolicy.strict()` allows the built-in capabilities that change how the model is called or what it sees, plus `MCP` and `PrefixTools`. It leaves out `LocalWorkspace` and `WindowsWorkspace`, which run commands on this machine, `WebFetch`, `NativeTool` and `Instrumentation`, and allows an `MCP` server only at an `https` URL that isn't `localhost` or a private, loopback or cloud metadata IP address:
+A namespace says what each name means; a [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy] in `capability_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `CapabilityPolicy.strict()` allows the built-in capabilities that only shape the model's requests, such as `Thinking`, `Caching` and `PrefixTools`. It leaves out the ones that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call (`ModelFallback`, `FileUnderstanding`, `ImageGeneration`, `XSearch`), run commands on this machine (`LocalWorkspace`, `WindowsWorkspace`) or decide where traces go (`Instrumentation`):
 
 ```python {title="capability_policy_strict.py"}
 from pydantic_ai import Agent, CapabilityPolicy
@@ -164,13 +164,13 @@ from pydantic_ai import Agent, CapabilityPolicy
 agent = Agent.from_spec(
     {
         'model': '{{ openai:medium }}',
-        'capabilities': [{'MCP': {'url': 'https://mcp.example.com/mcp'}}],
+        'capabilities': [{'Thinking': {'effort': 'high'}}],
     },
     capability_policy=CapabilityPolicy.strict(),
 )
 ```
 
-To write your own, `allow` lists patterns for the `module:attribute` targets that names may resolve to, and `config` checks each capability's arguments by name:
+To write your own, `allow` lists patterns for the `module:attribute` targets that names may resolve to, and `config` checks each capability's arguments by name, for example to allow `MCP` only for the servers you trust:
 
 ```python {title="capability_policy.py"}
 from typing import Any
@@ -199,9 +199,9 @@ agent = Agent.from_spec(
 )
 ```
 
-In a pattern, `*` matches within one part of a target, not across a `.` or `:`, and `**` matches across them. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
+In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
 
-A `config` check can be a function, which gets the arguments as a dict and returns the ones to use or raises a `ValueError`, or a Pydantic model, which validates them. A positional argument reaches the check under its parameter name. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
+A `config` check can be a function, which gets the arguments as a dict and returns the ones to use, or raises a `ValueError` or `TypeError` to refuse them. Or it can be a Pydantic model, which validates them: all of its fields, defaults included, are what the capability gets, so a field defaulting to `None` passes `None`. A positional argument reaches the check under its parameter name. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
 
 A policy applies to every capability in the spec, including one nested inside another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] wraps. The nested capability has to be loaded on the thread loading the spec: a capability whose `from_spec` loads one on another thread loads it unchecked. A spec passed to `agent.run(spec=...)`, `iter` or `override` is loaded without a policy, so load one you don't trust with `Agent.from_spec` instead.
 

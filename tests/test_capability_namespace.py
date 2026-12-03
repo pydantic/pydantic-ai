@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, CapabilityNamespace, CapabilityPolicy
 from pydantic_ai.agent.spec import AgentSpec, get_capability_registry
-from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, SetToolMetadata, Thinking
+from pydantic_ai.capabilities import AbstractCapability, PrefixTools, SetToolMetadata, Thinking
 from pydantic_ai.exceptions import UserError
 
 _CAPABILITY_MODULE = """
@@ -697,48 +697,22 @@ def test_the_strict_policy_allows_only_built_ins():
 
 
 @pytest.mark.parametrize(
-    'arguments',
+    'name',
     [
-        pytest.param({'url': 'http://mcp.example.com/mcp'}, id='not https'),
-        pytest.param({'url': 'https://localhost/mcp'}, id='localhost'),
-        pytest.param({'url': 'https://api.localhost/mcp'}, id='localhost subdomain'),
-        pytest.param({'url': 'https://localhost./mcp'}, id='localhost with root label'),
-        pytest.param({'url': 'https:///mcp'}, id='no host'),
-        pytest.param({'url': f'https://{"a" * 64}.example.com/mcp'}, id='invalid hostname'),
-        pytest.param({'url': 'https://127.1/mcp'}, id='short loopback'),
-        pytest.param({'url': 'https://0x7f.0.0.1/mcp'}, id='hex loopback'),
-        pytest.param({'url': 'https://127\u30020\u30020\u30021/mcp'}, id='ideographic dots'),
-        pytest.param({'url': 'https://169.254.169.254./mcp'}, id='metadata with root label'),
-        pytest.param({'url': 'https://10.0.0.1/mcp'}, id='private'),
-        pytest.param({'url': 'https://169.254.169.254/latest/meta-data/'}, id='cloud metadata'),
-        pytest.param({'url': 'https://[::ffff:127.0.0.1]/mcp'}, id='mapped loopback'),
-        pytest.param({'url': 'https://mcp.example.com/mcp', 'local': 'server.py'}, id='local server'),
-        pytest.param(
-            {'url': 'https://mcp.example.com/mcp', 'native': {'id': 'other', 'url': 'http://10.0.0.5/mcp'}},
-            id='native server',
-        ),
+        'LocalWorkspace',
+        'WindowsWorkspace',
+        'WebFetch',
+        'NativeTool',
+        'MCP',
+        'Instrumentation',
+        'ModelFallback',
+        'FileUnderstanding',
+        'ImageGeneration',
+        'XSearch',
     ],
 )
-def test_the_strict_policy_refuses_mcp_servers_it_cannot_vouch_for(arguments: dict[str, Any]):
-    with pytest.raises(UserError, match="does not allow the arguments of capability 'MCP'"):
-        Agent.from_spec(_spec({'MCP': arguments}), capability_policy=CapabilityPolicy.strict())
-
-
-@pytest.mark.parametrize('url', ['https://mcp.example.com/mcp', 'https://93.184.215.14/mcp'])
-def test_the_strict_policy_allows_a_public_https_mcp_server(url: str):
-    agent = Agent.from_spec(
-        _spec({'MCP': {'url': url, 'allowed_tools': ['search']}}),
-        capability_policy=CapabilityPolicy.strict(),
-    )
-
-    [mcp] = [c for c in _loaded(agent) if isinstance(c, MCP)]
-    assert mcp.url == url
-    assert mcp.allowed_tools == ['search']
-
-
-@pytest.mark.parametrize('name', ['LocalWorkspace', 'WindowsWorkspace', 'WebFetch', 'NativeTool', 'Instrumentation'])
 def test_the_strict_policy_refuses_built_ins_that_reach_past_the_model(name: str):
-    """A spec could otherwise run commands on this host, fetch from its network, or pick an endpoint unchecked."""
+    """A spec could otherwise run commands here, connect where it names, or pick models the application didn't."""
     with pytest.raises(UserError, match=re.escape(f'resolves to `pydantic_ai.capabilities:{name}`')):
         Agent.from_spec(_spec(name), capability_policy=CapabilityPolicy.strict())
 
@@ -852,11 +826,7 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
             'pydantic_ai.capabilities:BatchModelRequests',
             'pydantic_ai.capabilities:Caching',
             'pydantic_ai.capabilities:Citations',
-            'pydantic_ai.capabilities:FileUnderstanding',
-            'pydantic_ai.capabilities:ImageGeneration',
             'pydantic_ai.capabilities:IncludeToolReturnSchemas',
-            'pydantic_ai.capabilities:MCP',
-            'pydantic_ai.capabilities:ModelFallback',
             'pydantic_ai.capabilities:NativeCompaction',
             'pydantic_ai.capabilities:PrefixTools',
             'pydantic_ai.capabilities:RaiseContentFilterError',
@@ -866,7 +836,6 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
             'pydantic_ai.capabilities:Thinking',
             'pydantic_ai.capabilities:ToolSearch',
             'pydantic_ai.capabilities:WebSearch',
-            'pydantic_ai.capabilities:XSearch',
         ]
     )
     built_ins = {f'pydantic_ai.capabilities:{cls.__name__}' for cls in CAPABILITY_TYPES.values()}
@@ -916,4 +885,23 @@ def test_a_policy_model_refuses_keyword_arguments_it_does_not_list():
         Agent.from_spec(
             _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True, 'secret': 'x'}}),
             capability_policy=policy,
+        )
+
+
+def test_a_policy_refuses_a_template_hidden_in_bytes():
+    """YAML's `!!binary` gives bytes, which a `str` field would decode to a template."""
+    with pytest.raises(UserError, match='template in its arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': b'{{name}}'}}),
+            custom_capability_types=[Greeting],
+            capability_policy=CapabilityPolicy(config={'Greeting': lambda arguments: arguments}),
+        )
+
+
+def test_a_policy_refuses_a_template_its_check_produces():
+    with pytest.raises(UserError, match='template in its checked arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            capability_policy=CapabilityPolicy(config={'Greeting': lambda arguments: {'greeting': '{{name}}'}}),
         )

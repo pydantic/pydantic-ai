@@ -6,11 +6,8 @@ import functools
 import importlib
 import importlib.metadata
 import inspect
-import ipaddress
 import pkgutil
 import re
-import socket
-import urllib.parse
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
@@ -18,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union, cast
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
 from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
@@ -29,7 +26,6 @@ from pydantic_ai._spec import (
     build_schema_types,
     has_generated_dataclass_init,
 )
-from pydantic_ai._ssrf import is_cloud_metadata_ip, is_private_ip
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
@@ -347,7 +343,8 @@ class CapabilityPolicy:
 
     allow: Sequence[str] | None = None
     """Patterns for the `module:attribute` targets that capability names may resolve to, or `None` to allow
-    any. `*` matches within one part of the target, not across a `.` or `:`, and `**` matches across them:
+    any. `*` matches within one part of the target, not across a `.` or `:`, `?` matches one character
+    within a part, and `**` matches across parts:
     `pydantic_ai.capabilities:*` allows the built-in capabilities, and `my_package.**:*` every capability in
     `my_package`'s submodules. A built-in capability's target is `pydantic_ai.capabilities:<Name>`, and a
     class's is the module that defines it and its name."""
@@ -355,8 +352,9 @@ class CapabilityPolicy:
     config: Mapping[str, CapabilityArgumentCheck] = field(default_factory=dict[str, CapabilityArgumentCheck])
     """Checks for the arguments a spec gives a capability, by capability name.
 
-    A Pydantic model validates them, and the fields it was given, dumped to JSON-compatible values, are what
-    the capability gets: set `extra='forbid'` on it to refuse arguments it doesn't list. A function gets them
+    A Pydantic model validates them, and all of its fields, dumped to JSON-compatible values and defaults
+    included, are what the capability gets, so a field defaulting to `None` passes `None` explicitly: set
+    `extra='forbid'` on it to refuse arguments it doesn't list. A function gets them
     as a dict of keyword arguments and returns the ones to use, or raises a `ValueError` or `TypeError` to
     refuse them. Arguments given positionally are passed by the names of the capability's `from_spec`
     parameters. A checked capability's arguments can't be `{{ ... }}` templates, which render per run,
@@ -364,20 +362,16 @@ class CapabilityPolicy:
 
     @classmethod
     def strict(cls) -> CapabilityPolicy:
-        """A policy for specs from callers you don't trust: the built-in capabilities that can't reach the host.
+        """A policy for specs from callers you don't trust: built-in capabilities that only shape the model's requests.
 
-        It allows the built-ins that change how the model is called or what it sees, plus `MCP` and
-        `PrefixTools`, and nothing else: not `LocalWorkspace` or `WindowsWorkspace`, which run commands on this
-        machine, `WebFetch`, which fetches from its network, `NativeTool`, which hands the provider any tool
-        including an MCP server, or `Instrumentation`, which decides where traces go. A built-in added later
-        isn't allowed until it's added here. `MCP` may only connect to an `https` URL whose host isn't
-        `localhost` or a private, loopback, link-local or cloud metadata IP address, in any spelling, and may
-        not start a local server; a hostname that resolves to a private address isn't caught.
+        It allows the built-ins that can't pick a model, a network endpoint or a way onto this machine, and
+        nothing else. That leaves out `MCP`, `NativeTool` and `WebFetch`, which connect to what the spec names;
+        `ModelFallback`, `FileUnderstanding`, `ImageGeneration` and `XSearch`, which take the models to call;
+        `LocalWorkspace` and `WindowsWorkspace`, which run commands here; and `Instrumentation`, which decides
+        where traces go. A built-in added later isn't allowed until it's added here. To let such specs use
+        `MCP`, allow it with a [`config`][pydantic_ai.agent.CapabilityPolicy.config] check of the servers you trust.
         """
-        return cls(
-            allow=[f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS],
-            config={'MCP': _PublicMCPArguments},
-        )
+        return cls(allow=[f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS])
 
 
 def _admit(policy: CapabilityPolicy, name: str, target: str) -> None:
@@ -413,6 +407,11 @@ def _checked_arguments(
             checked = check(arguments)
     except (ValueError, TypeError) as e:
         raise UserError(f'The capability policy does not allow the arguments of capability {name!r}: {e}') from e
+    # Checked again as the capability will get it: a check can turn bytes or another value into a template.
+    if _has_template(checked):
+        raise UserError(
+            f'Capability {name!r} has a `{{{{ ... }}}}` template in its checked arguments, which is not allowed.'
+        )
     return CapabilitySpec.model_construct(name=spec.name, arguments=checked)
 
 
@@ -420,11 +419,7 @@ _STRICT_BUILT_INS = (
     'BatchModelRequests',
     'Caching',
     'Citations',
-    'FileUnderstanding',
-    'ImageGeneration',
     'IncludeToolReturnSchemas',
-    'MCP',
-    'ModelFallback',
     'NativeCompaction',
     'PrefixTools',
     'RaiseContentFilterError',
@@ -434,7 +429,6 @@ _STRICT_BUILT_INS = (
     'Thinking',
     'ToolSearch',
     'WebSearch',
-    'XSearch',
 )
 """The built-in capabilities `CapabilityPolicy.strict()` allows."""
 
@@ -464,47 +458,14 @@ def _target_pattern(pattern: str) -> re.Pattern[str]:
 def _has_template(value: Any) -> bool:
     if isinstance(value, str):
         return '{{' in value
+    if isinstance(value, bytes):
+        # YAML's `!!binary` gives bytes, which a `str` field decodes.
+        return b'{{' in value
     if isinstance(value, Mapping):
         return any(_has_template(item) for item in cast(Mapping[Any, Any], value).values())
     if isinstance(value, list | tuple):
         return any(_has_template(item) for item in cast(Sequence[Any], value))
     return False
-
-
-class _PublicMCPArguments(BaseModel):
-    """`MCP`'s spec arguments, as [`CapabilityPolicy.strict`][pydantic_ai.agent.CapabilityPolicy.strict] allows them."""
-
-    model_config = ConfigDict(extra='allow')
-
-    url: str
-    # Not an `MCPServerTool`, which would hand the provider a server URL of its own, unchecked.
-    native: bool = False
-    local: bool | None = None
-
-    @field_validator('url')
-    @classmethod
-    def _public_https(cls, url: str) -> str:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != 'https' or not parsed.hostname:
-            raise ValueError(f'`url` must be an `https` URL, not {url!r}')
-        try:
-            # As the HTTP client reads it: `127。0。0。1` is `127.0.0.1`, and `localhost.` is `localhost`.
-            host = parsed.hostname.encode('idna').decode('ascii').rstrip('.').lower()
-        except UnicodeError as e:
-            raise ValueError(f'`url` has a host that is not a valid hostname: {url!r}') from e
-        if host == 'localhost' or host.endswith('.localhost'):
-            raise ValueError(f'`url` must not point at `localhost`: {url!r}')
-        try:
-            # Every IPv4 spelling a resolver reads, like `127.1` or `0x7f.1`, as the dotted address.
-            host = str(ipaddress.IPv4Address(socket.inet_aton(host)))
-        except OSError:
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                return url
-        if is_private_ip(host) or is_cloud_metadata_ip(host):
-            raise ValueError(f'`url` must not point at a private address: {url!r}')
-        return url
 
 
 @dataclass(frozen=True)
