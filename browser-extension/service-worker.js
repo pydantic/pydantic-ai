@@ -305,9 +305,14 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
-// popup.js asks for the status each second while it's open
+// popup.js asks for the status each second while it's open, and to look for the relay now when its button is
+// clicked, rather than at the next retry, which can be 30 seconds away
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
-  if (message?.type === 'status') {
+  if (message?.type === 'connect') {
+    retry = RETRY_FIRST;
+    connect();
+  }
+  if (message?.type === 'status' || message?.type === 'connect') {
     reply({state: relayReady ? 'connected' : port ? 'connecting' : 'disconnected', clients: clients.size, lastError});
   }
 });

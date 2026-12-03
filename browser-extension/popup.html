@@ -39,11 +39,12 @@
       margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--code);
       font: 11px/1.6 ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
     }
-    .command button {
+    button {
       padding: 1px 8px; font: inherit; font-size: 11px; color: inherit; cursor: pointer;
       background: transparent; border: 1px solid var(--line); border-radius: 6px;
     }
-    .command button:hover { border-color: var(--muted); }
+    button:hover { border-color: var(--muted); }
+    #check { margin-left: auto; font-weight: 400; }
     .or { margin: 6px 0 -4px; text-align: center; color: var(--muted); font-size: 12px; }
     footer {
       display: flex; justify-content: space-between; margin-top: 14px; padding-top: 10px;
@@ -55,7 +56,9 @@
 </head>
 <body>
   <header><img src="icons/icon-32.png" alt="">Pydantic AI Browser Control</header>
-  <div id="status" class="status"><span class="dot"></span><span id="state">Checking…</span></div>
+  <div id="status" class="status"><span class="dot"></span><span id="state">Checking…</span>
+    <button id="check" type="button" hidden>Check for relay</button>
+  </div>
   <p id="detail" class="detail"></p>
   <div id="commands" hidden>
     <div class="command">

@@ -27,6 +27,8 @@ It works in Chrome, Chromium, Edge, Brave, Arc and Vivaldi (version 125 or later
 
 Either of the first two steps can come first: the extension retries starting the relay, backing off to every 30
 seconds. Click the extension's toolbar button to see whether it is connected, and how many agents are using it.
+While it is not connected, the window shows the command that registers the relay with this browser, and a
+"Check for relay" button that looks for it at once.
 
 Each run opens a tab of its own and closes it when the run ends. While a tab is attached, the browser shows
 "Pydantic AI Browser Control started debugging this browser"; pressing Cancel there detaches it, and the agent's

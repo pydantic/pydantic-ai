@@ -51,10 +51,11 @@ async function showCommand() {
   }
 }
 
-async function refresh() {
+// Shows the status. `type` is 'status', or 'connect' to have the service worker look for the relay first.
+async function refresh(type = 'status') {
   let status;
   try {
-    status = await chrome.runtime.sendMessage({type: 'status'});
+    status = await chrome.runtime.sendMessage({type});
   } catch {
     status = {state: 'connecting', clients: 0, lastError: null};
   }
@@ -62,10 +63,12 @@ async function refresh() {
   document.getElementById('state').textContent = STATES[status.state];
   document.getElementById('detail').textContent = describe(status);
   document.getElementById('commands').hidden = !unregistered(status);
+  document.getElementById('check').hidden = status.state !== 'disconnected';
 }
 
 document.getElementById('version').textContent = `v${chrome.runtime.getManifest().version}`;
 document.getElementById('docs').href = DOCS;
 showCommand();
+document.getElementById('check').addEventListener('click', () => refresh('connect'));
 refresh();
 setInterval(refresh, 1000);
