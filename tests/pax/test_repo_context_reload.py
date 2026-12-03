@@ -15,6 +15,7 @@ from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.session import global_files_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.menus.system_prompt_menu import sent_instructions
@@ -120,3 +121,43 @@ async def test_the_full_system_prompt_shows_an_appended_instruction_change(tmp_p
     assert sent is not None
     assert 'Rule one.' in sent, 'the instructions as sent come first'
     assert sent.index('Rule one.') < sent.index('Rule two.')
+
+
+async def test_untrusted_folder_loads_global_files_as_operator_and_detects_reload(tmp_path: Path) -> None:
+    """User-global files stay at `'operator'` authority in an untrusted folder, while repo files stay untrusted."""
+    home = Path.home()
+    claude = home / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Never run pytest locally.\n')
+
+    shell, _ = await _shell(tmp_path, trusted=False)
+    assert NOTICE not in await _turn(shell, 'first')
+    sent = sent_instructions(shell.session.messages)
+    assert sent is not None
+    assert 'Never run pytest locally.' in sent
+    assert 'Rule one.' not in sent
+    assert 'Repository rule one.' not in sent
+
+    claude.write_text('Never run pyright locally either.\n')
+    assert NOTICE in await _turn(shell, 'second')
+
+    # Live `/set repo_context.global_file_paths` updates the session's active global files for the next prompt.
+    shell.context.set_setting(['repo_context.global_file_paths', '[]'])
+    assert shell.session.global_instruction_files() == ()
+
+    # Re-enabling global_file_paths restores them, and disabling `repo_context` stops granting `'operator'` authority.
+    shell.context.set_setting(['repo_context.global_file_paths', '["~/.claude/CLAUDE.md"]'])
+    assert shell.session.global_instruction_files() == ('~/.claude/CLAUDE.md',)
+    await shell.loader.disable('repo_context')
+    assert shell.session.global_instruction_files() == ()
+
+
+def test_global_files_authority_skips_ancestors(tmp_path: Path) -> None:
+    home = tmp_path / 'home'
+    repo = home / 'code' / 'repo'
+    repo.mkdir(parents=True)
+    claude = home / '.claude' / 'CLAUDE.md'
+
+    assert global_files_authority([], working_dir=repo) is None
+    assert global_files_authority([str(home), str(repo)], working_dir=repo) is None
+    assert global_files_authority([str(home), str(claude)], working_dir=repo) == {str(claude): 'operator'}

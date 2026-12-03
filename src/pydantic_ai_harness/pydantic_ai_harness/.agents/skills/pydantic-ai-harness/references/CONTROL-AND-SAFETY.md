@@ -29,7 +29,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
 | Cap USD or tokens per day/month/run, per tenant, across workers | `SpendLimits(budgets=[Budget(...)])` |
-| Cap tokens/cost for one run only | core `UsageLimits` (no harness capability needed) |
+| Cap tokens/cost for one run, or for a conversation whose runs carry its usage with `conversation=` | core `UsageLimits` (no harness capability needed) |
 | Tell the model how much of its usage limits and spend budgets is left, every request | `ReportRemainingBudget(spend_limits=...)` |
 | Let the model ask the user multiple-choice questions and wait | `AskUser(answerer=...)` |
 | Counter instruction fade in long runs, cache-safe | `SystemReminders` |
@@ -634,8 +634,8 @@ print(agent.run_sync('Set up storage').output)
   and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
-  which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
-  `AskUserRequestedEvent` isn't emitted there); journaled on Prefect
+  which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
+  immediately, so `AskUserRequestedEvent` isn't emitted there); journaled on Prefect
   (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
   `pydantic_ai.durable_exec.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
   its own process); on DBOS the engine refuses it with `UserError`
@@ -1163,6 +1163,7 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 - With tool output, it sets `tool_choice=ToolOrOutput(function_tools=[])`, which sends only the output
   tools, so a structured result can still be given; otherwise `tool_choice='none'` (text, native and
   prompted output answer in text). Anthropic caches messages per `tool_choice`.
+- Two on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win; one passed to a run replaces the agent's. Pass a distinct `id` to keep them apart.
 - List it after capabilities that spend from the run's usage before a request, so it sees what they spent.
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import tempfile
 import warnings
 from collections.abc import Callable
@@ -34,11 +35,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs
+from pydantic_ai import Agent, BinaryContent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs, Toolset
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     Advisor,
     AnnounceCurrentTime,
@@ -102,6 +105,7 @@ from pydantic_ai_harness import (
     TrajectoryJudge,
     WarnNearLimits,
     WorkLog,
+    WrapUpAtLimits,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
@@ -151,6 +155,7 @@ from ._mcp_server import MCPServer
 from .computer_use.display_fakes import ScreenProvider
 
 if TYPE_CHECKING:
+    from pydantic_ai_harness.convert_files import ConvertFiles
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandbox
 
 
@@ -198,6 +203,31 @@ def _workspace_steps(calls: int) -> tuple[str, ...]:
 def _workspace(build: Callable[[], AbstractCapability[None]]) -> Fixture:
     """The capability plus a local workspace in the test's directory, for capabilities that need one."""
     return lambda tmp_path: [build(), LocalWorkspace(tmp_path)]
+
+
+def _convert_files_pair() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return ConvertFiles[None](max_cached=1), ConvertFiles[None](max_cached=2)
+
+
+def _check_convert_files(merged: ConvertFiles[None]) -> None:
+    assert merged.max_cached == 2
+
+
+def snapshot() -> BinaryContent:
+    """A BMP, an image type the case's model profile leaves out."""
+    from PIL import Image
+
+    output = io.BytesIO()
+    Image.new('RGB', (8, 8), (200, 30, 30)).save(output, format='BMP')
+    return BinaryContent(output.getvalue(), media_type='image/bmp')
+
+
+def _convert_files(_: Path) -> list[AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return [ConvertFiles[None](), Toolset(FunctionToolset([snapshot], id='snapshot'))]
 
 
 def _repo_context(tmp_path: Path) -> list[AbstractCapability[None]]:
@@ -344,6 +374,11 @@ def _check_spend_limits(merged: SpendLimits[None]) -> None:
 
 def _check_step_persistence(merged: StepPersistence[None]) -> None:
     assert merged.agent_name == 'second'
+
+
+def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
+    assert (merged.prompt, merged.timeout_margin) == ('second', 30.0)
+    assert merged._authority_ceiling == 'none'  # pyright: ignore[reportPrivateUsage]
 
 
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
@@ -540,8 +575,14 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning.read_plan',
                     'capability__planning.read_plan',
                 ),
+                temporal=(
+                    'capability__planning__read_plan',
+                    'toolset__planning__call_tool',
+                    'capability__planning__read_plan',
+                    'toolset__planning__call_tool',
+                    'capability__planning__read_plan',
+                ),
                 requests=('plan.set_items', 'plan.add_item'),
-                # Its run fails under Temporal (`DURABLE_TEMPORAL` exempts it, #7971), so nothing is recorded there.
             ),
         ),
     ),
@@ -551,6 +592,16 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
             _check_spend_limits,
         )
+    ),
+    'WrapUpAtLimits': CapabilityCase(
+        Combines(
+            'one wrap-up prompt per final request; two would each add their own',
+            lambda: (
+                WrapUpAtLimits[None](prompt='first', timeout_margin=30.0).with_authority('none'),
+                WrapUpAtLimits[None](prompt='second', timeout_margin=10.0),
+            ),
+            _check_wrap_up_at_limits,
+        ),
     ),
     'StepPersistence': CapabilityCase(
         Combines(
@@ -774,6 +825,25 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (LabelCrossModelHistory[None](notice='first'), LabelCrossModelHistory[None](notice='second')),
             _check_label_cross_model_history,
         )
+    ),
+    'ConvertFiles': CapabilityCase(
+        Combines(
+            'one conversion policy per agent; two would convert the same image twice',
+            _convert_files_pair,
+            _check_convert_files,
+        ),
+        requires='pillow_heif',
+        calls=Calls(
+            (('snapshot', {}),),
+            _convert_files,
+            durable_steps=DurableSteps(
+                dbos=('capability__convert_files.convert',),
+                temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
+            ),
+            model_profile=ModelProfile(
+                supported_image_media_types=frozenset({'image/jpeg', 'image/png'}), supports_image_input=True
+            ),
+        ),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'RepairToolArguments': CapabilityCase(
@@ -1007,9 +1077,6 @@ CASES: dict[str, CapabilityCase] = {
             LocalWorkspace(tmp_path),
         ],
     ),
-    'WrapUpAtLimits': CapabilityCase(
-        Anonymous('only hooks; several on one agent each add their prompt to the final request')
-    ),
     'RenderWorkflows': CapabilityCase(
         Rejected('Only one durability capability can be attached to an agent.'),
         build=Unbuildable('Durable engine: needs a Render Workflows app.'),
@@ -1152,7 +1219,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_pyai_docs', {'topic': 'hooks'}),),
             _pydantic_ai_docs,
-            # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+            # Temporal refuses the toolset its `for_run` copy builds (`DURABLE_TEMPORAL` exempts it), so it records
+            # nothing there.
             durable_steps=DurableSteps(dbos=_workspace_steps(2)),
         ),
     ),
@@ -1263,8 +1331,8 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it). Only the browser-use CI job installs
-        # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
+        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
+        # this case in CI (`DURABLE_TEMPORAL` exempts it).
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
