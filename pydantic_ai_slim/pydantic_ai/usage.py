@@ -549,7 +549,9 @@ class UsageLimits:
     """Limits on model usage.
 
     The request count is tracked by Pydantic AI, and the request limit is checked at the start of each step of the
-    agent loop. Token counts are provided in responses from the model, and the token limits are checked after each response.
+    agent loop. Token counts are provided in responses from the model: response-token limits are checked after each
+    response, and output usage carried into the next request is also checked against the output-token limit before
+    the request.
 
     The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage
     the run carries in. A run given `conversation=` or `usage=` counts on from that usage, so the limits cover the
@@ -645,6 +647,12 @@ class UsageLimits:
         if self.input_tokens_limit is not None and input_tokens > self.input_tokens_limit:
             raise UsageLimitExceeded(
                 f'The next request would exceed the input_tokens_limit of {self.input_tokens_limit} ({input_tokens=})'
+            )
+
+        output_tokens = usage.output_tokens
+        if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
+            raise UsageLimitExceeded(
+                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
             )
 
         total_tokens = usage.total_tokens

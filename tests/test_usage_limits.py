@@ -73,6 +73,36 @@ def test_response_token_limit() -> None:
         test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5))
 
 
+def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
+    test_agent = Agent(TestModel(custom_output_text='This response exceeds the response tokens limit by a few!'))
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        test_agent.run_sync(
+            'Hello',
+            usage_limits=UsageLimits(output_tokens_limit=5),
+            usage=RunUsage(output_tokens=11),
+        )
+
+
+def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
+    delegate_agent = Agent(TestModel(custom_output_text='this response has more than five tokens!'))
+    parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))
+
+    @parent_agent.tool
+    async def delegate(ctx: RunContext[None]) -> str:
+        await delegate_agent.run('go', usage=ctx.usage)
+        return 'delegated'
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=9)'),
+    ):
+        parent_agent.run_sync('go', usage_limits=UsageLimits(output_tokens_limit=5))
+
+
 def test_total_token_limit() -> None:
     test_agent = Agent(TestModel(custom_output_text='This utilizes 4 tokens!'))
 
