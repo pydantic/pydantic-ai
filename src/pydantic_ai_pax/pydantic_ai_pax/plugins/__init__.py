@@ -54,6 +54,7 @@ _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
+ConversationDeletedReason = Literal['deleted', 'reused']
 
 
 class Conversation(Protocol):
@@ -69,6 +70,11 @@ class Conversation(Protocol):
     @property
     def title(self) -> str | None:
         """The conversation's title; `None` until its first prompt is saved."""
+        ...
+
+    @property
+    def model(self) -> Model | str | None:
+        """The model configured for this conversation, or `None` for the agent default."""
         ...
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -142,14 +148,16 @@ class SessionCatalog(Protocol):
         limit: int = 200,
         archived: bool | None = False,
         order_by: ConversationOrder = 'updated_at',
+        backfill_names: bool = True,
     ) -> list[ConversationSummary]:
         """Saved conversations from every directory, newest first, matching `query` when it is not empty.
 
         Newest means most recently active, or with `order_by='created_at'` most recently created, so the
         conversations listed do not change as older ones are used again.
         Archived ones are left out unless `archived` is `True`, which lists only them, or `None`, which lists both.
-        As when `/resume` opens, the newest untitled ones are queued for background naming, which
-        calls the naming model when `sessions.naming` is on, so poll it no more often than a person would look.
+        When `backfill_names` is `True` (the default), the newest untitled ones are queued for background
+        naming as when `/resume` opens, calling the naming model when `sessions.naming` is on (pass
+        `backfill_names=False` for background reads that do not display titles).
         Without `sessions.naming_model` or a saved `sessions.naming true`, only those held with the current model
         are named.
         """
@@ -168,7 +176,10 @@ class SessionCatalog(Protocol):
         ...
 
     async def delete(self, conversation_id: str) -> None:
-        """Delete a saved conversation; raises `ValueError` for the current one or one running elsewhere."""
+        """Delete a saved conversation; raises `ValueError` for the current one or one running elsewhere.
+
+        Plugins hear `on_conversation_deleted` once it is deleted.
+        """
         ...
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
@@ -683,6 +694,20 @@ class ConversationChanged:
     """`None` until the conversation's first prompt is saved."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class ConversationDeleted:
+    """A saved conversation was deleted, or a new conversation claimed an explicit unused ID.
+
+    `reason` is `'deleted'` after a delete in `/resume` (once the browser closes) or `host.sessions.delete`,
+    and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an explicit ID claims an unused ID
+    that may still hold stale plugin state from a conversation deleted outside Pax.
+    """
+
+    conversation_id: str
+    reason: ConversationDeletedReason = 'deleted'
+    """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
+
+
 @dataclass(kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
@@ -943,6 +968,7 @@ HostEvent = (
     | TurnStart
     | TurnEnd
     | ConversationChanged
+    | ConversationDeleted
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1461,6 +1487,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         """The shell switched conversations, or the current one got a new title."""
 
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1510,6 +1539,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnStart: 'on_turn_start',
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
+    ConversationDeleted: 'on_conversation_deleted',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',

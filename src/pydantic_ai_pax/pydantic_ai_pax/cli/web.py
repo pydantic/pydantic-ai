@@ -185,7 +185,11 @@ async def _serve_web(
             notice = ''
             if resume is not None or session_id is not None:
                 notice = await shell.sessions.start(
-                    resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                    resume=resume,
+                    resume_from=resume_from,
+                    session_id=session_id,
+                    fork=fork_session,
+                    defer_notify=True,
                 )
             await shell.loader.load_all()
             if _loaded_web(shell.loader) is None:
@@ -194,8 +198,8 @@ async def _serve_web(
             assert web is not None, 'a failed load raises'
             # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
             web.own_agent = own_agent
-            if resume is not None:
-                shell.session.record_resumed()
+            # Now that observability has subscribed and plugins have loaded.
+            await shell.sessions.finish_start()
             if notice:
                 console.print(notice, markup=False)
             # Before the page is reachable, so a browser opening a session at once finds Pax serving them.
