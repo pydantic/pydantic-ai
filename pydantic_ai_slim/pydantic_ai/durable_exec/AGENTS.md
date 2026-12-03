@@ -27,6 +27,12 @@ Choose the backend tier from the engine SDK's execution model:
   the five model operations during agent assembly, so `registrations()` is complete before worker
   start; pass the collected registrations to the engine SDK when creating the worker.
 
+If user code can open its own durable unit around tool code in the same process (a DBOS step via
+`DBOS.step_id`, a Prefect task via `TaskRunContext`), override `in_durable_unit` to detect it, as the
+DBOS and Prefect capabilities do. `RunContext.submit_output()` refuses inside a unit, because replaying
+the unit's recorded result wouldn't submit the output again; a unit the capability can't see would
+lose the submission on recovery.
+
 When durable units can run in another process (Temporal activities, Render child tasks), give the
 backend a `ParameterTransports` subclass that moves the public `*Params` types across the boundary,
 and serialize and rebuild their `RunContext` with `DurableRunContext` (subclass it for
@@ -39,6 +45,13 @@ toolset lifecycles, tool-call result upgrade policy, discovery policy, sequentia
 tool config key, and cancellation-token policy deliberately. Use `IDENTITY_CODEC` when the engine SDK serializes Python values
 itself. Use `JSON_CODEC` when the integration must reduce values to JSON-compatible payloads before
 journaling them.
+
+Override `durable_sleep` with the engine's durable timer, so the waits between polls of a background
+response or a batch hold no process and recovery doesn't repeat them. If the timer suspends the
+container by raising, list that error in `engine_spec.control_flow_error_types`, so the job being
+waited on is left running for the replayed run. An engine without a durable timer doesn't override
+it and keeps plain in-process sleeps: say so in its docs, with what it costs (the process stays up,
+recovery waits again).
 
 Persisted operation names are compatibility data, independent of Python class names. Prefer
 `JournalOperationNamer` when its convention fits. Otherwise implement `DurableOperationNamer` and
@@ -115,6 +128,21 @@ generator and the manifest from the base branch, never the pull request's copies
 either takes effect only once merged. To list the touched entries yourself, run
 `uv run python scripts/durable_exec_contract.py --touched <owner/repo> <pr> <base sha> <head sha>`.
 
+A durable-exec reviewer with write access signs off by commenting the marker line that
+`uv run python scripts/durable_exec_contract.py --signoff-marker <owner/repo> <pr> <base sha> <head sha>`
+prints, on a line of its own, and removing the label. Run it from a checkout of the current base
+branch, with that branch's tip as `<base sha>`, so it uses the manifest the label job uses, and with
+the head you reviewed as `<head sha>`: it refuses when that is not the pull request's current head.
+The label then stays off until the pull request's own added or removed lines in the core files whose
+gating entries it touches change, or a newer marker comment by a user with write access carries
+another fingerprint. Merging the base branch in does not bring it back, unless a manifest change
+there gives a core file the pull request changes its first touched gating entry or takes away its
+last, which changes the set of files fingerprinted. The fingerprint covers the
+text and order of those lines, not where they are, so moving a changed line to another definition in
+the same file keeps it. A core file GitHub shows no patch for cannot be signed off. A push that lands
+while the label job checks the previous one can bring the label back: remove it again, and the next
+push's run checks the fingerprint again.
+
 `tests/durable_exec/test_durable_exec_contract_manifest.py` fails when the manifest is stale.
 Regenerate it with `uv run python scripts/durable_exec_contract.py --write` and commit the diff.
 Read the diff: a new entry is a new dependency an engine took on core.
@@ -122,9 +150,8 @@ Read the diff: a new entry is a new dependency an engine took on core.
 `tests/durable_exec/test_workflow_side_determinism.py` fails when a module in its workflow-side set
 directly calls a clock, a random source, a sleep, a thread, a task-completion wait, an environment
 read or I/O that its `_DENYLIST` names. Prefer the replay-safe alternative the durability capability
-supplies. For a delay, await `_agent_graph_sleep`, which Temporal and DBOS route through
-`set_agent_graph_sleep` (Prefect and the Harness engines do not yet:
-[#11178](https://github.com/pydantic/pydantic-ai/issues/11178)). When the call is safe, mark it
+supplies. For a delay, await `_agent_graph_sleep`, which `BaseDurabilityCapability.wrap_run` routes
+through `set_agent_graph_sleep` to the engine's `durable_sleep`. When the call is safe, mark it
 with `# workflow-nondeterminism-ok: <reason>` and name why replay cannot diverge. The test
 docstring is the reference for the workflow-side modules, the pragma rules, and what the test does
 not see, which needs a workflow-level test.

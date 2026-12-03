@@ -347,7 +347,7 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.stav import StavProvider
 
 model = OpenAIResponsesModel(
-    'openai/gpt-5-mini',
+    'openai/gpt-6.1-terra',
     provider=StavProvider(api_key='your-stav-api-key', region='eea'),
 )
 agent = Agent(model)
@@ -531,9 +531,13 @@ WaveSpeed names models `<vendor>/<model>`, so each model gets the profile of its
 
 When an OpenAI-compatible API returns a `finish_reason` outside the five that OpenAI defines, `OpenAIChatModel` keeps the response, gives it a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `None`, and keeps the raw value in [`provider_details['finish_reason']`][pydantic_ai.messages.ModelResponse.provider_details].
 
-## Streamed usage
+## Gemini usage
 
-Chat Completions streams normally report usage once, on the last chunk, and [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] adds up whatever the chunks report. Gemini's OpenAI-compatible endpoint instead repeats its running totals on every chunk, so [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sets [`openai_chat_streaming_repeats_usage_totals`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_streaming_repeats_usage_totals] for `gemini*` model names, and each chunk's usage replaces the last. This also applies through a custom `base_url`. A server that serves these names and reports per-chunk deltas turns it off with `openai_chat_streaming_repeats_usage_totals=False` in the model's [profile](overview.md#models-and-providers).
+Chat Completions streams normally report usage once, on the last chunk, and [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] adds up whatever the chunks report. Gemini's OpenAI-compatible endpoint instead repeats its running totals on every chunk, so [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sets [`openai_chat_streaming_repeats_usage_totals`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_streaming_repeats_usage_totals] for `gemini*` model names, and each chunk's usage replaces the last.
+
+Chat Completions also counts reasoning tokens in `completion_tokens`. Gemini's endpoint leaves its thinking tokens out of `completion_tokens` and counts them only in `total_tokens`: with thinking turned off, `total_tokens` is exactly `prompt_tokens + completion_tokens`. `OpenAIProvider` therefore sets [`openai_chat_completion_tokens_omit_reasoning`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_completion_tokens_omit_reasoning] for the same names. When a response's or chunk's `usage` has no `completion_tokens_details`, the amount by which `total_tokens` exceeds `prompt_tokens + completion_tokens` then counts as output and reasoning tokens.
+
+Both flags also apply through a custom `base_url`. A server that serves these names turns a flag off in the model's [profile](overview.md#models-and-providers): `openai_chat_streaming_repeats_usage_totals=False` when it reports per-chunk deltas, and `openai_chat_completion_tokens_omit_reasoning=False` when its `total_tokens` counts anything besides input, output and thinking tokens.
 
 ## Response data Pydantic AI doesn't map
 
@@ -638,9 +642,11 @@ Some OpenAI-compatible APIs can close a Chat Completions stream cleanly without 
 reason, it gets a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `'stop'`. If your provider guarantees that complete
 streams include a finish reason, set
 [`openai_chat_streaming_requires_finish_reason=True`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_streaming_requires_finish_reason]
-in the model profile. Pydantic AI will then raise [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError]
-when the stream reaches EOF without one. The option defaults to `False` because some compatible APIs
-do not guarantee the field.
+in the model profile. Pydantic AI will then treat a stream that reaches EOF without one as cut off, and raise
+[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] with `phase='read'`, the error a dropped
+stream raises. Like any transient error, [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] retries
+it and [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falls back on it when the stream ended before any of
+its output reached you. The option defaults to `False` because some compatible APIs do not guarantee the field.
 
 ### Tool call IDs that repeat across responses
 

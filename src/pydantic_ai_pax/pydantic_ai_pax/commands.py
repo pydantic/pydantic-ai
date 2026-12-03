@@ -3,7 +3,7 @@
 import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -28,7 +28,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS
 from pydantic_ai_pax.ui.rendering.theme import names as theme_names
@@ -100,7 +100,7 @@ class Command:
     live: bool = False
     """Keep the editor live while the handler runs, as it is during a turn.
 
-    The working spinner shows, Esc or Ctrl-C cancels, and Enter queues a follow-up. Only for
+    The working spinner shows, Esc or Ctrl+C cancels, and Enter queues a follow-up. Only for
     handlers that may take a while and only print through the console: one that reads keys or
     opens a menu needs the suspended editor every other command gets.
     """
@@ -388,12 +388,33 @@ def added_plugin(args: list[str]) -> PluginSettings:
     return PluginSettings(id=args[1], factory=args[2], settings=settings)
 
 
-def plugins_command(store: SettingsStore, args: list[str]) -> str:
-    """`pax plugins`: list plugin declarations without importing plugins; only `/plugins` changes them."""
+def plugins_command(
+    store: SettingsStore,
+    args: list[str],
+    *,
+    builtin: Sequence[PluginSettings] = (),
+    project: Sequence[PluginSettings] = (),
+) -> str:
+    """`pax plugins`: list what a session would see, without importing plugins; only `/plugins` changes them.
+
+    That is the saved declarations, the drop-in files, and the `project` and `builtin` ones they override.
+    """
     match args:
         case [] | ['list']:
+            from rich.console import Console
+
+            from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+            from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+            process = ProcessPlugins[None](store=store, builtin=builtin)
+            pinned = canonical_plugin_declarations(project)
+            entries = process.declared_entries(pinned, console=Console(stderr=True))
             return (
-                '\n'.join(f'{p.id}: {p.factory} ({"enabled" if p.enabled else "disabled"})' for p in store.plugins())
+                '\n'.join(
+                    f'{terminal_text(e.name, keep="")}: {terminal_text(e.source, keep="")} '
+                    f'({"enabled" if e.declaration.enabled else "disabled"})'
+                    for e in entries
+                )
                 or 'No plugins.'
             )
         case ['add' | 'enable' | 'disable' | 'remove', *_]:

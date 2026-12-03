@@ -14,11 +14,6 @@ Pax groups its shell implementation into `cli/`, `config/`, `runtime/`,
 continue importing `PluginHost` from `pydantic_ai_pax.plugins` and `Command`
 from `pydantic_ai_pax.commands`.
 
-The package was `pydantic-clai2`. Plugins that import `pydantic_clai2.plugins` or
-`pydantic_clai2.commands` load only while the `pydantic-clai2` package is installed,
-which aliases them with a `DeprecationWarning` that `pax` does not show. Under
-`pydantic-ai-pax` alone, change those imports to `pydantic_ai_pax`.
-
 ## Startup
 
 `pax --help` parses arguments without loading the agent or plugins. Interactive
@@ -29,6 +24,24 @@ for the rest of those imports. Enabled plugins still load before the first promp
 their initialization contributes to startup time.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for
 completion. Copilot requests use your saved login through the lazy provider resolver.
+
+Once enabled plugins have loaded, the terminal prints a line for each loaded
+plugin Pax doesn't ship (a drop-in, installed, or project plugin; a declaration of
+a built-in's factory counts as shipped), naming the function tools its capabilities give the model:
+`Plugin scanner: tools port_scan, whois`. Pax reads the names without running
+anything, so when it can't tell all of them before a run it prints the plugin's
+`/plugins` summary instead, such as `1 capability`, rather than a list missing some:
+when any capability or toolset is a function built per run, a toolset isn't a
+`FunctionToolset` (an MCP server's tools aren't known until a run), a toolset sits
+under a wrapper toolset that can rename its tools (`prefixed()`, `renamed()`), a
+capability's `get_toolset` raises before `for_agent` binds it, or the plugin declares
+no function tools. A `get_toolset` that raises never fails the launch.
+
+`pax --minimal`, or `chat(only_plugins=...)`, loads only the plugins it names for
+that launch. Every other plugin counts as disabled until the process ends, so yours
+may be held off although it is enabled; nothing is saved for it. `/plugins enable
+NAME` loads it for the rest of the launch, saving nothing when only the launch held
+it off, and `/plugins add` loads a new one.
 
 ## Connect MCP servers
 
@@ -84,9 +97,10 @@ separately.
   loopback callback, behind a waiting screen that Esc cancels. Connecting never
   opens the browser. A server that is not signed in shows as `error` with
   `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on
-  without it. The access and refresh tokens and the registered client go to your
-  OS keyring (the `mcp-NAME` entry under `pydantic-clai2`, or a private
-  `credentials-mcp-NAME.json` when no keyring exists), so restarting Pax reuses
+  without it. The access and refresh tokens and the registered client are saved
+  encrypted in `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring
+  (service `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when no
+  keyring exists, so restarting Pax reuses
   or refreshes them instead of signing in again. Tokens belong to the URL they
   were issued for: after changing the URL, sign in again. OAuth needs `https`,
   except for loopback servers.
@@ -127,7 +141,7 @@ are rejected; configure the final endpoint URL.
 ### Where servers are stored
 
 `/mcp install` and `/mcp edit` write `mcp.json` in the Pax config folder
-(`~/.config/pydantic-clai2/`, or under `$XDG_CONFIG_HOME`). The file is created
+(`~/.config/pydantic-ai-pax/`, or under `$XDG_CONFIG_HOME`). The file is created
 readable only by you. Do not put secrets in it: write `$VAR` or `${VAR}` in an
 `env` or `headers` value and Pax fills it from its own environment when it
 connects, so the file holds only the reference; a server whose variable is
@@ -310,7 +324,7 @@ Pydantic AI device-flow implementation until its release.
 Login prints a code and `https://github.com/login/device`, then starts polling.
 Open the link on this or another device and approve only your own session's code.
 Pax does not launch a browser, so a text browser cannot block login or take over
-an SSH terminal. Ctrl-C stops polling; GitHub controls expiry. There is no localhost callback.
+an SSH terminal. Ctrl+C stops polling; GitHub controls expiry. There is no localhost callback.
 GitHub authorization does not establish Copilot access: login and the menu query
 your account's catalog and keep only picker-enabled `/chat/completions` models.
 The shared model menu includes details and `Ctrl+S` settings. Subscription and
@@ -356,7 +370,9 @@ plugin remains enabled by default and is not automatically disabled inside herdr
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you
 prefer herdr's alerts.
 
-Reports use the source `pax`. Persisted sessions report their stable
+Reports use the source `pax`, and herdr shows the agent as `pax`, also when it
+runs as the deprecated `clai2` command. Releases before this one reported both
+as `clai2`. Persisted sessions report their stable
 conversation ID and SQLite database path, not a per-run ID, along with the
 command herdr (0.9.2 or later) runs to restore the pane after a herdr server
 restart:
@@ -376,10 +392,31 @@ persistence still report state and token metadata.
 Metadata has a 24-hour TTL and reports `$model`, `$tokens` (retained-history
 input plus output tokens), and `$context` (percentage from the compaction
 plugin's context events; cleared with JSON null when unknown so a prior turn's
-value does not linger). Add those fields to your herdr
-sidebar's `rows_by_agent.clai2` configuration to display them. No prompts,
-answers, or tool contents are sent; session IDs, database paths, and conversation
-titles are sent to the local herdr socket.
+value does not linger). To display them, add them to the `rows` of your herdr
+sidebar, which agents that report themselves use:
+
+```toml
+[ui.sidebar.agents]
+rows = [
+  ["state_icon", "agent", "$model"],
+  ["$tokens", "$context"],
+  ["workspace", "tab"],
+]
+```
+
+Herdr's `rows_by_agent` accepts only the agents herdr detects itself, and it
+rejects the whole configuration file for any other key, such as `pax` or
+`clai2`. If you followed earlier advice to add a `rows_by_agent.clai2` table,
+herdr has been using its default settings since; move those rows to `rows`
+(`herdr config check` shows the error). No prompts, answers, or tool contents
+are sent; session IDs, database paths, and conversation titles are sent to the
+local herdr socket.
+
+A distribution of Pax that ships under its own name replaces
+`pydantic_ai_pax.cli.install.agent_name` to have herdr show that name, as it
+replaces `command_name` for the resume command. Replace it everywhere it was
+imported, or before the herdr plugin loads. The source stays `pax`: it names
+this integration, not the agent.
 
 The pane title follows the persisted conversation title, including background
 naming and manual renames in `/resume`, as `on_conversation_changed` reports
@@ -431,8 +468,8 @@ Other approval prompts are not tracked. The file is removed when
 Pax exits; AoE removes the directory when it stops the session.
 
 **Conversation.** The current conversation ID goes to `session_id` beside the status
-file, and to `$XDG_STATE_HOME/pydantic-clai2/aoe/<id>` (default
-`~/.local/state/pydantic-clai2/aoe/<id>`, mode 0600). When AoE restarts the session,
+file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
+`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600). When AoE restarts the session,
 Pax starts empty, so the plugin resumes the conversation recorded there and shows its
 history, as `/resume ID` does; `--resume`,
 `--continue` when it finds a session, `--session-id`, and `--fork-session` take precedence
@@ -501,7 +538,7 @@ the table under the `hooks` key of its `.clai/settings.json`:
       {"tools": ["write_file", "edit_file"], "command": ["uv", "run", "ruff", "format", "--", "{path}"]}
     ],
     "turn_end": [
-      {"command": ["notify-send", "clai2", "turn finished"]}
+      {"command": ["notify-send", "pax", "turn finished"]}
     ]
   }
 }
@@ -621,8 +658,8 @@ or a pasted secret, so with `include_content: false`, the default, these records
 failures, keep only the exception's type in their `exception` event, as agent spans do.
 
 Credentials are read from `LOGFIRE_TOKEN` or the SDK's `logfire_credentials.json`
-in `$XDG_CONFIG_HOME/pydantic-clai2/logfire/`, defaulting to
-`~/.config/pydantic-clai2/logfire/`. SDK configuration is read only from that user
+in `$XDG_CONFIG_HOME/pydantic-ai-pax/logfire/`, defaulting to
+`~/.config/pydantic-ai-pax/logfire/`. SDK configuration is read only from that user
 directory too. Repository-local configuration/credentials and the SDK's
 `LOGFIRE_CONFIG_DIR`/`LOGFIRE_CREDENTIALS_DIR` overrides are ignored. Relative
 `XDG_CONFIG_HOME` values fall back to `~/.config`. A checkout cannot select the
@@ -659,7 +696,7 @@ credentials file was found. Scripts can replace the declaration instead:
 /plugins add observability pydantic_ai_pax.builtin_plugins.logfire '{"include_content": true, "include_binary_content": true}'
 ```
 
-Options are `service_name` (default `pydantic-clai2`), `include_content` and
+Options are `service_name` (default `pydantic-ai-pax`), `include_content` and
 `include_binary_content` (both default `false`, so credentials alone never export
 prompts, results, or files; settings saved before that default that never set them
 also leave content out), `httpx` (default `false`), and `send_to_logfire` (default
@@ -958,7 +995,7 @@ type. Enter uses the address; Esc goes back to the list, and Esc there cancels
 without changing anything.
 
 Whichever Logfire you last chose in either plugin is remembered, in
-`~/.config/pydantic-clai2/logfire/destination.json` (or under `$XDG_CONFIG_HOME`),
+`~/.config/pydantic-ai-pax/logfire/destination.json` (or under `$XDG_CONFIG_HOME`),
 so the other starts from it: the picker highlights it. Opening this plugin's menu
 in the terminal before any of its settings were saved also switches it to that
 Logfire, and says so, when it is Logfire US or EU; any other Logfire is only
@@ -1075,10 +1112,17 @@ this directory is an executable startup configuration, not a sandbox. The defaul
 Coder runs as your OS user and can modify it, just as it can modify your shell
 startup files. Use a separate OS identity or sandbox for untrusted agent work.
 
+`pax -x NAME` loads a plugin for one launch even when its declaration says
+`enabled: false`. Such a plugin sees itself in `host.plugins` as `on`, listed as
+`disabled, loaded for this launch`, and `host.save_settings` keeps its saved
+enabled flag as it was, so the next `pax` without `-x` leaves it off. If it
+fails to load, `host.plugins` reports it as `failed` with its error, and it is
+listed as `disabled, failed for this launch: ERROR`.
+
 Three ways to install one:
 
 1. Drop a `.py` file (or a package folder) into
-   `$XDG_CONFIG_HOME/pydantic-clai2/plugins/` (default `~/.config/pydantic-clai2/plugins/`).
+   `$XDG_CONFIG_HOME/pydantic-ai-pax/plugins/` (default `~/.config/pydantic-ai-pax/plugins/`).
    Its name is the file name without `.py`. Pax creates the folder at startup, so it
    is there to copy into after the first run.
 2. Point Pax at anything importable, from inside Pax:
@@ -1159,7 +1203,8 @@ also stops the automatic removal. By default, removal uses Git
 without `--force` and keeps the branch; dirty or locked checkouts stay on disk.
 Headless runs, piped input, and startup errors do not prompt. `/new`, `/resume`,
 and `/reload` keep the checkout in use, except under `pax --web`, where opening a session saved
-elsewhere, or `/workspace`, moves the session to its own directory. Plugins do not own worktree cleanup.
+elsewhere, or `/workspace`, moves the session to its own directory. Resuming a Claude Code or Codex
+session also moves the session, to the directory that session ran in. Plugins do not own worktree cleanup.
 See [Git worktrees](docs/reference.md#git-worktrees) for naming and cleanup, including configuration for a user-defined removal command.
 
 ## The built-in plugins
@@ -1181,10 +1226,13 @@ settings using the former import paths are redirected to the new modules.
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
-| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, and the context warning |
+| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
+| `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
+| `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
+| `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; see [Sandboxes](docs/reference.md#sandboxes-sandbox) |
+| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
@@ -1284,8 +1332,11 @@ instead of failing to load `coder`.
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.
 Models, accounts, saved chains, and saved settings
-resolve through the session's model services. An empty mapping preserves inheritance and the
-existing delegate schema. The menu does not add specialists or enable directory selection.
+resolve through the session's model services. With `sub_agents` enabled and an empty mapping, Pax
+automatically offers every saved `/model` entry by its `/model` name (read in name order when the plugin
+loads) whenever another model besides the active one is saved; an empty mapping preserves inheritance and
+the existing delegate schema when no other model is saved, and a non-empty mapping replaces the automatic
+list. The menu does not add specialists or enable directory selection.
 With `sub_agents` enabled, `review_agent=true` separately adds the isolated, one-shot `Review`
 specialist. Only that specialist accepts `working_directory`, with a plain local parent workspace (optionally
 wrapped in `ReadOnlyWorkspace`). Sandbox and custom policy wrappers are rejected. Its read-only
@@ -1294,6 +1345,14 @@ parent history. Review is off by default and does not select a model. The settin
 tagged `coder-delegate-models` and `coder-review-agent`, so older builds ignore them without
 deleting them. The [reference](docs/reference.md#delegate-models-and-review-directory) covers directory
 selection and saved model chains.
+
+`require_verification=true` adds harness `RequireVerification` beside `Coder`, so a turn that
+edited code and answers without a passing check since its last edit is sent back, at most twice,
+to run its tests, lint, type checks, or build. While it is on, a separate harness
+`RequireVerification` plugin stays off (`included in coder`). It is off by default, and with it off
+the requests are unchanged. The setting is tagged `coder-require-verification`, so older builds
+ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
+counts as an edit and a check, and the instruction the model gets.
 
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
@@ -1314,26 +1373,29 @@ directory browser as dialogs in the page.
 in precedence order. It defaults to `[".agents/skills", ".claude/skills",
 "~/.agents/skills", "~/.claude/skills"]`, including for saved `coder`
 declarations that omit it; `~/` means your home directory, a relative path is in
-the project, and `[]` turns skills off. Each relative folder is followed by the
-same folder in each directory above the launch directory, up to the git root,
-nearest first (`CoderSettings.skill_libraries(parents=...)`); outside a git
-repository only the launch directory is used. `coder` binds harness `Skills` with
-`missing_directories='skip'` and `duplicate_names='keep_first'`, so a missing
-folder is skipped, a folder that is a file or a single skill package is skipped
-with a notice, and the earlier of two skills with one name wins. It reads the
-folders once when it loads, in `prepare`, for the `/skill-name` commands and the
-startup notices, and harness reads them again at the start of every turn for the
-model's catalog. With a plugin's capability function in the run, the run's
-workspace is chosen after `Skills` reads its catalog, so `coder` reads the
-catalog from the project directory. A `/skill-name` command reads them again
-when it runs, so it sends the current `SKILL.md`, and fails with a message when
-the skill is gone.
+the project, and `[]` turns skills off. Relative folders are searched in the
+launch directory and then in each directory above it, up to the git root,
+nearest directory first: every relative folder in one directory comes before any
+in the next, so `src/.claude/skills` wins over the repository's `.agents/skills`
+(`CoderSettings.skill_libraries(parents=...)`). Consecutive relative folders are
+searched together, so they keep their place relative to `~/` and absolute
+folders. Outside a git repository only the launch directory is used. `coder`
+binds harness `Skills` with `missing_directories='skip'` and
+`duplicate_names='keep_first'`, so a missing folder is skipped, a folder that is
+a file, a single skill package, or unreadable is skipped with a notice, and the
+earlier of two skills with one name wins. It reads the folders once when it
+loads, in `prepare`, for the `/skill-name` commands and the startup notices, and
+harness reads them again at the start of every turn for the model's catalog. A
+`/skill-name` command reads them again when it runs, so it sends the current
+`SKILL.md`, and fails with a message when the skill is gone.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
 other clients sharing the folders, so `coder` does not report them, and Pax
-hides harness's run-start warning about them. A folder that cannot be
-read when `coder` loads prints `Skills are off: ...` and leaves skills out. The
+hides harness's run-start warning about them. A skill directory or `SKILL.md`
+that cannot be read is skipped with a notice, and the other skills still load.
+Any other error reading the folders when `coder` loads prints
+`Skills are off: ...` and leaves skills out. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 
@@ -1383,18 +1445,24 @@ workspace and its default filenames: one instruction file per directory,
 | `inventory_tool` | `false` | give the agent `inventory_agent_context`, which maps the repo's `.claude`, `.agents`, `.codex`, and `.grok` assets |
 | `nested_traversal` | `true` | when the agent reads, lists, writes or edits in a directory, tell it about the instruction files of that directory and of every directory between it and the workspace |
 | `nested_inject` | `"contents"` | what nested traversal adds: `"contents"` (the file itself) or `"pointer"` (one line naming the file) |
+| `global_files` | `true` | also load user-global instruction files from `repo_context.global_file_paths` before repository instructions (`open_stock_agent` defaults this off; pass `plugin_settings={'repo_context': {'global_files': True}}` to opt in) |
+
+After a turn that sent the model a changed instruction file, `repo_context` adds
+`AGENTS.md updated` to the status row's `plugins` group until the next prompt; see
+[Status line](docs/reference.md#status-line).
 
 Under home, the walk-up reads every directory up to and including `~`, not just
 the repository. Add a root to `repo_context.walk_up_roots` to stop it elsewhere;
 avoid a root that other users can write to, such as `/tmp`, whose `AGENTS.md`
 would then load too.
 
-Two global user-only `/set` keys control autoload boundaries, not plugin JSON fields:
+Three global user-only `/set` keys control autoload boundaries and user-global files, not plugin JSON fields:
 
 | `/set` key | Default | Does |
 |---|---|---|
 | `repo_context.walk_up_roots` | `["~"]` | JSON string list of inclusive stops, resolved through symlinks, used only when `walk_up` is `true`; the nearest one containing the workspace applies, and with none, the walk stops at the repository root |
 | `repo_context.autoload_symlink_roots` | `[]` | JSON string list of authorized external instruction-symlink target directories |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off |
 
 These keys are rejected in `.clai/settings.json` and plugin JSON. Changes apply
 next run. See [Repository instructions](docs/reference.md#repository-instructions)
@@ -1418,8 +1486,9 @@ to bind its own history compaction, `compaction` would be greyed out the same wa
 so two compaction chains never run together.
 
 `compaction` directly registers harness `FallbackCompaction` with
-`max_fraction=threshold`; harness owns the automatic trigger. `/compact` runs the
-same chain unconditionally, with the protected-token target capped at half the
+`max_fraction=threshold`, or `max_tokens=threshold_tokens` when that is set; harness owns the
+automatic trigger. `/compact` runs the same chain unconditionally, with the protected-token
+target capped at half the
 conversation, and keeps the history unless the result is smaller, counted as the provider reported
 the tokens. Its optional
 focus is free text, not shell arguments:
@@ -1430,8 +1499,12 @@ propagate. With the experimental `background_compaction` on, the chain also gets
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. `/plugins disable compaction` turns automatic compaction,
-`/compact`, and its context warning off. `/plugins configure compaction` edits its
-settings (`strategy`, `threshold`, `protected_tokens`, `context_window`,
+`/compact`, and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
+terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
+`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`, so the
+plugin reloads for the next turn. `/plugins configure compaction` edits its
+settings (`threshold` and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
 `summarization_model`, and the experimental `background_compaction` and `background_start`; see the
 [reference](docs/reference.md#compacting-the-conversation)) and reloads it for the next turn. A
 declaration under the same name changes them too:
@@ -1450,31 +1523,62 @@ visible. The question is pinned with its choices, so output streamed meanwhile (
 delegated task's, say) lands above it instead of between it and the picker. Up/Down or Tab/Shift+Tab moves the highlight; Enter or an option's number selects it.
 For multi-select questions, Enter or a number toggles that choice; select `Done`
 to submit at least one choice. The title says `question 2 of 3` when there are
-several. Esc or Ctrl-C declines the whole request and lets the model continue.
+several. Esc or Ctrl+C declines the whole request and lets the model continue.
 The plugin's `render` replaces the tool's argument dump with a header that lists
 the question headers. The picker uses `host.full_screen()` only to flush streaming output and suspend
 the editor's input reader. It keeps the live panel on screen. The draft
 is restored on exit, and the question and your picks are printed to the transcript afterwards.
-Drag over the question, its header, or an option to select text; releasing copies it
-to the clipboard without choosing an answer. Transcript text remains selectable too.
+
+With `input.questions=composer`, each question instead waits above the composer without
+taking focus or changing the draft, cursor, undo history, or attachments. F2 focuses its
+numbered picker and returns to the composer; the configured send key (Enter by default)
+or an option's number selects. Ctrl+C while focused declines the whole request, and Esc
+backs out of custom entry or returns from choices to the composer. The composer's own key
+reader serves the question; no second reader or `host.full_screen()` handoff starts.
+
+In the composer, sending text while a question waits offers **Answer this question** or
+**Queue follow-up**. The optional remembered choice is `input.question_submit`,
+editable/resettable through `/input`. Only the interaction preference is saved,
+not answer text or authorization. A successful text answer moves the draft;
+cancellation leaves it intact. Image-bearing drafts must be queued instead.
+Each later question in a batch needs review or an explicit routing choice so
+held Enter or pasted typeahead cannot silently answer it. Ctrl+J inserts a newline
+in custom answers, except on Windows, where it steers; it never confirms a choice.
+
+`/input` also sets Mac/PC/neutral labels and composer bindings, without detecting
+the remote keyboard. Mac hints say Return, Option, and Cmd for the effective
+bindings, independently of the server OS. `/input test` explicitly captures decoded keys without
+sending, steering, interrupting, or recording draft/paste contents. Ctrl+G closes
+it. See [Keyboard setup](docs/reference.md#keyboard-setup).
+Drag over the question, its header, or an option, or double- or triple-click one, to
+select text; releasing copies it to the clipboard without choosing an answer. Transcript
+text remains selectable too.
 `/plugins disable ask_user` takes the tool away, and a session without a terminal, such as
 `pax --web` or piped output, never gets it. While the [`web` plugin](#web-this-session-in-your-browser)
 is loaded, it asks the questions instead, in the browser and this picker at once.
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
-`runtime/permissions.py`'s `approval_handler`, which puts each held call to the answerer as a question with
-`Approve`, `Approve for this session`, and `Deny`; a typed answer denies the call with it as the reason. The held
-command is printed in full above the picker first, since the picker cuts its question to the rows it has
-(`TerminalAnswerer.ask_approval`); a replacement approver should show it in full too. A
-replacement for this plugin that should answer approvals binds `approval_handler` with its own approver; without
-one, held calls are denied.
+`runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
+is harness `approval_ask`, which puts each held call to the answerer as a question with `Approve`, `Approve for this
+session`, and `Deny`; a typed answer denies the call with it as the reason. The held command is printed in full above the
+picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
+replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
+`approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
+approvals wait in the live composer without taking focus and require explicit F2 focus before a choice
+authorizes a call. Generic
+send, steering, queue actions, custom text, and remembered question routing never
+approve tools. On that path, each held command is printed once its own approval's choices are the
+ones shown, and again after the terminal redraws the session to show it, so concurrent
+approvals never leave one command printed above another's choices, and a question or approval of a session
+the terminal does not show waits until the terminal shows that session: nothing reads keys or prints a
+picker for it meanwhile, and the browser can still answer it while the `web` plugin is loaded.
 
 The inline `ask_user_question` picker also offers `Other (type answer)`.
 Choose it to type your own answer instead of the suggested options, including for
 multi-select questions. With `Other` highlighted, start typing; you do not need
 to press Enter first, and number keys type digits there instead of picking
 choices. Enter submits nonblank text. Esc returns to the choices
-and keeps your draft; Ctrl-C declines the whole request. Backspace and arrow keys
+and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow keys
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
 not submit an answer or select choices. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
@@ -1704,14 +1808,16 @@ terminal.
 
 While `web` is loaded it answers `ask_user_question` itself, in the browser and in the
 terminal picker at once, whichever answers first; the `ask_user` plugin stays off meanwhile,
-as `/plugins` shows. Settings, as `/plugins add web pydantic_ai_pax.builtin_plugins.web '{...}'`:
+as `/plugins` shows. Under `pax --web --agent`, `web` adds no `ask_user_question` tool or
+instructions and instead asks in the browser about the agent's own calls that need approval,
+such as `requires_approval=True` tools. Settings, as `/plugins add web pydantic_ai_pax.builtin_plugins.web '{...}'`:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `host` | `127.0.0.1` | One address to listen on, not `0.0.0.0`. Anything but loopback lets other machines reach it. |
 | `port` | `0` | Port to listen on; `0` picks a free one each launch. |
 | `open_browser` | `true` | Open the browser when the server starts. |
-| `ask_user` | `true` | Answer questions in the browser too, taking over from the `ask_user` plugin. |
+| `ask_user` | `true` | Answer questions in the browser too, taking over from the `ask_user` plugin. Under `pax --web --agent`, asks in the browser about the agent's own approval calls; when off, they are denied without asking. |
 
 Security: the browser can make the agent run commands as you. The server binds `127.0.0.1` by
 default and checks every request. The `Host` header must name the server's own address, which
@@ -1750,7 +1856,7 @@ instead, which the page shows as an error. That menu enters `/update now` in the
 restarts from, whichever live session's page asks, and gives that session's refusal; the page that
 asked shows uv's output and the result too.
 Installing from another folder shown in the terminal is refused, as Pax
-restarts in the folder it started in.
+restarts in the folder it started in, or the one a resumed Claude Code or Codex session moved it to.
 
 `pax --web --port PORT` replaces the saved port for one launch; `0` picks a free one. `--token-file
 PATH` replaces the launch's random token with the one in PATH, which must belong to you, be readable
@@ -1826,11 +1932,11 @@ A session in a workspace runs on the model any new session starts with. Settings
 Pax with a `model` option still load; the option is ignored.
 
 A local path is checked out from that repository. A URL is cloned once into
-`$XDG_STATE_HOME/pydantic-clai2/workspaces/clones/` and fetched again for each new workspace, with
+`$XDG_STATE_HOME/pydantic-ai-pax/workspaces/clones/` and fetched again for each new workspace, with
 your own Git credentials; a REF names `origin`'s branch first. The new branch tracks nothing, so the
 first push names its remote branch.
 
-**The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-clai2/workspaces/registry/`
+**The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
 (`~/.local/state/...` by default), readable by you alone, holding `workspace.json`: kind,
 repository, ref, branch, folder, creation time, teardown, and `conversation`, the saved session the
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
@@ -1910,7 +2016,7 @@ shows to the orchestrator.
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
 
-**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-clai2/orchestrator.json`, readable by you
+**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by you
 alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
@@ -2512,14 +2618,15 @@ for `/agent` and `/mcp`:
 ```
 
 The left side lists every plugin with `●` for on and `○` for off, a coloured
-status (`on`, `off`, `failed`, or `idle` when enabled but not loaded yet), and
-where it came from (`built-in`, `project`, `drop-in`, or `installed`). The
-colours follow your `/theme`. The right side shows details for the highlighted
-one: a description, its source, what it registered, whether it has a settings
-menu, and the last error if loading failed. The description is the first
-paragraph of the plugin's docstring: the class's for `module:Class`, otherwise
-the module's. Pax reads it from the source file without importing it, so a
-plugin that is off runs no code to describe itself.
+status (`on`, `off`, `failed` when an enabled or `pax -x` plugin failed to load,
+or `idle` when enabled but not loaded yet), and where it came from (`built-in`,
+`project`, `drop-in`, or `installed`). The colours follow your `/theme`. The
+right side shows details for the highlighted one: a description, its source,
+what it registered, whether it has a settings menu, and the last error if
+loading failed. The description is the first paragraph of the plugin's
+docstring: the class's for `module:Class`, otherwise the module's. Pax reads it
+from the source file without importing it, so a plugin that is off runs no code
+to describe itself.
 
 Enter or Space turns the highlighted plugin on or off; `c` configures it, `r`
 reloads it, and `d` removes it. Press `/` to search: while searching, every key you type
@@ -2528,7 +2635,7 @@ Backspace edits the search, and Up and Down move between matches. Enter ends the
 search and keeps the matches, so the keys above act on them; `/` resumes the
 search. Esc clears the search, or the matches Enter kept, including when nothing
 matches; with no filter, Esc closes. Changes apply immediately; there is no
-pending save step, so Enter on the **Save & close** row, `q`, Esc, and Ctrl-C just
+pending save step, so Enter on the **Save & close** row, `q`, Esc, and Ctrl+C just
 close.
 
 Turning a plugin on with Enter or Space opens its settings menu straight away when it
@@ -2548,7 +2655,8 @@ is still reported, and `/plugins enable`, `add`, and `reload` always report
 failures.
 
 With arguments `/plugins` is a plain command. The standalone `pax plugins list`
-reads saved declarations without loading plugin code. Adding, enabling, disabling,
+lists the same saved, drop-in, project, and built-in declarations as `/plugins list`, without loading plugin
+code, so it has no loaded or failed state. Adding, enabling, disabling,
 removing, configuring, and reloading plugins are
 available only inside a Pax session, since the agent can run `pax` from its shell:
 
@@ -2636,7 +2744,7 @@ JSON can express works here; an option that takes a Python object, like
 `client`, needs the file form below. Ask the agent something that needs the web on the next prompt and it has
 the tools. `/plugins disable exa` takes them away again.
 
-The same thing as a plugin file, `~/.config/pydantic-clai2/plugins/search.py`,
+The same thing as a plugin file, `~/.config/pydantic-ai-pax/plugins/search.py`,
 which is the shape to start from when you want more than one capability, or a
 `/command`, or a hook alongside it:
 
@@ -2694,12 +2802,12 @@ contributes nothing:
 | `get_capabilities()` | capabilities (or per-run capability functions) added to every agent run |
 | `get_commands()` | `/commands` |
 | `render(event)` | a drawing for a stream event, or `None` for the default |
-| `get_status_segments()` | text in the main footer's configurable `plugins` group |
+| `get_status_segments()` | text or links in the main footer's configurable `plugins` group |
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `configure()` | the settings menu `/plugins` opens |
-| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
+| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
@@ -2709,9 +2817,9 @@ call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
 
-### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`
+### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`
 
-Ten `async` methods fire outside the agent run, in the shell:
+Eleven `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
@@ -2720,6 +2828,7 @@ Ten `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` | `text` | yes: edit `event.text`, or `event.cancel()` |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -2744,13 +2853,21 @@ picked from the `--resume` browser arrives as this event. The event fires once p
 never for a background `/fork`, and a name from background naming waits until no turn or
 command is running.
 
+`on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id` and
+`reason`: `'deleted'` after a saved conversation is deleted in `/resume` (once the browser closes)
+or through `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a
+fork with an explicit ID claims an unused ID (after startup plugins load when `--session-id` ran
+before them), so a plugin that keeps state per conversation can drop any rows left under that ID
+while plugins tracking real deletions can check `event.reason == 'deleted'`. A failure is printed
+and Pax goes on.
+
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`
 the text the command returned, which the shell printed (empty when it returned none, as for a
 menu closed without changes, or a silent one-line no-op such as `API key unchanged.`; what the
 command printed itself, such as the history `/resume` replays, is not in it), and `error` the exception it failed with, which the shell showed
 instead, including a `/plugins` command refused while delegated tasks run. A command cancelled
-with Esc or Ctrl-C fires nothing; a finished one fires after Esc stops reaching it, so a slow
+with Esc or Ctrl+C fires nothing; a finished one fires after Esc stops reaching it, so a slow
 handler cannot cancel it. Use it to show command results somewhere other than
 the terminal; the shell has already printed them.
 
@@ -2788,7 +2905,7 @@ receiving the event, with a `PydanticAIDeprecationWarning` when its class is def
 event names still import with the same warning. Pax hides warnings, so you see it in your tests,
 or when you run `pax` with `PYTHONWARNINGS=default`. Rename them; the old names will be removed.
 
-Ctrl-C during an agent run keeps the prompt and captured partial messages in
+Ctrl+C during an agent run keeps the prompt and captured partial messages in
 conversation history for the next turn. Cancellation still reaches the running
 tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
@@ -2951,7 +3068,7 @@ something else.
 A command can start a turn with `self.host.submit_prompt(text)`: the text runs
 as the next prompt once the command returns, ahead of anything queued in the
 editor, and goes through `on_turn_start` like typed input, without being echoed.
-Cancelling the command, with Ctrl-C or Esc, discards the prompt. Call it only from a command handler, and not from a `during_turn` command opened
+Cancelling the command, with Ctrl+C or Esc, discards the prompt. Call it only from a command handler, and not from a `during_turn` command opened
 over a running turn: anywhere else it raises `RuntimeError`.
 It is always a prompt, even when it starts with `/` or `!`. The built-in skill
 commands use it to send a skill's instructions:
@@ -3021,7 +3138,7 @@ prompt the keyboard does:
   A process-scoped host resolves both services in the session being handled.
 - `self.host.interrupt()` cancels the running turn or command as Esc does, and returns
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
-  it, as it does for Ctrl-C; a headless `-p` run is not cancelled.
+  it, as it does for Ctrl+C; a headless `-p` run is not cancelled.
 - `await self.host.complete(text)` returns what Tab offers for `text`: termflow `Completion`s
   for command names (with their descriptions), their arguments, and `@` paths. As in the
   editor, they are computed in a worker thread, at most 100 of them, and none when a completer
@@ -3041,7 +3158,7 @@ prompt the keyboard does:
   `sessions.naming_model` or a saved `sessions.naming true`, only sessions held with the current model are named
   or listed in a naming prompt. Renaming the current
   conversation fires `on_conversation_changed` at once, even while a turn runs, unlike background
-  naming.
+  naming; deleting one fires `on_conversation_deleted`.
   `follows_workspace` says whether `/resume ID` moves the session into the directory it was saved
   in (its `host.workspace`; the process's working directory never changes), as under
   `pax --web`, rather than refusing a session saved elsewhere.
@@ -3123,6 +3240,14 @@ An entry may also be a function that takes a `RunContext` and returns a
 capability (or `None`), for tools that should only exist in some runs, or that
 read settings saved since the plugin loaded.
 
+Such a function may return a workspace of its own, such as a sandbox, so Pax
+lets a workspace it returns take over from the session's directory. If yours
+never does, you can say so by wrapping it in `WorkspacelessCapability` from
+`pydantic_ai_pax.runtime.session`. Pax then attaches the session's directory up
+front, and a run whose function returns a workspace anyway fails instead of
+running somewhere else. A plain function works too; the wrapper only rules that
+case out.
+
 Markdown in streamed answers and thinking uses OSC 8 hyperlinks for link labels
 when writing to a terminal. The URL is also shown as text. Transcript replay keeps
 hyperlinks after resize, but does not replay clipboard, title, or palette commands.
@@ -3139,10 +3264,13 @@ diffs even with `display.tool_output` off. A finished shell command always adds 
 (`⎿ exit 0 · 23 lines`, red when it fails), and a failed or refused call
 whose result a renderer does not claim gets a red row with the reason. Other shell output and grep
 results are hidden from the terminal, not from the model; in the interactive prompt, Ctrl+O shows
-a command's returned output under its row. Set `/set display.tool_output true`
-to show those details; `display.shell_lines` and `display.grep_lines` then control
-preview lengths (20 lines each by default). This setting does not suppress file
-diffs, plugin renderers, or interactive questions. With `/set display.tool_calls grouped`,
+a command's returned output under its row. Consecutive calls of the read-only file tools
+(`read_file`, `file_info`, `list_directory`, `list_files`, `find_files`, `search_files`, and
+`grep`) that no renderer claims share one `● Explored …` line there, and Ctrl+O lists them
+under it. Set `/set display.tool_output true` to show those details; `display.shell_lines`
+and `display.grep_lines` then control preview lengths (20 lines each by default). This
+setting does not suppress file diffs, plugin renderers, or interactive questions. With
+`/set display.tool_calls grouped`,
 calls no renderer claims are counted by tool on one line instead, except `edit_file` and
 `write_file`, which still print their summary and diff; `display.tool_output`
 has no effect, and anything a renderer draws ends that line.
@@ -3174,14 +3302,52 @@ never lands in the middle of a paragraph.
 messages, so a renderer for those also draws resumed turns. Events that only
 streamed, such as `FileWrittenEvent`, are not saved and are not sent again.
 
+### Ask in the composer: `await self.host.ask_in_composer(request)`
+
+A plugin that answers `ask_user` questions or held calls itself, such as a replacement
+for the built-in `ask_user`, asks in the session's composer with
+`await self.host.ask_in_composer(request)`. The request waits above the draft without
+taking its focus; F2 focuses it. Pass `approval=True` for a held call, which only a
+choice made with that focus answers, and `preamble` for text printed in the transcript
+just before the request appears, such as the held command. A session the terminal does
+not show keeps the request until the terminal shows it, so race it with another way to
+answer, as the `web` plugin does, and cancel the call once that one answers. It returns
+`None` when no composer serves the session, as while the user keeps questions in the picker
+(`input.questions`, the default), on a host built outside the shell, before the editor opens, or in a
+Pax with no terminal or one that reads lines: ask in a picker of your own then.
+`TerminalAnswerer(full_screen=..., console=..., composer=self.host.ask_in_composer)`
+does all of this.
+
 ### Take the whole screen mid-run: `async with self.host.full_screen()`
 
 A widget opened from inside a tool call, including the inline `ask_user` picker,
-needs streamed text written out and the editor and status row out of the way.
-`host.full_screen()` writes pending streamed text at once, suspends the editor's
-input reader, and restores the editor and its draft when the block exits.
-The editor remains active during agent turns. Enter queues a separate turn with
-its own `turn_start` and `turn_end` hooks. Alt+Enter (Option+Enter; Ctrl+Enter on Windows) sends the typed
+has to wait for streamed text to finish and the editor and status row to
+get out of the way. `host.full_screen()` flushes pending output, suspends the
+editor's input reader, and restores the editor and its draft when the block exits.
+The editor remains active during agent turns. By default, Enter queues a separate
+turn with its own `turn_start` and `turn_end` hooks. Opt-in
+`input.busy_delivery=next-checkpoint` instead steers new busy composer prompts
+through the same native enqueue path described below. F4 shows the saved delivery
+mode; `m` changes it, including when no input is queued. Current tool work finishes
+before the next feasible model request receives that input. It never answers
+questions or grants approval. With saved edits or older queued entries, Send opens
+a delivery choice: `s` Steer/promote only the eligible draft at the next checkpoint,
+explicitly bypassing older entries, or `q` Keep queue position for after-turn delivery
+(a separate turn once work ends). Esc/Ctrl+C cancels the choice without moving the
+draft/edit. If steering fails, the choice and draft remain; there is no silent fallback.
+Commands and shell lines keep their explicit routing and are never steered. Changing
+the mode does not promote existing entries. Accepted checkpoint input joins the
+active run and transcript, not the editable after-turn queue. Plugin `send_input`
+and browser submissions keep their existing queue behavior. See
+[Prompt area](docs/reference.md#prompt-area).
+
+A held queue edit shows **Editing - won't send while you edit it** and is left out
+of the terminal's pending count; `LiveSession.queue` still lists it at its place.
+Save/requeue in after-turn mode, or Keep queue position in the delivery choice,
+restores its stable ID and reserved ordering slot. Stop editing (Esc) restores the
+unchanged entry, or removes it if cleared; explicit Steer/send is a different action.
+
+Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
 through core's `RunContext.enqueue(priority='asap')`. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
@@ -3189,13 +3355,13 @@ without starting another turn, interrupting the current response, or cancelling
 tools. Each press sends one message. Slash commands, `!` shell
 commands, and exit signals are never steered: such a draft, or any draft the run
 does not accept, is taken as Enter would take it, and such a queued message stays
-queued and is not skipped over. When idle, Enter starts a turn. Shift-Enter inserts
-a newline when the terminal distinguishes it from Enter. Ctrl-J inserts a newline
+queued and is not skipped over. When idle, Enter starts a turn. Shift+Enter inserts
+a newline when the terminal distinguishes it from Enter. Ctrl+J inserts a newline
 on terminals that do not, including GNOME Terminal/VTE on Ubuntu; on Windows it
-steers, since terminals there send Ctrl+Enter as Ctrl-J. xterm and Kitty
+steers, since terminals there send Ctrl+Enter as Ctrl+J. xterm and Kitty
 keyboard reporting is enabled only while the editor owns input and released for
 menus and on exit.
-Option+Backspace (Alt+Backspace) deletes the word before the cursor, like Ctrl-W,
+Option+Backspace (Alt+Backspace) deletes the word before the cursor, like Ctrl+W,
 including trailing whitespace. Spaces, tabs, and newlines separate words. Text
 after the cursor is preserved. Your terminal must send Option as Alt/Meta for
 this shortcut; legacy and modified-key encodings are supported.
@@ -3220,7 +3386,8 @@ background task, and is hidden while a full-screen interface owns the terminal.
 The editor and transcript share a Termflow live cell buffer on the alternate
 screen. Only changed cells paint. PageUp/PageDown and mouse-wheel input scroll
 output without changing the draft. New output does not move a scrolled view.
-A mouse drag selects painted cells, and releasing it copies them to the clipboard.
+A mouse drag selects painted cells, a double-click a word, and a triple-click a line, and
+releasing the button copies them to the clipboard, with no line break where the panel wrapped a line.
 On exit, the retained transcript prints into native terminal scrollback.
 Resize, theme changes, and returning from a menu repaint from the transcript.
 Assistant Markdown renders again at the new width and theme once its part
@@ -3582,7 +3749,13 @@ again. Services with Dynamic Client Registration need none of this: add them as
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
-`await commit_messages(...)` persists and swaps it between turns, and `resolved_model()` is the
+`auxiliary_usage` returns a tuple of `AuxiliaryUsage` entries (exported from
+`pydantic_ai_pax.plugins`, with `source: str`, `usage: RunUsage`, and
+`unpriced: tuple[str, ...]` naming models whose responses had no price data),
+`await record_usage(source, messages, *, conversation_id=None)` aggregates usage and
+unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
+`result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
+modifying `messages`, `await commit_messages(...)` persists and swaps history between turns, and `resolved_model()` is the
 model Pax or the user selected for the next prompt. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
@@ -3639,8 +3812,8 @@ selected model has run in the conversation, a `None` `context_window` shows
 conversation reads `0`, and a resumed one its last response's context. A host built
 outside the shell gets an in-memory `Transcript` and a detached `Status`, so
 tests need no special case. The status row itself is Pax's; a plugin adds to it
-with `get_status_segments`. `cost` is the retained-history cost; when retained
-responses omitted usage information, the shell sets `cost_is_lower_bound` and the
+with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
+or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a subagent, the row
 shows that subagent's figures instead. These fields keep the main conversation's
 values meanwhile and show again when it settles. Plugin fragments stay with the
@@ -3671,7 +3844,8 @@ changes, or other tool side effects. It never replays tools or fires turn hooks.
 
 ### Add to the status row: `get_status_segments()`
 
-Each segment is a function that takes no arguments and returns a short string.
+Each segment is a function that takes no arguments and returns a short string,
+or a `StatusLink` to show a link.
 All plugin fragments form the `plugins` group in `display.footer_fields`, in
 registration order. The default layout places it after `activity`. Users can
 hide or move the group without unloading plugins; individual fragments do not
@@ -3703,6 +3877,24 @@ cost, working directory, and other optional fields, and before the model; see th
 text only; the colours in the row belong to Pax. A fragment that raises shows
 its error name in the row instead, so one broken plugin cannot take the footer
 down.
+
+Return `StatusLink(text=..., url=...)` from `pydantic_ai_pax.ui.rendering.status`
+to show a link. The row shows the text followed by `↗`, and a click on it opens
+the `http` or `https` URL in your browser. Other places that show the row, such
+as the line prompt, show only the text. The built-in `sandbox` plugin uses one
+for `watch live ↗` while computer use is on.
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
+
+
+class Docs(Plugin):
+    def get_status_segments(self) -> Sequence[StatusSegment]:
+        return (lambda: StatusLink(text='docs', url='https://pydantic.dev/docs/ai/'),)
+```
 
 ### Show a page beside the conversation: `get_side_panels()`
 
@@ -3900,7 +4092,7 @@ async def sign_in(host: PluginHost, authorization_url: str) -> str:
 
 The prompt and the typed answer are pinned under the transcript, the way
 `ask_user` shows its questions, so the URL stays on screen above them. It returns
-the answer when the user presses Enter, and `None` on Esc or Ctrl-C. Pasting
+the answer when the user presses Enter, and `None` on Esc or Ctrl+C. Pasting
 works, and pasted line breaks are dropped. Pass `hidden=True` to show how many
 characters were typed instead of the text, for an answer that carries a secret
 such as an authorization code. Cancelling the task that awaits it, because the
@@ -3944,7 +4136,7 @@ Each successful `/login NAME` or `/login NAME@PROFILE` puts the account in
 `/accounts`, under your first model's prefix (`claude-code`, not `claude`), so
 users can add, order, and pick your accounts without typing a profile, and
 `PREFIX@*:MODEL` tries them in that order. So does `PREFIX:MODEL` once two or more
-are listed, unless the user turns `accounts.pool` off; `PREFIX@default:MODEL`
+are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`
 reaches your `resolve`, never `resolve_profile`. Pax cannot see your tokens, so it
 lists an account from the time it signed in until the user removes it there;
 removing one does not sign it out of your plugin, and the menu says so. Offer your
@@ -4103,7 +4295,8 @@ What changes for a process-scoped plugin:
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
-  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, and `interrupt` act on
+  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and
+  `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin, or the
@@ -4145,9 +4338,9 @@ A `LiveSession` is one live session:
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
 | `queued` | how many inputs wait for its running turn or command to end |
-| `queue` | those inputs, oldest first, each a `QueuedInput` with an `id` (stable while it waits, also when the terminal starts or stops showing the session) and its `text`; the same queue the terminal lists above its prompt |
-| `edit_queued(input_id, text)` | rewrite a waiting input in place, as Enter on a recalled one at the prompt does; raises `LookupError` once it has run or was removed, and `ValueError` for blank text |
-| `remove_queued(input_id)` | drop a waiting input; raises `LookupError` once it has run or was removed |
+| `queue` | those inputs, oldest first, each a `QueuedInput` with an `id` (stable while it waits, also when the terminal starts or stops showing the session) and its `text`; the same queue the terminal lists above its prompt. An input the terminal is editing (recalled with Up) keeps its place in the list but does not run until the edit ends, so the run takes the inputs around it; if nothing else is queued when the session goes idle, it leaves the queue and becomes the terminal's unsent draft |
+| `edit_queued(input_id, text)` | rewrite a waiting input in place, as Enter on a recalled one at the prompt does; raises `LookupError` once it has run, was removed, or became the terminal's draft, and `ValueError` for blank text |
+| `remove_queued(input_id)` | drop a waiting input; raises `LookupError` once it has run or was removed. Removing one the terminal is editing ends the edit and leaves the edited text in the terminal's input, unsent |
 | `steer(text)` | send `text` to its running turn now, as steering at the prompt does; its model reads it at its next request. `False` when nothing takes it: no turn runs, or it is a `/command` or `!` shell line |
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
@@ -4225,7 +4418,7 @@ A `vllm` model retries each failed request up to 5 times, with exponential backo
 
 ## openrouter connection
 
-Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl-C cancels it. You can revoke the generated key on OpenRouter.
+Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
@@ -4241,12 +4434,12 @@ into `/keys` or replace a plugin's saved-key picker.
 Open `/keys` to browse and manage saved API keys in a full-screen menu.
 Use A to add, Enter to replace a value, R to rename, and D to delete with
 confirmation. Values are masked and are not shown in previews. Changes save
-immediately; Esc or Ctrl-C closes the menu. Errors appear inside the menu.
+immediately; Esc or Ctrl+C closes the menu. Errors appear inside the menu.
 
 The compatibility command `/set api_key` prompts for a name and masked API key. Names are trimmed
 and uppercased automatically, so `my_vllm_key` becomes `MY_VLLM_KEY`. Use letters,
 numbers, and underscores, starting with a letter or underscore. Saving an existing
-name asks before replacing it. Ctrl-C or Ctrl-D cancels without saving. Do not put
+name asks before replacing it. Ctrl+C or Ctrl+D cancels without saving. Do not put
 the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
@@ -4308,6 +4501,8 @@ with a provider, so no real model is called `add` or `settings`. `/model add`
 and `/model settings` remain as deprecated spellings.
 The list persists across sessions. The currently configured model is retained
 when upgrading; `/set model NAME` also saves the model in this list.
+Cloudflare suggestions include a representative verified set of native chat models and the Clef
+decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded.
 
 ### Terminal themes
 
@@ -4322,7 +4517,7 @@ controls are never replayed as conversation text.
 `/theme` without arguments opens a searchable picker with a sample conversation,
 including Markdown, thinking, tool output, code, warnings, errors, and the input
 area. Browsing previews colours without applying them; Enter confirms, and Esc
-or Ctrl-C cancels. Choices are `default` and `termflow.themes.PALETTES`.
+or Ctrl+C cancels. Choices are `default` and `termflow.themes.PALETTES`.
 `default` preserves Pax's existing appearance without changing terminal colours
 on startup or exit; on a light terminal background, which Pax asks the terminal for
 at startup, it uses darker shades that reach WCAG AA contrast on white, cream and light grey. `/theme default` restores it after a palette selection.
@@ -4364,7 +4559,7 @@ from the model's next request, even in a running turn. Space cycles fields with
 multiple declared choices in order and wraps to the first; an unset or unlisted
 value starts at the first choice. Action and submenu rows, free-text fields, and
 single-choice fields do not cycle. `r` resets a field. This field list is not
-searchable. Esc, Ctrl-C, or **Save & close** goes back. Enter opens a picker for
+searchable. Esc, Ctrl+C, or **Save & close** goes back. Enter opens a picker for
 fixed choices; numeric fields accept typed values, and empty input resets.
 
 The built-in model catalog and `/set model` completions include
@@ -4532,7 +4727,7 @@ case-insensitive and includes text instructions in multimodal prompts.
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin
-API. Ctrl-V or Alt-V attaches clipboard images; bracketed paste of existing image
+API. Ctrl+V or Alt+V attaches clipboard images; bracketed paste of existing image
 paths attaches local files. See [Pasting images](docs/reference.md#pasting-images) for
 platform requirements and limits.
 
@@ -4547,9 +4742,11 @@ accepted request when a turn fails or is cancelled.
 
 ## Headless CLI runs
 
-`pax -p "PROMPT" [-m PROVIDER:NAME]` runs one saved turn without an editor.
-Session and turn hooks still run; stream renderers do not. Host console output
-is suppressed, and stdout contains only the final answer. Plugin load failures
+`pax PROMPT` or `pax -p "PROMPT"` (`-p` alone reads the prompt from stdin) runs one
+saved turn without an editor. Session and turn hooks still run; stream renderers do
+not. Host console output is suppressed, and stdout contains only the final answer:
+the output as it is when it is a string, otherwise as JSON, or a JSON object with an
+`output` key under `--output-format json`. Plugin load failures
 abort the run. The `ask_user` plugin is skipped even if saved settings enable or
 replace it; this does not change those settings. `host.full_screen()` raises in
 headless mode. Plugins must not bypass the host by reading terminal input or
