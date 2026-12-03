@@ -194,6 +194,7 @@ def test_instrumentation_spec_covers_every_serializable_setting() -> None:
         Instrumentation.from_spec(include_model_request_parameters=False).settings.include_model_request_parameters
         is False
     )
+    assert Instrumentation.from_spec(span_metadata_keys=['tenant']).settings.span_metadata_keys == ['tenant']
 
 
 def test_instrumentation_spec_will_not_name_the_capability() -> None:

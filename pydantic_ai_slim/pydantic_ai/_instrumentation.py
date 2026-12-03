@@ -298,7 +298,7 @@ def run_metadata_span_attributes(
     return {
         f'pydantic_ai.run.metadata.{key}': value
         if isinstance(value, str | int | float | bool)
-        else safe_to_json(serialize_any(value)).decode()
+        else safe_to_json(serialize_any(redact_binary_content(value, settings))).decode()
         for key in settings.span_metadata_keys
         if (value := metadata.get(key)) is not None
     }

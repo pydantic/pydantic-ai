@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -237,6 +237,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_model_request_parameters: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ) -> Instrumentation:
         """Build an `Instrumentation` capability from a YAML/JSON spec.
 
@@ -266,6 +267,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_model_request_parameters=include_model_request_parameters,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
+                span_metadata_keys=span_metadata_keys,
             ),
         )
 

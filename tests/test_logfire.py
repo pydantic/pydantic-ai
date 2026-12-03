@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import base64
 import copy
 import json
 import warnings
@@ -20,6 +21,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import (
     Agent,
     AgentRunResult,
+    BinaryContent,
     MessageHistoryMutatedWarning,
     ModelMessage,
     ModelRequest,
@@ -624,6 +626,21 @@ def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> N
             assert attrs['pydantic_ai.run.metadata.tags'] == '["a","b"]'
             assert 'pydantic_ai.run.metadata.missing' not in attrs
             assert 'pydantic_ai.run.metadata.unlisted' not in attrs
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_binary_content', [True, False])
+def test_span_metadata_keys_honor_include_binary_content(capfire: CaptureLogfire, include_binary_content: bool) -> None:
+    settings = InstrumentationSettings(include_binary_content=include_binary_content, span_metadata_keys=['files'])
+    image = BinaryContent(data=b'secret-bytes', media_type='image/png')
+    by_operation = _run_with_span_metadata_keys(capfire, settings, {'files': [image]})
+
+    encoded = base64.b64encode(b'secret-bytes').decode()
+    for spans in by_operation.values():
+        for attrs in spans:
+            value = attrs['pydantic_ai.run.metadata.files']
+            assert 'image/png' in value
+            assert (encoded in value) is include_binary_content
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
