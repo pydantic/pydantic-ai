@@ -23,7 +23,7 @@ from pydantic_ai.models import (
 from pydantic_ai.models.batch import BatchRequest
 
 from ..conftest import IsInstance, IsStr, try_import
-from .conftest import mock_downloads
+from .conftest import mock_downloads, serve_images
 
 with try_import() as openai_imports_successful:
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
@@ -277,7 +277,7 @@ async def test_image_generation_downloads_share_one_total_per_request(monkeypatc
 
     Not a VCR test: the files are served locally at sizes set against the total, and the test model sends no request.
     """
-    _serve_text_files(monkeypatch, 1024)
+    images = serve_images(monkeypatch)
 
     class DownloadingImageModel(ImageGenerationModel):
         @property
@@ -295,19 +295,20 @@ async def test_image_generation_downloads_share_one_total_per_request(monkeypatc
             images: Sequence[ImageGenerationInput] | None = None,
             settings: ImageGenerationSettings | None = None,
         ) -> ImageGenerationResult:
-            for i in range(3):
-                await _download_item(DocumentUrl(url=f'https://93.184.215.14/doc{i}.txt'), data_format='bytes')
-            raise NotImplementedError
+            for image in images or ():
+                assert isinstance(image, ImageUrl)
+                await _download_item(image, data_format='bytes')
+            return ImageGenerationResult(images=[], prompt=prompt, model_name='downloading', provider_name='test')
 
     class InheritingImageModel(DownloadingImageModel):
         """A subclass that inherits `generate` keeps its parent's budget, without wrapping it twice."""
 
-    for model in (DownloadingImageModel(), InheritingImageModel()):
-        with (
-            patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
-            pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
-        ):
-            await model.generate('draw')
+    with patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560):
+        for model in (DownloadingImageModel(), InheritingImageModel()):
+            with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
+                await model.generate('draw', images=images)
+            # Two files fit only in a total of this call's own, not in what the failed call left.
+            await model.generate('draw', images=images[:2])
     assert InheritingImageModel.generate is DownloadingImageModel.generate
 
 
