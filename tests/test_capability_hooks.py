@@ -2809,16 +2809,35 @@ class TestModelRequestErrorHooks:
         result = await agent.run('hello')
         assert result.output == 'recovered response'
 
+    @pytest.mark.parametrize(
+        ('returned', 'expected'),
+        [
+            pytest.param(
+                None,
+                'An `on_model_request_error` hook returned None instead of a `ModelResponse`. '
+                'Return a `ModelResponse` to recover from the error, or raise to let it propagate.',
+                id='none',
+            ),
+            pytest.param(
+                'not a response',
+                "An `on_model_request_error` hook returned 'not a response' instead of a `ModelResponse`. "
+                'Return a `ModelResponse` to recover from the error, or raise to let it propagate.',
+                id='str',
+            ),
+        ],
+    )
     @pytest.mark.parametrize('streaming', [False, True])
-    async def test_on_model_request_error_returning_none_raises_user_error(self, streaming: bool):
-        """A hook that neither returns a `ModelResponse` nor raises fails the run with an error naming the hook."""
+    async def test_on_model_request_error_returning_a_non_response_raises_user_error(
+        self, returned: str | None, expected: str, streaming: bool
+    ):
+        """A hook that returns anything but a `ModelResponse` fails the run with an error naming the hook and the value."""
 
         @dataclass
-        class ReturnsNoneCap(AbstractCapability[None]):
+        class ReturnsNonResponseCap(AbstractCapability[None]):
             async def on_model_request_error(
                 self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
             ) -> ModelResponse:
-                return None  # pyright: ignore[reportReturnType]
+                return returned  # pyright: ignore[reportReturnType]
 
         def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raise RuntimeError('model exploded')
@@ -2830,7 +2849,7 @@ class TestModelRequestErrorHooks:
         agent = Agent(
             FunctionModel(failing_model, stream_function=failing_stream),
             deps_type=NoneType,
-            capabilities=[ReturnsNoneCap()],
+            capabilities=[ReturnsNonResponseCap()],
         )
         with pytest.raises(UserError) as exc_info:
             if streaming:
@@ -2839,10 +2858,7 @@ class TestModelRequestErrorHooks:
             else:
                 await agent.run('hello')
 
-        assert str(exc_info.value) == snapshot(
-            'An `on_model_request_error` hook returned None instead of a `ModelResponse`. '
-            'Return a `ModelResponse` to recover from the error, or raise to let it propagate.'
-        )
+        assert str(exc_info.value) == expected
         assert isinstance(exc_info.value.__cause__, RuntimeError)
         assert str(exc_info.value.__cause__) == 'model exploded'
 
