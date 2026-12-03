@@ -1827,8 +1827,8 @@ async def test_tools_of_capability_without_id_replay(app: App):
     scenario = app.scenarios['anonymous_capability']
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await _finished_in_olap(app.hatchet, ref.workflow_run_id)
         first = await ref.aio_result()
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
