@@ -12,11 +12,15 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai._context_size import context_input_tokens
+from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelConnectionError,
+    ModelHTTPError,
     ModelOverloadedError,
     ModelRateLimitError,
+    ModelTimeoutError,
     UnexpectedModelBehavior,
     UserError,
 )
@@ -69,6 +73,7 @@ with try_import() as imports_successful:
     from google.genai import Client, interactions as gi
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APITimeoutError
     from google.genai._gaos.utils.serializers import ALLOW_UNKNOWN_UNION_VARIANTS
+    from google.genai.errors import ContinuationInterruptedError
     from google.genai.types import HarmBlockThreshold, HarmCategory, HttpOptions, MediaResolution
 
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
@@ -136,7 +141,7 @@ def mock_model(mock_google: MockGoogle) -> GoogleInteractionsModel:
         pytest.param({'user-agent': 'support-bot'}, 'support-bot', id='user-agent'),
         pytest.param({'USER-AGENT': 'support-bot'}, 'support-bot', id='USER-AGENT'),
         pytest.param({'User-Agent': 'a', 'user-agent': 'b'}, 'a b', id='two spellings'),
-        pytest.param({'User-Agent': ''}, 'google-genai', id='empty'),
+        pytest.param({'User-Agent': ''}, 'google-genai-sdk pydantic-ai', id='empty'),
     ],
 )
 async def test_one_user_agent(
@@ -148,17 +153,20 @@ async def test_one_user_agent(
 ):
     """A request carries one user-agent line: the caller's in any spelling, or the SDK's label with ours.
 
-    Not recorded: the claim is about the header lines the SDK sends, which no response bears on.
+    An empty one leaves the SDK's label alone, which google-genai replaces with the client's own `user-agent`: its
+    `x-goog-api-client` label with ours. Not recorded: the claim is about the header lines the SDK sends, which no
+    response bears on.
     """
     await model_request(
         mock_model, [ModelRequest.user_text_prompt('hello')], model_settings={'extra_headers': extra_headers}
     )
 
-    [user_agent] = mock_google.headers[-1].get_list('user-agent')
+    headers = mock_google.headers[-1]
+    [user_agent] = headers.get_list('user-agent')
     assert (
-        user_agent.replace(get_user_agent(), 'pydantic-ai').replace(
-            mock_model.client.aio.interactions.sdk_configuration.user_agent, 'google-genai'
-        )
+        user_agent.replace(get_user_agent(), 'pydantic-ai')
+        .replace(mock_model.client.aio.interactions.sdk_configuration.user_agent, 'google-genai')
+        .replace(headers['x-goog-api-client'], 'google-genai-sdk')
         == expected
     )
 
@@ -179,7 +187,7 @@ async def test_server_timeout(
 ):
     """A request asks the server for Google's 20-minute long-decode deadline, unless the caller set their own.
 
-    Not recorded: the claim is about a request header; `test_long_decode_stops_at_the_request_cap` records its effect.
+    Not recorded: the claim is about a request header; `test_continued_long_decode` records its effect.
     """
     await model_request(
         mock_model, [ModelRequest.user_text_prompt('hello')], model_settings={'extra_headers': extra_headers}
@@ -204,6 +212,94 @@ async def test_no_server_timeout_without_a_client_timeout(allow_model_requests: 
     await model_request(model, [ModelRequest.user_text_prompt('hello')])
 
     assert mock_google.headers[-1].get_list('x-server-timeout') == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('client_timeout', 'http_options_timeout_ms', 'settings_timeout', 'expected'),
+    [
+        pytest.param(30, None, None, 30, id='client-timeout'),
+        pytest.param(httpx2.Timeout(600, connect=5), None, None, 600, id='per-phase-client-timeout'),
+        pytest.param(None, None, None, DEFAULT_HTTP_TIMEOUT, id='no-client-timeout'),
+        pytest.param(30, 60_000, None, 60, id='http-options-timeout'),
+        pytest.param(30, None, 45, 45, id='settings-timeout'),
+    ],
+)
+async def test_caller_built_client_sends_numeric_timeouts(
+    allow_model_requests: None,
+    mock_google: MockGoogle,
+    stream: bool,
+    client_timeout: float | httpx2.Timeout | None,
+    http_options_timeout_ms: int | None,
+    settings_timeout: float | None,
+    expected: float,
+):
+    """A request through a caller's `Client` on an HTTPX2 client carries its timeout as numbers.
+
+    That is the `ModelSettings` or `HttpOptions` timeout when one is set, else the HTTPX2 client's read timeout, or the
+    default, in every phase. With none set, google-genai 2.x would build the request with legacy HTTPX's
+    `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
+    Not recorded: the claim is about the request's timeout extension.
+    """
+    timeouts: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        timeouts.append(request.extensions['timeout'])
+        return mock_google.handle(request)
+
+    client = Client(
+        api_key='test-key',
+        http_options=HttpOptions(
+            timeout=http_options_timeout_ms,
+            httpx_async_client=httpx2.AsyncClient(timeout=client_timeout, transport=httpx2.MockTransport(handle)),
+        ),
+    )
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    settings: GoogleInteractionsModelSettings = {} if settings_timeout is None else {'timeout': settings_timeout}
+    if stream:
+        mock_google.sse = [{'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}}]
+        async with model_request_stream(model, messages, model_settings=settings) as streamed:
+            async for _ in streamed:
+                pass
+    else:
+        await model_request(model, messages, model_settings=settings)
+
+    assert timeouts == [{'connect': expected, 'read': expected, 'write': expected, 'pool': expected}]
+
+
+async def test_caller_built_legacy_client_keeps_its_own_timeouts(allow_model_requests: None, mock_google: MockGoogle):
+    """A caller's `Client` on a legacy HTTPX client keeps that client's own per-phase timeouts.
+
+    google-genai's legacy `USE_CLIENT_DEFAULT` works there, so the model sends no timeout of its own.
+    Not recorded: the claim is about the request's timeout extension.
+    """
+    timeouts: list[object] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions['timeout'])
+        return httpx.Response(200, json=mock_google.body)
+
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=5), transport=httpx.MockTransport(handle))
+    client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+
+    await model_request(model, [ModelRequest.user_text_prompt('hello')])
+
+    assert timeouts == [{'connect': 5, 'read': 600, 'write': 600, 'pool': 600}]
+
+
+def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.MonkeyPatch):
+    """On google-genai 3.x, which sends HTTPX2's own `USE_CLIENT_DEFAULT`, the model adds no timeout for a caller's `Client`.
+
+    Not recorded, and through the private `_http_options`: the locked google-genai is 2.x, so a request would go out
+    with its legacy default.
+    """
+    monkeypatch.setattr('pydantic_ai.models.google_interactions._genai_version', '3.0.0')
+    client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=httpx2.AsyncClient()))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+
+    assert 'timeout' not in model._http_options({}, [])  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(
@@ -275,7 +371,14 @@ def test_inference_preserves_instance(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize(
     'model_name',
-    ['gemini-3.8-flash', 'models/gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-hydrogen'],
+    [
+        'gemini-3.8-flash',
+        'models/gemini-3.8-flash',
+        'gemini-4-argon',
+        'gemini-4-carbon',
+        'gemini-4-hydrogen',
+        'gemini-4-neon',
+    ],
 )
 def test_interactions_profile_model_names(model_name: str, monkeypatch: pytest.MonkeyPatch):
     """Profile aliases retain verified MIME capabilities without making a provider request."""
@@ -652,8 +755,9 @@ async def test_stream_mixed_content_and_signature_fragments():
 async def test_stream_continued_long_decode():
     """A long decode continued in a second request keeps both requests' steps and sums their usage.
 
-    Not recorded: from 2.34, google-genai continues the decode on the same stream, numbering the second request's
-    steps from 0 again, and the locked SDK predates that.
+    google-genai continues the decode on the same stream, numbering the second request's steps from 0 again. Not
+    recorded: a decode small enough to pin every event and each request's usage; `test_continued_long_decode` in
+    `tests/models/test_google_interactions.py` records a real one.
     """
 
     def request(signature: str, text: str, interaction: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
@@ -701,9 +805,9 @@ async def test_stream_continued_long_decode():
 async def test_stream_resumed_from_checkpoint():
     """A request resumed from a mid-stream checkpoint keeps the steps the dropped request streamed.
 
-    Not recorded: from 2.34, google-genai resumes the stream from the last checkpoint's continuation token when the
-    connection drops with no output after it, with no `interaction.completed` in between, and the locked SDK
-    predates that.
+    google-genai resumes the stream from the last checkpoint's continuation token when the connection drops with no
+    output after it, with no `interaction.completed` in between. Not recorded: a live connection can't be made to
+    drop there.
     """
     values: list[dict[str, JsonValue]] = [
         {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
@@ -743,7 +847,7 @@ async def test_stream_resumed_from_checkpoint():
 async def test_stream_resumed_from_checkpoint_after_pending_mcp_call():
     """Steps held back to classify an MCP call still count when a request resumed from a checkpoint numbers its own.
 
-    Not recorded: the resume comes from google-genai 2.34, which the locked SDK predates.
+    Not recorded: a live connection can't be made to drop after a checkpoint.
     """
     values: list[dict[str, JsonValue]] = [
         {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
@@ -786,8 +890,8 @@ async def test_stream_resumed_from_checkpoint_after_pending_mcp_call():
 async def test_stream_resumed_from_checkpoint_after_open_media_step():
     """A file the dropped request was still streaming comes out before the resumed request's parts.
 
-    Not recorded: the resume comes from google-genai 2.34, which the locked SDK predates. A file part is only emitted
-    when its step stops, and the dropped request's step never does.
+    Not recorded: a live connection can't be made to drop after a checkpoint. A file part is only emitted when its
+    step stops, and the dropped request's step never does.
     """
     values: list[dict[str, JsonValue]] = [
         {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
@@ -1448,6 +1552,142 @@ async def test_sdk_error_mapping(
     }
     monkeypatch.setattr(mock_model.client.aio.interactions, 'create', AsyncMock(side_effect=failures[error]))
     with pytest.raises(ModelAPIError):
+        await model_request(mock_model, [ModelRequest.user_text_prompt('hello')])
+
+
+_CONTINUATION_FAILURES: dict[str, type[ModelAPIError]] = {
+    'status': ModelHTTPError,
+    'connection': ModelConnectionError,
+    'timeout': ModelTimeoutError,
+}
+# A stream sends a request that fails to connect or times out 3 more times.
+_CONTINUATION_FAILURE_REQUESTS: dict[tuple[bool, str], int] = {
+    (False, 'status'): 2,
+    (False, 'connection'): 2,
+    (False, 'timeout'): 2,
+    (True, 'status'): 2,
+    (True, 'connection'): 5,
+    (True, 'timeout'): 5,
+}
+
+
+@pytest.mark.parametrize('failure', list(_CONTINUATION_FAILURES))
+@pytest.mark.parametrize('stream', [False, True])
+async def test_failed_continuation_request(stream: bool, failure: str, allow_model_requests: None):
+    """A request google-genai sends to continue a long decode fails the model request with that request's own error.
+
+    google-genai raises `ContinuationInterruptedError` with the request's error as its cause. Not recorded: a live
+    continued request can't be made to fail.
+    """
+    completed: dict[str, JsonValue] = {
+        'status': 'requires_continuation',
+        'continuation_token': 'token',
+        'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': '1\n'}]}],
+        'usage': {'total_input_tokens': 10, 'total_output_tokens': 2},
+    }
+    events: list[dict[str, JsonValue]] = [
+        {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
+        {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'text', 'text': '1\n'}},
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'interaction.completed', 'interaction': {**completed, 'steps': []}},
+    ]
+    requests: list[httpx2.Request] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            if stream:
+                content = b''.join(f'data: {json.dumps(event)}\n\n'.encode() for event in events)
+                return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+            return httpx2.Response(200, json=completed)
+        elif failure == 'status':
+            # google-genai retries a 5xx with a real backoff, and doesn't retry a 400.
+            return httpx2.Response(400, json={'error': {'code': 'invalid_request', 'message': 'bad continuation'}})
+        elif failure == 'timeout':
+            raise httpx2.ReadTimeout('Timed out', request=request)
+        raise httpx2.ConnectError('Connection refused', request=request)
+
+    provider = GoogleProvider(
+        api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    )
+    model = GoogleInteractionsModel('gemini-test', provider=provider)
+    messages = [ModelRequest.user_text_prompt('Count.')]
+
+    with pytest.raises(_CONTINUATION_FAILURES[failure]) as exc_info:
+        if stream:
+            async with model_request_stream(model, messages) as response:
+                async for _ in response:
+                    pass
+        else:
+            await model_request(model, messages)
+
+    if failure == 'status':
+        assert isinstance(exc_info.value, ModelHTTPError) and exc_info.value.status_code == 400
+    assert len(requests) == _CONTINUATION_FAILURE_REQUESTS[stream, failure]
+    assert type(exc_info.value.__cause__) is ContinuationInterruptedError
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_timeout_applies_to_each_continued_request(stream: bool, allow_model_requests: None):
+    """`ModelSettings['timeout']` bounds each request google-genai continues a long decode in, not the whole call.
+
+    google-genai would turn a number into a deadline for the whole call, sending each request with the time left and
+    checking it before each streamed event. Not recorded: the claim is about the timeout each request is sent with.
+    """
+    first: dict[str, JsonValue] = {
+        'status': 'requires_continuation',
+        'continuation_token': 'token',
+        'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': '1\n'}]}],
+    }
+    second: dict[str, JsonValue] = {
+        'status': 'completed',
+        'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': '2\n'}]}],
+    }
+    timeouts: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        timeouts.append(request.extensions['timeout'])
+        interaction = second if timeouts[1:] else first
+        if not stream:
+            return httpx2.Response(200, json=interaction)
+        events: list[dict[str, JsonValue]] = [
+            {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
+            {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+            {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'text', 'text': f'{len(timeouts)}\n'}},
+            {'event_type': 'step.stop', 'index': 0},
+            {'event_type': 'interaction.completed', 'interaction': {**interaction, 'steps': []}},
+        ]
+        content = b''.join(f'data: {json.dumps(event)}\n\n'.encode() for event in events)
+        return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+
+    provider = GoogleProvider(
+        api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    )
+    model = GoogleInteractionsModel('gemini-test', provider=provider)
+    settings: GoogleInteractionsModelSettings = {'timeout': 30}
+    messages = [ModelRequest.user_text_prompt('Count.')]
+    if stream:
+        async with model_request_stream(model, messages, model_settings=settings) as response:
+            async for _ in response:
+                pass
+    else:
+        await model_request(model, messages, model_settings=settings)
+
+    assert timeouts == [{'connect': 30.0, 'read': 30.0, 'write': 30.0, 'pool': 30.0}] * 2
+
+
+async def test_continuation_error_without_an_sdk_cause(
+    mock_model: GoogleInteractionsModel, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+):
+    """A continuation error whose cause isn't an SDK error propagates as is, like any other error google-genai raises.
+
+    Not recorded: google-genai wraps every transport and status failure of a continued request in an SDK error.
+    """
+    error = ContinuationInterruptedError('Automatic continuation was interrupted.')
+    error.__cause__ = ValueError('unexpected')
+    monkeypatch.setattr(mock_model.client.aio.interactions, 'create', AsyncMock(side_effect=error))
+    with pytest.raises(ContinuationInterruptedError):
         await model_request(mock_model, [ModelRequest.user_text_prompt('hello')])
 
 

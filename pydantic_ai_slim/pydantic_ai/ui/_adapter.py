@@ -4,6 +4,7 @@ import re
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
 from functools import cached_property
@@ -16,6 +17,7 @@ from typing import (
     Literal,
     Protocol,
     Self,
+    TypeAlias,
     cast,
     runtime_checkable,
 )
@@ -28,7 +30,7 @@ from typing_extensions import TypeVar
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._instrumentation import record_exception
-from pydantic_ai._utils import is_str_dict
+from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
@@ -47,6 +49,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponseRejectedEvent,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -57,6 +60,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolRetryCause,
+    ToolReturnPart,
     ToolUIVisibility,
     UserPromptPart,
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
@@ -418,6 +422,30 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
     return part
 
 
+RejectedResponseOutcome: TypeAlias = Literal['retried', 'replaced']
+"""What followed a rejected response, as a UI rejection payload's `outcome` reports it: `'retried'` when the model was
+asked again, or `'replaced'` when a capability answered instead."""
+
+
+def model_response_rejected_payload(event: ModelResponseRejectedEvent) -> dict[str, Any]:
+    """Serialize a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] for a UI data channel.
+
+    The payload says which response was rejected and how, so a frontend can set its output apart from what follows:
+    its `outcome`, with the retry's `cause` when the model was asked again. The feedback the model is asked again
+    with is left out: it's addressed to the model, and can say what an output validator checks for.
+    """
+    reason = event.reason
+    payload: dict[str, Any] = {'run_step': event.run_step, 'attempt': event.attempt}
+    outcome: RejectedResponseOutcome
+    if isinstance(reason, RetryFeedbackPart):
+        outcome = 'retried'
+        payload.update(outcome=outcome, cause=reason.retry.cause)
+    else:
+        outcome = 'replaced'
+        payload.update(outcome=outcome)
+    return payload
+
+
 def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, Any]:
     """Serialize a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] for a UI data channel.
 
@@ -600,7 +628,9 @@ def _take_new_turn(
     Without the client's assistant ids, the two can't be told apart.
 
     Tool results in the new turn are kept only for calls the stored history's last response is still
-    waiting on. Copies of the results kept from the cut request are dropped without a warning, as an
+    waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
+    name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
+    sent. Copies of the results kept from the cut request are dropped without a warning, as an
     honest client resubmits them too, and other results with one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
@@ -628,15 +658,16 @@ def _take_new_turn(
             f'or reload the conversation from the server.'
         )
 
-    pending = {call.tool_call_id for call in pending_tool_calls(history)}
+    calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
+    pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
     kept: list[ModelMessage] = []
     dropped = 0
     for message in new_turn:
         assert isinstance(message, ModelRequest)
-        parts, message_dropped = _answering_parts(message, answerable, pending, resubmitted_results)
+        parts, message_dropped = _answering_parts(message, calls, answerable, pending, resubmitted_results)
         dropped += message_dropped
-        if len(parts) == len(message.parts):
+        if parts == message.parts:
             kept.append(message)
         elif parts:
             kept.append(replace(message, parts=parts))
@@ -674,11 +705,17 @@ def _cut_history(history: list[ModelMessage], cut_at: int) -> tuple[list[ModelMe
 
 
 def _answering_parts(
-    message: ModelRequest, answerable: set[str], pending: set[str], resubmitted_results: set[str]
+    message: ModelRequest,
+    calls: Mapping[str, ToolCallPart],
+    answerable: set[str],
+    pending: set[str],
+    resubmitted_results: set[str],
 ) -> tuple[list[ModelRequestPart], int]:
     """The parts of a new-turn `message` that `_take_new_turn` keeps, and how many tool results it drops with a warning.
 
-    Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`.
+    Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`. A kept
+    `ToolReturnPart` that doesn't match that call, found by its id in `calls`, is rebuilt from it, so it takes the
+    stored call's tool name.
     """
     parts: list[ModelRequestPart] = []
     dropped = 0
@@ -691,6 +728,14 @@ def _answering_parts(
                 continue
             answerable.discard(part.tool_call_id)
             pending.discard(part.tool_call_id)
+            call = calls[part.tool_call_id]
+            # TODO(v3): drop the `ToolReturnPart` check along with `RetryPromptPart`, which no built-in adapter loads.
+            if isinstance(part, ToolReturnPart) and (part.tool_name, part.tool_kind) != (
+                call.tool_name,
+                call.tool_kind,
+            ):
+                # `replace` would keep the class the client's part was loaded as.
+                part = copy_dataclass_fields(part, ToolReturnPart, tool_name=call.tool_name, tool_kind=call.tool_kind)
         parts.append(part)
     return parts, dropped
 
@@ -979,7 +1024,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
       the server. Only a history an adapter run produced carries the UI message ids this matches on;
       for one persisted another way, a regenerate is always rejected and an edit is appended.
     - A client tool result is kept only if it answers a tool call that is still unanswered at the end
-      of `message_history`. Others are dropped with a warning.
+      of `message_history`. Others are dropped with a warning. A kept result is rebuilt from the stored
+      call it answers, so it takes that call's tool name, whatever tool the client's own messages name.
     - A tool approval or denial from the request has to answer a tool call that is still unanswered at
       the end of `message_history`. A request with one that doesn't, such as for a tool call the model
       didn't make or one that was already answered, is rejected with a protocol error event, and no tool
@@ -1572,8 +1618,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 for event in self._conversation_saved_events(result.conversation.conversation_id, self._saved_run[1]):
                     yield event
             if on_complete is not None:
-                async for event in dispatch_callback(on_complete, result):
-                    yield event
+                async with aclosing(dispatch_callback(on_complete, result)) as events:
+                    async for event in events:
+                        yield event
 
         return announce
 
@@ -1965,6 +2012,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     **kwargs,
                 ),
             )
+            # Only a client-held history loads the client's messages on their own. The server-held paths load
+            # them against the stored history, where AG-UI fills in a tool result's call from it, so reading
+            # `messages` there would fail a valid request.
+            if adapter._client_holds_history:
+                adapter.messages
         except ValidationError as e:
             return validation_error_response(e)
 

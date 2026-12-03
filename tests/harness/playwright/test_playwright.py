@@ -20,6 +20,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol, get_args
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -59,6 +60,7 @@ from pydantic_ai_harness.playwright import (
     PlaywrightBrowserToolset,
     RequestKind,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LegacyDurableWrapper,
@@ -179,6 +181,39 @@ class _HangingFrame(_FakeFrameContent):
     async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
         await asyncio.Event().wait()
         return ''  # pragma: no cover -- unreachable; the wait is cancelled
+
+
+class _NavigatingFrame(_FakeFrameContent):
+    """A frame that moves to another URL while its text is read or waited on."""
+
+    def __init__(self, *, url: str, moves_to: str) -> None:
+        super().__init__(url=url)
+        self._moves_to = moves_to
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.url = self._moves_to
+        return await super().inner_text(selector, timeout=timeout)
+
+    async def wait_for_selector(
+        self, selector: str, *, timeout: float | None = None, state: str | None = None
+    ) -> object:
+        self.url = self._moves_to
+        return await super().wait_for_selector(selector, timeout=timeout, state=state)
+
+
+class _WaitingFrame(_NavigatingFrame):
+    """A frame that moves to another URL during a wait, and whose wait then ends only by being cancelled."""
+
+    wait_ended = False
+
+    async def wait_for_selector(
+        self, selector: str, *, timeout: float | None = None, state: str | None = None
+    ) -> object:
+        await super().wait_for_selector(selector, timeout=timeout, state=state)
+        try:
+            await anyio.Event().wait()
+        finally:
+            self.wait_ended = True
 
 
 class _FakeConsoleMessage:
@@ -354,6 +389,7 @@ class _FakePage:
         go_forward_error: PlaywrightError | None = None,
         go_back_result: object | None = _HISTORY_RESPONSE,
         go_forward_result: object | None = _HISTORY_RESPONSE,
+        history_moves_to: str | None = None,
         wait_for_error: PlaywrightError | None = None,
         hover_error: PlaywrightError | None = None,
         press_error: PlaywrightError | None = None,
@@ -380,6 +416,7 @@ class _FakePage:
         self._screenshot_error = screenshot_error
         self._go_back_error = go_back_error
         self._go_forward_error = go_forward_error
+        self._history_moves_to = history_moves_to
         self._go_back_result = go_back_result
         self._go_forward_result = go_forward_result
         self._wait_for_error = wait_for_error
@@ -494,12 +531,16 @@ class _FakePage:
         self.timeouts['go_back'] = timeout
         if self._go_back_error is not None:
             raise self._go_back_error
+        if self._history_moves_to is not None:
+            self.url = self._history_moves_to
         return self._go_back_result
 
     async def go_forward(self, *, timeout: float | None = None) -> object | None:
         self.timeouts['go_forward'] = timeout
         if self._go_forward_error is not None:
             raise self._go_forward_error
+        if self._history_moves_to is not None:
+            self.url = self._history_moves_to
         return self._go_forward_result
 
     async def wait_for_selector(
@@ -560,6 +601,18 @@ class _FakePage:
         """Deliver a page event the way Playwright's receive loop would."""
         for handler in self.handlers.get(event, []):
             handler(payload)
+
+
+class _LateFramesPage(_FakePage):
+    """A page that gets its child frames when a call reads its text."""
+
+    def __init__(self, *frames: _FakeFrameContent) -> None:
+        super().__init__(body='Page text')
+        self._late_frames = frames
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.frames.extend(self._late_frames)
+        return await super().inner_text(selector, timeout=timeout)
 
 
 class _ControlledNavigationPage(_FakePage):
@@ -1334,6 +1387,22 @@ class TestPlaywrightBrowserTools:
     async def test_go_back_reports_empty_history(self) -> None:
         result = await _toolset(_FakePage(go_back_result=None)).go_back()
         assert result == 'No previous page in browser history.'
+
+    async def test_go_back_after_a_same_document_traversal(self) -> None:
+        # Playwright returns `None` for a `pushState` or `#hash` entry too, but the page did move.
+        page = _FakePage(
+            url='https://example.com/#second',
+            body='first',
+            go_back_result=None,
+            history_moves_to='https://example.com/',
+        )
+        result = await _toolset(page).go_back()
+        assert result == 'Went back. URL: https://example.com/\n\nfirst'
+
+    async def test_go_forward_after_a_same_document_traversal(self) -> None:
+        page = _FakePage(body='second', go_forward_result=None, history_moves_to='https://example.com/#second')
+        result = await _toolset(page).go_forward()
+        assert result == 'Went forward. URL: https://example.com/#second\n\nsecond'
 
     async def test_go_forward(self) -> None:
         toolset = _toolset(_FakePage(url='https://example.com/next', body='next'))
@@ -2348,6 +2417,23 @@ _EXTENSION_FRAME = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/inline/m
 _EXTENSION_FRAME_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop'
 """A frame an extension injects into the pages it runs on, and how the session names it."""
 
+_PAGE_TEXT_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None]], Awaitable[object]]] = {
+    'navigate': lambda tools: tools.navigate('https://example.com/'),
+    'click': lambda tools: tools.click('#go'),
+    'type_text': lambda tools: tools.type_text('#query', 'kiwi'),
+    'press_key': lambda tools: tools.press_key('Enter'),
+    'select_option': lambda tools: tools.select_option('#size', ['m']),
+    'hover': lambda tools: tools.hover('#menu'),
+    'get_text': lambda tools: tools.get_text(),
+    'scroll': lambda tools: tools.scroll('down'),
+    'scroll_at_point': lambda tools: tools.scroll('down', x=10, y=10),
+    'go_back': lambda tools: tools.go_back(),
+    'go_forward': lambda tools: tools.go_forward(),
+    'wait_for': lambda tools: tools.wait_for(selector='.ready'),
+    'tabs': lambda tools: tools.tabs('select', 0),
+}
+"""A call to each tool whose result carries the page's text, child frames included."""
+
 _POLICIES_FOR_BROWSER_PAGES = [
     pytest.param(EgressPolicy(allowed_domains=['example.com']), id='allowlist'),
     # The suite's resolver answers every name, so the default policy admits `chrome://version/` as host `version`.
@@ -2799,6 +2885,67 @@ class TestPlaywrightBrowserLifecycle:
             assert browser is not None
             assert session.pages == [browser.contexts[0].pages[1]]
         assert not page.closed and page.goto_calls == [] and not any(page.handlers.values())
+
+    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _PAGE_TEXT_CALLS.items()])
+    async def test_default_context_page_text_skips_frames_outside_the_web(
+        self, call: Callable[[PlaywrightBrowserToolset[None]], Awaitable[object]]
+    ) -> None:
+        page = _LateFramesPage(
+            _FakeFrameContent(url='https://embed.example.org/', text='Embedded text'),
+            _FakeFrameContent(url='about:srcdoc', text='Inline text'),
+            _FakeFrameContent(url=_EXTENSION_FRAME, text='Extension text'),
+        )
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = str(await call(_toolset(page, session=session)))
+        assert 'Page text\n\n[frame https://embed.example.org/]\nEmbedded text' in result
+        assert result.endswith('[frame about:srcdoc]\nInline text')
+
+    @pytest.mark.parametrize(
+        ('url', 'moves_to'),
+        [
+            pytest.param('', _EXTENSION_FRAME, id='loading_frame'),
+            pytest.param('about:blank', _EXTENSION_FRAME, id='blank_frame'),
+            pytest.param(_EXTENSION_FRAME, 'https://embed.example.org/', id='back_to_the_web'),
+        ],
+    )
+    async def test_default_context_page_text_skips_a_frame_that_moves_while_it_is_read(
+        self, url: str, moves_to: str
+    ) -> None:
+        page = _LateFramesPage(_NavigatingFrame(url=url, moves_to=moves_to))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            assert await _toolset(page, session=session).get_text() == 'Page text'
+
+    async def test_default_context_wait_for_skips_a_frame_outside_the_web(self) -> None:
+        page = _FakePage(wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
+        page.frames.append(_NavigatingFrame(url='about:blank', moves_to=_EXTENSION_FRAME))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu')
+        assert result.startswith('Error: wait_for timed out')
+
+    async def test_default_context_wait_for_matches_inside_a_frame_on_the_web(self) -> None:
+        page = _FakePage(wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
+        page.frames.append(_FakeFrameContent(url='https://embed.example.org/'))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu')
+        assert result.startswith("Found '.menu'.")
+
+    async def test_default_context_wait_for_gone_skips_a_frame_outside_the_web(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(toolset_module, '_WAIT_FRAME_CHECK_MS', 1)
+        page = _FakePage(body='Page text')
+        frame = _WaitingFrame(url='about:blank', moves_to=_EXTENSION_FRAME)
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                result = await _toolset(page, session=session).wait_for(selector='.menu', gone=True)
+        assert result == "Gone '.menu'.\n\nPage text"
+        assert frame.wait_ended
 
     async def test_default_context_lists_and_counts_only_the_tabs_it_adopts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3772,6 +3919,29 @@ class TestEmbeddedFrames:
         )
         result = await _toolset(page).get_text()
         assert result == 'Checkout\n\n[frame https://idp.example.com/callback?code=REDACTED]\nSigning you in'
+
+    async def test_page_text_of_a_new_context_includes_every_frame(self) -> None:
+        # The session's own context holds nothing of a profile, so only the default one leaves frames out.
+        page = _FakePage(body='Versions')
+        page.frames.append(_FakeFrameContent(url='chrome://version/', text='Chromium 158'))
+        assert await _toolset(page).get_text() == 'Versions\n\n[frame chrome://version/]\nChromium 158'
+
+    @pytest.mark.parametrize('gone', [pytest.param(False, id='appear'), pytest.param(True, id='gone')])
+    async def test_wait_for_of_a_new_context_checks_no_frame_url(
+        self, gone: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Only the default context withholds a frame, so no other context's waits look at a frame's URL.
+        timeout = PlaywrightTimeoutError('Timeout 5000ms exceeded.')
+        page = _FakePage(wait_for_error=timeout)
+        frame = _FakeFrameContent(wait_for_error=timeout)
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession()
+        withholds_subframe = Mock(return_value=False)
+        monkeypatch.setattr(session, 'withholds_subframe', withholds_subframe)
+        result = await _toolset(page, session=session).wait_for(selector='.menu', gone=gone)
+        assert result.startswith('Error: wait_for timed out')
+        assert frame.wait_states == ['hidden' if gone else 'visible']
+        withholds_subframe.assert_not_called()
 
     async def test_blank_frame_is_left_out(self) -> None:
         page = _FakePage(body='Conference')
@@ -5040,6 +5210,30 @@ class TestDialogs:
             assert [event.describe() for event in session.events] == [
                 '[warning] dialog confirm dismissed: Delete this?'
             ]
+
+    async def test_a_beforeunload_dialog_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage()
+        dialog = _FakeDialog(type='beforeunload', message='Leave this page?')
+        async with self._launched(monkeypatch, page) as session:
+            await self._open(session, page, dialog)
+            assert dialog.answer == 'accept'
+            assert [event.describe() for event in session.events] == [
+                '[warning] dialog beforeunload accepted: Leave this page?'
+            ]
+
+    @pytest.mark.parametrize('armed_accept', [True, False])
+    async def test_a_beforeunload_does_not_consume_an_armed_dialog(
+        self, monkeypatch: pytest.MonkeyPatch, armed_accept: bool
+    ) -> None:
+        page = _FakePage()
+        beforeunload = _FakeDialog(type='beforeunload', message='Leave this page?')
+        confirm = _FakeDialog()
+        async with self._launched(monkeypatch, page) as session:
+            await _toolset(page, session=session).handle_next_dialog(accept=armed_accept)
+            await self._open(session, page, beforeunload)
+            await self._open(session, page, confirm)
+        assert beforeunload.answer == 'accept'
+        assert confirm.answer == ('accept' if armed_accept else 'dismiss')
 
     async def test_an_armed_dialog_is_accepted_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()

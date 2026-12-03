@@ -597,6 +597,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
+        max_media_bytes: int = MAX_MEDIA_BYTES,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
         if cwd is not None:
@@ -628,6 +629,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if max_image_side is not None:
             require_pillow()
         self._max_image_side = max_image_side
+        self._max_media_bytes = max_media_bytes
         self._tools = tuple(tools)
         if unknown := sorted(set(self._tools) - set(FILE_SYSTEM_TOOL_NAMES)):
             raise ValueError(
@@ -918,8 +920,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     ) -> str | list[str | BinaryContent]:
         """Read a file in `workspace` directly, outside an agent run.
 
-        An image or PDF comes back as its header followed by a `BinaryContent`;
-        everything else is text.
+        An image, PDF or video, recognized by its leading bytes, comes back as its header
+        followed by a `BinaryContent`; everything else is text.
 
         Args:
             path: File path relative to the working directory.
@@ -933,7 +935,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     async def _read_file_tool(
         self, ctx: RunContext[AgentDepsT], path: str, *, offset: int = 1, limit: int | None = None
     ) -> str | list[str | BinaryContent]:
-        """Read a text file with line numbers, or view an image or PDF.
+        """Read a text file with line numbers, or view an image, PDF or video.
 
         Args:
             ctx: The current agent run context.
@@ -942,9 +944,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             limit: Maximum number of lines to return; defaults to, and is capped at, the configured read limit.
 
         Returns:
-            File content with line numbers, plus metadata header. An image or PDF
-            is returned as the file itself; other binary files as their size,
-            media type and leading bytes in hex.
+            File content with line numbers, plus metadata header. An image, PDF or video
+            is returned as the file itself; other binary files as their size, media type
+            and leading bytes in hex.
         """
         return await self._read_file(
             await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem'), path, offset=offset, limit=limit
@@ -1006,7 +1008,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     async def _read_binary(
         self, path: str, raw: bytes, media_type: str | None, content_hash: str
     ) -> str | list[str | BinaryContent]:
-        """An image or PDF as file content when it fits `MAX_MEDIA_BYTES`, anything else described in text.
+        """A recognized file as file content when it fits `max_media_bytes`, anything else described in text.
 
         An image larger than `max_image_side` is downscaled first; the header still
         reports the size and hash of the file in the workspace.
@@ -1033,9 +1035,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 (width, height), (shown_width, shown_height) = downscaled.original, downscaled.shown
                 header += f'Shown downscaled from {width}x{height} to {shown_width}x{shown_height} pixels.\n'
                 raw = downscaled.data
-        if len(raw) <= MAX_MEDIA_BYTES:
+        if len(raw) <= self._max_media_bytes:
             return [header, BinaryContent(data=raw, media_type=media_type)]
-        return f'{header}Too large to view: the limit is {MAX_MEDIA_BYTES} bytes.\n'
+        return f'{header}Too large to view: the limit is {self._max_media_bytes} bytes.\n'
 
     def _path_label(self, path: str) -> str:
         if self._max_read_chars is not None and len(path) > self._max_read_chars // 4:
