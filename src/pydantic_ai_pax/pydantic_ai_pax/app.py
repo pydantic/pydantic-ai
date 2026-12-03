@@ -3,6 +3,7 @@
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Thread
@@ -20,7 +21,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -147,7 +148,8 @@ async def chat(
     `web` is the web UI Pax served before `/update` restarted it: the `web` plugin serves it again, with no
     browser opening, so its open pages reconnect.
     `settings_for` gives the settings of a session the web UI opens in another directory, beside that one's
-    project file; without it, such a session starts with `settings`. The terminal shows one session at a
+    project file; without it, such a session starts with `settings`. `/reload` also takes from it each setting
+    saved since the session applied it; without it, the session keeps its own. The terminal shows one session at a
     time: `/resume` of one the web UI has open shows that one, and the other stays live.
     `only_plugins` loads only those plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
     `/plugins add` load more. Nothing is saved for the plugins it leaves off.
@@ -272,6 +274,7 @@ async def chat(
                         use_stock_defaults=use_stock_defaults,
                         transcript=transcript,
                         load_plugins=load_plugins,
+                        settings_for=settings_for,
                     )
                 except Exception as exc:  # noqa: BLE001 -- development edits must not discard the conversation.
                     with transcript.capture(console):
@@ -442,21 +445,43 @@ def _reload_shell(
     use_stock_defaults: bool,
     transcript: TranscriptBuffer,
     load_plugins: bool,
+    settings_for: Callable[[ProjectSettings], Settings] | None,
 ) -> SessionRuntime[DepsT, OutputT]:
-    """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last."""
+    """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
+
+    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
+    """
+    settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
+    if settings_for is not None:
+        # The project keys are checked again against what is approved and saved now; the file is not read again.
+        project = with_current_approvals(project, store=last.context.store)
+        held = settings.model_dump(exclude_unset=True)
+        saved = last.context.store.load().model_dump(exclude_unset=True)
+        starting = settings_for(project).model_dump(exclude_unset=True)
+        updated: dict[str, object] = {}
+        for field in SETTING_FIELDS.values():
+            # A key the session holds as saved keeps its value, also one `/set` chose over a launch flag.
+            values = held if held.get(field, ...) == saved.get(field, ...) else starting
+            if field in values:
+                updated[field] = values[field]
+        settings = Settings.model_validate(updated)
+        # A caller's own cap stays unless the reload changes the limit.
+        if settings.request_limit != last.context.settings.request_limit:
+            usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
     return reload_clai(
         lambda shell=last: create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
-            usage_limits=shell.session.usage_limits,
+            usage_limits=usage_limits,
             console=console,
-            settings=shell.context.settings,
+            settings=settings,
             store=SettingsStore(shell.context.store.path),
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),
-            project=shell.context.project,
+            project=project,
             message_history=shell.session.messages,
             summary=shell.session.summary,
             launched=shell.sessions.launched,
