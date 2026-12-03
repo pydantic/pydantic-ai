@@ -310,9 +310,16 @@ async def _until_asked(handle: WorkflowHandle[Any, str], records: Records) -> st
     """Wait until `ask` handed the token on and the history recorded it, and return the token."""
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         token = await records.receive_token.receive()
-    # Temporal answers a query once the workflow task in progress, which ran `ask`, has completed.
-    await handle.query('__stack_trace')
+        # Temporal answers a query once the workflow task in progress, which ran `ask`, has completed. A workflow
+        # task that fails, such as on a result it can't decode, is retried without end, so the wait is bounded.
+        await handle.query('__stack_trace')
     return token
+
+
+async def _result(handle: WorkflowHandle[Any, str]) -> str:
+    """The workflow's result, bounded: a workflow task that keeps failing would otherwise leave the test waiting."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.result()
 
 
 async def test_the_run_waits_for_the_decision_and_a_new_worker_resumes_it_without_asking_again(
@@ -339,7 +346,7 @@ async def test_the_run_waits_for_the_decision_and_a_new_worker_resumes_it_withou
     decision = {'approvals': {'call-1': {'kind': 'tool-approved', 'override_args': {'path': 'b.txt'}}}}
     await resolve_external_event(client, token, decision)
     async with _worker(client, task_queue, ApprovalsWorkflow, _approvals_agent):
-        assert await handle.result() == 'success: deleted b.txt'
+        assert await _result(handle) == 'success: deleted b.txt'
 
     assert records.deleted == ['b.txt']
     assert records.asked_about == [['call-1']], 'the replay does not ask again'
@@ -366,7 +373,7 @@ async def test_a_denial_reaches_the_model_without_running_the_tool(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             token = await records.receive_token.receive()
         await resolve_external_event(client, token, DeferredToolResults(approvals={'call-1': ToolDenied('Not today.')}))
-        assert await handle.result() == 'denied: Not today.'
+        assert await _result(handle) == 'denied: Not today.'
 
     assert records.deleted == []
 
@@ -378,7 +385,7 @@ async def test_a_failed_wait_denies_the_call(temporal_env: WorkflowEnvironment, 
         handle = await _start(client, task_queue)
         token = await _until_asked(handle, records)
         await fail_external_event(client, token, 'The approver is away.')
-        assert await handle.result() == 'denied: No decision on this tool call arrived: The approver is away.'
+        assert await _result(handle) == 'denied: No decision on this tool call arrived: The approver is away.'
 
     assert records.deleted == []
 
@@ -389,7 +396,7 @@ async def test_a_wait_that_times_out_denies_the_call(temporal_env: WorkflowEnvir
     task_queue = f'approvals-{uuid.uuid4()}'
     async with _worker(client, task_queue, ApprovalsWorkflow, _approvals_agent):
         handle = await _start(client, task_queue)
-        assert await handle.result() == (
+        assert await _result(handle) == (
             'denied: No decision on this tool call arrived: No resolution arrived within 0:30:00.'
         )
 
@@ -409,7 +416,7 @@ async def test_answers_from_ask_are_recorded_and_the_run_continues_without_waiti
         handle = await client.start_workflow(
             ApprovalPolicyWorkflow.run, args=['clean up'], id=f'approval-policy-{uuid.uuid4()}', task_queue=task_queue
         )
-        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+        assert await _result(handle) == 'deleted a.txt, deleted b.txt'
 
     history = await handle.fetch_history()
     # One local activity per wait called `ask`, and nothing was signalled.
@@ -441,7 +448,7 @@ async def test_a_resolution_for_a_wait_that_ended_is_discarded(
         second = await _until_asked(handle, records)
         await fail_external_event(client, first, 'Sent too late.')
         await resolve_external_event(client, second, {'approvals': {'call-b.txt': True}})
-        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+        assert await _result(handle) == 'deleted a.txt, deleted b.txt'
 
     assert records.asked_about == [['call-a.txt'], ['call-b.txt']]
     assert records.deleted == ['a.txt', 'b.txt']
@@ -492,7 +499,7 @@ async def test_ask_runs_on_the_workers_agent_not_the_sandboxes_copy(
         )
         token = await _until_asked(handle, records)
         await resolve_external_event(client, token, DeferredToolResults(approvals={'call-1': ToolDenied('Not today.')}))
-        assert await handle.result() == 'denied: Not today.'
+        assert await _result(handle) == 'denied: Not today.'
 
     assert records.tokens == [token]
     assert records.ran_on == [_worker_approvals_agent], "the handler ran on the worker's agent"
@@ -529,7 +536,7 @@ async def test_an_in_flight_wait_recorded_in_the_local_activity_replays_there(
         token = await _until_asked(handle, records)
     await resolve_external_event(client, token, {'approvals': {'call-1': True}})
     async with _worker(client, task_queue, UpgradedInFlightWorkflow, _upgraded_agent):
-        assert await handle.result() == 'success: deleted a.txt'
+        assert await _result(handle) == 'success: deleted a.txt'
 
     assert records.asked_about == [['call-1']], 'the upgraded worker does not ask again'
     history = await handle.fetch_history()
@@ -563,7 +570,7 @@ async def test_an_answer_from_the_operation_is_recorded_and_reused(
             id=f'operation-policy-{uuid.uuid4()}',
             task_queue=task_queue,
         )
-        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+        assert await _result(handle) == 'deleted a.txt, deleted b.txt'
 
     history = await handle.fetch_history()
     markers, activities = _event_names(history)

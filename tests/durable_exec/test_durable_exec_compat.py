@@ -223,6 +223,8 @@ def test_public_engine_builder_exports() -> None:
         'record_durable_unit',
         'replay_scope',
         'model_error_retry_after',
+        'NON_RETRYABLE_ERRORS',
+        'is_non_retryable',
     ]
     assert all(getattr(durable_exec, name) is not None for name in durable_exec.__all__)
 
@@ -928,6 +930,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                     'sequential': False,
                     'kind': 'function',
                     'metadata': None,
+                    'annotations': None,
                     'timeout': None,
                     'durable': None,
                     'ui_visibility': None,
