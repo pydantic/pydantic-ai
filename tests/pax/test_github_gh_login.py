@@ -212,24 +212,16 @@ def test_gh_host(url: str, host: str) -> None:
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable permission bits')
 def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[2])
+    assert not tmp_path.resolve().is_relative_to(Path.cwd().resolve())
     monkeypatch.setenv('PATH', str(tmp_path))
     assert gh_command() is None
     executable = tmp_path / 'gh'
     executable.touch()
-    allowed = False
-
-    def can_execute(path: str, mode: int) -> bool:
-        assert mode & os.X_OK
-        return Path(path) == executable and allowed
-
-    access = Mock(side_effect=can_execute)
-    monkeypatch.setattr(os, 'access', access)
+    executable.chmod(0o600)
     assert gh_command() is None
-    access.assert_called_once_with(str(executable), os.F_OK | os.X_OK)
-    access.reset_mock()
-    allowed = True
+    executable.chmod(0o700)
     assert gh_command() == [str(executable)]
-    access.assert_called_once_with(str(executable), os.F_OK | os.X_OK)
 
 
 def test_a_stalled_gh_api_fails_instead_of_hanging(monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:

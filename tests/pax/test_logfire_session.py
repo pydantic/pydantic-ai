@@ -7,6 +7,7 @@ import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 
 import anyio
@@ -37,6 +38,8 @@ from pydantic_ai_pax.runtime.session import Session, current_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.clock_utils import Clock
 from tests.pax.conftest import NativeCli
 from tests.pax.test_forks import Model
 from tests.pax.test_logfire import Recorder, close, load_logfire, make_host, operation, recorder as recorder
@@ -501,7 +504,7 @@ async def test_git_email_is_the_repositorys_own(tmp_path: Path, monkeypatch: pyt
     assert await logfire_session.git_email(cwd=tmp_path) is None
 
 
-@pytest.mark.parametrize('unavailable', ['missing', 'timeout', 'lookup-timeout'])
+@pytest.mark.parametrize('unavailable', ['missing', 'timeout'])
 async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailable: str) -> None:
     timeout_scope = anyio.CancelScope()
 
@@ -512,19 +515,8 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
         await anyio.lowlevel.checkpoint()
         pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
 
+    monkeypatch.setattr(logfire_session, 'native_executable', Mock(return_value='git'))
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
-    if unavailable == 'lookup-timeout':
-
-        async def lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> None:
-            assert abandon_on_cancel
-            timeout_scope.cancel()
-            await anyio.lowlevel.checkpoint()
-            pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
-
-        monkeypatch.setattr(logfire_session.to_thread, 'run_sync', lookup)
-        monkeypatch.setattr(
-            logfire_session, 'run_process', AsyncMock(side_effect=AssertionError('Process must not start.'))
-        )
     if unavailable != 'missing':
 
         def process_timeout(delay: float) -> anyio.CancelScope:
@@ -533,6 +525,50 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
         monkeypatch.setattr(logfire_session, 'move_on_after', process_timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
     assert timeout_scope.cancel_called is (unavailable != 'missing')
+
+
+async def test_git_email_lookup_deadline_abandons_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = anyio.Event()
+    release = Event()
+    worker_finished = Event()
+    action_finished = anyio.Event()
+
+    def resolve(program: str) -> str:
+        anyio.from_thread.run_sync(started.set)
+        try:
+            release.wait(READINESS_WAIT_TIMEOUT)
+            return program
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(logfire_session, 'native_executable', resolve)
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(logfire_session, 'run_process', run)
+    clock = Clock()
+    clock.install(monkeypatch)
+
+    async def expire_after_readiness() -> None:
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await started.wait()
+            clock.advance()
+            await anyio.sleep(0)
+            await anyio.wait_all_tasks_blocked()
+            assert action_finished.is_set()
+            assert not worker_finished.is_set()
+        finally:
+            release.set()
+
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(expire_after_readiness)
+            assert await logfire_session.git_email(cwd=Path()) is None
+            action_finished.set()
+            run.assert_not_awaited()
+    finally:
+        release.set()
+        with anyio.CancelScope(shield=True):
+            assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)
 
 
 async def test_git_email_uses_resolved_executable(
