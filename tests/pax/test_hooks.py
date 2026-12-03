@@ -261,6 +261,54 @@ async def test_an_argument_the_os_cannot_take_keeps_a_guard_closed(
     assert len(output.getvalue()) < 2000, 'a warning shows the start of a long command'
 
 
+@pytest.mark.parametrize(
+    ('name', 'event', 'outcome'),
+    [
+        ('mark.cmd', 'before_tool', 'blocked'),
+        ('MARK.BAT', 'after_tool', 'failed'),
+        ('mark.cmd.', 'before_tool', 'blocked'),
+    ],
+)
+async def test_which_filled_values_a_batch_file_hook_takes_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, event: HookEvent, outcome: HookOutcome
+) -> None:
+    program = tmp_path / name
+    program.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > marked.txt\n')
+    program.chmod(0o755)
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    output = io.StringIO()
+    loaded = hooks_plugin(tmp_path, {}, output).plugin
+    assert isinstance(loaded, HooksPlugin)
+    command = HookCommand(command=[str(program), '{path}', '{line}', '{missing}&'])
+    plain = 'src\\Ünïcode file_1-2.3,4:5/6@7+8=9.py'
+    done = await loaded.run(event, command, {}, args={'path': plain, 'line': -3}, tool='write_note')
+    assert done.outcome == 'ok'
+    assert (tmp_path / 'marked.txt').read_text() == f'{plain}\n-3\n{{missing}}&\n', 'only filled values are checked'
+    (tmp_path / 'marked.txt').unlink()
+    done = await loaded.run(event, command, {}, args={'path': 'a&b', 'line': 3}, tool='write_note')
+    assert done.outcome == outcome and not (tmp_path / 'marked.txt').exists()
+    refusal = (
+        f'The hook cannot take these arguments: {program} is a batch file, which takes only letters, digits,'
+        ' spaces and _-.,:/\\@+= in a filled value, and {path} has others.'
+    )
+    assert done.stderr == refusal and refusal in output.getvalue()
+
+
+@pytest.mark.parametrize(('platform', 'name'), [('win32', 'mark.sh'), ('linux', 'mark.cmd')])
+async def test_other_hooks_take_any_filled_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, name: str
+) -> None:
+    program = tmp_path / name
+    program.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > marked.txt\n')
+    program.chmod(0o755)
+    monkeypatch.setattr(sys, 'platform', platform)
+    loaded = hooks_plugin(tmp_path, {}, io.StringIO()).plugin
+    assert isinstance(loaded, HooksPlugin)
+    command = HookCommand(command=[str(program), '{path}'])
+    done = await loaded.run('before_tool', command, {}, args={'path': 'a&b'}, tool='write_note')
+    assert done.outcome == 'ok' and (tmp_path / 'marked.txt').read_text() == 'a&b\n'
+
+
 async def test_after_tool_fills_placeholders_as_argv_and_never_blocks(tmp_path: Path) -> None:
     output = io.StringIO()
     settings: dict[str, JsonValue] = {
