@@ -1393,14 +1393,14 @@ class Session(Generic[DepsT, OutputT]):
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
         # Only files below the folder's level need naming: a trusted folder's are all `'operator'` already.
-        personal_files = (
+        personal_files: dict[str, Authority] = (
             {}
             if self.trust is None
             else personal_files_authority(
                 self.operator_paths(), workspace=self.workspace, scope=self.trust.scope, authority=authority
             )
         )
-        path_authority = {
+        path_authority: dict[str, Authority] = {
             **(global_files_authority(self.global_instruction_files(), working_dir=self.workspace) or {}),
             **personal_files,
         }

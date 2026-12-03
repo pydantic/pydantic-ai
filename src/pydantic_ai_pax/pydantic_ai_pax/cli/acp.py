@@ -14,6 +14,7 @@ from anyio import to_thread
 from pydantic import JsonValue
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
@@ -108,7 +109,7 @@ async def _session_config(
         authority=trust.authority,
     )
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    path_authority = {
+    path_authority: dict[str, Authority] = {
         **(global_files_authority(global_file_paths, working_dir=folder) or {}),
         **personal_files,
     }
