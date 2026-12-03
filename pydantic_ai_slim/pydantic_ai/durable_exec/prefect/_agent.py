@@ -38,6 +38,7 @@ from pydantic_ai.agent.abstract import (
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -56,12 +57,11 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
-    reject_durable_unsupported_capabilities,
-    reject_durable_unsupported_run_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
+from ._durability import PrefectDurability
 from ._model import PrefectModel
 from ._toolset import prefectify_toolset
 
@@ -82,7 +82,7 @@ from ._types import TaskConfig, default_task_config
 # through tasks, and a hook would do provider I/O that a flow retry re-executes. `PrefectDurability`
 # handles workspaces; the wrapper refuses them.
 _reject_workspace_in_flow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
-    engine='Prefect', container_noun='flow', capability='PrefectDurability'
+    spec=PrefectDurability.engine_spec, capability='PrefectDurability'
 )
 
 
@@ -138,7 +138,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 The function takes the toolset, the task config, the tool-specific task config, and the tool-specific task config by name.
         """
         super().__init__(wrapped)
-        reject_durable_unsupported_capabilities(wrapped, wrapper='PrefectAgent')
+        reject_durable_unsupported([wrapped.root_capability], PrefectDurability.engine_spec, wrapper='PrefectAgent')
 
         self._name = name or wrapped.name
         self._event_stream_handler = event_stream_handler
@@ -387,6 +387,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -629,6 +630,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -821,6 +823,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1016,6 +1019,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1250,6 +1254,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             deps: Optional dependencies to use for this run.
             instructions: Optional additional instructions to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1282,9 +1287,6 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             )
 
         if FlowRunContext.get() is not None:
-            reject_durable_unsupported_run_capabilities(
-                self.wrapped, capabilities, wrapper='PrefectAgent', container_noun='Prefect flow'
-            )
             capabilities = [*(capabilities or ()), _reject_workspace_in_flow]
         with self._prefect_overrides(toolsets):
             async with super().iter(

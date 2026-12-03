@@ -32,6 +32,7 @@ from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     DurabilityEngineSpec,
@@ -89,8 +90,16 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
         ctx.enqueue('later')
     with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable job'):
         ctx.request_compaction()
-    with pytest.raises(UserError, match='Emitting events from a tool or event stream handler is not supported'):
+    with pytest.raises(UserError, match='Emitting events inside a durable unit that runs outside the run is only'):
         await ctx.emit(Progress())
+
+    # Inside a unit whose result carries them, both are recorded instead.
+    with recording_unit_side_effects() as effects:
+        enqueue_id = ctx.enqueue('later')
+        progress = await ctx.emit(Progress())
+    assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
+    assert effects.emitted == [progress]
+    assert progress.tool_name == 'capture'
 
 
 async def test_restore_carries_user_id():

@@ -19,6 +19,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
+    PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=False),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
     PluginSettings(id='notifications', factory='pydantic_ai_pax.builtin_plugins.notifications'),
@@ -46,10 +47,13 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
 Most are integrated with the shell; other harness capabilities are added on purpose with `/plugins add` or a plugin
 module unless Pax ships them as curated built-ins.
 
-`coder` leaves out its own `RepoContext` because `repo_context` binds one, so instruction files load once.
+`coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
 `compaction` runs alongside `coder`, whose `ClearToolResults` only empties old tool results; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
+
+MINIMAL_PLUGINS: frozenset[str] = frozenset({'coder', 'ask_user', 'persistence'})
+"""What `pax --minimal` loads: the coding tools, questions to the user, and saved sessions. Nothing else, saved or not."""
 
 STOCK_PLUGINS: tuple[PluginSettings, ...] = tuple(
     plugin.model_copy(update={'settings': {**plugin.settings, 'sub_agents': True}}) if plugin.id == 'coder' else plugin

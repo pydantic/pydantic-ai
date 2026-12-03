@@ -172,8 +172,12 @@ first, each chunk updating the summary so far. Chunks never split a tool call fr
 message is dropped: an oversized message has its tool output cut instead. The span records
 `compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
-`model=None` inherits the run's model; a non-text model (for example a decision model) needs `model=` set
-or the first compaction raises `UserError`.
+`model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
+and header settings from the request being compacted (such as `openai_store`,
+`openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
+`extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
+retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
+(for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `incremental=True` (update the previous summary rather than
 re-summarize), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
@@ -197,7 +201,7 @@ catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai
 
 ### `RelevanceCompaction`
 
-`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, id='relevance_compaction')`:
+`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, judge_capabilities=(), id='relevance_compaction')`:
 `model`, the judge, is required: a decision model (`'system-one:<model>'`, `'typesafe:jev-latest'`) or any
 model with structured output, or a `FallbackModel` of both. Each older step (a response and the
 requests answering it) gets one judge request with two questions, `needed_verbatim` and
@@ -205,9 +209,11 @@ requests answering it) gets one judge request with two questions, `needed_verbat
 trigger), the rest are reduced by `still_matters` rank (summarized when `summarizer` is a
 `SummarizingCompaction`, whose trigger is ignored and can be omitted; otherwise tool
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
-are never dropped. All judge requests of one compaction count as one request; judgements are cached
-per instance by task and step. Judge errors propagate: wrap in `FallbackCompaction`. As a
-`TieredCompaction` tier, set `target_tokens` explicitly.
+are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
+capabilities do not run on judge requests; built once at construction, rebuilt by `with_focus`). All
+judge requests of one compaction count as one request; judgements are cached per instance by task and
+step. Judge errors propagate: wrap in `FallbackCompaction`. As a `TieredCompaction` tier, set
+`target_tokens` explicitly.
 
 ### `ClampOversizedMessages`
 
