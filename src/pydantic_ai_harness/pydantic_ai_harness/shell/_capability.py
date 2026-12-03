@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._conjoin import RecordsStated, intersection, merged_mapping, union
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
+from pydantic_ai_harness._warn import (
+    SET_WORKING_DIR_ON_THE_WORKSPACE,
+    positional_args_deprecated,
+    warn_argument_ignored,
+)
 from pydantic_ai_harness._workspace import require_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
@@ -54,6 +58,19 @@ treat it as a starting point. Not a default: opt in explicitly.
 """
 
 
+@positional_args_deprecated(
+    'cwd',
+    'allowed_commands',
+    'denied_commands',
+    'denied_operators',
+    'default_timeout',
+    'max_output_chars',
+    'persist_cwd',
+    'allow_interactive',
+    'env',
+    'denied_env_patterns',
+    'tools',
+)
 @dataclass
 class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
     """Shell command execution for agents.
@@ -71,6 +88,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
     `combine`), so adding one only ever narrows. Give each its own `id` to keep two apart.
     """
 
+    _: KW_ONLY
     cwd: str | Path | None = None
     """Deprecated and ignored: commands start in the workspace's working directory.
 

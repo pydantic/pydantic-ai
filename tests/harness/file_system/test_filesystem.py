@@ -891,6 +891,22 @@ class TestReadFile:
         result = await toolset.read_file('big.png', workspace=LocalWorkspaceBackend(tmp_path))
         assert result == '[big.png | image/png | 5000008 bytes]\nToo large to view: the limit is 5000000 bytes.\n'
 
+    async def test_max_media_bytes_sets_the_limit(self, tmp_path: Path) -> None:
+        """Local byte sniffing with no model request, so a unit test: a recording would add nothing."""
+        png = b'\x89PNG\r\n\x1a\n' + bytes(8)
+        (tmp_path / 'fits.png').write_bytes(png)
+        (tmp_path / 'over.png').write_bytes(png + b'\x00')
+        toolset = FileSystem(max_media_bytes=16, content_hashes=False).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        workspace = LocalWorkspaceBackend(tmp_path)
+        assert await toolset.read_file('fits.png', workspace=workspace) == [
+            '[fits.png | image/png | 16 bytes]\n',
+            BinaryContent(data=png, media_type='image/png'),
+        ]
+        assert await toolset.read_file('over.png', workspace=workspace) == (
+            '[over.png | image/png | 17 bytes]\nToo large to view: the limit is 16 bytes.\n'
+        )
+
     @pytest.mark.parametrize(
         ('image_format', 'media_type', 'size', 'shown'),
         [
@@ -2868,6 +2884,12 @@ class TestFileSystemCapability:
         assert FileSystem(max_image_side=1024).max_image_side == 1024
         with pytest.raises(ValueError, match='max_image_side must be a positive integer'):
             FileSystem(max_image_side=0)
+
+    @pytest.mark.parametrize('value', [0, True, '1000'])
+    def test_invalid_max_media_bytes_rejected(self, value: object) -> None:
+        assert FileSystem().max_media_bytes == 5_000_000
+        with pytest.raises(ValueError, match=f'max_media_bytes must be a positive integer, got {value!r}'):
+            FileSystem(max_media_bytes=value)  # pyright: ignore[reportArgumentType]
 
     def test_boolean_limits_rejected(self) -> None:
         # `bool` is an `int` subclass, so `True` would otherwise pass as a limit of 1.

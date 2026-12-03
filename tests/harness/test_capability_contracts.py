@@ -10,7 +10,6 @@ they read a run's journal is checked here.
 from __future__ import annotations
 
 import inspect
-import json
 import re
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -41,12 +40,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models import ModelRequestContext, _SystemVoiceLeak  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 
-from ..append_only import ToolCall, build_capabilities, drain_events, skip_unless_installed
+from ..append_only import OneCallPerResponse, build_calls, build_capabilities, drain_events, skip_unless_installed
 from ..capability_cases import (
     COMBINE_FIXED_POINT,
     CONTRACTS as CORE_CONTRACTS,
@@ -105,25 +104,6 @@ def test_every_exemption_names_a_case_the_contract_applies_to() -> None:
     assert not problems, '\n'.join(problems)
 
 
-def _one_call_per_response(made: tuple[ToolCall, ...], prefix: str) -> FunctionModel:
-    """A model that streams the calls in order, one per response, then answers; call `i` gets the ID `call_{i}`.
-
-    The run streams its requests, so a request that isn't streamed is a capability's own run on the run's model, such
-    as `BrowserUse`'s browser agent, and gets the answer.
-    """
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        del info
-        step = sum(isinstance(message, ModelResponse) for message in messages)
-        if step == len(made):
-            yield 'done'
-            return
-        name, args = made[step]
-        yield {0: DeltaToolCall(name=f'{prefix}{name}', json_args=json.dumps(args), tool_call_id=f'call_{step}')}
-
-    return FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), stream_function=respond)
-
-
 _GENERATED_ID = re.compile(r'\b[0-9a-f]{8}\b')
 """An ID a tool generates at random, such as a `Planning` step's, which no two runs share."""
 
@@ -133,12 +113,6 @@ def _comparable(content: object, directory: Path) -> object:
     if not isinstance(content, str):
         return content
     return _GENERATED_ID.sub('<id>', content.replace(str(directory), '<dir>'))
-
-
-def _capabilities(
-    built: AbstractCapability[DepsT] | Sequence[AbstractCapability[DepsT]],
-) -> list[AbstractCapability[DepsT]]:
-    return [built] if isinstance(built, AbstractCapability) else list(built)
 
 
 async def _run_calls(
@@ -156,14 +130,12 @@ async def _run_calls(
     if case.requires is not None:
         pytest.importorskip(case.requires)
     assert case.calls is not None
-    directory.mkdir()
-    # Built off the event loop, as an app builds its agent: building can import a client library.
-    capabilities = _capabilities(await anyio.to_thread.run_sync(case.calls.build, directory))
+    capabilities = await build_calls(case.calls.build, directory)
     if prefixed:
         capabilities = [capability.prefix_tools('p') for capability in capabilities]
     if authority is not None:
         capabilities = [capability.with_authority(authority) for capability in capabilities]
-    model = _one_call_per_response(case.calls.made, 'p_' if prefixed else '')
+    model = OneCallPerResponse(case.calls.made, prefix='p_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
     return await Agent(model, capabilities=capabilities).run(
         'go', event_stream_handler=drain_events, usage_limits=usage_limits
@@ -690,6 +662,47 @@ def test_a_default_id_that_contradicts_the_policy_breaks_it() -> None:
 
 
 def test_pending_calls_backfill() -> None:
-    """The cases whose `calls` are still to be written: a PR that writes one lowers the count, and none raises it."""
+    """The cases whose `calls` are still to be written.
+
+    The count is pinned, so it moves only on purpose: a PR that writes a case's `calls`, or gives a case a reasoned
+    exemption of its own (such as a route other tools run through, which C1 covers), lowers it in the same change, and
+    no PR raises it.
+    """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
-    assert len(pending) == 15, pending
+    assert len(pending) == 11, pending
+
+
+KEYWORD_ONLY_AFTER_THE_SUBJECT = (
+    'ClampOversizedMessages',
+    'ClearToolResults',
+    'CodeMode',
+    'DeduplicateFileReads',
+    'ExaSearch',
+    'FileSystem',
+    'InputGuardrail',
+    'Macroscope',
+    'Memory',
+    'OutputGuardrail',
+    'Planning',
+    'RepoContext',
+    'ReportContextUsage',
+    'Shell',
+    'SlidingWindowCompaction',
+    'SpendLimits',
+    'StepPersistence',
+    'SubAgents',
+    'SummarizingCompaction',
+    'TieredCompaction',
+    'ToolGuardrail',
+    'ToolOutputLimits',
+    'WarnNearLimits',
+)
+"""The most-used capabilities whose constructors #12986 made keyword-only except for their subject."""
+
+
+@pytest.mark.parametrize('name', KEYWORD_ONLY_AFTER_THE_SUBJECT)
+def test_a_capability_takes_at_most_its_subject_positionally(name: str) -> None:
+    """Any more positional parameters would freeze the field order at 1.0, and a later field could shift onto them."""
+    parameters = inspect.signature(_shipped()[name]).parameters.values()
+    positional = [p.name for p in parameters if p.kind is not p.KEYWORD_ONLY]
+    assert len(positional) <= 1, positional
