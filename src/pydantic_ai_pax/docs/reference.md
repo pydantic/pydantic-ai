@@ -49,7 +49,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
-| `/fork [@MODEL] PROMPT` | Run a copy of the conversation in the background; `/fork cancel N` stops one |
+| `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
@@ -3396,10 +3396,20 @@ garbage collection.
 
 ### Background forks: `/fork`
 
-`/fork` runs a copy of the current conversation in the background, so you can
+`/fork` with no arguments opens a searchable picker listing each turn in the current
+conversation so you can branch into a new independent saved session from any chosen point.
+Pick the current turn to copy the full history, or an earlier turn to copy history up to
+the end of that turn. Pax saves the copy under a new session ID titled with `(fork)`,
+switches into it (replaying the kept history when branching from an earlier turn), and
+leaves the original session untouched and resumable with `/resume`. As with rewind, turns
+that predate compacted or rewritten context are disabled, and files or tool side effects
+are not undone.
+
+`/fork PROMPT` runs a copy of the current conversation in the background, so you can
 keep working while it answers. It follows Code Puppy's `/fork`.
 
 ```text
+/fork                                   pick a turn and switch into a new forked session
 /fork write tests for the parser        fork with the current model
 /fork @openai:gpt-5 review this         fork with another model
 /fork cancel 2                          stop fork #2

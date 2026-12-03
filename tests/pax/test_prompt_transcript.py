@@ -291,6 +291,24 @@ def test_printed_skips_output_already_in_scrollback_and_cleared_output() -> None
     assert plain(buffer) == ['after clear', '']
 
 
+def test_printed_waits_for_streaming_markdown_block_to_end() -> None:
+    """A released surface must not advance `_printed` past a streaming block before its rendered text arrives."""
+    buffer = TranscriptBuffer()
+    buffer.write('prompt\n')
+    block = _block(buffer, streaming=True)
+    block.extend('answer')
+    assert [Text.from_ansi(line).plain for line in buffer.printed(width=40).splitlines()] == ['prompt']
+    block.write('answer\n')
+    block.end()
+    assert [Text.from_ansi(line).plain for line in buffer.printed(width=40).splitlines()] == ['answer']
+    assert buffer.printed(width=40) == ''
+
+    aborted = _block(buffer, streaming=True)
+    aborted.write('partial\n')
+    aborted.abort()
+    assert [Text.from_ansi(line).plain for line in buffer.printed(width=40).splitlines()] == ['partial']
+
+
 def test_markdown_parts_count_towards_the_line_limit() -> None:
     buffer = TranscriptBuffer(max_lines=2)
     _block(buffer)

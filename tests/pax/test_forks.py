@@ -173,7 +173,13 @@ async def test_cancel_status_and_failures(tmp_path: Path) -> None:
     execute = shell.commands.execute_async
 
     assert await execute('/forks') == 'No forks yet. Start one with /fork [@model] PROMPT.'
-    assert await execute('/fork') == USAGE
+    assert await execute('/fork') == (
+        'Nothing to fork yet. Send a prompt first, or use /fork [@model] PROMPT to run in the background.'
+    )
+    assert (
+        await Forks(console=Console(file=io.StringIO()), history=lambda: [], spawn=shell.fork_session).fork_command([])
+        == USAGE
+    )
     with pytest.raises(ValueError, match='Fork what'):
         await execute('/fork @test')
 
