@@ -1,4 +1,3 @@
-import json
 import os
 import re
 from decimal import Decimal
@@ -10,6 +9,7 @@ from urllib.parse import urlparse
 import httpx
 import httpx2
 import pytest
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, UserError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -465,12 +465,15 @@ def test_infer_model_gateway_route_without_own_provider():
 _DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'chat_template_kwargs', 'extra_body')
 
 
-async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | None) -> dict[str, Any]:
+_REQUEST_BODY = TypeAdapter(dict[str, JsonValue])
+
+
+async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | None) -> dict[str, JsonValue]:
     """The thinking-related fields of the request body `gateway/doubleword:<model_name>` sends for `thinking`."""
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, JsonValue]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(json.loads(request.content))
+        bodies.append(_REQUEST_BODY.validate_json(request.content))
         return httpx2.Response(
             200,
             json={
@@ -507,7 +510,7 @@ async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | No
     ],
 )
 async def test_gateway_doubleword_thinking(
-    allow_model_requests: None, model_name: str, thinking: ThinkingLevel | None, expected: dict[str, Any]
+    allow_model_requests: None, model_name: str, thinking: ThinkingLevel | None, expected: dict[str, JsonValue]
 ):
     """Unit (not VCR): the claim is the request body we build, and there is no Doubleword cassette.
 
