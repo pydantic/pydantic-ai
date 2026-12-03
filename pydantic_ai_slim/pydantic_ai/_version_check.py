@@ -96,7 +96,8 @@ def announce() -> bool:
     `True` only while no banner has announced the check and it isn't turned off. The check is then made from the
     next run on, never by this process.
     """
-    if not announcing(read_cache()):
+    if _announced_here.is_set() or not announcing(read_cache()):
+        # Once per process: an unwritable cache would otherwise announce again on every banner, e.g. Pax's `/clear`.
         return False
     _announced_here.set()
     try:

@@ -1613,3 +1613,14 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
     monkeypatch.setattr(version_check, '_write_cache', Mock(side_effect=OSError('read-only')))
     assert version_check.ANNOUNCEMENT in _welcome()
     assert not version_check_cache.exists()
+    # Shown once per process, not again on `/clear`.
+    assert version_check.ANNOUNCEMENT not in _welcome()
+
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, json={'info': {'version': '0.53.0'}})
+
+    assert latest('stable', transport=httpx.MockTransport(respond)) == '0.53.0'
+    assert seen == [PYPI_URL]
