@@ -21,6 +21,7 @@ from .tools import AgentDepsT, ToolSelector
 if TYPE_CHECKING:
     from .conversation import Conversation
     from .tools import RunContext
+    from .toolsets import AbstractToolset
 
 _T = TypeVar('_T')
 
@@ -109,7 +110,7 @@ def prepare_ephemeral_inputs(
     message_history: Sequence[_messages.ModelMessage] | None,
     conversation_id: str | None,
     tools: EphemeralTools[Any],
-    toolsets: Sequence[Any] | None,
+    toolsets: Sequence[AbstractToolset[Any]] | None,
     record_summary: bool | str | Callable[[Any], str],
 ) -> PreparedEphemeralInputs:
     """Validate `run_ephemeral()` arguments and prepare the isolated grounding history."""

@@ -21055,7 +21055,7 @@ async def test_session_affinity_preserved_during_run_ephemeral(allow_model_reque
     side = await agent.run_ephemeral('side check', conversation=turn1.conversation, tools='all')
     standalone = await agent.run_ephemeral('standalone', tools='all')
 
-    assert side.conversation_id != 'conv-1'
+    assert side.side_conversation_id != 'conv-1'
     main_kwargs, side_kwargs, standalone_kwargs = mock.response_kwargs
     for kwargs in (main_kwargs, side_kwargs):
         assert kwargs['extra_headers']['session-id'] == 'conv-1'
@@ -21063,8 +21063,8 @@ async def test_session_affinity_preserved_during_run_ephemeral(allow_model_reque
         assert kwargs['extra_headers']['x-client-request-id'] == 'conv-1'
         assert kwargs['prompt_cache_key'] == 'conv-1'
 
-    assert standalone_kwargs['extra_headers']['session-id'] == standalone.conversation_id
-    assert standalone_kwargs['prompt_cache_key'] == standalone.conversation_id
+    assert standalone_kwargs['extra_headers']['session-id'] == standalone.side_conversation_id
+    assert standalone_kwargs['prompt_cache_key'] == standalone.side_conversation_id
     assert standalone_kwargs['prompt_cache_key'] != 'conv-1'
 
 

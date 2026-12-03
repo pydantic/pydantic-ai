@@ -1558,7 +1558,10 @@ class EphemeralRunResult(Generic[OutputDataT]):
 
     @property
     def note(self) -> _messages.ModelRequest | None:
-        """The single host note recorded into durable history when `record_summary` was enabled, else `None`."""
+        """The single host note recorded into durable history when `record_summary` was enabled, else `None`.
+
+        Stamped with the durable `conversation_id` and this side turn's `run_id` (which is not a durable run).
+        """
         return self._note
 
     @property
@@ -1615,8 +1618,12 @@ class EphemeralRunResult(Generic[OutputDataT]):
         return self._inner.run_id
 
     @property
-    def conversation_id(self) -> str:
-        """The isolated conversation identifier used while executing this ephemeral side turn."""
+    def side_conversation_id(self) -> str:
+        """The isolated conversation identifier used while executing this ephemeral side turn.
+
+        Distinct from `conversation.conversation_id` (the durable conversation's identifier) so hosts do not
+        mistakenly look up or key durable state under the throwaway side-turn identifier.
+        """
         return self._inner.conversation_id
 
 

@@ -131,7 +131,7 @@ async def test_ephemeral_turn_grounds_on_conversation_without_mutating_durable_h
     assert side.response.parts == [TextPart(side.output)]
     assert side.timestamp == side.response.timestamp
     assert side.run_id != turn1.run_id
-    assert side.conversation_id != 'conv-main'
+    assert side.side_conversation_id != 'conv-main'
     assert f'run_id={side.run_id!r}' in repr(side)
     assert 'ephemeral_messages=2' in repr(side)
 
@@ -198,12 +198,12 @@ async def test_ephemeral_turn_with_message_history_and_without_history():
     side = await agent.run_ephemeral('Side question', message_history=raw_history)
     assert side.output == 'ok:Side question (msgs=3)'
     assert side.all_messages() == raw_history
-    assert side.conversation_id != 'conv-raw'
+    assert side.side_conversation_id != 'conv-raw'
     assert side.conversation.conversation_id == 'conv-raw'
     assert side.conversation.messages == raw_history
 
     explicit = await agent.run_ephemeral('Tagged side', message_history=raw_history, conversation_id='side-1')
-    assert explicit.conversation_id == 'side-1'
+    assert explicit.side_conversation_id == 'side-1'
 
 
 async def test_ephemeral_turn_protects_caller_messages_from_in_place_mutation():
@@ -426,11 +426,11 @@ async def test_ephemeral_conversation_boundary_variants():
         conversation_id='side-1',
         record_summary='Host note.',
     )
-    assert side_no_cid.conversation_id == 'side-1'
+    assert side_no_cid.side_conversation_id == 'side-1'
     assert side_no_cid.note is not None
-    assert side_no_cid.conversation.conversation_id != 'side-1'
+    assert side_no_cid.conversation.conversation_id != side_no_cid.side_conversation_id
+    assert side_no_cid.conversation.conversation_id != side_no_cid.run_id
     assert side_no_cid.note.conversation_id == side_no_cid.conversation.conversation_id
-    assert side_no_cid.conversation.conversation_id == side_no_cid.conversation.conversation_id
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

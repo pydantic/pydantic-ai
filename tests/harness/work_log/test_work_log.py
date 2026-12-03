@@ -1575,7 +1575,7 @@ async def test_work_log_ignores_ephemeral_turns_and_keeps_tools(tmp_path: Path) 
     search_result = TypeAdapter(WorkLogSearchResult).validate_python(tool_returns[0].content)
     assert search_result['total_entries'] == 1
     assert await mem_store.read('conv-wl') == entries_before
-    assert await mem_store.read(side_all.conversation_id) == []
+    assert await mem_store.read(side_all.side_conversation_id) == []
 
     # `tools=['search_work_log']` can select WorkLog's read-only tool explicitly.
     seen_tool_lists.clear()
@@ -1596,7 +1596,7 @@ async def test_work_log_ignores_ephemeral_turns_and_keeps_tools(tmp_path: Path) 
     )
     assert side_out.output == SideAnswer(answer='yes')
     assert await mem_store.read('conv-wl') == entries_before
-    assert await mem_store.read(side_out.conversation_id) == []
+    assert await mem_store.read(side_out.side_conversation_id) == []
 
     # WorkspaceWorkLogStore writes nothing into a read-only workspace during ephemeral runs.
     ws_agent = Agent(
