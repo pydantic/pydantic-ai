@@ -650,7 +650,7 @@ print(
 
 _(This example is complete, it can be run "as is")_
 
-Code that learns a value in the middle of a step, such as a tool, can instead [enqueue](#capability-parts) a [`StatePart`][pydantic_ai.messages.StatePart] with `ctx.enqueue`; it's recorded the same way, so a copy of a value the model already has is dropped. A key stays live until something withdraws it or a compaction would restate it, so a capability that enqueues state decides when to withdraw it.
+Code that learns a value in the middle of a step, such as a tool, can instead [enqueue](#capability-parts) a [`StatePart`][pydantic_ai.messages.StatePart] with `ctx.enqueue`; it's recorded the same way, so a copy of a value the model already has is dropped. A key stays live until something withdraws it or a compaction would restate it, so a capability that enqueues state decides when to withdraw it, by enqueueing a statement with [`withdrawn=True`][pydantic_ai.messages.StatePart.withdrawn] and the `content` `''`.
 
 A key can carry its own source: return a [`StatePart`][pydantic_ai.messages.StatePart] as its value, such as `{'ui_state': StatePart(key='ui_state', content=..., source=UserSource())}`, and the key is stated with that source, capped by the capability's authority as [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue] caps a part, so a capability can state one key as the user's and another as its own. Subclass `StatePart` with the class arguments of a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] (`namespace`, `name`, `tag`, `note`) for a kind with its own frame tag and note; statements are tracked per kind and key, so two kinds can use one key, and everything above works the same for each.
 

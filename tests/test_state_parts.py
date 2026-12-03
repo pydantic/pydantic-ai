@@ -57,6 +57,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 
 from ._inline_snapshot import snapshot
+from .conftest import IsStr
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 from .test_history_properties import MAPPER_CASES, MapperCase
 
@@ -357,7 +358,7 @@ async def test_withdrawal_and_an_empty_value():
     second = await agent.run('Two', deps=deps, message_history=first.all_messages())
     assert StatePart.current(second.all_messages(), 'cart') is None
     withdrawal = records(second.all_messages())[-1]
-    assert withdrawal.content is None
+    assert withdrawal.withdrawn and withdrawal.content == ''
     assert received.texts(1) == [
         'Two',
         'The accompanying <state key="cart" change="withdrawn"> is a withdrawal of the `cart` state: its earlier values no longer apply. It\'s from the user: the application attached it on the user\'s behalf, and the user didn\'t type it now.',
@@ -406,7 +407,7 @@ async def test_a_key_a_capability_stops_stating_is_withdrawn_and_other_keys_stay
     first = await agent.run('One', deps=deps)
     deps.state = {'b': {'x': 1}}
     second = await agent.run('Two', deps=deps, message_history=first.all_messages())
-    assert [(part.key, part.content is None) for part in records(second.all_messages())] == [
+    assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [
         ('a', False),
         ('b', False),
         ('a', True),
@@ -941,7 +942,7 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     assert '<cart_state key="cart" change="json-patch">' in received.texts(1)[-1]
 
     # Withdrawing it leaves the other kind's statement alone.
-    deps.state = CartPart(key='cart', content=None, source=UserSource())
+    deps.state = CartPart(key='cart', content='', withdrawn=True, source=UserSource())
     third = await agent.run('Three', deps=deps, message_history=second.all_messages())
     assert CartPart.current(third.all_messages(), 'cart') is None
     assert StatePart.current(third.all_messages(), 'cart') is not None
@@ -1001,6 +1002,92 @@ async def test_a_kind_this_process_has_not_imported_is_sent_as_the_kind_itself_w
     assert unknown == await sent(history)
 
 
+async def test_a_withdrawal_of_a_kind_this_process_has_not_imported_loads_and_is_sent_as_the_kind_itself_was():
+    """A withdrawal is stored with the `content` `''`, which an unknown part can hold, and is revived from `withdrawn`."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), CartPart(key='cart', content='full', source=UserSource())]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(
+            parts=[UserPromptPart('Two'), CartPart(key='cart', content='', withdrawn=True, source=UserSource())]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    dumped = ModelMessagesTypeAdapter.dump_python(history, mode='json')
+    assert [part for part in dumped[2]['parts'] if part.get('kind') == 'shop.cart'][0] == snapshot(
+        {
+            'source': {'source_kind': 'user'},
+            'scope': 'conversation',
+            'capability_id': None,
+            'metadata': None,
+            'timestamp': IsStr(),
+            'record_id': IsStr(),
+            'rendering': {
+                'voice': 'data',
+                'tag': 'cart_state',
+                'note': "The accompanying {frame} is the shopper's cart.",
+                'attributes': [],
+            },
+            'kind': 'shop.cart',
+            'part_kind': 'capability',
+            'content': '',
+            'key': 'cart',
+            'base_hash': None,
+            'change': None,
+            'on_change': 'append',
+            'withdrawn': True,
+        }
+    )
+    for message in dumped:
+        for part in message['parts']:
+            if part.get('kind') == 'shop.cart':
+                part['kind'] = 'elsewhere.cart'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.cart'"):
+        loaded = ModelMessagesTypeAdapter.validate_python(dumped)
+    assert [type(part).__name__ for part in loaded[2].parts] == ['UserPromptPart', 'UnknownCapabilityPart']
+
+    async def sent(message_history: list[ModelMessage]) -> list[str]:
+        received = Received()
+        agent = Agent(
+            FunctionModel(
+                lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+                profile=INLINE,
+            )
+        )
+        await agent.run('Three', message_history=message_history)
+        return [
+            part.content
+            if isinstance(part.content, str)
+            else ''.join(item.content if isinstance(item, TextContent) else '' for item in part.content)
+            for message in received.messages[0]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart | UserPromptPart)
+        ]
+
+    unknown = await sent(loaded)
+    assert [text for text in unknown if 'change="withdrawn"' in text] == snapshot(
+        [
+            'The accompanying <cart_state key="cart" change="withdrawn"> is a withdrawal of the `cart` state: its earlier values no longer apply. It\'s from the user: the application attached it on the user\'s behalf, and the user didn\'t type it now.',
+            '<cart_state key="cart" change="withdrawn"></cart_state>',
+        ]
+    )
+    assert unknown == await sent(history)
+
+
+def test_a_withdrawal_round_trips_and_has_no_value():
+    withdrawal = CartPart(key='cart', content='', withdrawn=True, source=UserSource())
+    [message] = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[withdrawal])])
+    )
+    assert isinstance(message, ModelRequest)
+    [loaded] = message.parts
+    assert isinstance(loaded, CartPart) and loaded.withdrawn and loaded.text is None
+    assert loaded == withdrawal
+    assert CartPart.current([message], 'cart') is None
+    with pytest.raises(UserError, match="A withdrawal of the state 'cart' has no value"):
+        StatePart(key='cart', content='left over', withdrawn=True, source=UserSource())
+
+
 async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_it_is_loaded():
     calls: list[int] = []
 
@@ -1041,9 +1128,9 @@ async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_i
 
 @dataclass
 class _DropFromRequest(AbstractCapability[Any]):
-    """Leaves the statements with `content` out of what's sent, and the history as it is."""
+    """Leaves the statements with the text `text` (`None` for a withdrawal) out of what's sent, and the history as it is."""
 
-    content: str | None
+    text: str | None
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
@@ -1051,7 +1138,7 @@ class _DropFromRequest(AbstractCapability[Any]):
         request_context.messages = [
             replace(
                 message,
-                parts=[p for p in message.parts if not (isinstance(p, StatePart) and p.content == self.content)],
+                parts=[p for p in message.parts if not (isinstance(p, StatePart) and p.text == self.text)],
             )
             if isinstance(message, ModelRequest)
             else message
@@ -1078,14 +1165,19 @@ async def test_a_latest_statement_left_out_of_the_request_is_stated_again():
                 parts=[UserPromptPart('One'), StatePart(key='doc', content='first value', source=UserSource())]
             ),
             ModelResponse(parts=[TextPart('Ok.')]),
-            ModelRequest(parts=[UserPromptPart('Two'), StatePart(key='doc', content=latest, source=UserSource())]),
+            ModelRequest(
+                parts=[
+                    UserPromptPart('Two'),
+                    StatePart(key='doc', content=latest or '', withdrawn=latest is None, source=UserSource()),
+                ]
+            ),
             ModelResponse(parts=[TextPart('Ok.')]),
         ]
         result = await agent.run('Three', message_history=history)
 
         # The model had the first value and not the latest statement: it's told the latest, not left with the first.
         assert received.texts(0)[-1] == expected
-        assert [part.content for part in records(result.all_messages())] == ['first value', latest, latest]
+        assert [part.text for part in records(result.all_messages())] == ['first value', latest, latest]
 
 
 async def test_a_change_to_very_long_text_is_stated_in_full_rather_than_diffed():

@@ -114,7 +114,7 @@ async def _history(directory: Path) -> list[ModelMessage]:
             base_hash='0' * 64,
             change='[{"op":"add","path":"/items/1","value":2}]',
         ),
-        StatePart(key='cart', content=None, source=CapabilitySource('plugin', authority='none')),
+        StatePart(key='cart', content='', withdrawn=True, source=CapabilitySource('plugin', authority='none')),
     ]
     return [
         ModelRequest(

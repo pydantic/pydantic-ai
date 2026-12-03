@@ -297,7 +297,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
     """
     form = part.form if isinstance(part, _RenderedStatePart) else 'full'
     authority = effective_authority(part)
-    withdrawn = part.content is None
+    withdrawn = part.withdrawn
     if authority == 'operator':
         element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
         if withdrawn:
@@ -320,7 +320,6 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
         attrs['change'] = 'withdrawn'
         content = ''
     elif form == 'full':
-        assert part.content is not None
         content = part.content
     else:
         assert part.change is not None
@@ -575,7 +574,7 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with the framing tags in its body neutralized, if it's a capability part below operator authority."""
     if not isinstance(part, CapabilityPart) or effective_authority(part) == 'operator':
         return part
-    if isinstance(part, StatePart) and part.content is None:
+    if isinstance(part, StatePart) and part.withdrawn:
         return part
     content = part.model_content()
     if isinstance(content, str):

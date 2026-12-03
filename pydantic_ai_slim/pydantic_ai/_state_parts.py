@@ -85,7 +85,7 @@ _BASE_KIND: str = _registered_base_kind
 def statement_content(value: Any) -> str | StructuredContent | None:
     """A value a capability returned for a state key, as the content of a statement: text, structured content or none."""
     if isinstance(value, StatePart):
-        return value.content
+        return None if value.withdrawn else value.content
     if value is None or isinstance(value, str | StructuredContent):
         return value
     # The JSON form of the value, copied: the statement is stored, and the capability may change its value in place.
@@ -171,7 +171,7 @@ _NOT_JSON = object()
 """What `_jsonable` returns for content that isn't plain JSON."""
 
 
-def _jsonable(content: str | StructuredContent | None) -> Any:
+def _jsonable(content: str | StructuredContent) -> Any:
     """The value of `content` as JSON, if its text is that value's plain compact JSON: the one a JSON Patch describes."""
     if isinstance(content, StructuredContent):
         value = pydantic_core.to_jsonable_python(content.value)
@@ -237,7 +237,7 @@ def _rendered_length(part: StatePart) -> int:
 def _statement(previous: _state.Statement | None, fold: StateFold, wanted: StatePart) -> StatePart:
     """`wanted`, with the change from the statement it replaces and the digest of that statement, when a change is shorter."""
     if (
-        wanted.content is None
+        wanted.withdrawn
         or wanted.on_change == 'rewrite'
         or previous is None
         or previous.text is None
@@ -294,7 +294,7 @@ def record_state(
         elif _state.differs(visible.values.statements.get(key), last.text, effective_authority(last)):
             # The latest statement the model has isn't history's, because a compaction or a history processor left
             # history's out: without it, the model would take an earlier value, or one history withdrew, as current.
-            wanted[key] = _fresh(last, content=last.content)
+            wanted[key] = _fresh(last, content=None if last.withdrawn else last.content)
     changes: list[ModelRequestPart] = [
         _statement(visible.values.statements.get(key), visible, part)
         for key, part in wanted.items()
@@ -348,7 +348,8 @@ def _statement_part(statement: StateStatement) -> StatePart:
     if template is None:
         return StatePart(
             key=statement.key,
-            content=statement.content,
+            content='' if statement.content is None else statement.content,
+            withdrawn=statement.content is None,
             source=source,
             capability_id=statement.capability_id,
             on_change=statement.on_change,
@@ -365,7 +366,7 @@ def _needs_statement(
     A key that switches to `on_change='rewrite'` is stated again even when its value didn't change, so the statements
     before it stop being sent.
     """
-    if part.content is None:
+    if part.withdrawn:
         return live or (previous is not None and previous.text is not None)
     switched_to_rewrite = (
         part.on_change == 'rewrite' and previous_part is not None and previous_part.on_change != 'rewrite'
@@ -378,10 +379,14 @@ def _needs_statement(
 
 
 def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> StatePart:
-    """A new statement of `part`'s key with `content`, of its class, from the same source and capability, with no change."""
+    """A new statement of `part`'s key, of its class, from the same source and capability, with no change.
+
+    It has `content`, or withdraws the key for `None`.
+    """
     return replace(
         part,
-        content=content,
+        content='' if content is None else content,
+        withdrawn=content is None,
         base_hash=None,
         change=None,
         timestamp=now_utc(),
@@ -488,6 +493,7 @@ def _revived(part: ModelRequestPart) -> ModelRequestPart:
         base_hash=part.data['base_hash'],
         change=part.data['change'],
         on_change=part.data['on_change'],
+        withdrawn=part.data['withdrawn'],
         source=part.source,
         scope=part.scope,
         capability_id=part.capability_id,
@@ -528,18 +534,18 @@ def _rewritten(part: ModelRequestPart, last: dict[StateKey, StatePart]) -> bool:
     latest = last[state_key(part)]
     if part.on_change != 'rewrite' and latest.on_change != 'rewrite':
         return False
-    return part is not latest or part.content is None
+    return part is not latest or part.withdrawn
 
 
 def _projected(part: StatePart, last: dict[StateKey, StatePart], fold: StateFold) -> StatePart | None:
     """What `part` is sent as after the statements `fold` holds, or `None` to leave it out."""
     if part.on_change == 'rewrite' or last[state_key(part)].on_change == 'rewrite':
-        if part is not last[state_key(part)] or part.content is None:
+        if part is not last[state_key(part)] or part.withdrawn:
             return None
         fold.apply(part)
         return _RenderedStatePart.of(part, form='full')
     previous = fold.apply(part)
-    if part.content is None:
+    if part.withdrawn:
         return _RenderedStatePart.of(part, form='full') if previous is not None and previous.text is not None else None
     form = change_format(part)
     if (

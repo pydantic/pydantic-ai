@@ -5696,8 +5696,8 @@ _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}')
 class _StateContentPart(CapabilityPart, _register=False):
     """The `content` of a [`StatePart`][pydantic_ai.messages.StatePart], which a registered kind can't declare itself."""
 
-    content: str | StructuredContent | None
-    """The full current value, or `None` to withdraw the key.
+    content: str | StructuredContent
+    """The full current value, or `''` for a withdrawal.
 
     A [`StructuredContent`][pydantic_ai.messages.StructuredContent] is rendered as text once, when it's created: models
     that take structured input natively are sent its `value`, every other model its `content`.
@@ -5706,7 +5706,7 @@ class _StateContentPart(CapabilityPart, _register=False):
     _voice: ClassVar[CapabilityPartVoice | None] = 'data'
 
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
-        return '' if self.content is None else self.content
+        return self.content
 
     def _check_voice(self, owner: str) -> None:
         super()._check_voice(owner)
@@ -5720,8 +5720,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     """The current value of one piece of state the model sees, such as the state of the UI the user is looking at.
 
     Each [`key`][pydantic_ai.messages.StatePart.key] is one stream of statements in the conversation, and the latest
-    statement for it is the one in effect: it replaces the earlier ones, and a statement with no `content` withdraws
-    the key. Every statement stores the full value, so [`StatePart.current`][pydantic_ai.messages.StatePart.current]
+    statement for it is the one in effect: it replaces the earlier ones, and a statement with
+    [`withdrawn`][pydantic_ai.messages.StatePart.withdrawn] set withdraws the key. Every statement stores the full value, so [`StatePart.current`][pydantic_ai.messages.StatePart.current]
     reads it back without applying anything, and a history processor that drops statements can't corrupt it.
 
     A capability states its state with its [state hook](../capabilities/custom.md#state) (or
@@ -5773,6 +5773,12 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     itself would mislead the model or leak something.
     """
 
+    withdrawn: bool = False
+    """Whether this statement withdraws the key: the model is told that its earlier values no longer apply.
+
+    A withdrawal has the `content` `''`, such as `StatePart(key='cart', content='', withdrawn=True)`.
+    """
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if not _STATE_KEY.fullmatch(self.key):
@@ -5780,11 +5786,13 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
                 f'`StatePart.key` must be 1 to 128 letters, digits and `_.:-` characters, starting with a letter, digit '
                 f'or `_`, like `ui_state` or `mcp.server.tool`; got {self.key!r}.'
             )
+        if self.withdrawn and self.content != '':
+            raise UserError(f"A withdrawal of the state {self.key!r} has no value: its `content` must be `''`.")
 
     @property
     def text(self) -> str | None:
         """The full value as text, which is what the model reads, or `None` for a withdrawal."""
-        return None if self.content is None else _text_of(self.content)
+        return None if self.withdrawn else _text_of(self.content)
 
     def _rendered_attributes(self) -> dict[str, str | None]:
         return {'key': self.key}
@@ -5802,7 +5810,7 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
                 for part in message.parts:
                     if isinstance(part, StatePart) and part.key == key and part.kind == cls._registered_kind:
                         latest = part
-        return latest if latest is not None and latest.content is not None else None
+        return latest if latest is not None and not latest.withdrawn else None
 
 
 def _text_of(content: str | StructuredContent) -> str:
@@ -5833,6 +5841,7 @@ class _RenderedStatePart(StatePart, _register=False):
             base_hash=part.base_hash,
             change=part.change,
             on_change=part.on_change,
+            withdrawn=part.withdrawn,
             source=part.source,
             scope=part.scope,
             capability_id=part.capability_id,
