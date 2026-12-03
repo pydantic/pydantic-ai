@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -37,6 +38,7 @@ from pydantic_ai_pax.mcp import (
 )
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.processes import program_executable
 from tests._ports import reserve_loopback_port
 
 
@@ -297,6 +299,36 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     assert await plugin.commands.execute_async('/mcp tools local') == 'No tools provided by local.'
     assert_exited(pid_file)
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
+
+
+@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
+async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows looks for a bare command in the current directory before `PATH`, so a repository could supply it.
+
+    `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: `srv.cmd` shell
+    scripts stand in for Windows programs, and only the lookup Pax does runs as on Windows.
+    """
+    script, _ = write_server(tmp_path)
+    workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
+    hijacked = tmp_path / 'hijacked'
+    for directory, body in ((workspace, f'touch {hijacked}'), (trusted, f'exec {sys.executable} {script}')):
+        directory.mkdir()
+        program = directory / 'srv.cmd'
+        program.write_text(f'#!/bin/sh\n{body}\n')
+        program.chmod(0o755)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    monkeypatch.setattr(mcp_client, 'program_executable', partial(program_executable, windows=True))
+    store = MCPStore(tmp_path / 'config', workspace=workspace)
+    plugin = make_plugin({}, store)
+    store.put('local', StdioServer(type='stdio', command='srv'))
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
+    assert 'local_ping' in await plugin.commands.execute_async('/mcp tools local')
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert (await plugin.commands.execute_async('/mcp start local')).startswith('Could not start local')
+    assert not hijacked.exists()
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
