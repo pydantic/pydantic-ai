@@ -22,7 +22,8 @@ subscription, or bring an API key for OpenAI, Anthropic, or another provider Pyd
 supports.
 
 Pax is batteries included. The coding agent it ships with is the Harness's
-[`Coder`](https://pydantic.dev/docs/ai/harness/coder/), already composed, so you do not assemble it yourself:
+[`Coder`](https://pydantic.dev/docs/ai/harness/coder/), which bundles file and shell tools, sub-agents, repository
+context and context management. Pax adds the rest, so you do not assemble any of it yourself:
 
 - [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) for reading, writing and editing files, with
   [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) for running commands
@@ -33,8 +34,8 @@ Pax is batteries included. The coding agent it ships with is the Harness's
 - [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/) to keep a long session inside the context window
 - [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) and [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) for the
   rough edges of real tool use
-- a [sandbox](https://pydantic.dev/docs/ai/capabilities/overview/) when you want the agent's commands off your machine, from
-  [Docker](https://pydantic.dev/docs/ai/harness/docker-container/) to [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/)
+- a [sandbox](https://pydantic.dev/docs/ai/pax/#sandboxes) when you want the agent's commands off your machine, from a local
+  micro-VM with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/) to [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/)
 
 The same pieces are available one at a time if you are building your own agent instead, which is what the
 [Harness](https://pydantic.dev/docs/ai/harness/) is for.

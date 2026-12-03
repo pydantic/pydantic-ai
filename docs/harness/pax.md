@@ -21,7 +21,8 @@ subscription, or bring an API key for OpenAI, Anthropic, or another provider Pyd
 supports.
 
 Pax is batteries included. The coding agent it ships with is the Harness's
-[`Coder`](coder.md), already composed, so you do not assemble it yourself:
+[`Coder`](coder.md), which bundles file and shell tools, sub-agents, repository
+context and context management. Pax adds the rest, so you do not assemble any of it yourself:
 
 - [`FileSystem`](filesystem.md) for reading, writing and editing files, with
   [`Shell`](shell.md) for running commands
@@ -32,8 +33,8 @@ Pax is batteries included. The coding agent it ships with is the Harness's
 - [`ClearToolResults`](compaction.md) to keep a long session inside the context window
 - [`ToolOutputLimits`](tool-output-limits.md) and [`RepairToolArguments`](repair-tool-arguments.md) for the
   rough edges of real tool use
-- a [sandbox](../capabilities/overview.md) when you want the agent's commands off your machine, from
-  [Docker](docker-container.md) to [Modal](modal-sandbox.md)
+- a [sandbox](#sandboxes) when you want the agent's commands off your machine, from a local
+  micro-VM with [smol](smol-sandbox.md) to [Modal](modal-sandbox.md)
 
 The same pieces are available one at a time if you are building your own agent instead, which is what the
 [Harness](index.md) is for.
