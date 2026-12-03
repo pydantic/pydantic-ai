@@ -228,7 +228,7 @@ async def test_saved_codex_path_gets_the_override_only_where_codex_reads_it(
     codex.mkdir(parents=True)
     (codex / 'AGENTS.md').write_text('Saved codex rule.\n')
     (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
-    saved = ['~/.codex/AGENTS.md']
+    saved: list[JsonValue] = ['~/.codex/AGENTS.md']
     sent = await _sent_after_first_turn((await _shell(tmp_path / 'one', global_file_paths=saved))[0])
     assert 'Codex override rule.' in sent
     assert 'Saved codex rule.' not in sent
