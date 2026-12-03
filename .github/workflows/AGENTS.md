@@ -233,11 +233,12 @@ To add a package a script needs, add it to `.github/scripts/requirements.in`, re
 
 # `Protect .github` keeps external changes out of this directory
 
-`protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its
-author is trusted. Everything here executes with repository credentials, so an edit from
-outside the org is a supply-chain change rather than an ordinary code review — a
-maintainer carries legitimate ones forward in their own PR (#7024 is the case that
-prompted the guard).
+`protect-github-dir.yml` fails a PR that changes anything under `.github/`, or the root
+`SECURITY.md` or `THREAT_MODEL.md`, unless its author is trusted. Everything under `.github/`
+executes with repository credentials, so an edit from outside the org is a supply-chain change
+rather than an ordinary code review — a maintainer carries legitimate ones forward in their own PR
+(#7024 is the case that prompted the guard). The security policy and threat model get the same rule
+because they define what counts as a vulnerability and how one is reported.
 
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
 publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
@@ -298,15 +299,16 @@ workflow runs default-branch `review_gates.py` with permission to publish commit
 never executes contribution code with a write token. The workflows have distinct job names because
 GitHub matches required checks by job name, even across workflows and event types.
 
-`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
-one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
+`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
+`SECURITY.md` or `THREAT_MODEL.md` (`PROTECTED_ROOT_FILES`), or renames one of them away, unless its
+author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
 API; a commit's author and committer name only whoever wrote the commit. A push counts for a file only
 when it changed the file and the head still differs from the file before that push. A merge of the
 base branch that changes only other files, or a push a later push reverts, does not count. A merge
 that combines the base branch's change to a file with the pull request's own change to that file
-does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+does count. Once an account that may not change protected files pushes a change to one, the gate
 fails while the head's copy of that file differs from its content before that push: to keep the
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
