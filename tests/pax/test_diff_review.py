@@ -12,7 +12,6 @@ import pytest
 from anyio import to_thread
 from inline_snapshot import snapshot
 
-from pydantic_ai_pax.builtin_plugins.web.changes import session_changes
 from pydantic_ai_pax.runtime import diff_review as module, git_diff
 from pydantic_ai_pax.runtime.diff_review import (
     DiffEntry,
@@ -82,7 +81,7 @@ async def test_branch_uncommitted_and_since_review_views(repo: Path) -> None:
     assert (repo / '.git' / 'index').read_bytes() == index_before, 'real index stays untouched'
 
     # Mark reviewed: stores a tree ref under refs/pax/reviews/conv-1 without entering `git log --all`.
-    oid = await save_checkpoint(repo, conversation_id='conv-1', persistent=True)
+    oid = await save_checkpoint(repo, conversation_id='conv-1', persistent=True, tree_oid=bundle.snapshot_oid)
     assert git(repo, 'rev-parse', '--verify', checkpoint_ref('conv-1')).strip() == oid
     assert git(repo, 'cat-file', '-t', oid).strip() == 'tree'
     assert oid not in git(repo, 'log', '--all', '--format=%H')
@@ -121,7 +120,8 @@ async def test_branch_uncommitted_and_since_review_views(repo: Path) -> None:
 async def test_unsaved_memory_checkpoint_leaves_no_git_ref(repo: Path) -> None:
     """Unsaved (`--no-save`) sessions keep checkpoint OIDs in memory without creating `refs/pax/reviews/...`."""
     (repo / 'a.py').write_text('def a():\n    return 10\n')
-    oid = await save_checkpoint(repo, conversation_id='mem-1', persistent=False)
+    initial = await load_review_bundle(repo, conversation_id='mem-1', persistent=False)
+    oid = await save_checkpoint(repo, conversation_id='mem-1', persistent=False, tree_oid=initial.snapshot_oid)
     assert git(repo, 'for-each-ref', 'refs/pax/') == ''
 
     clean = await load_review_bundle(repo, conversation_id='mem-1', persistent=False, memory_checkpoint=oid)
@@ -219,7 +219,7 @@ def test_split_patches_decodes_git_quoted_paths() -> None:
 
 
 async def test_mnemonic_and_custom_diff_prefixes_keep_diffs_intact(repo: Path) -> None:
-    """User `diff.mnemonicPrefix` / `diff.srcPrefix` config does not break `/diffs` or web Changes."""
+    """User `diff.mnemonicPrefix` / `diff.srcPrefix` config does not break `/diffs`."""
     git(repo, 'config', 'diff.mnemonicPrefix', 'true')
     git(repo, 'config', 'diff.srcPrefix', 'old/')
     git(repo, 'config', 'diff.dstPrefix', 'new/')
@@ -230,22 +230,16 @@ async def test_mnemonic_and_custom_diff_prefixes_keep_diffs_intact(repo: Path) -
     assert changed.path == 'a.py' and changed.note is None
     assert any(entry.kind == 'add' and '99' in entry.text for entry in changed.lines)
 
-    web = await session_changes([], repo, scope='uncommitted')
-    assert len(web.files) == 1 and '+    return 99' in web.files[0].diff.diff
-
 
 async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`--no-textconv` skips configured textconv helpers, `temp_index` catches same-second edits, and `isolated` scopes env filtering."""
-    # Configured textconv command fails if executed; both `/diffs` and web Changes must skip it.
+    # Configured textconv command fails if executed; `/diffs` must skip it.
     (repo / '.gitattributes').write_text('*.py diff=failconv\n')
     git(repo, 'config', 'diff.failconv.textconv', 'false')
     (repo / 'a.py').write_text('def a():\n    return 5\n')
     bundle = await load_review_bundle(repo, conversation_id='tc-1', persistent=True)
     a_review = next(f for f in bundle.uncommitted.files if f.path == 'a.py')
     assert any(entry.kind == 'add' and 'return 5' in entry.text for entry in a_review.lines)
-    web = await session_changes([], repo, scope='uncommitted')
-    a_web = next(f for f in web.files if f.path == 'a.py')
-    assert '+    return 5' in a_web.diff.diff
 
     # Same-size edit with the exact mtime recorded in `.git/index` (racy git) is still detected.
     git(repo, 'add', '.gitattributes', 'a.py')
@@ -256,8 +250,6 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     os.utime(repo / 'a.py', ns=(st.st_atime_ns, st.st_mtime_ns))
     racy_bundle = await load_review_bundle(repo, conversation_id='racy-1', persistent=True)
     assert [f.path for f in racy_bundle.uncommitted.files] == ['a.py']
-    racy_web = await session_changes([], repo, scope='uncommitted')
-    assert [f.path for f in racy_web.files] == ['a.py']
 
     # `isolated=False` keeps `changes.py`'s command/env; `isolated=True` adds API-key, fsmonitor, and stdin guards.
     captured: list[tuple[list[str], dict[str, str], object]] = []
@@ -289,25 +281,66 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable hook script')
-async def test_isolated_review_operations_do_not_execute_git_hooks_or_filters(repo: Path) -> None:
-    """`/diffs` snapshots and checkpoint ref updates disable Git hooks and clean/process filter drivers."""
-    hooks = repo / 'evil_hooks'
+async def test_isolated_review_operations_do_not_execute_git_hooks_or_filters(repo: Path, tmp_path: Path) -> None:
+    """`/diffs` disables Git hooks and skips filtered files without running clean filters or hashing raw bytes."""
+    hooks = tmp_path / 'evil_hooks'
     hooks.mkdir()
-    marker = repo / 'hook_executed'
+    marker = tmp_path / 'hook_executed'
     for name in ('reference-transaction', 'post-index-change'):
         script = hooks / name
         script.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    (repo / '.gitattributes').write_text('*.enc filter=crypt\n')
+    git(repo, 'config', 'filter.crypt.clean', f'sh -c "touch {marker}; tr a-z A-Z"')
+    git(repo, 'config', 'filter.crypt.required', 'true')
+    (repo / 'clean.enc').write_text('unchanged secret\n')
+    (repo / 'dirty.enc').write_text('initial secret\n')
+    (repo / 'gone.enc').write_text('removed secret\n')
+    git(repo, 'add', '.gitattributes', 'clean.enc', 'dirty.enc', 'gone.enc')
+    git(repo, 'commit', '-q', '-m', 'add filtered fixtures')
+    # Backdate tracked fixtures past `.git/index` mtime so `clean.enc` is genuinely stat-clean, then enable hooks.
+    old_mtime = (repo / '.git' / 'index').stat().st_mtime - 10
+    for path in (repo / 'clean.enc', repo / 'dirty.enc', repo / 'gone.enc'):
+        os.utime(path, (old_mtime, old_mtime))
+    git(repo, 'update-index', '-q', '--refresh')
+    marker.unlink()
     git(repo, 'config', 'core.hooksPath', str(hooks))
-    (repo / '.gitattributes').write_text('*.py filter=evil\n')
-    git(repo, 'config', 'filter.evil.clean', f'sh -c "touch {marker}; cat"')
-    git(repo, 'config', 'filter.evil.required', 'true')
+
+    # Clean filtered files are neither run through their filter nor shown as uncommitted.
+    clean_bundle = await load_review_bundle(repo, conversation_id='hook-1', persistent=True)
+    assert clean_bundle.uncommitted.files == ()
+    assert not marker.exists()
+
+    # Dirty/deleted/untracked filtered files are skipped from `.git/objects` and listed as filtered placeholders,
+    # while ordinary modified/untracked files still diff normally.
+    dirty_plain = 'secret_modified_plaintext\n'
+    new_plain = 'untracked_secret_plaintext\n'
+    (repo / 'dirty.enc').write_text(dirty_plain)
+    (repo / 'gone.enc').unlink()
+    (repo / 'new.enc').write_text(new_plain)
     (repo / 'a.py').write_text('def a():\n    return 77\n')
+    (repo / 'plain.py').write_text('ok = 1\n')
+    dirty_oid = git(repo, 'hash-object', '--no-filters', 'dirty.enc').strip()
+    new_oid = git(repo, 'hash-object', '--no-filters', 'new.enc').strip()
 
     bundle = await load_review_bundle(repo, conversation_id='hook-1', persistent=True)
     await save_checkpoint(repo, conversation_id='hook-1', persistent=True, tree_oid=bundle.snapshot_oid)
+    after_cp = await load_review_bundle(repo, conversation_id='hook-1', persistent=True)
     await delete_checkpoint(repo, 'hook-1')
     assert not marker.exists()
+
+    for view in (bundle.uncommitted, bundle.all, after_cp.since_review):
+        by_path = {f.path: f for f in view.files}
+        assert 'clean.enc' not in by_path
+        assert (by_path['dirty.enc'].status, by_path['dirty.enc'].note) == ('M', 'Filtered file, not diffed.')
+        assert (by_path['gone.enc'].status, by_path['gone.enc'].note) == ('D', 'Filtered file, not diffed.')
+        assert (by_path['new.enc'].status, by_path['new.enc'].note) == ('A', 'Filtered file, not diffed.')
+    uncommitted_by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert any(entry.kind == 'add' and 'return 77' in entry.text for entry in uncommitted_by_path['a.py'].lines)
+    assert any(entry.kind == 'add' and 'ok = 1' in entry.text for entry in uncommitted_by_path['plain.py'].lines)
+    for raw_oid in (dirty_oid, new_oid):
+        check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
+        assert check.returncode != 0
 
 
 async def test_oversized_untracked_files_appear_in_all_views_without_hashing_into_git(
@@ -318,7 +351,8 @@ async def test_oversized_untracked_files_appear_in_all_views_without_hashing_int
     (repo / 'a.py').write_text('def a():\n    return 2\n')
     git(repo, 'add', 'a.py')
     git(repo, 'commit', '-q', '-m', 'branch commit')
-    await save_checkpoint(repo, conversation_id='big-1', persistent=True)
+    before_big = await load_review_bundle(repo, conversation_id='big-1', persistent=True)
+    await save_checkpoint(repo, conversation_id='big-1', persistent=True, tree_oid=before_big.snapshot_oid)
     (repo / 'small.py').write_text('x = 1\n')
     huge_payload = 'BIG_UNTRACKED_BLOB_' * 12 + '\n'
     (repo / 'huge.dat').write_text(huge_payload)
@@ -418,7 +452,8 @@ async def test_delete_checkpoint_skips_git_when_absent_and_handles_packed_reftab
 ) -> None:
     """`delete_checkpoint` skips spawning Git when no checkpoint ref exists, while still deleting packed/worktree refs."""
     # Packed refs (`git pack-refs --all`) are detected and deleted cleanly.
-    await save_checkpoint(repo, conversation_id='packed-conv', persistent=True)
+    packed_bundle = await load_review_bundle(repo, conversation_id='packed-conv', persistent=True)
+    await save_checkpoint(repo, conversation_id='packed-conv', persistent=True, tree_oid=packed_bundle.snapshot_oid)
     git(repo, 'pack-refs', '--all')
     assert not (repo / '.git' / checkpoint_ref('packed-conv')).exists()
     await delete_checkpoint(repo, 'packed-conv')
@@ -427,7 +462,8 @@ async def test_delete_checkpoint_skips_git_when_absent_and_handles_packed_reftab
     # Linked worktree (`.git` file) falls through to Git and deletes its shared checkpoint ref.
     wt = tmp_path / 'wt'
     git(repo, 'worktree', 'add', '-q', '-b', 'wt-branch', str(wt))
-    await save_checkpoint(wt, conversation_id='wt-conv', persistent=True)
+    wt_bundle = await load_review_bundle(wt, conversation_id='wt-conv', persistent=True)
+    await save_checkpoint(wt, conversation_id='wt-conv', persistent=True, tree_oid=wt_bundle.snapshot_oid)
     await delete_checkpoint(wt, 'wt-conv')
     assert git(repo, 'for-each-ref', checkpoint_ref('wt-conv')) == ''
 
@@ -484,7 +520,8 @@ async def test_bounded_patch_streaming_and_literal_pathspec_omission(
 
 async def test_write_checkpoint_ref_handles_missing_and_invalid_targets(repo: Path, tmp_path: Path) -> None:
     """`write_checkpoint_ref` persists valid tree OIDs and ignores missing folders, non-repos, or invalid OIDs."""
-    oid = await save_checkpoint(repo, conversation_id='promo-1', persistent=False)
+    promo_bundle = await load_review_bundle(repo, conversation_id='promo-1', persistent=False)
+    oid = await save_checkpoint(repo, conversation_id='promo-1', persistent=False, tree_oid=promo_bundle.snapshot_oid)
     assert git(repo, 'for-each-ref', 'refs/pax/') == ''
 
     await write_checkpoint_ref(tmp_path / 'missing', conversation_id='promo-1', tree_oid=oid)
@@ -508,7 +545,7 @@ async def test_no_commits_repo_and_origin_head_base(tmp_path: Path) -> None:
     bundle = await load_review_bundle(fresh, conversation_id='fresh-1', persistent=True)
     assert bundle.all.base is None
     assert [(f.path, f.status, f.added) for f in bundle.all.files] == [('hello.py', 'A', 1)]
-    oid = await save_checkpoint(fresh, conversation_id='fresh-1', persistent=True)
+    oid = await save_checkpoint(fresh, conversation_id='fresh-1', persistent=True, tree_oid=bundle.snapshot_oid)
     assert oid
     reviewed = await load_review_bundle(fresh, conversation_id='fresh-1', persistent=True)
     assert reviewed.since_review.has_checkpoint and reviewed.since_review.files == ()
@@ -556,7 +593,7 @@ async def test_merge_conflict_diffs_and_checkpoints_cleanly(repo: Path) -> None:
 
     bundle = await load_review_bundle(repo, conversation_id='conflict', persistent=True)
     assert [f.path for f in bundle.uncommitted.files] == ['a.py']
-    oid = await save_checkpoint(repo, conversation_id='conflict', persistent=True)
+    oid = await save_checkpoint(repo, conversation_id='conflict', persistent=True, tree_oid=bundle.snapshot_oid)
     assert oid
 
 
@@ -597,7 +634,7 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
 
     # Missing git binary (also covers `try_git` catching `OSError` in `delete_checkpoint` when a ref exists).
     monkeypatch.setattr(git_diff, 'GIT_TIMEOUT', 30.0)
-    await save_checkpoint(repo, conversation_id='x', persistent=True)
+    await save_checkpoint(repo, conversation_id='x', persistent=True, tree_oid=bundle.snapshot_oid)
     monkeypatch.setenv('PATH', '')
     with pytest.raises(ReviewError, match='Git is not installed'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)

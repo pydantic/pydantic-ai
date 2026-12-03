@@ -393,6 +393,29 @@ async def test_branch_against_its_base(repo: Path) -> None:
     assert (unrelated.base, unrelated.note) == ('origin/trunk', 'Git could not compare: git merge-base failed')
 
 
+async def test_git_scopes_pin_prefixes_disable_textconv_and_detect_racy_edits(repo: Path) -> None:
+    """Web Changes pins `a/`/`b/` diff prefixes, skips configured textconv helpers, and catches same-second edits."""
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    git(repo, 'config', 'diff.srcPrefix', 'old/')
+    git(repo, 'config', 'diff.dstPrefix', 'new/')
+    (repo / '.gitattributes').write_text('*.py diff=failconv\n')
+    git(repo, 'config', 'diff.failconv.textconv', 'false')
+    (repo / 'a.py').write_text('def a():\n    return 5\n')
+
+    found = await session_changes([], repo, scope='uncommitted')
+    a_web = next(file for file in found.files if file.path == 'a.py')
+    assert '+    return 5' in a_web.diff.diff
+
+    # Same-size edit with the exact mtime recorded in `.git/index` (racy git) is still detected.
+    git(repo, 'add', '.gitattributes', 'a.py')
+    git(repo, 'commit', '-q', '-m', 'pin a')
+    st = (repo / '.git' / 'index').stat()
+    (repo / 'a.py').write_text('def a():\n    return 6\n')
+    os.utime(repo / 'a.py', ns=(st.st_atime_ns, st.st_mtime_ns))
+    racy = await session_changes([], repo, scope='uncommitted')
+    assert [file.path for file in racy.files] == ['a.py']
+
+
 @pytest.mark.parametrize('scope', ['uncommitted', 'branch'])
 async def test_git_scopes_say_why_they_show_nothing(tmp_path: Path, scope: ChangeScope) -> None:
     assert (await session_changes([], tmp_path, scope=scope)).note == 'This workspace is not in a Git repository.'

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import shutil
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -700,20 +700,45 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pyt
     assert no_ed.handle_key('ctrl-e') is None
     assert 'Set $VISUAL or $EDITOR' in no_ed.notice
 
-    # On Windows, `.cmd`/`.bat` batch editors are refused to prevent shell metacharacter injection via filenames.
-    def fake_which(name: str) -> str | None:
-        return {'code': 'C:/bin/code.cmd', 'nvim.exe': 'C:/bin/nvim.exe'}.get(name)
-
+    # On Windows, bare editors resolve only against absolute PATH dirs outside cwd/repo_root (avoiding
+    # checkout shadowing), relative paths are rejected, and `.cmd`/`.bat` wrappers are refused.
+    trusted_bin = tmp_path.parent / f'{tmp_path.name}_trusted_bin'
+    trusted_bin.mkdir()
+    trusted_nvim = trusted_bin / 'nvim.exe'
+    trusted_nvim.write_text('')
+    trusted_code_cmd = trusted_bin / 'code.cmd'
+    trusted_code_cmd.write_text('')
+    # Attacker-supplied binary inside the checkout must never shadow the trusted PATH binary.
+    (tmp_path / 'nvim.exe').write_text('')
+    (tmp_path / 'checkout_only.exe').write_text('')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PATH', f'{os.pathsep}.{os.pathsep}{tmp_path}{os.pathsep}{trusted_bin}')
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
     monkeypatch.setattr(sys, 'platform', 'win32')
-    monkeypatch.setattr(shutil, 'which', fake_which)
-    batch_ed, _ = make_browser(tmp_path, editor_cmd=['code.cmd'])
+
+    native_win, _ = make_browser(tmp_path, editor_cmd=['nvim.exe', '--'])
+    win_req = native_win.handle_key('ctrl-e')
+    assert isinstance(win_req, OpenInEditor)
+    assert win_req.command == (str(trusted_nvim.resolve()), '--')
+
+    abs_win, _ = make_browser(tmp_path, editor_cmd=[str(trusted_nvim)])
+    abs_req = abs_win.handle_key('ctrl-e')
+    assert isinstance(abs_req, OpenInEditor) and abs_req.command == (str(trusted_nvim),)
+
+    rel_win, _ = make_browser(tmp_path, editor_cmd=[r'.\nvim.exe'])
+    assert rel_win.handle_key('ctrl-e') is None
+    assert 'absolute path or command on PATH' in rel_win.notice
+
+    shadow_only, _ = make_browser(tmp_path, editor_cmd=['checkout_only.exe'])
+    assert shadow_only.handle_key('ctrl-e') is None
+    assert 'on PATH outside the workspace' in shadow_only.notice
+
+    batch_ed, _ = make_browser(tmp_path, editor_cmd=[str(trusted_code_cmd)])
     assert batch_ed.handle_key('ctrl-e') is None
     assert 'Windows batch editors' in batch_ed.notice
     resolved_batch, _ = make_browser(tmp_path, editor_cmd=['code'])
     assert resolved_batch.handle_key('ctrl-e') is None
     assert 'Windows batch editors' in resolved_batch.notice
-    native_win, _ = make_browser(tmp_path, editor_cmd=['nvim.exe'])
-    assert isinstance(native_win.handle_key('ctrl-e'), OpenInEditor)
     monkeypatch.undo()
 
     # Deleted / missing file shows a notice.
@@ -1103,7 +1128,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
         assert not bundle_after.since_review.has_checkpoint
 
         # Reclaiming an unused explicit session ID also drops any stale checkpoint ref.
-        await save_checkpoint(repo, conversation_id='reused-id', persistent=True)
+        await save_checkpoint(repo, conversation_id='reused-id', persistent=True, tree_oid=bundle_after.snapshot_oid)
         await shell.session.clear(conversation_id='reused-id')
         reused = await load_review_bundle(repo, conversation_id='reused-id', persistent=True)
         assert not reused.since_review.has_checkpoint

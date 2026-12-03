@@ -332,21 +332,25 @@ async def save_checkpoint(
     *,
     conversation_id: str,
     persistent: bool,
-    tree_oid: str | None = None,
+    tree_oid: str,
 ) -> str:
-    """Save `tree_oid` (or a fresh working-tree snapshot when `tree_oid` is `None`) as a review checkpoint.
+    """Save `tree_oid` as a review checkpoint, returning it.
 
     When `persistent` is true, stores the tree OID under `refs/pax/reviews/<id>`.
     Leaves the repository's real index untouched.
     """
     async with _review_errors():
         root = await _repo_root(workspace)
-        oid = tree_oid if tree_oid is not None else (await _snapshot_working_tree(root))[0]
         if persistent:
             await git_diff.git(
-                root, 'update-ref', checkpoint_ref(conversation_id), oid, timeout=git_diff.GIT_TIMEOUT, isolated=True
+                root,
+                'update-ref',
+                checkpoint_ref(conversation_id),
+                tree_oid,
+                timeout=git_diff.GIT_TIMEOUT,
+                isolated=True,
             )
-        return oid
+        return tree_oid
 
 
 def _oversized_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) -> tuple[str, ...]:
@@ -362,12 +366,11 @@ def _oversized_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) ->
     return tuple(oversized)
 
 
-async def _filter_disable_args(root: Path) -> tuple[str, ...]:
-    """Return `-c` flags disabling every configured Git clean/process/smudge/required filter driver."""
+async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[str]]:
+    """Return `(-c flags disabling configured filter drivers, driver names with clean/process commands)`."""
     raw = await git_diff.try_git(
         root,
         'config',
-        '--name-only',
         '-z',
         '--get-regexp',
         r'^filter\..*\.(clean|process|smudge|required)$',
@@ -375,32 +378,102 @@ async def _filter_disable_args(root: Path) -> tuple[str, ...]:
         isolated=True,
     )
     if not raw:
-        return ()
+        return (), frozenset()
+    keys: set[str] = set()
+    clean_drivers: set[str] = set()
+    for entry in raw.split('\0'):
+        if not entry:
+            continue
+        key, _, value = entry.partition('\n')
+        keys.add(key)
+        if value and key.endswith(('.clean', '.process')):
+            clean_drivers.add(key.removeprefix('filter.').rsplit('.', 1)[0])
     args: list[str] = []
-    for key in sorted({item for item in raw.split('\0') if item}):
+    for key in sorted(keys):
         args.extend(('-c', f'{key}={"false" if key.endswith(".required") else ""}'))
-    return tuple(args)
+    return tuple(args), frozenset(clean_drivers)
 
 
-async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[str, ...]]:
+async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dict[str, FileStatus]:
+    """Return tracked paths whose working-tree state differs from the index, without running filters."""
+    raw = await git_diff.git(
+        root,
+        *filter_args,
+        'diff-files',
+        '--name-status',
+        '--no-renames',
+        '-z',
+        timeout=git_diff.GIT_TIMEOUT,
+        isolated=True,
+    )
+    parts = raw.rstrip('\0').split('\0')
+    return {parts[idx + 1]: ('D' if parts[idx] == 'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
+
+
+async def _filtered_paths(root: Path, candidates: Sequence[str], clean_drivers: frozenset[str]) -> frozenset[str]:
+    """Return paths in `candidates` whose `filter` attribute names a configured clean/process driver."""
+    raw = await git_diff.git(
+        root,
+        'check-attr',
+        '-z',
+        '--stdin',
+        'filter',
+        input=('\0'.join(candidates) + '\0').encode('utf-8'),
+        timeout=git_diff.GIT_TIMEOUT,
+        isolated=True,
+    )
+    parts = raw.rstrip('\0').split('\0')
+    return frozenset(parts[idx] for idx in range(0, len(parts) - 2, 3) if parts[idx + 2] in clean_drivers)
+
+
+async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, ...]]:
     timeout = git_diff.GIT_TIMEOUT
     raw_untracked = await git_diff.git(
         root, 'ls-files', '-z', '--others', '--exclude-standard', timeout=timeout, isolated=True
     )
     untracked = [path for path in raw_untracked.split('\0') if path]
+    filter_args, clean_drivers = await _configured_filters(root)
+    candidate_status: dict[str, FileStatus] = (
+        {**(await _dirty_tracked_statuses(root, filter_args)), **dict.fromkeys(untracked, 'A')} if clean_drivers else {}
+    )
+    filtered: frozenset[str] = (
+        await _filtered_paths(root, tuple(candidate_status), clean_drivers) if candidate_status else frozenset()
+    )
+    unfiltered_untracked = [path for path in untracked if path not in filtered]
     oversized = (
-        await to_thread.run_sync(partial(_oversized_untracked, root, untracked, max_bytes=MAX_UNTRACKED_BYTES))
-        if untracked
+        await to_thread.run_sync(
+            partial(_oversized_untracked, root, unfiltered_untracked, max_bytes=MAX_UNTRACKED_BYTES)
+        )
+        if unfiltered_untracked
         else ()
     )
-    filter_args = await _filter_disable_args(root)
-    pathspecs = ('--', '.', *(f':(exclude,top,literal){path}' for path in oversized)) if oversized else ()
+    skipped = tuple(
+        sorted(
+            [
+                *(
+                    ReviewedFile(
+                        path=path,
+                        status=candidate_status[path],
+                        note='Filtered file, not diffed.',
+                        uncommitted=True,
+                    )
+                    for path in filtered
+                ),
+                *(
+                    ReviewedFile(path=path, status='A', note='Too large to diff.', uncommitted=True)
+                    for path in oversized
+                ),
+            ],
+            key=lambda item: item.path,
+        )
+    )
+    pathspecs = ('--', '.', *(f':(exclude,top,literal){item.path}' for item in skipped)) if skipped else ()
     async with git_diff.temp_index(root, intent_to_add=False, timeout=timeout, isolated=True) as index:
         await git_diff.git(root, *filter_args, 'add', '-A', *pathspecs, index=index, timeout=timeout, isolated=True)
         tree_oid = (
             await git_diff.git(root, *filter_args, 'write-tree', index=index, timeout=timeout, isolated=True)
         ).strip()
-    return tree_oid, oversized
+    return tree_oid, skipped
 
 
 async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oid: str) -> None:
@@ -457,18 +530,18 @@ async def _try_repo_root(workspace: Path) -> Path | None:
     return Path(root_text) if root_text else None
 
 
-def _merge_oversized(
+def _merge_skipped(
     files: Sequence[ReviewedFile],
     omitted: int,
-    oversized: Sequence[str],
+    skipped: Sequence[ReviewedFile],
     *,
     max_files: int,
 ) -> tuple[tuple[ReviewedFile, ...], int]:
-    if not oversized:
+    if not skipped:
         return tuple(files), omitted
     by_path = {item.path: item for item in files}
-    for path in oversized:
-        by_path[path] = ReviewedFile(path=path, status='A', note='Too large to diff.', uncommitted=True)
+    for item in skipped:
+        by_path[item.path] = item
     combined = sorted(by_path.values(), key=lambda item: item.path)
     kept = combined[:max_files]
     return tuple(kept), omitted + (len(combined) - len(kept))
@@ -482,24 +555,24 @@ async def _load_views(
     uncommitted_target: str,
     checkpoint_oid: str | None,
 ) -> ReviewBundle:
-    snapshot_oid, oversized = await _snapshot_working_tree(root)
+    snapshot_oid, skipped = await _snapshot_working_tree(root)
     uncommitted_files, uncommitted_omitted, uncommitted_paths = await _diff_view(
         root, uncommitted_target, right=snapshot_oid
     )
-    uncommitted_marked, uncommitted_omitted = _merge_oversized(
+    uncommitted_marked, uncommitted_omitted = _merge_skipped(
         _mark_uncommitted(uncommitted_files, uncommitted_paths),
         uncommitted_omitted,
-        oversized,
+        skipped,
         max_files=git_diff.MAX_FILES,
     )
     if all_target == uncommitted_target:
         all_files, all_omitted = uncommitted_marked, uncommitted_omitted
     else:
         raw_all, all_omitted, _ = await _diff_view(root, all_target, right=snapshot_oid)
-        all_files, all_omitted = _merge_oversized(
+        all_files, all_omitted = _merge_skipped(
             _mark_uncommitted(raw_all, uncommitted_paths),
             all_omitted,
-            oversized,
+            skipped,
             max_files=git_diff.MAX_FILES,
         )
     since_snapshot = await _since_review_snapshot(
@@ -507,7 +580,7 @@ async def _load_views(
         checkpoint_oid=checkpoint_oid,
         snapshot_oid=snapshot_oid,
         uncommitted_paths=uncommitted_paths,
-        oversized=oversized,
+        skipped=skipped,
     )
     return ReviewBundle(
         repo_root=root,
@@ -531,7 +604,7 @@ async def _since_review_snapshot(
     checkpoint_oid: str | None,
     snapshot_oid: str,
     uncommitted_paths: frozenset[str],
-    oversized: Sequence[str],
+    skipped: Sequence[ReviewedFile],
 ) -> DiffSnapshot:
     if checkpoint_oid is None:
         return DiffSnapshot(
@@ -540,10 +613,10 @@ async def _since_review_snapshot(
             has_checkpoint=False,
         )
     raw_since, since_omitted, _ = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
-    since_files, since_omitted = _merge_oversized(
+    since_files, since_omitted = _merge_skipped(
         _mark_uncommitted(raw_since, uncommitted_paths),
         since_omitted,
-        oversized,
+        skipped,
         max_files=git_diff.MAX_FILES,
     )
     return DiffSnapshot(

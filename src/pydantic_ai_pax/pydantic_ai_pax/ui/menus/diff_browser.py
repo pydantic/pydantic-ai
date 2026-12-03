@@ -7,7 +7,7 @@ and split-pane layout primitives, rendering diffs with Pax's `theme.diff_rendere
 from __future__ import annotations
 
 import asyncio
-import shutil
+import os
 import subprocess
 import sys
 import textwrap
@@ -137,12 +137,58 @@ def _default_editor_command() -> list[str] | None:
         return None
 
 
-def _is_windows_batch_editor(command: Sequence[str]) -> bool:
-    """Return True on Windows when `command[0]` (or its PATH resolution) is a `.cmd`/`.bat` batch file."""
-    if sys.platform != 'win32':
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
         return False
-    resolved = shutil.which(command[0]) or command[0]
-    return Path(resolved).suffix.lower() in ('.cmd', '.bat')
+    return True
+
+
+def _trusted_windows_path_dirs(cwd: Path, repo_root: Path) -> list[Path]:
+    """Return absolute `PATH` directories outside `cwd` and `repo_root` so bare commands cannot be shadowed."""
+    dirs: list[Path] = []
+    for entry in os.environ.get('PATH', '').split(os.pathsep):
+        directory = Path(entry) if entry else None
+        if directory is None or not directory.is_absolute():
+            continue
+        resolved = directory.resolve()
+        if resolved != cwd and not _is_within(resolved, repo_root):
+            dirs.append(resolved)
+    return dirs
+
+
+def _find_windows_editor(exe: str, *, cwd: Path, repo_root: Path) -> str | None:
+    """Resolve bare `exe` across trusted `PATH` directories without Windows's `curdir` lookup."""
+    exts = tuple(ext.lower() for ext in (os.environ.get('PATHEXT') or '.com;.exe;.bat;.cmd').split(';') if ext)
+    candidates = (exe,) if Path(exe).suffix.lower() in exts else tuple(f'{exe}{ext}' for ext in exts)
+    for directory in _trusted_windows_path_dirs(cwd, repo_root):
+        for name in candidates:
+            target = directory / name
+            if target.is_file():
+                return str(target)
+    return None
+
+
+def _resolve_editor_command(command: Sequence[str], *, repo_root: Path) -> tuple[tuple[str, ...] | None, str | None]:
+    """Resolve `command` safely; on Windows avoid cwd/checkout shadowing and reject `.cmd`/`.bat` wrappers."""
+    if sys.platform != 'win32':
+        return tuple(command), None
+    exe = command[0]
+    if Path(exe).is_absolute():
+        resolved: str | None = exe
+    elif any(sep in exe for sep in ('/', '\\', ':')):
+        return None, 'Set $VISUAL or $EDITOR to an absolute path or command on PATH on Windows.'
+    else:
+        resolved = _find_windows_editor(exe, cwd=Path.cwd().resolve(), repo_root=repo_root.resolve())
+        if resolved is None:
+            return None, f'Could not find editor {exe!r} on PATH outside the workspace.'
+    if Path(resolved).suffix.lower() in ('.cmd', '.bat'):
+        return (
+            None,
+            'Windows batch editors (.cmd/.bat) are not supported; set $VISUAL or $EDITOR to a native executable.',
+        )
+    return (resolved, *command[1:]), None
 
 
 def _match_in_file(
@@ -1121,10 +1167,10 @@ class DiffBrowser:
         if command is None:
             self.notice = 'Set $VISUAL or $EDITOR to open files in an editor.'
             return None
-        if _is_windows_batch_editor(command):
-            self.notice = (
-                'Windows batch editors (.cmd/.bat) are not supported; set $VISUAL or $EDITOR to a native executable.'
-            )
+        resolved, error = _resolve_editor_command(command, repo_root=self.bundle.repo_root)
+        if resolved is None:
+            assert error is not None
+            self.notice = error
             return None
         path = self._selected_file_path()
         if path is None:
@@ -1134,7 +1180,7 @@ class DiffBrowser:
         if not full.exists():
             self.notice = f'{path} does not exist on disk.'
             return None
-        return OpenInEditor(command=tuple(command), path=full, line=self._editor_line())
+        return OpenInEditor(command=resolved, path=full, line=self._editor_line())
 
     def _selected_file_path(self) -> str | None:
         if self.focus == 'diff' and (row := self._current_row()) is not None:
