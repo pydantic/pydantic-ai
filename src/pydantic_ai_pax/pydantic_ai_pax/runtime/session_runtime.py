@@ -668,7 +668,6 @@ def create_shell(
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     )
     session.on_change = footer.changed
-    session.on_delete = loader.fire
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None

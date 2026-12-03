@@ -55,8 +55,6 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
-_WRITE_KINDS = WRITE_TOOL_KINDS
-
 
 class _Asked(BaseModel):
     action: PermissionAction
@@ -322,7 +320,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """What the mode asks about a call; a rule's allow skips read-only's blanket ask, not `ask_commands`."""
         if mode == 'full':
             return None
-        if tool_def.tool_kind in _WRITE_KINDS:
+        if tool_def.tool_kind in WRITE_TOOL_KINDS:
             # The file tools only reach files inside their root, so `'auto'` lets them write.
             path = args.get('path')
             if mode == 'read-only' and not allowed and isinstance(path, str):
@@ -349,7 +347,7 @@ def _subject(
     if command is not None:
         return 'command', command
     path = args.get('path')
-    if tool_def.tool_kind in _WRITE_KINDS and isinstance(path, str):
+    if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
         return 'write', path
     return None
 
