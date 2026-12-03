@@ -710,20 +710,17 @@ Sent = tuple[Channel, SourceKind, Authority]
 """A stream as a run sends it: the channel it reached the model in, who wrote it, and the authority it carried."""
 
 
-_SEEN_BY_MODEL = (
-    'name',
-    'description',
-    'parameters_json_schema',
-    'strict',
-    'kind',
-    'include_return_schema',
-    'return_schema',
-)
-"""The `ToolDefinition` fields that reach the model; the rest, such as `metadata`, stay with the application."""
-
-
 def _as_the_model_sees_it(tool: ToolDefinition) -> tuple[object, ...]:
-    return tuple(getattr(tool, name) for name in _SEEN_BY_MODEL)
+    """The `ToolDefinition` fields that reach the model; the rest, such as `metadata`, stay with the application."""
+    return (
+        tool.name,
+        tool.description,
+        tool.parameters_json_schema,
+        tool.strict,
+        tool.kind,
+        tool.include_return_schema,
+        tool.return_schema,
+    )
 
 
 @cache
