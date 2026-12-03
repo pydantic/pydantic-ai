@@ -465,9 +465,7 @@ def test_infer_model_gateway_route_without_own_provider():
 _DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'chat_template_kwargs', 'extra_body')
 
 
-async def _doubleword_request_body(
-    model_name: str, thinking: ThinkingLevel | None, upstream_provider: str = 'doubleword'
-) -> dict[str, Any]:
+async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | None) -> dict[str, Any]:
     """The thinking-related fields of the request body `gateway/doubleword:<model_name>` sends for `thinking`."""
     bodies: list[dict[str, Any]] = []
 
@@ -485,9 +483,7 @@ async def _doubleword_request_body(
         )
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        provider = gateway_provider(
-            upstream_provider, http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL
-        )
+        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
         model = OpenAIChatModel(model_name, provider=provider)
         settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
         await Agent(model, model_settings=settings).run('hi')
@@ -521,11 +517,12 @@ async def test_gateway_doubleword_thinking(
     assert await _doubleword_request_body(model_name, thinking) == expected
 
 
-@pytest.mark.vcr(ignore_hosts=['*'])
-async def test_gateway_doubleword_thinking_with_gateway_prefix(allow_model_requests: None):
-    """Unit (not VCR): `gateway_provider` also takes the route as `gateway/doubleword`, and it gets the same profiles."""
-    body = await _doubleword_request_body('deepseek-ai/DeepSeek-V4.1-Flash', False, 'gateway/doubleword')
-    assert body == {'reasoning_effort': 'none'}
+def test_gateway_doubleword_profile_with_gateway_prefix():
+    """`gateway_provider` also takes the route as `gateway/doubleword`, and it gets the same profiles."""
+    model_name = 'deepseek-ai/DeepSeek-V4.1-Flash'
+    prefixed = gateway_provider('gateway/doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    plain = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    assert prefixed.model_profile(model_name) == plain.model_profile(model_name)
 
 
 @pytest.mark.parametrize(
