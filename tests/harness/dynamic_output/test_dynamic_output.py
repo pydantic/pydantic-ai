@@ -546,7 +546,28 @@ class TestOutputModelStore:
         reloaded_cls = await _load_active(tmp_path)
         assert reloaded_cls is not None
         assert reloaded_cls is not first_cls
+        assert first_cls.__module__ not in sys.modules
+        assert reloaded_cls.__module__ in sys.modules
         assert 'bonus_points' in reloaded_cls.model_fields
+
+        # Bumping mtime without changing bytes keeps the same module name registered in sys.modules.
+        stat_after = module_path.stat()
+        os.utime(module_path, ns=(stat_after.st_atime_ns, stat_after.st_mtime_ns + 1_000_000_000))
+        same_bytes_cls = await _load_active(tmp_path)
+        assert same_bytes_cls is not None
+        assert same_bytes_cls.__module__ == reloaded_cls.__module__
+        assert same_bytes_cls.__module__ in sys.modules
+
+    async def test_system_exit_in_hand_edited_module_propagates(self, tmp_path: Path) -> None:
+        store = OutputModelStore(tmp_path)
+        await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
+        module_path = tmp_path / 'grading.v1.py'
+        module_path.write_text('import sys\nsys.exit(7)\n', encoding='utf-8')
+        stat = module_path.stat()
+        os.utime(module_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        with pytest.raises(SystemExit) as exc_info:
+            await _load_active(tmp_path)
+        assert exc_info.value.code == 7
 
     async def test_broken_hand_edit_records_last_error_and_fixing_clears_it(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
@@ -737,7 +758,8 @@ class TestDynamicOutput:
                     )
                 a_authored.set()
                 await b_deactivated.wait()
-                # Run B deactivated Grading on disk, but Run A's own in-flight slot stays active.
+                # Run B attempted to deactivate Grading, but Run B had no pinned schema so neither Run A's
+                # in-flight slot nor manifest.json was affected.
                 assert [t.name for t in info.output_tools] == ['final_result']
                 return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Alice', 'grade': 9})])
             if step == 0:
@@ -746,8 +768,11 @@ class TestDynamicOutput:
                 await both_started.wait()
                 await a_authored.wait()
                 return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
-            # Run A authored Grading on disk, but Run B's in-flight placeholder stays hidden.
+            # Run A authored Grading on disk, but Run B's in-flight placeholder stays hidden and Run B's
+            # deactivate call reported no active schema for Run B.
             assert info.output_tools == []
+            returns = [part.content for msg in messages for part in msg.parts if isinstance(part, ToolReturnPart)]
+            assert returns == ["No active output schema named 'Grading'."]
             b_deactivated.set()
             return ModelResponse(parts=[TextPart('B stayed isolated.')])
 
@@ -771,6 +796,78 @@ class TestDynamicOutput:
         assert set(type(results['run_a']).model_fields) == {'student_name', 'grade'}
         assert results['run_a'].model_dump() == {'student_name': 'Alice', 'grade': 9}
         assert results['run_b'] == 'B stayed isolated.'
+        # Run B's deactivate did not deactivate Run A's model in manifest.json.
+        active = await anyio.to_thread.run_sync(OutputModelStore(store_dir).active_record)
+        assert active is not None and active.name == 'grading' and active.version == 1
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_concurrent_deactivate_acts_only_on_own_pinned_record(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        summary_schema: dict[str, object] = {
+            'title': 'Summary',
+            'description': 'Short summary.',
+            'type': 'object',
+            'properties': {'headline': {'type': 'string', 'description': 'Headline.'}},
+            'required': ['headline'],
+        }
+        a_authored = anyio.Event()
+        b_authored = anyio.Event()
+        a_deactivated = anyio.Event()
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            first_part = messages[0].parts[0]
+            assert isinstance(first_part, UserPromptPart)
+            prompt = str(first_part.content)
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            if prompt == 'run_a':
+                if step == 0:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': _GRADING_SCHEMA})
+                        ]
+                    )
+                if step == 1:
+                    a_authored.set()
+                    await b_authored.wait()
+                    # Manifest now points at Run B's Summary, but Run A still has Grading pinned and deactivates it.
+                    return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
+                returns = [part.content for msg in messages for part in msg.parts if isinstance(part, ToolReturnPart)]
+                assert 'deactivated' in str(returns[-1])
+                assert info.output_tools == []
+                a_deactivated.set()
+                return ModelResponse(parts=[TextPart('A deactivated own slot.')])
+            if step == 0:
+                await a_authored.wait()
+                return ModelResponse(
+                    parts=[ToolCallPart('author_output_schema', {'name': 'Summary', 'json_schema': summary_schema})]
+                )
+            b_authored.set()
+            await a_deactivated.wait()
+            assert [t.name for t in info.output_tools] == ['final_result']
+            return ModelResponse(parts=[ToolCallPart('final_result', {'headline': 'Still active'})])
+
+        shared_cap = DynamicOutput(directory=store_dir)
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), shared_cap],
+            output_type=[str, DynamicOutput.placeholder_output_type()],
+        )
+
+        results: dict[str, str | BaseModel] = {}
+
+        async def run_one(prompt: str) -> None:
+            results[prompt] = (await agent.run(prompt)).output
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_one, 'run_a')
+            tg.start_soon(run_one, 'run_b')
+
+        assert results['run_a'] == 'A deactivated own slot.'
+        assert isinstance(results['run_b'], BaseModel)
+        assert results['run_b'].model_dump() == {'headline': 'Still active'}
+        # Run A's deactivation of grading.v1.py left Run B's summary.v1.py active in manifest.json.
+        active = await anyio.to_thread.run_sync(OutputModelStore(store_dir).active_record)
+        assert active is not None and active.name == 'summary' and active.version == 1
 
     @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
     async def test_same_run_deactivate_hides_placeholder_and_exercises_tool_messages(self, tmp_path: Path) -> None:

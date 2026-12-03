@@ -38,13 +38,19 @@ from pydantic_ai_harness.dynamic_output._toolset import (
     DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY,
     DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY,
     DYNAMIC_OUTPUT_TOOL_METADATA_KEY,
+    RUN_ACTIVE_RECORD,
     DynamicOutputOperations,
     DynamicOutputToolset,
 )
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities.abstract import RawOutput, ValidatedToolArgs, WrapOutputValidateHandler
+    from pydantic_ai.capabilities.abstract import (
+        RawOutput,
+        ValidatedToolArgs,
+        WrapOutputValidateHandler,
+        WrapToolExecuteHandler,
+    )
     from pydantic_ai.messages import ToolCallPart
 
 _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
@@ -283,24 +289,41 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         model_cls, _ = await anyio.to_thread.run_sync(load_record, self.store, record, abandon_on_cancel=True)
         return model_cls
 
+    async def _ensure_run_record(self) -> OutputModelRecord | None:
+        if not self._run_initialized:
+            self._run_record = await self._active_record()
+            self._run_initialized = True
+        return self._run_record
+
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Check optional dependencies and workspace trust boundary before the run starts."""
+        """Check optional dependencies, workspace trust boundary, and capture the starting active model."""
         _ensure_dependencies()
         await self._check_workspace(ctx.workspace)
+        await self._ensure_run_record()
 
-    async def before_tool_execute(
+    async def wrap_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-    ) -> ValidatedToolArgs:
-        """Re-check dependencies and workspace boundary when loaded lazily via `defer_loading=True`."""
-        if tool_def.metadata and tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY):
-            _ensure_dependencies()
-            await self._check_workspace(ctx.workspace)
-        return args
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Enforce dependencies and workspace boundary on dynamic output tools, and bind the run record for deactivation."""
+        kind = tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY) if tool_def.metadata else None
+        if not kind:
+            return await handler(args)
+        _ensure_dependencies()
+        await self._check_workspace(ctx.workspace)
+        if kind != 'deactivate':
+            return await handler(args)
+        record = await self._ensure_run_record()
+        token = RUN_ACTIVE_RECORD.set(record)
+        try:
+            return await handler(args)
+        finally:
+            RUN_ACTIVE_RECORD.reset(token)
 
     async def after_tool_execute(
         self,
@@ -320,11 +343,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if (raw_record := raw_result.metadata.get(DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY)) is not None:
             self._run_record = OutputModelRecord.model_validate(raw_record)
             self._run_initialized = True
-        elif (
-            isinstance((slug := raw_result.metadata.get(DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY)), str)
-            and self._run_record is not None
-            and self._run_record.name == slug
-        ):
+        else:
+            assert raw_result.metadata.get(DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY) is not None
             self._run_record = None
             self._run_initialized = True
         return result
@@ -384,10 +404,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if not any(_is_placeholder_tool(td) for td in tool_defs):
             return tool_defs
         await self._check_workspace(ctx.workspace)
-        if not self._run_initialized:
-            self._run_record = await self._active_record()
-            self._run_initialized = True
-        record = self._run_record
+        record = await self._ensure_run_record()
         if record is None:
             return [td for td in tool_defs if not _is_placeholder_tool(td)]
         await self._check_module_path(ctx.workspace, record.module_file)
@@ -466,8 +483,10 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return await anyio.to_thread.run_sync(self.store.list_all, abandon_on_cancel=True)
 
     @durable_operation('deactivate')
-    async def _deactivate(self, name: str) -> bool:
-        return await anyio.to_thread.run_sync(self.store.deactivate, name, abandon_on_cancel=True)
+    async def _deactivate(self, name: str, module_file: str) -> bool:
+        return await anyio.to_thread.run_sync(
+            lambda: self.store.deactivate(name, module_file=module_file), abandon_on_cancel=True
+        )
 
     @durable_operation('read_module_source')
     async def _read_module_source(self, module_file: str) -> _ModuleSourceSnapshot:

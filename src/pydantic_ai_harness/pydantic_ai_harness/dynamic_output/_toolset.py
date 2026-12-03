@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from pydantic_ai.messages import ToolReturn
@@ -21,6 +22,9 @@ DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY = 'dynamic_output_authored_record'
 DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY = 'dynamic_output_deactivated_name'
 """Metadata key carrying the normalized schema name deactivated by `deactivate_output_schema`."""
 
+RUN_ACTIVE_RECORD: ContextVar[OutputModelRecord | None] = ContextVar('_dynamic_output_run_record', default=None)
+"""Task-local pinned active record bound by `DynamicOutput.wrap_tool_execute` for `deactivate_output_schema`."""
+
 
 @dataclass(frozen=True)
 class DynamicOutputOperations:
@@ -28,7 +32,7 @@ class DynamicOutputOperations:
 
     author: Callable[[str, dict[str, object]], Awaitable[AuthoredOutputModel | RetryRequest]]
     list_all: Callable[[], Awaitable[list[OutputModelRecord]]]
-    deactivate: Callable[[str], Awaitable[bool]]
+    deactivate: Callable[[str, str], Awaitable[bool]]
 
 
 class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
@@ -45,17 +49,17 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
         self.add_function(
             self.author_output_schema,
             name='author_output_schema',
-            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: 'author'},
         )
         self.add_function(
             self.list_output_schemas,
             name='list_output_schemas',
-            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: 'list'},
         )
         self.add_function(
             self.deactivate_output_schema,
             name='deactivate_output_schema',
-            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: 'deactivate'},
         )
 
     async def author_output_schema(self, name: str, json_schema: dict[str, object]) -> ToolReturn[str]:
@@ -102,25 +106,20 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
         return '\n'.join(lines)
 
     async def deactivate_output_schema(self, name: str) -> ToolReturn[str] | str:
-        """Deactivate the single currently active output schema if its name matches `name`.
+        """Deactivate this run's active output schema if its name matches `name`.
 
         Args:
-            name: Name of the currently active output schema to deactivate.
+            name: Name of this run's active output schema to deactivate.
         """
-        deactivated = await self._operations.deactivate(name)
-        slug: str | None = None
         try:
             slug, _ = normalize_schema_name(name)
         except ValueError:
-            pass
-        if deactivated:
-            return ToolReturn(
-                return_value=f'Output schema {name!r} deactivated; no authored output schema is currently active.',
-                metadata={DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY: slug},
-            )
-        if slug is not None:
-            return ToolReturn(
-                return_value=f'No active output schema named {name!r}.',
-                metadata={DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY: slug},
-            )
-        return f'No active output schema named {name!r}.'
+            return f'No active output schema named {name!r}.'
+        pinned = RUN_ACTIVE_RECORD.get()
+        if pinned is None or pinned.name != slug:
+            return f'No active output schema named {name!r}.'
+        await self._operations.deactivate(slug, pinned.module_file)
+        return ToolReturn(
+            return_value=f'Output schema {name!r} deactivated; no authored output schema is currently active.',
+            metadata={DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY: slug},
+        )

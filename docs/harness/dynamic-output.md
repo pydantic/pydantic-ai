@@ -50,9 +50,9 @@ Structured-output agents normally fix `output_type` before the run starts. When 
 
 `DynamicOutput` exposes three tools:
 
-- `author_output_schema(name, json_schema)`: lint the draft JSON Schema (`jsonschema` meta-schema validation, root `'type': 'object'`, no external `$ref`/`$dynamicRef` or extension keywords, plus non-blocking warnings for missing `title`/`description`/`required`), compile it into a Pydantic v2 `BaseModel` with `datamodel-code-generator` (`untrusted_input=True`), verify the generated AST and import the module, persist it as `<name>.v<version>.py`, mark it as the single `'active'` model in `manifest.json` (marking any previously active entry `'inactive'`), and return the generated Python source. Lint, codegen, AST, and name errors surface as `ModelRetry`.
+- `author_output_schema(name, json_schema)`: lint the draft JSON Schema (valid JSON Schema, root `'type': 'object'`, no external `$ref`/`$dynamicRef` or extension keywords, plus non-blocking warnings for missing `title`/`description`/`required`), compile it into a Pydantic v2 `BaseModel`, check and import the module, persist it as `<name>.v<version>.py`, mark it as the single `'active'` model in `manifest.json` (marking any previously active entry `'inactive'`), and return the generated Python source. Lint, codegen, AST, and name errors surface as `ModelRetry`.
 - `list_output_schemas()`: list every authored version with its status (`active` or `inactive`), class name, module filename, and any load error.
-- `deactivate_output_schema(name)`: mark the single currently active schema `'inactive'` if its name matches `name`.
+- `deactivate_output_schema(name)`: deactivate this run's active schema if its name matches `name` (leaving any newer schema authored by another concurrent run active on disk).
 
 ## Usage
 
@@ -82,10 +82,9 @@ agent = Agent(
 
 - `DynamicOutput.placeholder_output_type()` returns `ToolOutput[BaseModel]`, so its static type matches the authored `BaseModel` instance returned at runtime and tool output mode is guaranteed even on providers that default to native structured output. Pass `name=...` to customize the tool name when pairing with other structured output types.
 - `DynamicOutput` only touches placeholder output tools created by `placeholder_output_type()`; any other output types on the agent (fixed models, text, deferred tools) are left unchanged.
-- While no authored model is active, `prepare_output_tools` hides the placeholder tool so it cannot be submitted prematurely.
-- Once a model is active, `prepare_output_tools` rewrites the placeholder tool using `model_json_schema(by_alias=False)` (clearing `outer_typed_dict_key` and `strict`) so the model sees the exact `snake_case` field names from the generated module.
-- When the model calls the rewritten placeholder tool, `DynamicOutput.wrap_output_validate` binds the active authored `BaseModel` for the placeholder's validator and delegates to `handler`. Validation therefore runs inside core's recoverable validation stage, so validation errors turn into normal core output retries and every other capability's `before_output_validate`, `on_output_validate_error`, `after_output_validate`, and output-process hooks continue to run.
-- Active-schema state is isolated per run via `for_run`: each run reads `manifest.json` once at its start, and subsequent `author_output_schema` or `deactivate_output_schema` calls update only that run's in-flight output slot while persisting the latest active entry for future runs.
+- While no authored model is active, the placeholder tool is hidden so it cannot be submitted prematurely.
+- Once a model is active, the model sees the authored model's `snake_case` JSON Schema. Validation errors turn into normal core output retries, and other capabilities' output hooks continue to run.
+- Active-schema state is isolated per run: each run reads `manifest.json` once at its start, and subsequent `author_output_schema` or `deactivate_output_schema` calls update only that run's in-flight output slot while persisting changes for future runs.
 - `DynamicOutput` layers on tool output mode via `placeholder_output_type()`. It does not rewrite [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput], which have no output tools.
 
 ## Persistence and hand-edits
@@ -136,7 +135,7 @@ Code generation embeds model-controlled JSON Schema strings into Python source t
 
 - External `$ref` and `$dynamicRef` pointers (anything not starting with `'#'`) and extension keywords (`x-*`, `customTypePath`, `customBasePath`) are rejected at the lint gate before `datamodel-code-generator` runs.
 - `datamodel-code-generator` runs with `untrusted_input=True`, `allow_remote_refs=False`, and `formatters=[Formatter.BUILTIN]`.
-- Generated Python source is verified against a strict declarative AST allowlist (per-module export allowlists, non-decorated class bodies, allowlisted constructors, single-step attribute access on local classes or allowlisted module exports, subscripts restricted to annotations, safe `default_factory` / `json_schema_extra` values with callable hooks rejected, checked string annotations, no dunder access or arbitrary calls) before execution.
+- Generated Python source is verified against a declarative AST allowlist before execution.
 
 These checks defend against schema-driven codegen escapes, but in-process Python execution is not a sandbox.
 

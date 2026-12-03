@@ -147,9 +147,9 @@ def _load_model_from_bytes(
                 raise OutputModelError(
                     f'Model {model_cls.__name__!r} must produce an object JSON schema, got {root_schema.get("type")!r}.'
                 )
-    except (OutputModelError, KeyboardInterrupt):
+    except OutputModelError:
         raise
-    except BaseException as exc:
+    except Exception as exc:
         raise OutputModelError(f'Failed to load output model from {str(file)!r}: {type(exc).__name__}: {exc}') from exc
     return model_cls
 
@@ -185,7 +185,13 @@ def load_model_from_source(
         resolved_str=resolved_path,
     )
     with _MODEL_CACHE_GUARD:
+        previous = _MODEL_CACHE.get(cache_key)
         _MODEL_CACHE[cache_key] = (stamp, model_cls)
+    if previous is not None and previous[1].__module__ != model_cls.__module__:
+        old_mod = previous[1].__module__
+        sys.modules.pop(old_mod, None)
+        with _LOAD_LOCKS_GUARD:
+            _LOAD_LOCKS.pop(old_mod, None)
     return model_cls
 
 
@@ -362,8 +368,8 @@ class OutputModelStore:
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
-    def deactivate(self, name: str | None = None) -> bool:
-        """Mark the active output schema (or the named active schema) as `'inactive'`.
+    def deactivate(self, name: str | None = None, *, module_file: str | None = None) -> bool:
+        """Mark the active output schema (or the named / specific-file active schema) as `'inactive'`.
 
         Returns whether an active schema was deactivated.
         """
@@ -378,7 +384,11 @@ class OutputModelStore:
             now = datetime.now(UTC)
             deactivated = False
             for record in manifest.models:
-                if record.status == 'active' and (slug is None or record.name == slug):
+                if (
+                    record.status == 'active'
+                    and (slug is None or record.name == slug)
+                    and (module_file is None or record.module_file == module_file)
+                ):
                     record.status = 'inactive'
                     record.updated_at = now
                     deactivated = True
