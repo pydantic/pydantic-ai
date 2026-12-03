@@ -6,7 +6,9 @@ project's `.clai/settings.json` declares, once `/plugins enable project_hooks` a
 
 import asyncio
 import errno
+import ntpath
 import re
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -39,6 +41,8 @@ RESULT_CHARS = 4000
 SHOWN_CHARS = 1000
 """How much of a command, with its filled arguments, a warning or span shows."""
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
+_BATCH_VALUE = re.compile(r'[\w ,.:/\\@+=-]*')
+"""What a value filled into the arguments of a `.bat` or `.cmd` program may hold on Windows."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -204,20 +208,35 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             else nullcontext(INVALID_SPAN)
         )
         with span_context as span:
-            done = await self._refusal(argv, event) or await self._spawn(
+            done = await self._refusal(command, argv, args or {}, event) or await self._spawn(
                 argv, payload, cwd=workspace, timeout=command.timeout, event=event
             )
             self._report(span, event, shown, done, tool=tool, timeout=command.timeout, content=content)
         return done
 
-    async def _refusal(self, argv: str | list[str], event: HookEvent) -> HookRun | None:
-        """The refusal of a project program whose bytes are not the ones approved, or `None` to run it.
+    async def _refusal(
+        self, command: HookCommand, argv: str | list[str], args: Mapping[str, object], event: HookEvent
+    ) -> HookRun | None:
+        """The refusal of a command that does not run as filled, or `None` to run it.
 
-        The approval is read each time, so `/plugins enable` takes effect at once. Like an argument the OS
-        cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
+        On Windows, a `.bat` or `.cmd` program takes only filled values that `_BATCH_VALUE` matches whole. A
+        project program runs only with the bytes `/plugins enable` approved. The approval is read each time,
+        so `/plugins enable` takes effect at once. Like an argument the OS cannot take, a refusal stops a
+        `before_tool` call, so editing a guard does not skip it.
         """
         if isinstance(argv, str):
             return None
+        refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
+        # Windows drops trailing dots and spaces from a file name.
+        if sys.platform == 'win32' and ntpath.splitext(argv[0].rstrip('. '))[1].lower() in ('.bat', '.cmd'):
+            for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
+                value = args.get(name)
+                if isinstance(value, str) and not _BATCH_VALUE.fullmatch(value):
+                    return HookRun(
+                        outcome=refused,
+                        stderr=f'The hook cannot take these arguments: {argv[0]} is a batch file, which takes only'
+                        f' letters, digits, spaces and _-.,:/\\@+= in a filled value, and {{{name}}} has others.',
+                    )
         program = Path(argv[0])
         if str(program) not in self.programs:
             return None
@@ -225,7 +244,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         if approved is not None and await anyio.to_thread.run_sync(file_sha256, program) == approved:
             return None
         return HookRun(
-            outcome='blocked' if event == 'before_tool' else 'failed',
+            outcome=refused,
             stderr=f'{program} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
         )
 

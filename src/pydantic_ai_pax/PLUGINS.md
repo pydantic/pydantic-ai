@@ -590,7 +590,10 @@ tool's result, so it can adjust. Any other non-zero exit, a command that cannot
 start, and a timeout are printed as a warning, and the run goes on. The one
 exception is a tool argument the OS cannot pass to a command, such as one with a
 NUL byte or one past the OS's length limit: it stops a `before_tool` call too,
-so the model cannot skip a guard that way. Stdout is
+so the model cannot skip a guard that way. On Windows, a list command whose
+program is a `.bat` or `.cmd` file takes a filled value only when it holds
+letters, digits, spaces and `_-.,:/\@+=`; it refuses any other value the same
+way. Stdout is
 discarded. Each command runs in a process group of its own: a timeout or an
 interrupted turn stops the whole group, while anything a command that exits on
 its own leaves running in the background carries on. Every run is a
