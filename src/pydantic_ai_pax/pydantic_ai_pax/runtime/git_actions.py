@@ -7,8 +7,8 @@ commit, raises `GitError` with what the command printed, so the user sees why.
 
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -115,7 +115,7 @@ async def _run(
     except TimeoutError:
         raise GitError(f'{_label(args)} did not finish within {timeout:g} seconds.') from None
     except OSError as exc:
-        if not await to_thread.run_sync(workspace.is_dir):
+        if not await to_thread.run_sync(workspace.is_dir, abandon_on_cancel=True):
             # Gone, or replaced by a file, since it was checked.
             raise LookupError(f'{workspace} no longer exists.') from None
         if isinstance(exc, FileNotFoundError):
@@ -147,15 +147,25 @@ def _git_environment() -> dict[str, str]:
     return environment
 
 
-async def _git_executable(workspace: Path, *, timeout: float = GIT_TIMEOUT) -> str:
-    """Resolve Git and report unavailable workspaces or missing installations."""
+@contextmanager
+def _git_deadline(args: Sequence[str], timeout: float) -> Generator[None]:
+    """Keep executable lookup and command execution within one Git deadline."""
     try:
         with anyio.fail_after(timeout):
-            return await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)
+            yield
+    except TimeoutError:
+        label = _label(('git', *args))
+        raise GitError(f'{label} did not finish within {timeout:g} seconds.') from None
+
+
+async def _git_executable(workspace: Path) -> str:
+    """Resolve Git and report unavailable workspaces or missing installations."""
+    try:
+        return await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)
     except TimeoutError:
         raise GitError('git executable lookup timed out.') from None
     except OSError as exc:
-        if not await to_thread.run_sync(workspace.is_dir):
+        if not await to_thread.run_sync(workspace.is_dir, abandon_on_cancel=True):
             raise LookupError(f'{workspace} no longer exists.') from None
         if isinstance(exc, FileNotFoundError):
             raise GitError('git is not installed.') from None
@@ -166,16 +176,17 @@ async def _git(
     workspace: Path, *args: str, timeout: float = GIT_TIMEOUT, input: bytes | None = None, exact: bool = False
 ) -> str:
     """`git ARGS` in `workspace`, its output; `GitError` with what it printed when it fails."""
-    ran = await _run(
-        workspace,
-        await _git_executable(workspace, timeout=timeout),
-        '--literal-pathspecs',
-        *args,
-        timeout=timeout,
-        env=_git_environment(),
-        input=input,
-        exact=exact,
-    )
+    with _git_deadline(args, timeout):
+        ran = await _run(
+            workspace,
+            await _git_executable(workspace),
+            '--literal-pathspecs',
+            *args,
+            timeout=timeout,
+            env=_git_environment(),
+            input=input,
+            exact=exact,
+        )
     if ran.code != 0:
         raise GitError(ran.output.strip() or f'git {args[0]} failed.')
     return ran.output
@@ -183,7 +194,8 @@ async def _git(
 
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
-    ran = await _run(workspace, await _git_executable(workspace), *args, env=_git_environment())
+    with _git_deadline(args, GIT_TIMEOUT):
+        ran = await _run(workspace, await _git_executable(workspace), *args, env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 

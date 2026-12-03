@@ -427,14 +427,14 @@ async def _run_git(workspace: Path, *args: str, input: bytes | None = None, inde
 
     With `index`, Git uses that index file instead of the repository's own.
     """
-    executable = await to_thread.run_sync(native_executable, 'git')
-    command = [executable, '--no-optional-locks', '-c', 'core.quotepath=off', *args]
     # In English, so a missing repository can be told by its message.
     env = {**os.environ, 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     try:
         with fail_after(GIT_TIMEOUT):
+            executable = await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)
+            command = [executable, '--no-optional-locks', '-c', 'core.quotepath=off', *args]
             result = await run_process(command, input=input, cwd=workspace, env=env, check=False)
     except TimeoutError:
         raise _GitError(f'git {args[0]} took longer than {GIT_TIMEOUT} seconds') from None

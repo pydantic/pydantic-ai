@@ -513,3 +513,17 @@ async def test_git_scope_without_resolved_executable(tmp_path: Path, monkeypatch
     result = await changes_module._git_changes(tmp_path, scope='uncommitted', diffs=False)  # pyright: ignore[reportPrivateUsage]
     assert result.note == 'Git is not installed.'
     run.assert_not_called()
+
+
+async def test_git_scope_times_out_during_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def stalled_lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> None:
+        assert abandon_on_cancel
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(changes_module, 'GIT_TIMEOUT', 0)
+    monkeypatch.setattr(changes_module.to_thread, 'run_sync', stalled_lookup)
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(changes_module, 'run_process', run)
+    result = await changes_module._git_changes(tmp_path, scope='uncommitted', diffs=False)  # pyright: ignore[reportPrivateUsage]
+    assert result.note == 'Git could not compare: git rev-parse took longer than 0 seconds'
+    run.assert_not_called()
