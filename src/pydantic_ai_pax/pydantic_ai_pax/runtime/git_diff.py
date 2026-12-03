@@ -9,8 +9,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import partial
@@ -18,7 +18,8 @@ from pathlib import Path
 from subprocess import DEVNULL
 from typing import Literal
 
-from anyio import fail_after, run_process, to_thread
+from anyio import create_task_group, fail_after, open_process, run_process, to_thread
+from anyio.abc import ByteReceiveStream
 
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
@@ -31,11 +32,22 @@ MAX_DIFF_CHARS = 100_000
 """Raw diff characters kept per file before clipping on a line boundary."""
 MAX_FILES = 300
 """Files listed in one scope before remaining entries are counted as omitted."""
+MAX_PATCH_BYTES = 8 * 1024 * 1024
+"""Maximum patch stdout bytes buffered per `diff_against` call before terminating Git early."""
 BASES = ('main', 'master', 'origin/main', 'origin/master')
 """Branches tried, in order, as the base when `origin/HEAD` names none."""
-DIFF_OPTIONS = ('--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/')
-"""Git diff flags pinning plain unified output and `a/`/`b/` prefixes regardless of user config."""
+DIFF_OPTIONS = (
+    '--no-color',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-renames',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+)
+"""Git diff flags pinning plain unified output, disabling external/textconv helpers, and fixing `a/`/`b/` prefixes."""
 
+_MAX_STDERR_BYTES = 65_536
+_PATHSPEC_BATCH_CHARS = 8_000
 _GIT_ESCAPE_RE = re.compile(rb'\\([0-7]{3}|.)')
 _GIT_ESCAPES: dict[bytes, bytes] = {
     b'a': b'\a',
@@ -64,16 +76,37 @@ class GitDiffFile:
     removed: int = 0
     binary: bool = False
     diff: str = ''
+    truncated: bool = False
 
 
-def _git_environment(index: Path | None = None) -> dict[str, str]:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not any(fnmatchcase(key, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
-    # Force English messages so callers can recognize "not a git repository" reliably.
-    env.update({'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'})
+@dataclass(frozen=True, kw_only=True)
+class DiffResult:
+    """Result of `diff_against`: displayed files (capped), omitted count, and the full changed path set."""
+
+    files: tuple[GitDiffFile, ...]
+    omitted: int = 0
+    all_paths: frozenset[str] = frozenset()
+
+
+def _git_command(args: Sequence[str], *, isolated: bool) -> list[str]:
+    base = ['git', '--no-optional-locks', '-c', 'core.quotepath=off']
+    if isolated:
+        base.extend(('-c', 'core.fsmonitor=false'))
+    base.extend(args)
+    return base
+
+
+def _git_environment(index: Path | None = None, *, isolated: bool = False) -> dict[str, str]:
+    if isolated:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not any(fnmatchcase(key, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
+        }
+        env.update({'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'})
+    else:
+        # Force English messages so callers can recognize "not a git repository" reliably.
+        env = {**os.environ, 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     return env
@@ -85,21 +118,24 @@ async def run_git(
     input: bytes | None = None,
     index: Path | None = None,
     timeout: float = GIT_TIMEOUT,
+    isolated: bool = False,
 ) -> bytes:
     """Return stdout from `git *args` in `workspace`, raising `GitError` on failure or timeout.
 
     `OSError` (such as a missing `git` binary) propagates so callers can report it directly.
-    With `index`, Git uses that index file instead of the repository's own.
+    With `index`, Git uses that index file instead of the repository's own. When `isolated` is
+    true, API-key env vars are filtered, fsmonitor/prompts are disabled, and stdin is closed.
     """
-    command = ['git', '--no-optional-locks', '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', *args]
+    command = _git_command(args, isolated=isolated)
+    stdin = DEVNULL if isolated and input is None else None
     try:
         with fail_after(timeout):
             result = await run_process(
                 command,
                 input=input,
-                stdin=DEVNULL if input is None else None,
+                stdin=stdin,
                 cwd=workspace,
-                env=_git_environment(index),
+                env=_git_environment(index, isolated=isolated),
                 check=False,
             )
     except TimeoutError:
@@ -109,35 +145,111 @@ async def run_git(
     return result.stdout
 
 
+async def _read_into(
+    stream: ByteReceiveStream,
+    limit: int,
+    on_overflow: Callable[[], None],
+    out: list[tuple[bytes, bool]],
+) -> None:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in stream:
+        if total + len(chunk) > limit:
+            chunks.append(chunk[: limit - total])
+            on_overflow()
+            out.append((b''.join(chunks), True))
+            return
+        chunks.append(chunk)
+        total += len(chunk)
+    out.append((b''.join(chunks), False))
+
+
+async def run_git_bounded(
+    workspace: Path,
+    *args: str,
+    max_bytes: int,
+    index: Path | None = None,
+    timeout: float = GIT_TIMEOUT,
+    isolated: bool = False,
+) -> tuple[bytes, bool]:
+    """Stream stdout from `git *args`, stopping and terminating Git once `max_bytes` have been read.
+
+    Returns `(stdout, truncated)`. When `truncated` is true, the subprocess was terminated early.
+    """
+    command = _git_command(args, isolated=isolated)
+    stdout_result: list[tuple[bytes, bool]] = []
+    stderr_result: list[tuple[bytes, bool]] = []
+    try:
+        with fail_after(timeout):
+            async with await open_process(
+                command,
+                stdin=DEVNULL if isolated else None,
+                cwd=workspace,
+                env=_git_environment(index, isolated=isolated),
+            ) as process:
+                assert process.stdout is not None and process.stderr is not None
+
+                def stop() -> None:
+                    with suppress(ProcessLookupError, OSError):
+                        process.kill()
+
+                try:
+                    async with create_task_group() as tg:
+                        tg.start_soon(_read_into, process.stdout, max_bytes, stop, stdout_result)
+                        tg.start_soon(_read_into, process.stderr, _MAX_STDERR_BYTES, stop, stderr_result)
+                    returncode = await process.wait()
+                except BaseException:
+                    stop()
+                    raise
+    except TimeoutError:
+        raise GitError(f'git {args[0]} took longer than {timeout:g} seconds') from None
+    stdout, truncated = stdout_result[0]
+    if truncated:
+        return stdout, True
+    if returncode != 0:
+        stderr = stderr_result[0][0].decode(errors='replace').strip()
+        raise GitError(stderr or f'git {args[0]} failed')
+    return stdout, False
+
+
 async def git(
     workspace: Path,
     *args: str,
     input: bytes | None = None,
     index: Path | None = None,
     timeout: float = GIT_TIMEOUT,
+    isolated: bool = False,
 ) -> str:
     """UTF-8 decoded stdout from `run_git`."""
-    return (await run_git(workspace, *args, input=input, index=index, timeout=timeout)).decode(errors='replace')
+    raw = await run_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
+    return raw.decode(errors='replace')
 
 
-async def try_git(workspace: Path, *args: str, timeout: float = GIT_TIMEOUT) -> str | None:
+async def try_git(
+    workspace: Path,
+    *args: str,
+    timeout: float = GIT_TIMEOUT,
+    isolated: bool = False,
+) -> str | None:
     """Trimmed stdout from `git`, or `None` when Git fails, times out, or is unavailable."""
     try:
-        return (await git(workspace, *args, timeout=timeout)).strip()
+        return (await git(workspace, *args, timeout=timeout, isolated=isolated)).strip()
     except (GitError, OSError):
         return None
 
 
-async def base_branch(workspace: Path, *, timeout: float = GIT_TIMEOUT) -> str | None:
+async def base_branch(workspace: Path, *, timeout: float = GIT_TIMEOUT, isolated: bool = False) -> str | None:
     """The branch this one is compared with: `origin/HEAD`'s target, else the first of `BASES` that exists."""
     names: list[str] = []
     if head_ref := await try_git(
-        workspace, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD', timeout=timeout
+        workspace, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD', timeout=timeout, isolated=isolated
     ):
         names.append(head_ref)
     for name in (*names, *BASES):
         if (
-            await try_git(workspace, 'rev-parse', '--verify', '--quiet', f'{name}^{{commit}}', timeout=timeout)
+            await try_git(
+                workspace, 'rev-parse', '--verify', '--quiet', f'{name}^{{commit}}', timeout=timeout, isolated=isolated
+            )
             is not None
         ):
             return name
@@ -154,19 +266,26 @@ def _copy_index(own: Path, target: Path) -> tuple[int, int] | None:
 
 @asynccontextmanager
 async def temp_index(
-    workspace: Path, *, intent_to_add: bool = False, timeout: float = GIT_TIMEOUT
+    workspace: Path,
+    *,
+    intent_to_add: bool = False,
+    timeout: float = GIT_TIMEOUT,
+    isolated: bool = False,
 ) -> AsyncGenerator[Path]:
     """Yield a temporary copy of the repository's index, leaving the real index untouched.
 
-    Preserves the original index's mtime so Git's racy-git check still catches same-tick,
+    Preserves the original index's mtime so Git's racy-git check still catches same-second,
     same-size edits after copying or running `git add --intent-to-add`.
     """
-    own = workspace / (await git(workspace, 'rev-parse', '--git-path', 'index', timeout=timeout)).strip()
+    own = (
+        workspace
+        / (await git(workspace, 'rev-parse', '--git-path', 'index', timeout=timeout, isolated=isolated)).strip()
+    )
     async with temporary_directory() as folder:
         index = folder / 'index'
         times = await to_thread.run_sync(_copy_index, own, index)
         if intent_to_add:
-            await git(workspace, 'add', '--intent-to-add', '--', ':/', index=index, timeout=timeout)
+            await git(workspace, 'add', '--intent-to-add', '--', ':/', index=index, timeout=timeout, isolated=isolated)
             if times is not None:
                 await to_thread.run_sync(partial(os.utime, index, ns=times))
         yield index
@@ -178,25 +297,49 @@ async def diff_against(
     *,
     index: Path | None = None,
     diffs: bool = True,
-    max_files: int = MAX_FILES,
-    timeout: float = GIT_TIMEOUT,
-) -> tuple[list[GitDiffFile], int]:
+    max_files: int | None = None,
+    max_patch_bytes: int | None = None,
+    timeout: float | None = None,
+    isolated: bool = False,
+) -> DiffResult:
     """Changed files between `target` and the working tree, sorted by path and capped at `max_files`.
 
-    Returns `(files, omitted)`. When `diffs` is false, statuses and Git line counts stay populated
-    while each file's raw `diff` remains empty.
+    Patch generation is restricted to the selected non-binary literal paths and streamed under a
+    `max_patch_bytes` memory budget. `DiffResult.all_paths` always holds every changed path before
+    applying `max_files`.
     """
+    file_limit = MAX_FILES if max_files is None else max_files
+    byte_limit = MAX_PATCH_BYTES if max_patch_bytes is None else max_patch_bytes
+    cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     listing = await git(
-        workspace, 'diff', '--raw', '--numstat', '-z', *DIFF_OPTIONS, target, index=index, timeout=timeout
+        workspace,
+        'diff',
+        '--raw',
+        '--numstat',
+        '-z',
+        *DIFF_OPTIONS,
+        target,
+        index=index,
+        timeout=cmd_timeout,
+        isolated=isolated,
     )
     entries = sorted(parse_diff_listing(listing), key=lambda entry: entry.path)
-    selected = entries[:max_files]
+    all_paths = frozenset(entry.path for entry in entries)
+    selected = entries[:file_limit]
     omitted = len(entries) - len(selected)
-    if not selected or not diffs:
-        return selected, omitted
-    patch = await git(workspace, 'diff', *DIFF_OPTIONS, target, index=index, timeout=timeout)
-    bodies = split_patches(patch, {entry.path for entry in selected})
-    return [
+    text_paths = [entry.path for entry in selected if not entry.binary]
+    if not diffs or not text_paths:
+        return DiffResult(files=tuple(selected), omitted=omitted, all_paths=all_paths)
+    bodies, truncated_paths = await _fetch_patches(
+        workspace,
+        target,
+        text_paths,
+        index=index,
+        max_patch_bytes=byte_limit,
+        timeout=cmd_timeout,
+        isolated=isolated,
+    )
+    files = tuple(
         GitDiffFile(
             path=entry.path,
             status=entry.status,
@@ -204,9 +347,81 @@ async def diff_against(
             removed=entry.removed,
             binary=entry.binary,
             diff='' if entry.binary else bodies.get(entry.path, ''),
+            truncated=entry.path in truncated_paths,
         )
         for entry in selected
-    ], omitted
+    )
+    return DiffResult(files=files, omitted=omitted, all_paths=all_paths)
+
+
+def _batch_paths(paths: Sequence[str]) -> list[list[str]]:
+    batches: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for path in paths:
+        spec_len = len(path) + len(':(top,literal)')
+        if current and size + spec_len > _PATHSPEC_BATCH_CHARS:
+            batches.append(current)
+            current = []
+            size = 0
+        current.append(path)
+        size += spec_len
+    batches.append(current)
+    return batches
+
+
+async def _fetch_patches(
+    workspace: Path,
+    target: str,
+    text_paths: Sequence[str],
+    *,
+    index: Path | None,
+    max_patch_bytes: int,
+    timeout: float,
+    isolated: bool,
+) -> tuple[dict[str, str], set[str]]:
+    bodies: dict[str, str] = {}
+    truncated_paths: set[str] = set()
+    remaining = max_patch_bytes
+    batches = _batch_paths(text_paths)
+    for batch_idx, batch in enumerate(batches):
+        raw, hit_limit = await run_git_bounded(
+            workspace,
+            'diff',
+            *DIFF_OPTIONS,
+            target,
+            '--',
+            *(f':(top,literal){path}' for path in batch),
+            max_bytes=remaining,
+            index=index,
+            timeout=timeout,
+            isolated=isolated,
+        )
+        remaining = max(0, remaining - len(raw))
+        text = raw.decode(errors='replace')
+        if hit_limit and '\n' in text:
+            text = text.rsplit('\n', 1)[0]
+        batch_bodies = split_patches(text, set(batch))
+        bodies.update(batch_bodies)
+        if hit_limit:
+            _mark_truncated_tail(batch, batch_bodies, batches[batch_idx + 1 :], truncated_paths)
+            break
+    return bodies, truncated_paths
+
+
+def _mark_truncated_tail(
+    batch: Sequence[str],
+    batch_bodies: dict[str, str],
+    later_batches: Sequence[Sequence[str]],
+    truncated_paths: set[str],
+) -> None:
+    if batch_bodies:
+        last_parsed = next(reversed(batch_bodies))
+        truncated_paths.update(path for path in batch if path >= last_parsed)
+    else:
+        truncated_paths.update(batch)
+    for later in later_batches:
+        truncated_paths.update(later)
 
 
 def parse_diff_listing(listing: str) -> list[GitDiffFile]:

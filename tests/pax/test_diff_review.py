@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -28,9 +28,10 @@ from pydantic_ai_pax.runtime.diff_review import (
     load_review_bundle,
     parse_unified_diff,
     save_checkpoint,
+    save_reviewed_checkpoint,
     write_checkpoint_ref,
 )
-from pydantic_ai_pax.runtime.git_diff import split_patches
+from pydantic_ai_pax.runtime.git_diff import GitError, run_git_bounded, split_patches
 
 
 def git(repo: Path, *args: str) -> str:
@@ -233,6 +234,140 @@ async def test_mnemonic_and_custom_diff_prefixes_keep_diffs_intact(repo: Path) -
     assert len(web.files) == 1 and '+    return 99' in web.files[0].diff.diff
 
 
+async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--no-textconv` skips configured textconv helpers, `temp_index` catches same-second edits, and `isolated` scopes env filtering."""
+    # Configured textconv command fails if executed; both `/diffs` and web Changes must skip it.
+    (repo / '.gitattributes').write_text('*.py diff=failconv\n')
+    git(repo, 'config', 'diff.failconv.textconv', 'false')
+    (repo / 'a.py').write_text('def a():\n    return 5\n')
+    bundle = await load_review_bundle(repo, conversation_id='tc-1', persistent=True)
+    a_review = next(f for f in bundle.uncommitted.files if f.path == 'a.py')
+    assert any(entry.kind == 'add' and 'return 5' in entry.text for entry in a_review.lines)
+    web = await session_changes([], repo, scope='uncommitted')
+    a_web = next(f for f in web.files if f.path == 'a.py')
+    assert '+    return 5' in a_web.diff.diff
+
+    # Same-size edit with the exact mtime recorded in `.git/index` (racy git) is still detected.
+    git(repo, 'add', '.gitattributes', 'a.py')
+    git(repo, 'commit', '-q', '-m', 'pin a')
+    own_index = repo / '.git' / 'index'
+    st = own_index.stat()
+    (repo / 'a.py').write_text('def a():\n    return 6\n')
+    os.utime(repo / 'a.py', ns=(st.st_atime_ns, st.st_mtime_ns))
+    racy_bundle = await load_review_bundle(repo, conversation_id='racy-1', persistent=True)
+    assert [f.path for f in racy_bundle.uncommitted.files] == ['a.py']
+    racy_web = await session_changes([], repo, scope='uncommitted')
+    assert [f.path for f in racy_web.files] == ['a.py']
+
+    # `isolated=False` keeps `changes.py`'s command/env; `isolated=True` adds API-key, fsmonitor, and stdin guards.
+    captured: list[tuple[list[str], dict[str, str], object]] = []
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = b'ok\n'
+        stderr = b''
+
+    async def capture_process(
+        command: Sequence[str], *, env: dict[str, str], stdin: object = None, **kwargs: object
+    ) -> _FakeCompleted:
+        captured.append((list(command), dict(env), stdin))
+        return _FakeCompleted()
+
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test-secret')
+    monkeypatch.setattr(git_diff, 'run_process', capture_process)
+    await git_diff.run_git(repo, 'status', isolated=False)
+    await git_diff.run_git(repo, 'status', isolated=True)
+    plain_cmd, plain_env, plain_stdin = captured[0]
+    iso_cmd, iso_env, iso_stdin = captured[1]
+    assert 'core.fsmonitor=false' not in plain_cmd and plain_stdin is None
+    assert plain_env['OPENAI_API_KEY'] == 'sk-test-secret'
+    assert 'core.fsmonitor=false' in iso_cmd and iso_stdin == subprocess.DEVNULL
+    assert 'OPENAI_API_KEY' not in iso_env
+    assert iso_env['GIT_TERMINAL_PROMPT'] == '0' and iso_env['GIT_OPTIONAL_LOCKS'] == '0'
+
+
+async def test_uncommitted_badge_survives_display_cap_and_concurrent_edit_blocks_checkpoint(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dirty badges use the uncapped uncommitted set, and concurrent edits block `save_reviewed_checkpoint`."""
+    git(repo, 'switch', '-q', '-c', 'feat')
+    (repo / 'a1.py').write_text('one = 1\n')
+    (repo / 'a2.py').write_text('two = 2\n')
+    git(repo, 'add', 'a1.py', 'a2.py')
+    git(repo, 'commit', '-q', '-m', 'add a1 a2')
+    # Delete a1/a2 in working tree so they are uncommitted (differ from HEAD) but absent from `all` (match main),
+    # while `z_dirty.py` is past `MAX_FILES=2` in `uncommitted` yet first in `all`.
+    (repo / 'a1.py').unlink()
+    (repo / 'a2.py').unlink()
+    (repo / 'z_dirty.py').write_text('dirty = True\n')
+    monkeypatch.setattr(git_diff, 'MAX_FILES', 2)
+
+    bundle = await load_review_bundle(repo, conversation_id='cap-badge', persistent=True)
+    assert bundle.uncommitted.omitted == 1
+    assert [f.path for f in bundle.all.files] == ['z_dirty.py']
+    assert bundle.all.files[0].uncommitted is True
+
+    # Editing a file after loading prevents `save_reviewed_checkpoint` from marking unseen changes reviewed.
+    (repo / 'z_dirty.py').write_text('dirty = "mutated"\n')
+    deferred = await save_reviewed_checkpoint(
+        repo,
+        conversation_id='cap-badge',
+        persistent=True,
+        expected_target=bundle.uncommitted_target,
+        expected_digest=bundle.working_tree_digest,
+    )
+    assert deferred is None
+    assert git(repo, 'for-each-ref', checkpoint_ref('cap-badge')) == ''
+
+    refreshed = await load_review_bundle(repo, conversation_id='cap-badge', persistent=True)
+    saved_oid = await save_reviewed_checkpoint(
+        repo,
+        conversation_id='cap-badge',
+        persistent=True,
+        expected_target=refreshed.uncommitted_target,
+        expected_digest=refreshed.working_tree_digest,
+    )
+    assert saved_oid is not None
+    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('cap-badge')).strip() == saved_oid
+
+
+async def test_bounded_patch_streaming_and_literal_pathspec_omission(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only selected literal paths are diffed, and `MAX_PATCH_BYTES` stops buffering early with truncation notices."""
+    (repo / 'a_small.py').write_text('a = 1\n')
+    (repo / 'b_mid.py').write_text('\n'.join(f'row_{i} = {i}' for i in range(40)) + '\n')
+    (repo / 'c_next.py').write_text('c = 3\n')
+    (repo / 'z_omitted_huge.py').write_text('x' * 50_000 + '\n')
+
+    # Omitted huge file is never requested when `MAX_FILES=1`, so `a_small.py` loads untruncated under a tight byte cap.
+    monkeypatch.setattr(git_diff, 'MAX_FILES', 1)
+    monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 2_000)
+    omitted_ok = await load_review_bundle(repo, conversation_id='omit-1', persistent=True)
+    assert [f.path for f in omitted_ok.uncommitted.files] == ['a_small.py']
+    assert not omitted_ok.uncommitted.files[0].truncated
+
+    # Multi-batch byte budget truncation marks the cut file and subsequent batches as truncated.
+    monkeypatch.setattr(git_diff, 'MAX_FILES', 10)
+    monkeypatch.setattr(git_diff, '_PATHSPEC_BATCH_CHARS', 25)
+    monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 220)
+    capped = await load_review_bundle(repo, conversation_id='bytes-1', persistent=True)
+    by_path = {f.path: f for f in capped.uncommitted.files}
+    assert by_path['b_mid.py'].truncated
+    assert by_path['c_next.py'].truncated and by_path['c_next.py'].note == 'Diff output exceeded size limit.'
+
+    # Tiny byte cap (before the first newline) marks all selected text files truncated without crashing.
+    monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 8)
+    tiny = await load_review_bundle(repo, conversation_id='bytes-2', persistent=True)
+    assert all(f.truncated and f.note == 'Diff output exceeded size limit.' for f in tiny.uncommitted.files)
+
+    # `run_git_bounded` surfaces non-zero exit status and timeouts as `GitError`.
+    with pytest.raises(GitError):
+        await run_git_bounded(repo, 'diff', 'no-such-ref-xyz', max_bytes=1024, isolated=True)
+    with pytest.raises(GitError, match='took longer than 0 seconds'):
+        await run_git_bounded(repo, 'diff', 'HEAD', max_bytes=1024, timeout=0.0, isolated=True)
+
+
 async def test_write_checkpoint_ref_handles_missing_and_invalid_targets(repo: Path, tmp_path: Path) -> None:
     """`write_checkpoint_ref` persists valid tree OIDs and ignores missing folders, non-repos, or invalid OIDs."""
     oid = await save_checkpoint(repo, conversation_id='promo-1', persistent=False)
@@ -316,15 +451,15 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
     for idx in range(4):
         (repo / f'f{idx}.py').write_text('\n'.join(f'line_{n} = {n}' for n in range(15)) + '\n')
 
-    monkeypatch.setattr(module, 'MAX_FILES', 2)
-    monkeypatch.setattr(module, 'MAX_DIFF_CHARS', 120)
+    monkeypatch.setattr(git_diff, 'MAX_FILES', 2)
+    monkeypatch.setattr(git_diff, 'MAX_DIFF_CHARS', 120)
     bundle = await load_review_bundle(repo, conversation_id='cap', persistent=True)
     assert len(bundle.uncommitted.files) == 2
     assert bundle.uncommitted.omitted == 2
     assert bundle.uncommitted.files[0].truncated
 
     # Per-file line cap (`MAX_DIFF_LINES`) is also read at call time through `load_review_bundle`.
-    monkeypatch.setattr(module, 'MAX_DIFF_CHARS', 100_000)
+    monkeypatch.setattr(git_diff, 'MAX_DIFF_CHARS', 100_000)
     monkeypatch.setattr(module, 'MAX_DIFF_LINES', 4)
     line_capped = await load_review_bundle(repo, conversation_id='cap', persistent=True)
     assert line_capped.uncommitted.files[0].truncated
@@ -342,12 +477,12 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
         await load_review_bundle(tmp_path / 'missing', conversation_id='x', persistent=True)
 
     # Timeout.
-    monkeypatch.setattr(module, 'GIT_TIMEOUT', 0.0)
+    monkeypatch.setattr(git_diff, 'GIT_TIMEOUT', 0.0)
     with pytest.raises(ReviewError, match='took longer than 0 seconds'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)
 
     # Missing git binary (also covers `_try_git` catching `ReviewError` in `delete_checkpoint`).
-    monkeypatch.setattr(module, 'GIT_TIMEOUT', 30.0)
+    monkeypatch.setattr(git_diff, 'GIT_TIMEOUT', 30.0)
     monkeypatch.setenv('PATH', '')
     with pytest.raises(ReviewError, match='Git is not installed'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 from collections.abc import Sequence
 from functools import partial
 from io import StringIO
@@ -126,7 +128,7 @@ def make_browser(
             raise ReviewError(refresh_error)
         return current[0]
 
-    def mark_reviewed() -> ReviewBundle:
+    def mark_reviewed() -> tuple[ReviewBundle, bool]:
         events.append('mark_reviewed')
         if mark_error is not None:
             raise ReviewError(mark_error)
@@ -138,7 +140,7 @@ def make_browser(
             since_review=empty_since,
             checkpoint_oid='b' * 40,
         )
-        return current[0]
+        return current[0], True
 
     def run_editor(cmd: Sequence[str]) -> int:
         if ran_editors is not None:
@@ -469,8 +471,23 @@ def test_search_filter_in_files_and_diff_panes(tmp_path: Path) -> None:
     browser.handle_key(Key.ESCAPE)
     assert len(browser.visible_files) == 4
 
+    # Diff search matches query words that straddle a wrapped multi-line inline note.
+    browser.handle_key(Key.TAB)
+    browser.handle_key('ctrl-n')
+    for ch in 'alpha_wrap_token and some filler words then beta_wrap_token':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    browser.frame(width=44, height=20)
+    browser.handle_key('/')
+    for ch in 'alpha_wrap_token beta_wrap_token':
+        browser.handle_key(ch)
+    assert browser.notice == ''
+    browser.handle_key(Key.ENTER)
+    browser.handle_key('ctrl-s')
+    assert browser.notice.startswith('Match ')
 
-def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
+
+def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / 'src' / 'weather' / 'forecast.py'
     target.parent.mkdir(parents=True)
     target.write_text('x = 1\n')
@@ -479,6 +496,22 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
     no_ed, _ = make_browser(tmp_path, editor_cmd=None)
     assert no_ed.handle_key('ctrl-e') is None
     assert 'Set $VISUAL or $EDITOR' in no_ed.notice
+
+    # On Windows, `.cmd`/`.bat` batch editors are refused to prevent shell metacharacter injection via filenames.
+    def fake_which(name: str) -> str | None:
+        return {'code': 'C:/bin/code.cmd', 'nvim.exe': 'C:/bin/nvim.exe'}.get(name)
+
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(shutil, 'which', fake_which)
+    batch_ed, _ = make_browser(tmp_path, editor_cmd=['code.cmd'])
+    assert batch_ed.handle_key('ctrl-e') is None
+    assert 'Windows batch editors' in batch_ed.notice
+    resolved_batch, _ = make_browser(tmp_path, editor_cmd=['code'])
+    assert resolved_batch.handle_key('ctrl-e') is None
+    assert 'Windows batch editors' in resolved_batch.notice
+    native_win, _ = make_browser(tmp_path, editor_cmd=['nvim.exe'])
+    assert isinstance(native_win.handle_key('ctrl-e'), OpenInEditor)
+    monkeypatch.undo()
 
     # Deleted / missing file shows a notice.
     missing_ed, _ = make_browser(tmp_path, editor_cmd=['nvim'])
@@ -633,7 +666,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     default_browser = DiffBrowser(
         bundle=many_bundle,
         refresh=lambda: many_bundle,
-        mark_reviewed=lambda: many_bundle,
+        mark_reviewed=lambda: (many_bundle, True),
         output=StringIO(),
     )
     assert default_browser.handle_key('ctrl-e') is None
@@ -658,7 +691,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     loop_browser = DiffBrowser(
         bundle=sample_bundle(tmp_path),
         refresh=lambda: sample_bundle(tmp_path),
-        mark_reviewed=lambda: sample_bundle(tmp_path),
+        mark_reviewed=lambda: (sample_bundle(tmp_path), True),
         output=StringIO(),
         key_source=flaky_key,
         size=lambda: next(sizes, (90, 20)),
@@ -737,6 +770,33 @@ async def test_open_diff_browser_and_session_runtime_integration(
     assert len(notes) == 1
     assert notes[0].anchor == NoteAnchor(path='app.py', side='new', line=2)
     assert git(repo, 'rev-parse', '--verify', checkpoint_ref('saved-conv')).strip()
+
+    # If a file changes while `/diffs` is open, Ctrl+A refreshes instead of marking unseen edits reviewed.
+    def script_concurrent_edit(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+        (repo / 'mid_review.py').write_text('created_mid_review = True\n')
+        browser.handle_key('ctrl-a')
+        assert 'Working tree changed while reviewing' in browser.notice
+        assert any(f.path == 'mid_review.py' for f in browser.bundle.uncommitted.files)
+        assert git(repo, 'for-each-ref', checkpoint_ref('concurrent-conv')) == ''
+        # Pressing Ctrl+A again after reviewing the refreshed diff saves the checkpoint.
+        browser.handle_key('ctrl-a')
+        assert browser.notice == 'Marked reviewed.'
+        result = browser.handle_key(Key.ESCAPE)
+        assert isinstance(result, CloseReview)
+        return result.notes
+
+    assert (
+        await open_diff_browser(
+            repo,
+            conversation_id='concurrent-conv',
+            persistent=True,
+            memory_checkpoints={},
+            run=script_concurrent_edit,
+        )
+        == ()
+    )
+    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('concurrent-conv')).strip()
+    (repo / 'mid_review.py').unlink()
 
     # Wire through `SessionRuntime` with a real `LivePrompt` editor and verify draft insertion.
     store = SettingsStore(tmp_path / 'settings.db')

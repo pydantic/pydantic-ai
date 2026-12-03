@@ -7,6 +7,7 @@ and split-pane layout primitives, rendering diffs with Pax's `theme.diff_rendere
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -35,7 +36,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     editor_args,
     initial_scope,
     load_review_bundle,
-    save_checkpoint,
+    save_reviewed_checkpoint,
     sort_notes,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
@@ -136,6 +137,14 @@ def _default_editor_command() -> list[str] | None:
         return None
 
 
+def _is_windows_batch_editor(command: Sequence[str]) -> bool:
+    """Return True on Windows when `command[0]` (or its PATH resolution) is a `.cmd`/`.bat` batch file."""
+    if sys.platform != 'win32':
+        return False
+    resolved = shutil.which(command[0]) or command[0]
+    return Path(resolved).suffix.lower() in ('.cmd', '.bat')
+
+
 # Spawns an external terminal editor in real interactive sessions.
 def _run_editor_command(command: Sequence[str]) -> int:  # pragma: no cover
     print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
@@ -150,7 +159,7 @@ class DiffBrowser:
         *,
         bundle: ReviewBundle,
         refresh: Callable[[], ReviewBundle],
-        mark_reviewed: Callable[[], ReviewBundle],
+        mark_reviewed: Callable[[], tuple[ReviewBundle, bool]],
         scope: DiffScope | None = None,
         output: TextIO | None = None,
         key_source: Callable[[], str] = menu_key,
@@ -327,11 +336,19 @@ class DiffBrowser:
         max_scroll = max(0, len(self._rows) - budget)
         self.diff_scroll = min(self.diff_scroll, max_scroll)
 
-    def reload(self, *, mark_reviewed: bool = False) -> None:
-        """Reload repository diffs (or mark reviewed and reload), preserving cursor and notes."""
-        self.bundle = self.mark_reviewed_bundle() if mark_reviewed else self.refresh_bundle()
+    def reload(self, *, mark_reviewed: bool = False) -> bool:
+        """Reload repository diffs (or mark reviewed and reload), preserving cursor and notes.
+
+        Returns `True` when a requested review checkpoint was saved (or on plain refresh), and
+        `False` when marking reviewed was deferred because files changed while reviewing.
+        """
+        if mark_reviewed:
+            self.bundle, marked = self.mark_reviewed_bundle()
+        else:
+            self.bundle, marked = self.refresh_bundle(), True
         self._render_cache.clear()
         self._rebuild_rows(keep_position=True)
+        return marked
 
     def frame(self, *, width: int, height: int) -> list[str]:
         """Render one bounded responsive frame for `(width, height)` without terminal IO."""
@@ -833,11 +850,15 @@ class DiffBrowser:
 
     def _mark_reviewed(self) -> None:
         try:
-            self.reload(mark_reviewed=True)
+            marked = self.reload(mark_reviewed=True)
         except ReviewError as exc:
             self.notice = _safe(str(exc))
             return
-        self.notice = 'Marked reviewed.'
+        self.notice = (
+            'Marked reviewed.'
+            if marked
+            else 'Working tree changed while reviewing; refreshed. Press Ctrl+A again to mark reviewed.'
+        )
 
     def _refresh_action(self) -> None:
         try:
@@ -975,8 +996,10 @@ class DiffBrowser:
                 matches.append(idx)
             elif row.kind == 'file' and _matches_words(row.path, query):
                 matches.append(idx)
-            elif row.kind == 'note' and _matches_words(row.text, query):
-                matches.append(idx)
+            elif row.kind == 'note':
+                assert row.anchor is not None
+                if _matches_words(self.notes[row.anchor].text, query):
+                    matches.append(idx)
         return matches
 
     def _jump_search_match(self, direction: int) -> None:
@@ -1050,6 +1073,11 @@ class DiffBrowser:
         command = self.editor_cmd()
         if command is None:
             self.notice = 'Set $VISUAL or $EDITOR to open files in an editor.'
+            return None
+        if _is_windows_batch_editor(command):
+            self.notice = (
+                'Windows batch editors (.cmd/.bat) are not supported; set $VISUAL or $EDITOR to a native executable.'
+            )
             return None
         path = self._selected_file_path()
         if path is None:
@@ -1144,25 +1172,37 @@ async def open_diff_browser(
         raise ValueError(str(exc)) from None
 
     loop = asyncio.get_running_loop()
+    latest = [initial]
 
     async def load_latest() -> ReviewBundle:
-        return await load_review_bundle(
+        bundle = await load_review_bundle(
             workspace,
             conversation_id=conversation_id,
             persistent=persistent,
             memory_checkpoint=memory_checkpoints.get(conversation_id),
         )
+        latest[0] = bundle
+        return bundle
 
-    async def mark_and_reload() -> ReviewBundle:
-        oid = await save_checkpoint(workspace, conversation_id=conversation_id, persistent=persistent)
+    async def mark_and_reload() -> tuple[ReviewBundle, bool]:
+        displayed = latest[0]
+        oid = await save_reviewed_checkpoint(
+            workspace,
+            conversation_id=conversation_id,
+            persistent=persistent,
+            expected_target=displayed.uncommitted_target,
+            expected_digest=displayed.working_tree_digest,
+        )
+        if oid is None:
+            return await load_latest(), False
         if not persistent:
             memory_checkpoints[conversation_id] = oid
-        return await load_latest()
+        return await load_latest(), True
 
     def refresh_sync() -> ReviewBundle:
         return asyncio.run_coroutine_threadsafe(load_latest(), loop).result()
 
-    def mark_sync() -> ReviewBundle:
+    def mark_sync() -> tuple[ReviewBundle, bool]:
         return asyncio.run_coroutine_threadsafe(mark_and_reload(), loop).result()
 
     def browse() -> tuple[ReviewNote, ...]:

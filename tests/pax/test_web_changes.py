@@ -26,6 +26,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, EditFileCallPart, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web import changes as changes_module
 from pydantic_ai_pax.builtin_plugins.web.changes import Changes, ChangeScope, session_changes
+from pydantic_ai_pax.runtime import git_diff as git_diff_module
 from pydantic_ai_pax.runtime.session import STEERING
 
 from .test_web_sessions import MakeFleet, make_fleet as make_fleet
@@ -331,6 +332,10 @@ async def test_uncommitted_matches_git_diff_head(repo: Path, monkeypatch: pytest
     monkeypatch.setattr(changes_module, 'MAX_FILES', 300)
     mnemonic = await session_changes([], repo, scope='uncommitted')
     assert mnemonic.files[0].diff.diff.startswith('--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@')
+
+    monkeypatch.setattr(git_diff_module, 'MAX_PATCH_BYTES', 8)
+    byte_capped = await session_changes([], repo, scope='uncommitted')
+    assert byte_capped.files[0].diff.truncated and byte_capped.files[0].note == 'Diff output exceeded size limit.'
 
 
 async def test_uncommitted_lists_untracked_files_as_git_status_does(repo: Path) -> None:

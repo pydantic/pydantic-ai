@@ -24,6 +24,9 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Tool
 from pydantic_ai_harness.file_system import EditFileCallPart, ReplacementArgs, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web.protocol import Diff
 from pydantic_ai_pax.runtime.git_diff import (
+    GIT_TIMEOUT as GIT_TIMEOUT,
+    MAX_DIFF_CHARS as MAX_DIFF_CHARS,
+    MAX_FILES as MAX_FILES,
     FileStatus,
     GitDiffFile,
     GitError,
@@ -39,14 +42,8 @@ from pydantic_ai_pax.runtime.session import STEERING
 
 ChangeScope = Literal['turn', 'session', 'uncommitted', 'branch']
 
-MAX_DIFF_CHARS = 100_000
-"""Characters of one file's diff the page receives; the rest is cut, on a line boundary."""
 MAX_FILE_BYTES = 2_000_000
 """Files larger than this are listed without a diff."""
-GIT_TIMEOUT = 30
-"""Seconds one Git command may take before the panel gives up on it."""
-MAX_FILES = 300
-"""Files listed in one scope; the rest are counted in `Changes.omitted`, so a huge diff cannot stall the page."""
 
 
 @dataclass(kw_only=True)
@@ -442,17 +439,17 @@ async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch
             if base is None:
                 return Changes(scope=scope, note='No base branch found: neither origin/HEAD nor main or master.')
             against = (await git(workspace, 'merge-base', 'HEAD', base, timeout=GIT_TIMEOUT)).strip()
-            entries, omitted = await diff_against(
-                workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
-            )
+            result = await diff_against(workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
         else:
             async with temp_index(workspace, intent_to_add=True, timeout=GIT_TIMEOUT) as index:
-                entries, omitted = await diff_against(
+                result = await diff_against(
                     workspace, 'HEAD', index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
                 )
     except GitError as exc:
         return Changes(scope=scope, base=base, note=f'Git could not compare: {exc}')
-    return Changes(scope=scope, base=base, files=[_git_file_change(entry) for entry in entries], omitted=omitted)
+    return Changes(
+        scope=scope, base=base, files=[_git_file_change(entry) for entry in result.files], omitted=result.omitted
+    )
 
 
 def _git_file_change(entry: GitDiffFile) -> FileChange:
@@ -460,10 +457,13 @@ def _git_file_change(entry: GitDiffFile) -> FileChange:
         return FileChange(
             path=entry.path, status=entry.status, diff=Diff(path=entry.path, diff=''), note='Binary file.'
         )
+    clipped, char_truncated = clip_diff_chars(entry.diff, max_chars=MAX_DIFF_CHARS)
+    note = 'Diff output exceeded size limit.' if entry.truncated and not clipped else None
     return FileChange(
         path=entry.path,
         status=entry.status,
         added=entry.added,
         removed=entry.removed,
-        diff=_cut(entry.path, entry.diff),
+        diff=Diff(path=entry.path, diff=clipped, truncated=entry.truncated or char_truncated),
+        note=note,
     )
