@@ -317,14 +317,16 @@ for `config/` still provides the `pydantic_ai_pax.config` settings types.
 
 Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
-restarting Python. Conversation history, the agent and its dependencies, selected
-model, and active settings are kept. Enabled plugins unload and load again
-against the refreshed shell types; disabled and unapproved project plugins stay
-off. Plugin instances and their contributions are recreated, but installed module
-globals not overwritten by the new source can survive. Initialize mutable state
-in `__init__`. Failed imports or shell rebuilds restore previous module bindings
-and report the error; correct the source and retry. Import-time side effects
-cannot be undone.
+restarting Python. Conversation history, the agent and its dependencies, and the
+settings the session runs with, `/set` changes included, are kept. A setting saved
+since the session applied it, such as with `/config set`, applies as it would at a
+restart: a launch flag or the project file still wins. Enabled plugins unload and
+load again against the refreshed shell types; disabled and unapproved project
+plugins stay off. Plugin instances and their contributions are recreated, but
+installed module globals not overwritten by the new source can survive. Initialize
+mutable state in `__init__`. Failed imports or shell rebuilds restore previous
+module bindings and report the error; correct the source and retry. Import-time
+side effects cannot be undone.
 
 Reload ordering follows module-scope imports in the current source, including
 newly added dependencies between Pax modules and new local modules. Function-local
