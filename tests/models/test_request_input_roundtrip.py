@@ -124,25 +124,25 @@ def request_parameters() -> ModelRequestParameters:
     )
 
 
-GENERIC_SETTINGS: dict[str, Any] = {'temperature': 0.25, 'max_tokens': 512}
+GENERIC_SETTINGS: dict[str, Any] = {'max_tokens': 512}
 
 ModelFactory = Callable[[httpx2.AsyncClient], Model]
 
 
 def openai_chat(client: httpx2.AsyncClient) -> Model:
-    return OpenAIChatModel('gpt-4.1', provider=OpenAIProvider(api_key='test', http_client=client))
+    return OpenAIChatModel('gpt-6.1-terra', provider=OpenAIProvider(api_key='test', http_client=client))
 
 
 def openai_responses(client: httpx2.AsyncClient) -> Model:
-    return OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(api_key='test', http_client=client))
+    return OpenAIResponsesModel('gpt-6.1-terra', provider=OpenAIProvider(api_key='test', http_client=client))
 
 
 def anthropic(client: httpx2.AsyncClient) -> Model:
-    return AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', http_client=client))
+    return AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='test', http_client=client))
 
 
 def google(client: httpx2.AsyncClient) -> Model:
-    return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test', http_client=client))
+    return GoogleModel('gemini-4-argon', provider=GoogleProvider(api_key='test', http_client=client))
 
 
 def mistral(client: httpx2.AsyncClient) -> Model:
@@ -155,35 +155,39 @@ def mistral(client: httpx2.AsyncClient) -> Model:
         pytest.param(
             openai_chat,
             'openai',
-            {'openai_user': 'user-1', 'openai_logprobs': True},
+            {'thinking': False, 'temperature': 0.25, 'openai_user': 'user-1', 'openai_logprobs': True},
             id='openai-chat',
             marks=pytest.mark.skipif(not openai_available(), reason='openai'),
         ),
         pytest.param(
             openai_responses,
             'openai',
-            {'openai_user': 'user-1', 'openai_logprobs': True},
+            {'thinking': False, 'temperature': 0.25, 'openai_user': 'user-1', 'openai_logprobs': True},
             id='openai-responses',
             marks=pytest.mark.skipif(not openai_available(), reason='openai'),
         ),
         pytest.param(
             anthropic,
             'anthropic',
-            {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}, 'anthropic_metadata': {'user_id': 'u1'}},
+            {
+                'anthropic_thinking': {'type': 'adaptive'},
+                'anthropic_effort': 'low',
+                'anthropic_metadata': {'user_id': 'u1'},
+            },
             id='anthropic',
             marks=pytest.mark.skipif(not anthropic_available(), reason='anthropic'),
         ),
         pytest.param(
             google,
             'google-gla',
-            {'google_labels': {'team': 'a'}, 'google_thinking_config': {'thinking_budget': 128}},
+            {'temperature': 0.25, 'google_labels': {'team': 'a'}, 'google_thinking_config': {'thinking_budget': 128}},
             id='google',
             marks=pytest.mark.skipif(not google_available(), reason='google'),
         ),
         pytest.param(
             mistral,
             'mistral',
-            {'mistral_prompt_cache_key': 'key-1'},
+            {'temperature': 0.25, 'mistral_prompt_cache_key': 'key-1'},
             id='mistral',
             marks=pytest.mark.skipif(not mistral_available(), reason='mistral'),
         ),
