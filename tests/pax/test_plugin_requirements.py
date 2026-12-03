@@ -24,6 +24,7 @@ from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
+from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, features
 from pydantic_ai_pax.config.features import check_feature_name
@@ -652,7 +653,7 @@ def test_plugin_class_requires_passes_tags_through_from_host() -> None:
 
 
 def test_builtin_plugins_declare_supported_requires() -> None:
-    for plugin_cls in (AoePlugin, CoderPlugin, CompactionPlugin, LogfirePlugin):
+    for plugin_cls in (AoePlugin, CoderPlugin, CompactionPlugin, LogfirePlugin, RepoContextPlugin):
         assert plugin_cls.requires
         for required_features in plugin_cls.requires.values():
             for feature in required_features:
