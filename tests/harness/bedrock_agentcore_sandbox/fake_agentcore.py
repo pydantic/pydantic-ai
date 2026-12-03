@@ -25,10 +25,11 @@ import types
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING
 
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from typing_extensions import TypedDict
 
 if TYPE_CHECKING:
     from mypy_boto3_bedrock_agentcore.literals import TaskStatusType
