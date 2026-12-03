@@ -308,6 +308,10 @@ class SystemPromptPart:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+_MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
+"""What `_multi_modal_content_identifier` returns: six lowercase hex characters."""
+
+
 def _multi_modal_content_identifier(identifier: str | bytes) -> str:
     """Generate stable identifier for multi-modal content to help LLM in finding a specific file in tool call responses."""
     if isinstance(identifier, str):
@@ -854,7 +858,7 @@ class BinaryContent:
         identifier = self._identifier
         if (
             identifier
-            and re.fullmatch('[0-9a-f]{6}', identifier)
+            and _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE.fullmatch(identifier)
             and identifier == _multi_modal_content_identifier(self.data)
         ):
             self._identifier = None
