@@ -193,7 +193,7 @@ For the `zoom` and `cursor_position` actions, also implement
 
 `ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
 
-- **Events.** Each call that finishes with a screenshot emits an `ActionsPerformedEvent` in the `computer_use` namespace, carrying the call's `ComputerResult`. It is sent from workflow code, so a retried durable step doesn't send it twice.
+- **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
 - **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
 - **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
