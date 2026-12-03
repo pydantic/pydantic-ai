@@ -1,0 +1,718 @@
+"""`AbstractAgent.run_ephemeral()` and `run_ephemeral_sync()`: disposable side turns.
+
+Not VCR tests: what's under test is core's history isolation, usage separation,
+tool-policy enforcement, `EphemeralTurnSummaryPart` recording, and `RunContext.ephemeral`
+propagation, driven deterministically with `FunctionModel` and `TestModel`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from pydantic_ai import (
+    Agent,
+    AgentStreamEvent,
+    BinaryContent,
+    CompactionPart,
+    Conversation,
+    ConversationTypeAdapter,
+    DeferredToolRequests,
+    EphemeralRunResult,
+    EphemeralTurnSummaryPart,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    OperatorSource,
+    RunContext,
+    RunUsage,
+    TextPart,
+    ToolCallPart,
+    ToolDefinition,
+    UsageLimitExceeded,
+    UsageLimits,
+    UserError,
+    UserPromptPart,
+)
+from pydantic_ai.agent import AgentRunResult, WrapperAgent
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    LocalWorkspace,
+    WebSearch,
+    WrapRunHandler,
+)
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.messages import ModelSource
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai.workspaces import WorkspaceReadOnlyError
+
+from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+
+
+class Answer(BaseModel):
+    allowed: bool
+    reason: str
+
+
+@dataclass
+class SummarizeCompaction(AbstractCapability[Any]):
+    """Records compaction inputs and collapses them to one `CompactionPart`."""
+
+    seen_inputs: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        self.seen_inputs.append(list(request.messages))
+        part = CompactionPart(content='compacted summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]],
+            part=part,
+            handler='summarize',
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+
+def _echo_model(label: str = 'answer') -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last_prompt = next(
+            (
+                part.content
+                for msg in reversed(messages)
+                if isinstance(msg, ModelRequest)
+                for part in reversed(msg.parts)
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            ),
+            '',
+        )
+        return ModelResponse(
+            parts=[TextPart(f'{label}:{last_prompt} (msgs={len(messages)})')],
+            usage=RequestUsage(input_tokens=100, output_tokens=20),
+        )
+
+    return FunctionModel(respond)
+
+
+async def test_ephemeral_turn_grounds_on_conversation_without_mutating_durable_history():
+    """An ephemeral turn reads the prior transcript, returns its own output/usage, and leaves durable history untouched."""
+    compactor = SummarizeCompaction()
+    store = InMemoryConversationStore()
+    agent = Agent(_echo_model('reply'), instructions='Be concise.', capabilities=[compactor])
+
+    turn1 = await agent.run('Implement parser.py', conversation_id='conv-main')
+    conv = turn1.conversation
+    await store.save(conv)
+    prior_messages = list(conv.messages)
+    prior_usage = RunUsage(
+        requests=conv.usage.requests,
+        input_tokens=conv.usage.input_tokens,
+        output_tokens=conv.usage.output_tokens,
+    )
+    prior_revision = conv.revision
+
+    side = await agent.run_ephemeral('What does ConfigDict(extra="forbid") do?', conversation=conv)
+
+    assert isinstance(side, EphemeralRunResult)
+    # The model saw the 2 prior messages plus the side prompt (3 total).
+    assert side.output == 'reply:What does ConfigDict(extra="forbid") do? (msgs=3)'
+    assert side.response.parts == [TextPart(side.output)]
+    assert side.timestamp == side.response.timestamp
+    assert side.run_id != turn1.run_id
+    assert side.conversation_id != 'conv-main'
+    assert f'run_id={side.run_id!r}' in repr(side)
+    assert 'ephemeral_messages=2' in repr(side)
+
+    # Usage is attributed strictly to the side turn; parent conversation usage is untouched.
+    assert side.usage == RunUsage(requests=1, input_tokens=100, output_tokens=20)
+    assert conv.usage == prior_usage
+    assert side.conversation.usage == prior_usage
+
+    # Durable history has ZERO side-turn messages; ephemeral_messages() exposes the discarded exchange.
+    assert conv.messages == prior_messages
+    assert conv.revision == prior_revision
+    assert side.all_messages() == prior_messages
+    assert ModelMessagesTypeAdapter.validate_json(side.all_messages_json()) == prior_messages
+    assert side.new_messages() == []
+    assert side.new_messages_json() == b'[]'
+    assert side.note is None
+    assert side.conversation == conv
+    assert side.conversation.conversation_id == 'conv-main'
+    assert side.conversation.revision == prior_revision
+    assert len(side.ephemeral_messages()) == 2
+    assert len(ModelMessagesTypeAdapter.validate_json(side.ephemeral_messages_json())) == 2
+
+    # The next durable turn and the next compaction see only the original conversation.
+    turn2 = await agent.run('Now write tests', conversation=side.conversation)
+    assert turn2.output == 'reply:Now write tests (msgs=3)'
+    assert all(
+        'ConfigDict' not in str(part.content)
+        for msg in turn2.all_messages()
+        for part in msg.parts
+        if isinstance(part, (UserPromptPart, TextPart))
+    )
+
+    compacted = await agent.compact_history(turn2.all_messages())
+    assert len(compactor.seen_inputs) == 1
+    assert all(
+        'ConfigDict' not in str(part.content)
+        for msg in compactor.seen_inputs[0]
+        for part in msg.parts
+        if isinstance(part, (UserPromptPart, TextPart))
+    )
+    assert len(compacted.compactions) == 1
+
+    # Store still holds only turn 1's two entries.
+    loaded = await store.load('conv-main')
+    assert loaded is not None
+    assert loaded.messages == prior_messages
+
+
+async def test_ephemeral_turn_with_message_history_and_without_history():
+    """Works with raw `message_history=` (copying it) and with no prior history."""
+    agent = Agent(_echo_model('ok'))
+
+    standalone = await agent.run_ephemeral('Quick question')
+    assert standalone.output == 'ok:Quick question (msgs=1)'
+    assert standalone.all_messages() == []
+    assert standalone.new_messages() == []
+    assert len(standalone.ephemeral_messages()) == 2
+    assert standalone.conversation.messages == []
+    assert standalone.conversation.usage == RunUsage()
+
+    turn1 = await agent.run('Start task', conversation_id='conv-raw')
+    raw_history = list(turn1.all_messages())
+
+    side = await agent.run_ephemeral('Side question', message_history=raw_history)
+    assert side.output == 'ok:Side question (msgs=3)'
+    assert side.all_messages() == raw_history
+    assert side.conversation_id != 'conv-raw'
+    assert side.conversation.conversation_id == 'conv-raw'
+    assert side.conversation.messages == raw_history
+
+    explicit = await agent.run_ephemeral('Tagged side', message_history=raw_history, conversation_id='side-1')
+    assert explicit.conversation_id == 'side-1'
+
+
+async def test_ephemeral_turn_protects_caller_messages_from_in_place_mutation():
+    """A hook that mutates `ctx.messages` during an ephemeral run cannot mutate the caller's history."""
+
+    @dataclass
+    class MutatingHook(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            if ctx.messages and isinstance(ctx.messages[0], ModelRequest):
+                ctx.messages[0].metadata = {'mutated': True}
+
+    agent = Agent(_echo_model(), capabilities=[MutatingHook()])
+    turn1 = await agent.run('Original turn')
+    conv = turn1.conversation
+    assert conv.messages[0].metadata is None
+
+    side = await agent.run_ephemeral('Side check', conversation=conv)
+    assert conv.messages[0].metadata is None
+    assert side.all_messages()[0].metadata is None
+
+
+async def test_ephemeral_usage_limits_and_dedicated_usage_bucket():
+    """`usage_limits` applies to the side turn alone, and `usage=` collects side-turn usage separately."""
+    agent = Agent(_echo_model())
+    turn1 = await agent.run('Turn 1')
+    turn2 = await agent.run('Turn 2', conversation=turn1.conversation)
+    conv = turn2.conversation
+    assert conv.usage.requests == 2
+
+    side_usage = RunUsage()
+    # Parent already spent 2 requests, yet `request_limit=1` succeeds for the 1-request side turn.
+    side = await agent.run_ephemeral(
+        'Quick check',
+        conversation=conv,
+        usage=side_usage,
+        usage_limits=UsageLimits(request_limit=1),
+    )
+    assert side.usage.requests == 1
+    assert side_usage.requests == 1
+    assert conv.usage.requests == 2
+    assert side.conversation.usage.requests == 2
+
+    # Second side turn accumulates into the same `side_usage` bucket and trips `request_limit=1`.
+    with pytest.raises(UsageLimitExceeded):
+        await agent.run_ephemeral(
+            'Over budget',
+            conversation=conv,
+            usage=side_usage,
+            usage_limits=UsageLimits(request_limit=1),
+        )
+    assert conv.usage.requests == 2
+
+
+async def test_record_summary_writes_single_host_note_and_saves_to_conversation_store():
+    """Opt-in `record_summary` appends one `EphemeralTurnSummaryPart` note without inflating usage or saving raw exchange."""
+    store = InMemoryConversationStore()
+    agent = Agent(_echo_model('ans'))
+
+    turn1 = await agent.run('Build parser', conversation_id='conv-note')
+    conv = turn1.conversation
+    await store.save(conv)
+
+    # Default `record_summary=True`: formats prompt + answer as `ModelSource`.
+    side = await agent.run_ephemeral('What is extra="forbid"?', conversation=conv, record_summary=True)
+    assert side.note is not None
+    assert len(side.note.parts) == 1
+    part = side.note.parts[0]
+    assert isinstance(part, EphemeralTurnSummaryPart)
+    assert isinstance(part.source, ModelSource)
+    assert 'What is extra="forbid"?' in part.content
+    assert 'ans:What is extra="forbid"?' in part.content
+    assert side.note.conversation_id == 'conv-note'
+    assert side.note.run_id == side.run_id
+
+    assert len(side.all_messages()) == len(conv.messages) + 1
+    assert side.all_messages()[-1] == side.note
+    assert side.new_messages() == [side.note]
+    assert side.conversation.usage == conv.usage
+    assert side.conversation.conversation_id == 'conv-note'
+    assert side.conversation.revision == conv.revision
+
+    # Round-trip serialization through ConversationTypeAdapter.
+    dumped = ConversationTypeAdapter.dump_json(side.conversation)
+    restored = ConversationTypeAdapter.validate_json(dumped)
+    assert restored.messages == side.conversation.messages
+    assert isinstance(restored.messages[-1].parts[0], EphemeralTurnSummaryPart)
+
+    # Saving to ConversationStore appends ONLY the single host note entry.
+    saved_entries = await store.save(side.conversation)
+    assert len(saved_entries) == 1
+    assert saved_entries[0].message == side.note
+
+    # Next turn continues cleanly over the stored conversation with the host note.
+    loaded = await store.load('conv-note')
+    assert loaded is not None
+    assert len(loaded.messages) == len(conv.messages) + 1
+    turn2 = await agent.run('Continue', conversation=loaded)
+    assert turn2.output.startswith('ans:Continue')
+
+
+async def test_record_summary_custom_string_callable_and_structured_output():
+    """`record_summary` accepts a literal string, a formatter callable, and `True` with structured `output_type`."""
+    agent = Agent(TestModel(custom_output_args={'allowed': True, 'reason': 'safe'}))
+
+    # `record_summary=True` with structured output_type
+    res_structured = await agent.run_ephemeral('Is this safe?', output_type=Answer, record_summary=True)
+    assert res_structured.output == Answer(allowed=True, reason='safe')
+    assert res_structured.note is not None
+    part = res_structured.note.parts[0]
+    assert isinstance(part, EphemeralTurnSummaryPart)
+    assert isinstance(part.source, ModelSource)
+    assert '"allowed":true' in part.content
+
+    # `record_summary` callable with typed output
+    res_callable = await agent.run_ephemeral(
+        'Check safety',
+        output_type=Answer,
+        record_summary=lambda out: f'Decision: {out.allowed} ({out.reason})',
+    )
+    assert res_callable.note is not None
+    part2 = res_callable.note.parts[0]
+    assert isinstance(part2, EphemeralTurnSummaryPart)
+    assert isinstance(part2.source, ModelSource)
+    assert part2.content == 'Decision: True (safe)'
+
+    # `record_summary` literal string -> OperatorSource
+    res_str = await agent.run_ephemeral(
+        'Quick check',
+        model=TestModel(custom_output_text='ok'),
+        record_summary='Host verified schema.',
+    )
+    assert res_str.note is not None
+    part3 = res_str.note.parts[0]
+    assert isinstance(part3, EphemeralTurnSummaryPart)
+    assert isinstance(part3.source, OperatorSource)
+    assert part3.content == 'Host verified schema.'
+
+    # Sequence[UserContent] prompt with `record_summary=True`
+    res_seq = await agent.run_ephemeral(
+        ['Part A', 'Part B'],
+        model=TestModel(custom_output_text='seq-ok'),
+        record_summary=True,
+    )
+    assert res_seq.note is not None
+    part4 = res_seq.note.parts[0]
+    assert isinstance(part4, EphemeralTurnSummaryPart)
+    assert 'Part A' in part4.content and 'Part B' in part4.content
+
+    # Sequence[UserContent] with only non-text content falls back to the answer text alone.
+    res_bin = await agent.run_ephemeral(
+        [BinaryContent(data=b'123', media_type='application/octet-stream')],
+        model=TestModel(custom_output_text='binary-answer'),
+        record_summary=True,
+    )
+    assert res_bin.note is not None
+    part5 = res_bin.note.parts[0]
+    assert isinstance(part5, EphemeralTurnSummaryPart)
+    assert part5.content == 'binary-answer'
+
+    # Result helpers and repr
+    assert 'EphemeralRunResult(' in repr(res_bin)
+    assert res_bin.metadata is None
+    assert res_bin.timestamp == res_bin.response.timestamp
+    assert res_bin.new_messages_json()
+    assert res_bin.all_messages_json()
+    assert res_bin.ephemeral_messages_json()
+    assert res_bin.conversation.messages == [res_bin.note]
+
+    # Empty string returned by `record_summary` callable raises UserError.
+    with pytest.raises(UserError, match='`record_summary` must not be empty'):
+        await agent.run_ephemeral(
+            'Blank callable',
+            model=TestModel(custom_output_text='ok'),
+            record_summary=lambda _out: '   ',
+        )
+
+
+async def test_ephemeral_conversation_boundary_variants():
+    """`EphemeralRunResult.conversation` handles serialized (`new_message_index`) and plain conversations."""
+    agent = Agent(_echo_model())
+
+    # 1. Store-loaded conversation round-tripped through JSON (drops stored_boundary weakref, keeps new_message_index)
+    store = InMemoryConversationStore()
+    turn1 = await agent.run('Turn 1')
+    await store.save(turn1.conversation)
+    loaded = await store.load(turn1.conversation.conversation_id)
+    assert loaded is not None
+    raw = ConversationTypeAdapter.dump_json(loaded)
+    deserialized = ConversationTypeAdapter.validate_json(raw)
+    assert deserialized.new_message_index == len(turn1.all_messages())
+    side_ser = await agent.run_ephemeral('Side', conversation=deserialized, record_summary='Note.')
+    assert side_ser.conversation.new_message_index == deserialized.new_message_index
+    assert len(side_ser.conversation.messages) == len(deserialized.messages) + 1
+    await store.save(side_ser.conversation)
+    reloaded = await store.load(turn1.conversation.conversation_id)
+    assert reloaded is not None
+    assert len(reloaded.messages) == len(turn1.all_messages()) + 1
+
+    # 2. Manual Conversation without stored_boundary or new_message_index
+    manual = Conversation(messages=[ModelRequest.user_text_prompt('hi')])
+    side_manual = await agent.run_ephemeral('Side', conversation=manual)
+    assert side_manual.conversation.conversation_id == manual.conversation_id
+    assert side_manual.conversation.new_message_index is None
+    assert side_manual.conversation.messages == manual.messages
+
+    # 3. Raw message_history with a conversation_id preserves it on result.conversation and note
+    side_raw = await agent.run_ephemeral('Side', message_history=turn1.all_messages(), record_summary='Note.')
+    assert side_raw.note is not None
+    assert side_raw.note.conversation_id == turn1.conversation.conversation_id
+    assert side_raw.conversation.conversation_id == turn1.conversation.conversation_id
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
+    """Default `tools='none'` hides all function, native, and deferred tools while keeping structured output working."""
+    seen_tools: list[tuple[list[str], list[str]]] = []
+
+    def inspect_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append(
+            ([t.name for t in info.function_tools], [t.kind for t in info.model_request_parameters.native_tools])
+        )
+        return ModelResponse(parts=[TextPart('no-tools-answer')])
+
+    @dataclass
+    class DeferredCap(AbstractCapability[Any]):
+        id: str | None = 'extra'
+        defer_loading: bool = True
+
+        def get_toolset(self) -> FunctionToolset[Any]:
+            ts: FunctionToolset[Any] = FunctionToolset()
+
+            @ts.tool_plain
+            def deferred_tool() -> str:
+                return 'deferred'  # pragma: no cover
+
+            return ts
+
+    agent = Agent(FunctionModel(inspect_model), capabilities=[WebSearch(), DeferredCap()])
+
+    @agent.tool_plain
+    def dangerous_write() -> str:
+        return 'wrote'  # pragma: no cover
+
+    result = await agent.run_ephemeral('Just explain')
+    assert result.output == 'no-tools-answer'
+    assert seen_tools == [([], [])]
+
+    # Structured output tools still work under `tools='none'`.
+    structured = await agent.run_ephemeral(
+        'Structured check',
+        model=TestModel(custom_output_args={'allowed': False, 'reason': 'blocked'}),
+        output_type=Answer,
+    )
+    assert structured.output == Answer(allowed=False, reason='blocked')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_ephemeral_tools_read_only_filters_tools_and_wraps_workspace(tmp_path: Path):
+    """`tools='read_only'` keeps only read-only metadata tools, drops native tools, and wraps workspace in `ReadOnlyWorkspace`."""
+    seen_tools: list[tuple[list[str], list[str]]] = []
+    workspace_read_only_states: list[bool] = []
+    write_refused = False
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append(
+            ([t.name for t in info.function_tools], [t.kind for t in info.model_request_parameters.native_tools])
+        )
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('read_item', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    @dataclass
+    class WrapperInjectCap(AbstractCapability[Any]):
+        """Simulates a wrapper toolset (like CodeMode) adding an unannotated tool outside inner toolsets."""
+
+        def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
+            extra: FunctionToolset[Any] = FunctionToolset()
+
+            @extra.tool_plain
+            def run_arbitrary_code() -> str:
+                return 'nope'  # pragma: no cover
+
+            return CombinedToolset([toolset, extra])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[LocalWorkspace(tmp_path), WebSearch(), WrapperInjectCap()],
+    )
+
+    @agent.tool(metadata={'read_only': True})
+    async def read_item(ctx: RunContext[Any]) -> str:
+        nonlocal write_refused
+        workspace_read_only_states.append(ctx.workspace.read_only)
+        try:
+            await ctx.workspace.write_text('should_fail.txt', 'nope')
+        except WorkspaceReadOnlyError:
+            write_refused = True
+        return 'read-ok'
+
+    @agent.tool_plain(metadata={'annotations': {'readOnlyHint': True}})
+    def mcp_read() -> str:
+        return 'mcp-ok'  # pragma: no cover
+
+    @agent.tool_plain
+    def unannotated_tool() -> str:
+        return 'nope'  # pragma: no cover
+
+    @agent.tool_plain(metadata={'annotations': 'not-a-mapping'})
+    def bad_annotations() -> str:
+        return 'nope'  # pragma: no cover
+
+    @agent.tool_plain(metadata={'read_only': False})
+    def explicit_write() -> str:
+        return 'nope'  # pragma: no cover
+
+    result = await agent.run_ephemeral('Inspect workspace', tools='read_only')
+    assert result.output == 'done'
+    assert seen_tools[0] == (['read_item', 'mcp_read'], [])
+    assert workspace_read_only_states == [True]
+    assert write_refused is True
+    assert not (tmp_path / 'should_fail.txt').exists()
+
+    # Already read-only workspace is left as-is (not double-wrapped) and works cleanly.
+    ro_agent = Agent(
+        TestModel(call_tools=[], custom_output_text='ro-ok'),
+        capabilities=[LocalWorkspace(tmp_path, read_only=True)],
+    )
+    ro_res = await ro_agent.run_ephemeral('Check ro', tools='read_only')
+    assert ro_res.output == 'ro-ok'
+
+
+async def test_ephemeral_tools_all_and_selectors():
+    """`tools='all'` preserves all tools and cache prefix; sequence, dict, and callable selectors filter function tools."""
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([t.name for t in info.function_tools])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool_plain(metadata={'group': 'alpha'})
+    def tool_a() -> str:
+        return 'a'  # pragma: no cover
+
+    @agent.tool_plain(metadata={'group': 'beta'})
+    def tool_b() -> str:
+        return 'b'  # pragma: no cover
+
+    # `tools='all'` after a normal turn keeps the exact same toolset (prefix-stable, no moves_cache_prefix needed!).
+    turn1 = await agent.run('Turn 1')
+    side_all = await agent.run_ephemeral('Side all', conversation=turn1.conversation, tools='all')
+    turn2 = await agent.run('Turn 2', conversation=turn1.conversation)
+    assert side_all.output == 'ok'
+    assert turn2.output == 'ok'
+    assert seen == [['tool_a', 'tool_b'], ['tool_a', 'tool_b'], ['tool_a', 'tool_b']]
+
+    # Sequence of tool names
+    seen.clear()
+    await agent.run_ephemeral('By name', tools=['tool_a'])
+    assert seen == [['tool_a']]
+
+    # Metadata dict selector
+    seen.clear()
+    await agent.run_ephemeral('By metadata', tools={'group': 'beta'})
+    assert seen == [['tool_b']]
+
+    # Sync and async callable selectors
+    seen.clear()
+    await agent.run_ephemeral('By sync predicate', tools=lambda _ctx, td: td.name == 'tool_a')
+    assert seen == [['tool_a']]
+
+    async def async_select(_ctx: RunContext[Any], td: ToolDefinition) -> bool:
+        return td.name == 'tool_b'
+
+    seen.clear()
+    await agent.run_ephemeral('By async predicate', tools=async_select)
+    assert seen == [['tool_b']]
+
+
+async def test_ephemeral_validation_and_error_cases():
+    """Refuses conflicting args, pending deferred tools, invalid tool mode, empty summary, and non-Agent wrappers."""
+    agent = Agent(_echo_model())
+    conv = Conversation(conversation_id='c1', messages=[ModelRequest.user_text_prompt('hi')])
+
+    with pytest.raises(UserError, match='`conversation` already carries'):
+        await agent.run_ephemeral('q', conversation=conv, message_history=[])
+
+    with pytest.raises(UserError, match='`conversation` already carries'):
+        await agent.run_ephemeral('q', conversation=conv, conversation_id='other')
+
+    paused = Conversation(
+        conversation_id='c2',
+        messages=[
+            ModelRequest.user_text_prompt('run tool'),
+            ModelResponse(parts=[ToolCallPart('edit', {}, tool_call_id='tc1')]),
+        ],
+        deferred_tool_requests=DeferredToolRequests(approvals=[ToolCallPart('edit', {}, tool_call_id='tc1')]),
+    )
+    with pytest.raises(UserError, match='pending deferred tool requests'):
+        await agent.run_ephemeral('q', conversation=paused)
+
+    # Raw message_history ending in unanswered tool calls also fails.
+    with pytest.raises(UserError, match='unprocessed tool calls'):
+        await agent.run_ephemeral('q', message_history=paused.messages)
+
+    with pytest.raises(UserError, match="Unknown `tools` mode 'readonly'"):
+        await agent.run_ephemeral('q', tools='readonly')
+
+    extra_ts: FunctionToolset[Any] = FunctionToolset()
+    with pytest.raises(UserError, match="Cannot pass `toolsets` when `tools='none'`"):
+        await agent.run_ephemeral('q', toolsets=[extra_ts])
+
+    with pytest.raises(UserError, match='`record_summary` must not be empty'):
+        await agent.run_ephemeral('q', record_summary='   ')
+
+    class BypassWrapper(WrapperAgent[None, str]):
+        async def run(self, *args: Any, **kwargs: Any) -> AgentRunResult[Any]:
+            return AgentRunResult(output='bypassed')
+
+    with pytest.raises(UserError, match=r'`run_ephemeral\(\)` needs the `run\(\)` of BypassWrapper'):
+        await BypassWrapper(agent).run_ephemeral('q')
+
+
+async def test_ephemeral_context_flag_nested_run_wrapper_streaming_and_sync():
+    """`ctx.ephemeral` is True during the ephemeral run and nested runs, False afterwards; WrapperAgent/streaming/sync work."""
+    seen_ephemeral: list[tuple[str, bool]] = []
+    sub_agent = Agent(TestModel(custom_output_text='sub-answer'))
+
+    @dataclass
+    class EphemeralObserver(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            seen_ephemeral.append(('for_run', ctx.ephemeral))
+            return self
+
+        async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+            seen_ephemeral.append(('wrap_run', ctx.ephemeral))
+            return await handler()
+
+    @sub_agent.instructions
+    def sub_inst(ctx: RunContext[Any]) -> str:
+        seen_ephemeral.append(('sub_agent', ctx.ephemeral))
+        return ''
+
+    def call_sub(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('ask_sub', {}, tool_call_id='sub1')])
+        return ModelResponse(parts=[TextPart('parent-done')])
+
+    async def stream_sub(messages: list[ModelMessage], info: AgentInfo):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='ask_sub', json_args='{}', tool_call_id='sub1')}
+        else:
+            yield 'parent-done'
+
+    agent = Agent(FunctionModel(call_sub, stream_function=stream_sub), capabilities=[EphemeralObserver()])
+
+    @agent.tool
+    async def ask_sub(ctx: RunContext[Any]) -> str:
+        seen_ephemeral.append(('tool', ctx.ephemeral))
+        res = await sub_agent.run('nested check')
+        return res.output
+
+    streamed_events: list[str] = []
+
+    async def on_events(_ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            streamed_events.append(type(event).__name__)
+
+    wrapper = WrapperAgent(agent)
+    side = await wrapper.run_ephemeral('check nested', tools='all', event_stream_handler=on_events)
+    assert side.output == 'parent-done'
+    assert wrapper.name == 'wrapper'
+    assert streamed_events
+    assert seen_ephemeral == [
+        ('for_run', True),
+        ('wrap_run', True),
+        ('tool', True),
+        ('sub_agent', True),
+    ]
+
+    # A subsequent normal run (including nested tool + sub-agent) is NOT ephemeral.
+    seen_ephemeral.clear()
+    normal = await agent.run('normal', model=TestModel(custom_output_text='normal-done'))
+    assert normal.output == 'normal-done'
+    assert seen_ephemeral == [('for_run', False), ('wrap_run', False), ('tool', False), ('sub_agent', False)]
+
+
+def test_run_ephemeral_sync():
+    """Synchronous convenience wrapper `run_ephemeral_sync` mirrors `run_sync` and infers agent name."""
+    synced_agent = Agent(_echo_model('sync'))
+    side_first = synced_agent.run_ephemeral_sync('First side')
+    assert synced_agent.name == 'synced_agent'
+    assert side_first.output == 'sync:First side (msgs=1)'
+
+    turn1 = synced_agent.run_sync('Hello')
+    side = synced_agent.run_ephemeral_sync('Side question', conversation=turn1.conversation)
+    assert side.output == 'sync:Side question (msgs=3)'
+    assert side.all_messages() == turn1.all_messages()
+    assert side.usage.requests == 1
+
+
+def test_durable_run_context_ephemeral_serialization():
+    """`DurableRunContext` omits `ephemeral` when False (preserving payload shape) and carries it when True."""
+    normal_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    serialized_normal = DurableRunContext.serialize_run_context(normal_ctx)
+    assert 'ephemeral' not in serialized_normal
+    restored_normal = DurableRunContext.deserialize_run_context(serialized_normal, deps=None)
+    assert restored_normal.ephemeral is False
+
+    ephemeral_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), ephemeral=True)
+    serialized_ephemeral = DurableRunContext.serialize_run_context(ephemeral_ctx)
+    assert serialized_ephemeral['ephemeral'] is True
+    restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
+    assert restored_ephemeral.ephemeral is True

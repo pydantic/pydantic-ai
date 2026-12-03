@@ -336,6 +336,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """Metadata from `DeferredToolResults.metadata[tool_call_id]`, available when `tool_call_approved=True`."""
     partial_output: bool = False
     """Whether the output passed to an output validator is partial."""
+    ephemeral: bool = False
+    """Whether this run is an ephemeral side turn started via [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral].
+
+    Persistence capabilities (such as `StepPersistence` and `WorkLog`) check this flag and skip writing
+    durable records for ephemeral turns. Inherited by nested agent runs started inside an ephemeral turn.
+    """
     run_id: str | None = None
     """Unique identifier for the agent run.
 

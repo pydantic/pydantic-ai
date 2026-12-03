@@ -105,6 +105,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
+    ('ephemeral', False),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -338,6 +339,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        if ctx.ephemeral:
+            serialized['ephemeral'] = True
         return serialized
 
     @classmethod

@@ -13,6 +13,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
     CapabilityOrdering,
     ValidatedToolArgs,
     WrapToolExecuteHandler,
@@ -142,6 +143,12 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         # Inside `ToolOutputLimits`: inner `after_tool_execute` hooks run first, so the log sees a
         # result before it is reduced.
         return CapabilityOrdering(wrapped_by=[ToolOutputLimits])
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        """Skip work-log recording for ephemeral side turns."""
+        if ctx.ephemeral:
+            return Capability(id=self.id)
+        return self
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail the run at its start when the log belongs in the run's workspace and none is attached."""

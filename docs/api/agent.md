@@ -13,6 +13,8 @@
             - AgentRunEvents
             - AgentRunResult
             - CompactionRunResult
+            - EphemeralRunResult
+            - EphemeralTools
             - EndStrategy
             - RunOutputDataT
             - capture_run_messages

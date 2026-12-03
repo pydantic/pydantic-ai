@@ -1596,6 +1596,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     compaction_only: bool = dataclasses.field(default=False, repr=False)
     """Whether the run is one of [`compact_history`][pydantic_ai.agent.AbstractAgent.compact_history]'s, which ends
     after its first request step's compaction instead of sending that request."""
+    ephemeral: bool = dataclasses.field(default=False, repr=False)
+    """Whether this run is an ephemeral side turn (propagated to `RunContext.ephemeral`)."""
     added_compaction_request: _messages.ModelRequest | None = dataclasses.field(default=None, repr=False)
     """The request a `compact_history` run added after the history's last response to compact it with, which the run
     removes when it ends, with whatever it holds, like the statement of an appending dynamic system prompt that
@@ -6480,6 +6482,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         if ctx.deps.instrumentation_settings
         else DEFAULT_INSTRUMENTATION_VERSION,
         run_step=ctx.state.run_step,
+        ephemeral=ctx.deps.ephemeral,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
         metadata=ctx.state.metadata,
