@@ -104,10 +104,11 @@ _LEGACY_METADATA_TA = TypeAdapter(_LegacyDiscoveryMetadata)
 
 
 _MAX_SEARCH_RESULTS = 10
-# Latin letters are their own class so a Latin word written against another script with no space
-# between, like `GitHub` in `调用GitHub接口`, stays a word of its own. Digits stay with the run they follow.
+# Latin letters and ASCII digits form one class and all other word characters the other, so a Latin word
+# or a number written against another script with no space between, like `GitHub` in `调用GitHub接口` or
+# `2024` in `销售报告2024`, stays a word of its own.
 _LATIN_LETTERS = r'a-zÀ-ÖØ-öø-ʯḀ-ỿ'
-_SEARCH_TOKEN_RE = re.compile(rf'[{_LATIN_LETTERS}0-9]+|[^\W_{_LATIN_LETTERS}]+')
+_SEARCH_TOKEN_RE = re.compile(rf'[{_LATIN_LETTERS}0-9]+|[^\W_0-9{_LATIN_LETTERS}]+')
 
 
 def _tokenize(text: str) -> set[str]:

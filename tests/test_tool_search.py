@@ -9114,7 +9114,7 @@ _METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить 
         pytest.param(
             [('forecast', '天气预报1'), ('unrelated', 'Return schema version 1')],
             '天气预报1',
-            ['forecast'],
+            ['forecast', 'unrelated'],
             id='chinese-with-digit',
         ),
     ],
@@ -9122,7 +9122,12 @@ _METEO_CORPUS = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить 
 async def test_keyword_search_matches_non_ascii_words(
     path: _KeywordSearchPath, corpus: list[tuple[str, str | None]], query: str, expected: list[str]
 ) -> None:
-    """Words outside ASCII match whole, as ASCII words do, and a non-ASCII query never spends a retry."""
+    """A non-ASCII query finds the tools whose text holds its words, and never spends a retry.
+
+    `hindi` matches only because the query and the description split at the same combining marks (#16005).
+    `chinese-with-digit` also finds `unrelated`, as on main: digits go with Latin words, so `1` stays an
+    ASCII token of its own.
+    """
     assert await _keyword_matches(path, corpus, [query]) == expected
 
 
@@ -9137,6 +9142,11 @@ async def test_keyword_search_matches_non_ascii_words(
         pytest.param('2024', '2024年的销售报告', id='digits'),
         pytest.param('api', 'APIключ для сервиса', id='cyrillic'),
         pytest.param('km', 'Area in km² of a region', id='superscript'),
+        pytest.param('2024', '销售报告2024', id='digits-after-chinese'),
+        pytest.param('1', '天气预报1', id='digit-after-chinese'),
+        pytest.param('3', 'Slack第3步', id='digit-between-chinese'),
+        pytest.param('2', 'версия2 API', id='digit-after-cyrillic'),
+        pytest.param('10', 'Windowsの10', id='digits-after-japanese'),
     ],
 )
 async def test_keyword_search_latin_word_next_to_another_script(

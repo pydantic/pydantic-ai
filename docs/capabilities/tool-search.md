@@ -39,6 +39,6 @@ When the local `search_tools` function tool is used, its retry budget follows th
 
 !!! note
 
-    Keyword matching works in any script: queries and tool names and descriptions are split into whole words and compared case-insensitively. Scripts written without spaces, such as Chinese and Japanese, form one word per unbroken run, so a query matches only the whole run, not a word inside it; a Latin-script word inside such a run, like `GitHub` in `调用GitHub接口`, still matches on its own. Use a custom `strategy` for such corpora.
+    Keyword matching works in any script: queries and tool names and descriptions are split into whole words and compared case-insensitively. Scripts written without spaces, such as Chinese and Japanese, form one word per unbroken run, so a query matches only the whole run, not a word inside it; a Latin-script word or a number inside such a run, like `GitHub` in `调用GitHub接口`, still matches on its own. Use a custom `strategy` for such corpora.
 
 See [Tool Search](../tools-advanced.md#tool-search) for when to reach for it, the full strategy table, and provider support details.
