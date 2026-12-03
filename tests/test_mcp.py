@@ -3687,9 +3687,9 @@ class TestMCPToolsetKeptTools:
     """`tools=`: build the tools from a kept list without connecting, and connect lazily at the first call."""
 
     @pytest.fixture
-    def connections(self, monkeypatch: pytest.MonkeyPatch) -> list[RunContext[object] | None]:
+    def connections(self, monkeypatch: pytest.MonkeyPatch) -> list[None]:
         """One entry per session `MCPToolset` opens."""
-        opened: list[RunContext[object] | None] = []
+        opened: list[None] = []
         original = MCPToolset._enter_client  # pyright: ignore[reportPrivateUsage]
 
         async def counting(
@@ -3706,7 +3706,7 @@ class TestMCPToolsetKeptTools:
         return Agent(TestModel(call_tools=[tool]), deps_type=type(None), toolsets=[toolset])
 
     async def test_get_tools_does_not_connect_and_matches_a_live_listing(
-        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[None]
     ):
         live = MCPToolset(fastmcp_server)
         kept_tools = await live.list_tools()
@@ -3727,7 +3727,7 @@ class TestMCPToolsetKeptTools:
         assert set(kept) >= {'echo', 'add'}
 
     async def test_session_opens_at_the_first_call_and_is_reused(
-        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
+        self, fastmcp_server: FastMCP[None], connections: list[None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3742,15 +3742,13 @@ class TestMCPToolsetKeptTools:
             result = await agent.run('go')
             assert len(connections) == 1
             # The session outlives the run while the toolset stays entered.
-            assert toolset.is_running is True
+            assert toolset.capabilities is not None
             await agent.run('go')
             assert len(connections) == 1
         assert result.output == 'done'
         assert toolset.is_running is False
 
-    async def test_a_run_connects_once_for_several_calls(
-        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
-    ):
+    async def test_a_run_connects_once_for_several_calls(self, fastmcp_server: FastMCP[None], connections: list[None]):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
 
@@ -3760,7 +3758,7 @@ class TestMCPToolsetKeptTools:
         assert len(connections) == 1
 
     async def test_a_run_that_calls_no_tool_never_connects(
-        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
+        self, fastmcp_server: FastMCP[None], connections: list[None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3774,7 +3772,7 @@ class TestMCPToolsetKeptTools:
         assert connections == []
 
     async def test_deferred_tools_that_are_never_loaded_do_not_connect(
-        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
+        self, fastmcp_server: FastMCP[None], connections: list[None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3788,7 +3786,7 @@ class TestMCPToolsetKeptTools:
         assert connections == []
 
     async def test_default_connects_when_entered_and_lists_the_server(
-        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[None]
     ):
         toolset = MCPToolset(fastmcp_server)
         async with toolset:
@@ -3797,9 +3795,7 @@ class TestMCPToolsetKeptTools:
             assert 'echo' in await toolset.get_tools(run_context)
         assert len(connections) == 1
 
-    async def test_list_tools_still_lists_the_server_live(
-        self, fastmcp_server: FastMCP[None], connections: list[RunContext[object] | None]
-    ):
+    async def test_list_tools_still_lists_the_server_live(self, fastmcp_server: FastMCP[None], connections: list[None]):
         kept_tools = [tool for tool in await MCPToolset(fastmcp_server).list_tools() if tool.name == 'echo']
         connections.clear()
 
@@ -3809,7 +3805,7 @@ class TestMCPToolsetKeptTools:
         assert toolset.is_running is False
 
     async def test_tool_filtering_and_prefixing_wrap_the_kept_list(
-        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[None]
     ):
         kept_tools = await MCPToolset(fastmcp_server).list_tools()
         connections.clear()
@@ -3837,9 +3833,7 @@ class TestMCPToolsetKeptTools:
         kept_tools.clear()
         assert set(await toolset.get_tools(run_context)) == {'echo'}
 
-    async def test_per_run_auth_connects_the_runs_own_session_at_the_first_call(
-        self, connections: list[RunContext[object] | None]
-    ):
+    async def test_per_run_auth_connects_the_runs_own_session_at_the_first_call(self, connections: list[None]):
         server: FastMCP[None] = FastMCP('auth_echo')
 
         @server.tool
@@ -3870,6 +3864,18 @@ class TestMCPToolsetKeptTools:
     async def test_cannot_be_combined_with_include_instructions(self, fastmcp_server: FastMCP[None]):
         with pytest.raises(ValueError, match='`tools` and `include_instructions` are mutually exclusive'):
             MCPToolset(fastmcp_server, tools=[], include_instructions=True)
+
+    async def test_instructions_are_never_added_even_if_enabled_after_construction(
+        self, fastmcp_server: FastMCP[None], run_context: RunContext
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        toolset.include_instructions = True
+        async with toolset:
+            assert await toolset.get_instructions(run_context) is None
+            await toolset.direct_call_tool('echo', {'message': 'a'})
+            assert toolset.instructions == 'You are an MCP test server.'
+            assert await toolset.get_instructions(run_context) is None
 
     async def test_failed_connection_is_retried_by_the_next_call(
         self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch

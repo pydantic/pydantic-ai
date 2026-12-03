@@ -896,6 +896,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     if a later connection brings different instructions, the new text is appended to the
     conversation rather than rewriting the cached instruction prefix. A stdio or in-process server
     without an `id` has nothing to key them by, so changed instructions rewrite the prefix.
+
+    A toolset built with `tools` never adds them: its session opens at the first request that needs it,
+    mid-run, and the instructions would appear then.
     """
 
     include_return_schema: bool | None
@@ -1251,8 +1254,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def server_info(self) -> mcp_types.Implementation:
         """The server's implementation info, when the server provided it.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered,
-        or when a modern MCP session's server omitted the optional `serverInfo` stamp.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session, or when a modern MCP session's server omitted the optional `serverInfo` stamp.
         """
         if self._server_info is None:
             if self._initialized:
@@ -1267,7 +1271,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def capabilities(self) -> ServerCapabilities:
         """The capabilities advertised by the server during initialization.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session.
         """
         if self._server_capabilities is None:
             raise AttributeError(f'`{self.__class__.__name__}.capabilities` is only available after initialization.')
@@ -1277,7 +1283,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def instructions(self) -> str | None:
         """The instructions sent by the server during initialization.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session.
         """
         if not self._initialized:
             raise AttributeError(f'`{self.__class__.__name__}.instructions` is only available after initialization.')
@@ -1539,7 +1547,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
         """Return the server's instructions if `include_instructions` is enabled."""
-        if not self.include_instructions:
+        if not self.include_instructions or self._kept_tools is not None:
             return None
         if not self._initialized:
             return None
