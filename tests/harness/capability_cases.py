@@ -181,6 +181,7 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
         temporal=tuple(f'mcp_server__{toolset_id}__{operation}' for operation in operations),
         aws_lambda=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         absurd=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        pgtask=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
     )
 
 
@@ -439,6 +440,11 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
             ),
+            pgtask=(
+                *('capability__workspace.call',) * 8,
+                'function_toolset__skills_lowered.call_tool:list_skills',
+                'function_toolset__skills_lowered.call_tool:load_skill',
+            ),
         ),
     ),
     'Memory': CapabilityCase(
@@ -472,6 +478,13 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__memory.call_tool:delete_memory',
             ),
             absurd=(
+                'capability__memory.load_snapshot',
+                'function_toolset__memory.call_tool:write_memory',
+                'function_toolset__memory.call_tool:read_memory',
+                'function_toolset__memory.call_tool:search_memory',
+                'function_toolset__memory.call_tool:delete_memory',
+            ),
+            pgtask=(
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -538,6 +551,13 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__planning.read_plan',
             ),
             absurd=(
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:write_plan',
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:add_task',
+                'capability__planning.read_plan',
+            ),
+            pgtask=(
                 'capability__planning.read_plan',
                 'function_toolset__planning.call_tool:write_plan',
                 'capability__planning.read_plan',
@@ -640,6 +660,21 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__step_persistence.save_snapshot',
                 'capability__step_persistence.append_event',
             ),
+            pgtask=(
+                'capability__step_persistence.registration_id',
+                'capability__step_persistence.register_run',
+                *('capability__step_persistence.append_event',) * 3,
+                'capability__step_persistence.record_tool_effect',
+                'capability__step_persistence.append_event',
+                'function_toolset__echo.call_tool:echo',
+                'capability__step_persistence.finish_tool_effect',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+            ),
         ),
     ),
     'RelevanceCompaction': CapabilityCase(
@@ -672,6 +707,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Call Tool: echo', 'Capability: summarizing_compaction.summarize'),
             aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
             absurd=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
+            pgtask=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
         ),
     ),
     'ComputerUse': CapabilityCase(
@@ -723,6 +759,10 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__compact_on_request.call_tool:compact_context',
                 'capability__compact_on_request.compact',
             ),
+            pgtask=(
+                'function_toolset__compact_on_request.call_tool:compact_context',
+                'capability__compact_on_request.compact',
+            ),
         ),
     ),
     'PruneToolResults': CapabilityCase(
@@ -742,6 +782,10 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
             ),
             absurd=(
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+            ),
+            pgtask=(
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
             ),
@@ -799,6 +843,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Call Tool: advisor',),
             aws_lambda=('function_toolset__advisor.call_tool:advisor',),
             absurd=('function_toolset__advisor.call_tool:advisor',),
+            pgtask=('function_toolset__advisor.call_tool:advisor',),
         ),
     ),
     'SSHWorkspace': CapabilityCase(
@@ -916,6 +961,15 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 4,
             ),
+            pgtask=(
+                *('capability__workspace.call',) * 7,
+                'function_toolset__file_system.call_tool:write_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:edit_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 4,
+            ),
         ),
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
@@ -996,6 +1050,11 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__file_system.call_tool:read_file',
                 'function_toolset__file_system.call_tool:read_file',
             ),
+            pgtask=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:read_file',
+                'function_toolset__file_system.call_tool:read_file',
+            ),
         ),
     ),
     'DynamicWorkflow': CapabilityCase(
@@ -1055,6 +1114,11 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__file_system.call_tool:write_file',
                 'function_toolset__shell.call_tool:run_command',
             ),
+            pgtask=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__shell.call_tool:run_command',
+            ),
         ),
     ),
     'ManagedPrompt': CapabilityCase(
@@ -1092,6 +1156,11 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 7,
             ),
             absurd=(
+                *('capability__workspace.call',) * 10,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 7,
+            ),
+            pgtask=(
                 *('capability__workspace.call',) * 10,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 7,
@@ -1150,6 +1219,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Call Tool: echo', 'Capability: trajectory_judge.evaluate'),
             aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
             absurd=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
+            pgtask=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
         ),
     ),
     'DetectLoops': CapabilityCase(
@@ -1230,6 +1300,12 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__file_system.call_tool:edit_file',
                 'function_toolset__file_system.call_tool:read_file',
             ),
+            pgtask=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__file_system.call_tool:edit_file',
+                'function_toolset__file_system.call_tool:read_file',
+            ),
         ),
     ),
     'Goal': CapabilityCase(
@@ -1269,6 +1345,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Capability: workspace.call', 'Call Tool: run_command'),
             aws_lambda=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
             absurd=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
+            pgtask=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
         ),
     ),
     'CapabilityCreation': CapabilityCase(
@@ -1371,6 +1448,24 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace.call',
                 'function_toolset__capability_creation.call_tool:disable_authored_capability',
             ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:author_capability',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:list_authored_capabilities',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:disable_authored_capability',
+            ),
         ),
     ),
     'PydanticAIDocs': CapabilityCase(
@@ -1410,6 +1505,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Capability: workspace.call', 'Call Tool: run_macroscope_review'),
             aws_lambda=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
             absurd=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
+            pgtask=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
         ),
     ),
     'LocalStack': CapabilityCase(
@@ -1428,6 +1524,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Call Tool: aws_cli',),
             aws_lambda=('function_toolset__localstack.call_tool:aws_cli',),
             absurd=('function_toolset__localstack.call_tool:aws_cli',),
+            pgtask=('function_toolset__localstack.call_tool:aws_cli',),
         ),
     ),
     'Linear': CapabilityCase(
@@ -1525,6 +1622,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Capability: workspace.call', 'Call Tool: smart_search'),
             aws_lambda=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
             absurd=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
+            pgtask=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
         ),
     ),
     'PlaywrightBrowser': CapabilityCase(
@@ -1565,6 +1663,11 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__work_log.call_tool:read_work_log',
                 'capability__work_log.append',
             ),
+            pgtask=(
+                'function_toolset__work_log.call_tool:search_work_log',
+                'function_toolset__work_log.call_tool:read_work_log',
+                'capability__work_log.append',
+            ),
         ),
     ),
     'ConversationSearch': CapabilityCase(
@@ -1584,6 +1687,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Call Tool: search_conversation_history',),
             aws_lambda=('function_toolset__conversation-search.call_tool:search_conversation_history',),
             absurd=('function_toolset__conversation-search.call_tool:search_conversation_history',),
+            pgtask=('function_toolset__conversation-search.call_tool:search_conversation_history',),
         ),
     ),
     'ExaAgent': CapabilityCase(
@@ -1603,6 +1707,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Call Tool: exa_agent', 'Capability: exa_agent.resolve_run'),
             aws_lambda=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
             absurd=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
+            pgtask=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
         ),
     ),
     'Pixeltable': CapabilityCase(
@@ -1643,6 +1748,11 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__exa_search.call_tool:deep_search',
             ),
             absurd=(
+                'function_toolset__exa_search.call_tool:web_search',
+                'function_toolset__exa_search.call_tool:get_page',
+                'function_toolset__exa_search.call_tool:deep_search',
+            ),
+            pgtask=(
                 'function_toolset__exa_search.call_tool:web_search',
                 'function_toolset__exa_search.call_tool:get_page',
                 'function_toolset__exa_search.call_tool:deep_search',
@@ -1688,6 +1798,11 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__you_research.call_tool:research',
                 'function_toolset__you_research.call_tool:finance_research',
             ),
+            pgtask=(
+                'function_toolset__you_research.call_tool:answer',
+                'function_toolset__you_research.call_tool:research',
+                'function_toolset__you_research.call_tool:finance_research',
+            ),
         ),
     ),
     'YouSearch': CapabilityCase(
@@ -1714,6 +1829,10 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__you_search.call_tool:web_search',
                 'function_toolset__you_search.call_tool:get_page',
             ),
+            pgtask=(
+                'function_toolset__you_search.call_tool:web_search',
+                'function_toolset__you_search.call_tool:get_page',
+            ),
         ),
     ),
     'KeenableSearch': CapabilityCase(
@@ -1735,6 +1854,10 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__keenable_search.call_tool:get_page',
             ),
             absurd=(
+                'function_toolset__keenable_search.call_tool:web_search',
+                'function_toolset__keenable_search.call_tool:get_page',
+            ),
+            pgtask=(
                 'function_toolset__keenable_search.call_tool:web_search',
                 'function_toolset__keenable_search.call_tool:get_page',
             ),

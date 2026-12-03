@@ -373,9 +373,10 @@ ECHO_STEPS = DurableSteps(
     prefect=('Call Tool: echo',),
     aws_lambda=('function_toolset__echo.call_tool:echo',),
     absurd=('function_toolset__echo.call_tool:echo',),
+    pgtask=('function_toolset__echo.call_tool:echo',),
 )
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
-runs it in, the task Prefect does, and the step AWS Lambda and Absurd do."""
+runs it in, the task Prefect does, and the step AWS Lambda, Absurd and pgtask do."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -648,6 +649,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
             aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
@@ -684,7 +686,9 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['ModelFallback'],
         # Under Absurd the fallback model makes the first request under its own unit, ahead of the tool's.
         durable_steps=replace(
-            ECHO_STEPS, absurd=('model.request.conformance:fallback', 'function_toolset__echo.call_tool:echo')
+            ECHO_STEPS,
+            absurd=('model.request.conformance:fallback', 'function_toolset__echo.call_tool:echo'),
+            pgtask=('model.request.conformance:fallback', 'function_toolset__echo.call_tool:echo'),
         ),
     ),
     'RetryOnModelErrors': CapabilityCase(
