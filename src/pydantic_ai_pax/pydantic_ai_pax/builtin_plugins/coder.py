@@ -192,7 +192,7 @@ class CoderSettings(BaseModel):
     )
     session_recall: bool = Field(
         default=True,
-        description='Expose `search_conversation_history` over this conversation and saved sessions in this repository.',
+        description='Let the model search this conversation and earlier saved sessions in this repository.',
     )
 
     @field_validator('agent_folders', 'skill_folders')

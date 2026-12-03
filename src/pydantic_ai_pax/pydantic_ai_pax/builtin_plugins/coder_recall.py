@@ -15,11 +15,11 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
 )
-from pydantic_ai_harness.conversation_search._source import message_hash, without_summary_artifacts
+from pydantic_ai_harness.conversation_search._source import without_summary_artifacts
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
-from pydantic_ai_pax.runtime.workspace_trust import TrustScope, trust_scope
+from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
 
 _SCAN_LIMIT = 5000
 """Maximum saved sessions read from the conversation store before scoping to the current repository."""
@@ -28,11 +28,11 @@ _MAX_REPO_SESSIONS = 25
 """Maximum newest repository sessions included in one recall scan; the current conversation is always kept."""
 
 _SESSION_RUN_PREFIX = 'session:'
-"""Synthetic `run_id` prefix for saved conversation exchanges not covered by step-store snapshots."""
+"""Synthetic `run_id` prefix for saved conversations supplementing step-store snapshots."""
 
 _ConvCacheKey = tuple[int, datetime, str, str | None]
-_StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage], list[str]]
-_SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage], list[str]]
+_StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
+_SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -40,45 +40,6 @@ REPO_RECALL_INSTRUCTIONS = (
     'repository and its worktrees. Reach for it when the current context lacks a prior '
     'decision, failed attempt, file path, or detail.'
 )
-
-
-def _common_git_dir(scope: TrustScope) -> Path | None:
-    """Verified `.git` directory of `scope.key`, or `None` outside a standard Git main checkout."""
-    if not scope.repository:
-        return None
-    dot_git = scope.key / '.git'
-    if dot_git.is_symlink() or not dot_git.is_dir():
-        return None
-    return dot_git.resolve()
-
-
-def _worktree_root_from_gitdir(entry: Path) -> Path | None:
-    """Checkout root named by one `common_git/worktrees/<name>/gitdir` back-pointer, or `None`."""
-    gitdir_file = entry / 'gitdir'
-    if not gitdir_file.is_file():
-        return None
-    try:
-        lines = gitdir_file.read_text(encoding='utf-8').splitlines()
-    except (OSError, UnicodeDecodeError):  # pragma: no cover -- unreadable git metadata
-        return None
-    raw = lines[0].strip() if lines else ''
-    if not raw:
-        return None
-    target = Path(raw)
-    if not target.is_absolute():
-        target = entry / target
-    return target.parent.resolve() if target.name == '.git' else None
-
-
-def _known_worktree_roots(common_git: Path | None) -> frozenset[Path]:
-    """Checkout roots listed in `common_git/worktrees/*/gitdir` (verified back-pointers recorded by Git)."""
-    if common_git is None:
-        return frozenset()
-    worktrees_dir = common_git / 'worktrees'
-    if not worktrees_dir.is_dir():
-        return frozenset()
-    roots = {root for entry in worktrees_dir.iterdir() if (root := _worktree_root_from_gitdir(entry)) is not None}
-    return frozenset(roots)
 
 
 def _removed_checkout_allowed(
@@ -102,8 +63,7 @@ def _in_scope(
     entry: ConversationSummary,
     *,
     current: TrustScope,
-    common_git: Path | None,
-    worktree_roots: frozenset[Path],
+    git_dirs: RepositoryGitDirs,
     cache: dict[str, TrustScope | None],
 ) -> bool:
     """Whether `entry` belongs to `current`'s repository (including verified worktrees) or directory."""
@@ -111,11 +71,10 @@ def _in_scope(
     if not workspace.is_absolute():
         return False
     # Check persisted checkout metadata before trusting the live filesystem, so a nested repo whose
-    # `.git` was later removed cannot inherit the parent repository's scope. When `common_git` is
-    # `None` inside a repository (submodules, bare-repo worktrees, `--separate-git-dir`), live
-    # entries still rely on `trust_scope` below while removed checkouts fail closed.
+    # `.git` was later removed cannot inherit the parent repository's scope (including in submodules
+    # and bare-repo worktrees). Unverified/broken `.git` layouts fail closed on checkout entries.
     if entry.checkout is not None and (
-        not current.repository or (common_git is not None and Path(entry.checkout.repository).resolve() != common_git)
+        git_dirs.repository is None or Path(entry.checkout.repository).resolve() != git_dirs.repository
     ):
         return False
     if entry.workspace not in cache:
@@ -123,9 +82,12 @@ def _in_scope(
     entry_scope = cache[entry.workspace]
     if entry_scope is not None:
         return entry_scope.repository == current.repository and entry_scope.key == current.key
-    if entry.checkout is not None and common_git is not None:
+    if entry.checkout is not None and git_dirs.common_git is not None:
         return _removed_checkout_allowed(
-            workspace, Path(entry.checkout.root).resolve(), current_key=current.key, worktree_roots=worktree_roots
+            workspace,
+            Path(entry.checkout.root).resolve(),
+            current_key=current.key,
+            worktree_roots=git_dirs.worktree_roots,
         )
     return not current.repository and workspace.resolve() == current.key
 
@@ -133,20 +95,9 @@ def _in_scope(
 def _repo_summaries(entries: Sequence[ConversationSummary], workspace: Path) -> list[ConversationSummary]:
     """The entries in `workspace`'s repository or directory, preserving `entries` order."""
     current = trust_scope(workspace)
-    common_git = _common_git_dir(current)
-    worktree_roots = _known_worktree_roots(common_git)
+    git_dirs = repository_git_dirs(current)
     cache: dict[str, TrustScope | None] = {}
-    return [
-        entry
-        for entry in entries
-        if _in_scope(
-            entry,
-            current=current,
-            common_git=common_git,
-            worktree_roots=worktree_roots,
-            cache=cache,
-        )
-    ]
+    return [entry for entry in entries if _in_scope(entry, current=current, git_dirs=git_dirs, cache=cache)]
 
 
 def _utc(timestamp: datetime) -> datetime:
@@ -179,21 +130,14 @@ def _step_cache_spec(
     return (False, None)
 
 
-def _saved_covered_by_steps(saved_hashes: list[str], step_hashes: list[str]) -> bool:
-    """Whether every message in `saved_hashes` already appears as the trailing suffix of `step_hashes`."""
-    return not saved_hashes or (
-        len(saved_hashes) <= len(step_hashes) and step_hashes[-len(saved_hashes) :] == saved_hashes
-    )
-
-
 class RepoHistorySource:
     """`HistorySource` scoped to the current conversation and saved sessions in the same repository.
 
     Prefers step-store snapshots so compaction-dropped messages and mid-run steps stay searchable,
-    caches rebuilt histories of finished runs and idle earlier sessions, and supplements with
-    `SessionCatalog.saved()` whenever saved conversation messages are not already covered by step
-    snapshots (such as imported sessions, forked copies, dropped checkpoint writes, or sessions
-    created with persistence off).
+    caches rebuilt histories of finished runs and idle earlier sessions, and emits trailing
+    `session:<id>` runs from `SessionCatalog.saved()` so conversations without snapshots or with
+    dropped checkpoint writes stay searchable while Harness `ConversationSearch` deduplicates any
+    prefix already covered by earlier step runs.
     """
 
     def __init__(
@@ -221,7 +165,7 @@ class RepoHistorySource:
         current_id: str,
         latest_current_run_id: str | None,
         cached_run_ids: set[str],
-    ) -> tuple[list[ModelMessage], list[str]]:
+    ) -> list[ModelMessage]:
         cacheable, key = _step_cache_spec(
             run, entry=entry, current_id=current_id, latest_current_run_id=latest_current_run_id
         )
@@ -229,12 +173,11 @@ class RepoHistorySource:
             cached_run_ids.add(run.run_id)
             cached = self._step_cache.get(run.run_id)
             if cached is not None and cached[0] == key:
-                return cached[1], cached[2]
+                return cached[1]
         messages = await source.run_history(run_id=run.run_id)
-        hashes = [message_hash(message) for message in messages]
         if cacheable:
-            self._step_cache[run.run_id] = (key, messages, hashes)
-        return messages, hashes
+            self._step_cache[run.run_id] = (key, messages)
+        return messages
 
     async def _load_step_runs(
         self,
@@ -242,9 +185,9 @@ class RepoHistorySource:
         allowed_conversations: set[str],
         entries_by_id: dict[str, ConversationSummary],
         current_id: str,
-    ) -> tuple[list[RunRecord], dict[str, list[ModelMessage]], dict[str, list[str]], dict[str, datetime]]:
+    ) -> tuple[list[RunRecord], dict[str, list[ModelMessage]], dict[str, datetime]]:
         if self._snapshot_source is None:
-            return [], {}, {}, {}
+            return [], {}, {}
         scoped = [
             run
             for run in await self._snapshot_source.list_runs()
@@ -257,12 +200,11 @@ class RepoHistorySource:
         )
         runs: list[RunRecord] = []
         step_runs: dict[str, list[ModelMessage]] = {}
-        step_hashes_by_conv: dict[str, list[str]] = {}
         latest_step_time: dict[str, datetime] = {}
         cached_run_ids: set[str] = set()
         for run in scoped:
             assert run.conversation_id is not None
-            messages, hashes = await self._run_messages(
+            messages = await self._run_messages(
                 source=self._snapshot_source,
                 run=run,
                 entry=entries_by_id.get(run.conversation_id),
@@ -274,11 +216,10 @@ class RepoHistorySource:
                 continue
             runs.append(run)
             step_runs[run.run_id] = messages
-            step_hashes_by_conv.setdefault(run.conversation_id, []).extend(hashes)
             latest_step_time[run.conversation_id] = _utc(run.started_at)
         for stale in self._step_cache.keys() - cached_run_ids:
             del self._step_cache[stale]
-        return runs, step_runs, step_hashes_by_conv, latest_step_time
+        return runs, step_runs, latest_step_time
 
     async def _saved_messages(
         self,
@@ -286,30 +227,28 @@ class RepoHistorySource:
         *,
         current_id: str,
         cached_saved_ids: set[str],
-    ) -> tuple[list[ModelMessage], list[str]]:
+    ) -> list[ModelMessage]:
         cacheable = entry.id != current_id and entry.outcome != 'running'
         key = _conv_cache_key(entry)
         if cacheable:
             cached_saved_ids.add(entry.id)
             cached = self._saved_cache.get(entry.id)
             if cached is not None and cached[0] == key:
-                return cached[1], cached[2]
+                return cached[1]
         try:
             saved = await self._sessions.saved(entry.id)
         except LookupError:
-            return [], []
+            return []
         messages = without_summary_artifacts(saved.messages)
-        hashes = [message_hash(message) for message in messages]
         if cacheable:
-            self._saved_cache[entry.id] = (key, messages, hashes)
-        return messages, hashes
+            self._saved_cache[entry.id] = (key, messages)
+        return messages
 
     async def _load_saved_runs(
         self,
         *,
         selected: Sequence[ConversationSummary],
         current_id: str,
-        step_hashes_by_conv: dict[str, list[str]],
         latest_step_time: dict[str, datetime],
     ) -> tuple[list[RunRecord], dict[str, list[ModelMessage]]]:
         runs: list[RunRecord] = []
@@ -318,10 +257,8 @@ class RepoHistorySource:
         for entry in selected:
             if entry.message_count == 0:
                 continue
-            messages, hashes = await self._saved_messages(
-                entry, current_id=current_id, cached_saved_ids=cached_saved_ids
-            )
-            if _saved_covered_by_steps(hashes, step_hashes_by_conv.get(entry.id, [])):
+            messages = await self._saved_messages(entry, current_id=current_id, cached_saved_ids=cached_saved_ids)
+            if not messages:
                 continue
             synthetic_id = f'{_SESSION_RUN_PREFIX}{entry.id}'
             session_runs[synthetic_id] = messages
@@ -351,7 +288,7 @@ class RepoHistorySource:
         entries_by_id = {entry.id: entry for entry in selected}
         allowed_conversations = set(entries_by_id) | {current_id}
 
-        step_records, step_runs, step_hashes_by_conv, latest_step_time = await self._load_step_runs(
+        step_records, step_runs, latest_step_time = await self._load_step_runs(
             allowed_conversations=allowed_conversations,
             entries_by_id=entries_by_id,
             current_id=current_id,
@@ -359,7 +296,6 @@ class RepoHistorySource:
         saved_records, session_runs = await self._load_saved_runs(
             selected=selected,
             current_id=current_id,
-            step_hashes_by_conv=step_hashes_by_conv,
             latest_step_time=latest_step_time,
         )
 

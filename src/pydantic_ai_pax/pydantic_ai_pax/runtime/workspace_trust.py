@@ -73,6 +73,83 @@ def _repository_root_for_trust(start: Path) -> Path | None:
     return None  # pragma: no cover -- every resolved path reaches `/`, which is session-only.
 
 
+@dataclass(frozen=True, kw_only=True)
+class RepositoryGitDirs:
+    """Verified Git metadata of a `TrustScope`, for matching saved checkouts against the active repository."""
+
+    repository: Path | None
+    """Resolved Git common directory of `scope.key`, including verified `.git`-file layouts."""
+    common_git: Path | None
+    """Verified `.git` directory at `scope.key / '.git'`, or `None` when `.git` is not a directory."""
+    worktree_roots: frozenset[Path]
+    """Checkout roots listed in `common_git/worktrees/*/gitdir` (verified back-pointers recorded by Git)."""
+
+
+_NO_GIT_DIRS = RepositoryGitDirs(repository=None, common_git=None, worktree_roots=frozenset())
+
+
+def _git_file_repository(root: Path, dot_git: Path) -> Path | None:
+    """Resolved Git common directory for a `.git` file (submodule, separate git-dir, or verified bare worktree)."""
+    target = _gitdir_target(dot_git)
+    if target is None:
+        return None
+    gitdir = (root / target).resolve()
+    if (gitdir / 'commondir').is_file():
+        common = _verified_worktree_common(root, gitdir)
+        return common if common is not None and common.is_dir() else None
+    return gitdir if gitdir.is_dir() else None
+
+
+def repository_git_dirs(scope: TrustScope) -> RepositoryGitDirs:
+    """Resolve verified Git directory metadata for `scope` without trusting unverified worktree links."""
+    if not scope.repository:
+        return _NO_GIT_DIRS
+    dot_git = scope.key / '.git'
+    if dot_git.is_symlink():
+        return _NO_GIT_DIRS
+    if dot_git.is_dir():
+        common = dot_git.resolve()
+        return RepositoryGitDirs(repository=common, common_git=common, worktree_roots=_worktree_roots(common))
+    if dot_git.is_file():
+        return RepositoryGitDirs(
+            repository=_git_file_repository(scope.key, dot_git), common_git=None, worktree_roots=frozenset()
+        )
+    return _NO_GIT_DIRS
+
+
+def _worktree_roots(common_git: Path) -> frozenset[Path]:
+    """Checkout roots named by `common_git/worktrees/*/gitdir` back-pointers."""
+    worktrees_dir = common_git / 'worktrees'
+    if not worktrees_dir.is_dir():
+        return frozenset()
+    roots: set[Path] = set()
+    for entry in worktrees_dir.iterdir():
+        raw = _read_first_line(entry / 'gitdir')
+        if raw is None:
+            continue
+        target = Path(raw)
+        if not target.is_absolute():
+            target = entry / target
+        if target.name == '.git':
+            roots.add(target.parent.resolve())
+    return frozenset(roots)
+
+
+def _verified_worktree_common(root: Path, wt_gitdir: Path) -> Path | None:
+    """Common Git directory for linked worktree `root` if `wt_gitdir` points back to `root / '.git'`."""
+    back = _read_first_line(wt_gitdir / 'gitdir')
+    common_raw = _read_first_line(wt_gitdir / 'commondir')
+    if back is None or common_raw is None:
+        return None
+    back_path = wt_gitdir / back
+    if back_path.name != '.git' or back_path.parent.resolve() != root:
+        return None
+    common = (wt_gitdir / common_raw).resolve()
+    if wt_gitdir.parent != (common / 'worktrees').resolve():
+        return None
+    return common
+
+
 def _main_checkout(root: Path) -> Path:
     """The main checkout of the repository at `root`, for a linked worktree; otherwise `root` itself.
 
@@ -87,18 +164,8 @@ def _main_checkout(root: Path) -> Path:
     target = _gitdir_target(dot_git)
     if target is None:
         return root
-    wt_gitdir = (root / target).resolve()
-    back = _read_first_line(wt_gitdir / 'gitdir')
-    common_raw = _read_first_line(wt_gitdir / 'commondir')
-    if back is None or common_raw is None:
-        return root
-    back_path = wt_gitdir / back
-    if back_path.name != '.git' or back_path.parent.resolve() != root:
-        return root
-    common = (wt_gitdir / common_raw).resolve()
-    if wt_gitdir.parent != (common / 'worktrees').resolve():
-        return root
-    return common.parent if _is_main_git_dir(common) else root
+    common = _verified_worktree_common(root, (root / target).resolve())
+    return common.parent if common is not None and _is_main_git_dir(common) else root
 
 
 def _gitdir_target(dot_git: Path) -> str | None:

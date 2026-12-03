@@ -54,6 +54,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Transcript, collect
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
+from pydantic_ai_pax.runtime.workspace_trust import repository_git_dirs, trust_scope
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
@@ -236,13 +237,27 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     weird_wt.mkdir()
     (weird_wt / 'gitdir').write_text(f'{tmp_path / "not-a-dot-git"}\n', encoding='utf-8')
 
-    # A submodule whose `.git` is a file pointing to `repo/.git/modules/sub` (so `_common_git_dir` is `None`).
+    # A submodule whose `.git` is a file pointing to `repo/.git/modules/sub` (so `common_git` is `None`).
     submodule_gitdir = repo / '.git' / 'modules' / 'sub'
     submodule_gitdir.mkdir(parents=True)
     submodule = (repo / 'libs' / 'sub').resolve()
     submodule.mkdir(parents=True)
     (submodule / '.git').write_text(f'gitdir: {submodule_gitdir}\n', encoding='utf-8')
     submodule_gone = submodule / 'deleted-sub'
+    submodule_nested_stripped = submodule / 'nested-stripped'
+    submodule_nested_stripped.mkdir(parents=True)
+
+    # A linked worktree of a bare repository (`git clone --bare` + `git worktree add`).
+    bare_git = (tmp_path / 'bare.git').resolve()
+    bare_wt_gitdir = bare_git / 'worktrees' / 'bare-wt'
+    bare_wt_gitdir.mkdir(parents=True)
+    bare_wt = (tmp_path / 'bare-wt').resolve()
+    bare_wt.mkdir(parents=True)
+    (bare_wt / '.git').write_text(f'gitdir: {bare_wt_gitdir}\n', encoding='utf-8')
+    (bare_wt_gitdir / 'gitdir').write_text(f'{bare_wt / ".git"}\n', encoding='utf-8')
+    (bare_wt_gitdir / 'commondir').write_text('../..\n', encoding='utf-8')
+    bare_nested_stripped = bare_wt / 'nested-stripped'
+    bare_nested_stripped.mkdir(parents=True)
 
     other_repo = _init_repo(tmp_path / 'other-repo')
     nested_repo = _init_repo(repo / 'vendor' / 'nested')
@@ -316,6 +331,32 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
             GitCheckout(repository=str(submodule_gitdir), name='sub', root=str(submodule), branch='main'),
             'run-submodule-gone',
             'alpha-submodule-gone-token',
+            False,
+        ),
+        (
+            'conv-submodule-nested-stripped',
+            str(submodule_nested_stripped),
+            GitCheckout(
+                repository=str(submodule_nested_stripped / '.git'), name='nested', root=str(submodule_nested_stripped)
+            ),
+            'run-submodule-nested-stripped',
+            'alpha-submodule-nested-stripped-token',
+            False,
+        ),
+        (
+            'conv-bare-wt',
+            str(bare_wt),
+            GitCheckout(repository=str(bare_git), name='bare', root=str(bare_wt), branch='main'),
+            'run-bare-wt',
+            'alpha-bare-wt-token',
+            False,
+        ),
+        (
+            'conv-bare-nested-stripped',
+            str(bare_nested_stripped),
+            GitCheckout(repository=str(bare_nested_stripped / '.git'), name='nested', root=str(bare_nested_stripped)),
+            'run-bare-nested-stripped',
+            'alpha-bare-nested-stripped-token',
             False,
         ),
         (
@@ -418,12 +459,20 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
         assert forbidden not in output
 
     # A session inside a submodule (`.git` file, `common_git is None`) recalls its own live sessions,
-    # fails closed on removed paths, and stays isolated from the parent repo.
+    # rejects a nested repo whose `.git` was removed, fails closed on removed paths, and stays isolated from parent.
     sub_host = _coder_host(workspace=submodule, conversation_id='conv-sub-live', steps=steps, sessions=catalog)
     sub_out, _ = await _run_search(host=sub_host, query='alpha')
     assert 'alpha-submodule-token' in sub_out
+    assert 'alpha-submodule-nested-stripped-token' not in sub_out
     assert 'alpha-submodule-gone-token' not in sub_out
     assert 'alpha-main-token' not in sub_out
+
+    # A linked worktree of a bare repo recalls its own live sessions and rejects nested repos whose `.git` was removed.
+    bare_wt_host = _coder_host(workspace=bare_wt, conversation_id='conv-bare-wt-live', steps=steps, sessions=catalog)
+    bare_wt_out, _ = await _run_search(host=bare_wt_host, query='alpha')
+    assert 'alpha-bare-wt-token' in bare_wt_out
+    assert 'alpha-bare-nested-stripped-token' not in bare_wt_out
+    assert 'alpha-main-token' not in bare_wt_out
 
     # Requesting an out-of-repo run_id explicitly fails closed.
     blocked, _ = await _run_search(host=host, query='alpha-other-repo-token', run_id='run-other')
@@ -436,6 +485,27 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     assert 'alpha-main-token' not in forged_out
     assert 'alpha-removed-pax-wt-token' not in forged_out
     assert 'alpha-forged-deleted-token' not in forged_out
+
+
+def test_repository_git_dirs_edge_cases(tmp_path: Path) -> None:
+    """`repository_git_dirs` fails closed on symlinked `.git`, invalid `.git` files, and non-file/dir `.git`."""
+    repo = _init_repo(tmp_path / 'repo')
+
+    sym_repo = tmp_path / 'sym-repo'
+    sym_repo.mkdir()
+    (sym_repo / '.git').symlink_to(repo / '.git')
+    assert repository_git_dirs(trust_scope(sym_repo)).repository is None
+
+    bad_git_repo = tmp_path / 'bad-git-repo'
+    bad_git_repo.mkdir()
+    (bad_git_repo / '.git').write_text('not a gitdir line\n', encoding='utf-8')
+    assert repository_git_dirs(trust_scope(bad_git_repo)).repository is None
+
+    # Stale TrustScope whose `.git` vanished after scope computation fails closed.
+    vanished = _init_repo(tmp_path / 'vanished')
+    stale_scope = trust_scope(vanished)
+    (vanished / '.git').rmdir()
+    assert repository_git_dirs(stale_scope).repository is None
 
 
 async def test_outside_git_matches_exact_directory_only_and_handles_missing_dir(tmp_path: Path) -> None:
@@ -552,6 +622,12 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
     assert 'quartz-compacted-only' in with_steps_out
     assert 'quartz-early-turn' in with_steps_out
     assert 'quartz-dropped-checkpoint' in with_steps_out
+
+    # Harness deduplicates turn 1 even though both `run-partial-1` and `session:conv-partial-snaps` carry it.
+    dedup_out, _ = await _run_search(host=with_steps_host, query='early')
+    assert dedup_out.startswith("Found 1 match(es) for 'early'")
+    assert 'run: run-partial-1' in dedup_out
+    assert 'run: session:conv-partial-snaps' not in dedup_out
 
     # `step_store=None` exercises the pure SessionCatalog path as well.
     host = _coder_host(workspace=repo, conversation_id='conv-now', steps=None, sessions=catalog)
@@ -802,8 +878,9 @@ async def test_session_cap_keeps_current_conversation_and_handles_naive_timestam
         conversation_id=lambda: 'conv-resumed',
     )
     runs = await source.list_runs()
-    assert [run.run_id for run in runs] == ['run-naive', 'session:conv-resumed']
+    assert runs[0].run_id == 'run-naive'
     assert {run.conversation_id for run in runs} == {'conv-new-2', 'conv-resumed'}
+    assert 'session:conv-resumed' in {run.run_id for run in runs}
 
 
 async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
