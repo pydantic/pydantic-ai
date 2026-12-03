@@ -18,6 +18,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.plugins import SessionEndReason, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, agent_skip_notice
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
@@ -69,7 +70,8 @@ async def run_headless(
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
-    A supplied `agent` runs with no plugins unless `launch_plugins` or `only_plugins` names them.
+    A supplied `agent` runs without plugins unless `only_plugins` is passed (pass `only_plugins=()` with
+    `launch_plugins` to load only the launched ones, as `pax --agent ... -x NAME` does).
     `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
     `resume` needs an ID.
     Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
@@ -83,7 +85,7 @@ async def run_headless(
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
     _report_pending(project)
     own_agent = agent is not None
-    load_plugins = not own_agent or bool(launch_plugins) or only_plugins is not None
+    load_plugins = not own_agent or only_plugins is not None
     agent = create_agent() if agent is None else agent
     if settings.model is None and agent.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
@@ -101,7 +103,7 @@ async def run_headless(
             project=project,
             headless=True,
             load_plugins=load_plugins,
-            only_plugins=() if own_agent and launch_plugins and only_plugins is None else only_plugins,
+            only_plugins=only_plugins,
             launch_plugins=launch_plugins,
         )
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
@@ -156,11 +158,14 @@ def _answer(output: object, output_format: OutputFormat) -> str:
 
 
 async def _load_plugins(loader: SessionPlugins[None]) -> None:
-    """Load every enabled or launched plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
+    """Load every enabled or launched plugin but `ask_user`, skipping one the agent or an earlier plugin includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
     for entry in loader.entries():
-        if loader.wanted(entry) and entry.name != 'ask_user':
-            # Read afresh: a plugin loaded earlier in this loop may include this one.
-            current = next(other for other in loader.entries() if other.name == entry.name)
-            if current.included_in is None:
-                await loader.load(entry.name)
+        if not loader.wanted(entry) or entry.name == 'ask_user':
+            continue
+        # Read afresh: a plugin loaded earlier in this loop may include this one.
+        current = next(other for other in loader.entries() if other.name == entry.name)
+        if current.included_in is None:
+            await loader.load(entry.name)
+        elif current.included_in == AGENT_OWNER:
+            print(agent_skip_notice(entry.name), file=sys.stderr)

@@ -64,7 +64,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import INCLUDED, Binds, included_by
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, Binds, agent_skip_notice, included_by
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -200,6 +200,7 @@ class SessionPlugins(Generic[DepsT]):
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
+        agent_includes: frozenset[str] = frozenset(),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -253,6 +254,7 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
+        self._agent_includes = agent_includes
         self.kept: frozenset[str] = frozenset()
         """With `enabled=False`, the plugins still listed, as their declarations say; ignored otherwise."""
         self._base = PluginHost[None](
@@ -345,12 +347,15 @@ class SessionPlugins(Generic[DepsT]):
         return list(refreshed.values())
 
     def _loaded_includes(self) -> dict[str, frozenset[str]]:
-        """Each loaded plugin's name, with the factories it includes, from this session's own entries."""
-        return {
+        """Each loaded plugin's name, and the agent's own capabilities, mapped to the factories they include."""
+        includes = {
             name: _includes(entry.declaration.factory, entry.loaded)
             for name, entry in self._entries.items()
             if entry.loaded is not None
         }
+        if self._agent_includes:
+            includes[AGENT_OWNER] = self._agent_includes
+        return includes
 
     def _registration_order(self) -> list[PluginEntry[DepsT]]:
         """Shipped plugins first, in declaration order, then everything else by name.
@@ -492,12 +497,13 @@ class SessionPlugins(Generic[DepsT]):
 
     def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
         """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
+        if not self.wanted(entry) or entry.loaded is not None:
+            return False
         # From what is loaded now: a plugin loaded earlier in this loop may include this one.
-        return (
-            self.wanted(entry)
-            and entry.loaded is None
-            and included_by(entry.declaration.factory, self._loaded_includes()) is None
-        )
+        owner = included_by(entry.declaration.factory, self._loaded_includes())
+        if owner == AGENT_OWNER:
+            self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
+        return owner is None
 
     async def load(self, name: str, *, fresh: bool = False) -> None:
         """Import, build the plugin, collect its contributions, and fire `session_start`.
@@ -1227,7 +1233,9 @@ def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
 
 
 def _check_not_included(entry: PluginEntry[DepsT]) -> None:
-    """Refuse to turn on a plugin that a loaded plugin already includes."""
+    """Refuse to turn on a plugin that the agent or a loaded plugin already includes."""
+    if entry.included_in == AGENT_OWNER:
+        raise ValueError(f'{entry.name} is already provided by the agent.')
     if entry.included_in is not None:
         raise ValueError(f'{entry.name} is included in {entry.included_in}; disable {entry.included_in} to use it.')
 

@@ -4267,8 +4267,10 @@ the first prompt, and a plugin the project declares waits for `/plugins enable N
 `/plugins enable` and `/plugins add` can load more plugins for the rest of the launch, and
 `/reload` and `/update` keep the launch's restriction. Pax does not check the plugins' tools
 against the agent's own, so a plugin that adds a tool the agent already has fails with the
-usual duplicate tool name error. To pass deps or plugins from code instead, write a launcher
-that calls `chat` (see `customization.md`).
+usual duplicate tool name error. If the agent already configures history compaction or a
+`ProcessHistory` capability, Pax skips the `compaction` plugin with a notice instead of
+running a second compaction chain. To pass deps or plugins from code instead, write a
+launcher that calls `chat` (see `customization.md`).
 
 ### Headless mode
 

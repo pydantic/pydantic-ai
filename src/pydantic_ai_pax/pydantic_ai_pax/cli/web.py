@@ -51,7 +51,8 @@ async def run_web(
     `console` gets the transcript as plain text. Nothing saved changes: `web` loads for this launch only, as do
     `launch_plugins`, in every session.
     `agent`, from `--agent`, replaces the stock agent in every session, which then loads no plugin but `web`
-    unless `launch_plugins` or `only_plugins` names more, as `pax --agent` loads none.
+    unless `only_plugins` is passed (pass `only_plugins=('web',)` with `launch_plugins` to load `web` and the
+    launched ones, as `pax --web --agent ... -x NAME` does).
     `resume`, `session_id`, and `fork_session` work as for `chat`, except that `resume` needs an ID.
     `only_plugins` loads only those plugins, as for `chat`; name `web` among them.
 
@@ -127,18 +128,13 @@ def _web_session(
 ) -> SessionRuntime[None, object]:
     """A session of `pax --web` in `workspace`: over a new process with `store`, or joining `process`.
 
-    With `agent`, the session runs it with `web` and only the `launch_plugins` or `only_plugins` named;
-    without, a new stock agent with the plugins.
+    With `agent`, the session runs it with `web` (and, when `only_plugins` is set, the allowed and launched
+    plugins); without, a new stock agent with the plugins.
     """
     settings = settings_for(project)
-    own_agent = agent is not None
-    load_plugins = (
-        not own_agent
-        or bool(launch_plugins)
-        or (process.plugins.only is not None if process is not None else only_plugins is not None)
+    load_plugins = agent is None or (
+        process.plugins.only is not None if process is not None else only_plugins is not None
     )
-    if own_agent and load_plugins and process is None:
-        only_plugins = frozenset({WEB, *(only_plugins or ())})
     shell = create_shell(
         create_stock_agent() if agent is None else agent,
         deps=None,
