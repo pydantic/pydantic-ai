@@ -47,9 +47,13 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ItemAdded,
     LiveChanged,
     Notice,
+    Option,
     OrchestratorEvent,
     OrchestratorMessage,
     QuestionAsked,
+    QuestionClosed,
+    QuestionInfo,
+    Questions,
     ServerMessage,
     SessionsChanged,
     Snapshot,
@@ -502,6 +506,15 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         assert (waited, answered, again, made.ran) == (held, refused, held, [])
         read = await tools.session_read(workspace)
         assert 'A tool call waits for the user to approve it.' in read and 'Question request' not in read
+
+        # A delegated task can ask meanwhile: its question is listed for `session_answer`, the card is not.
+        colour = QuestionInfo(header='Colour', question='Which colour?', options=[Option(label='Red')])
+        view.apply(QuestionAsked(questions=Questions(id='task', questions=[colour], asker='Task [12345678]')))
+        assert await tools.session_wait(workspace, timeout=10) == (
+            f'Workspace {workspace} asks:\nQuestion request task:\n  - Colour: Which colour? Options: Red\n'
+            'A tool call waits for the user to approve it.\nAnswer with `session_answer`.'
+        )
+        view.apply(QuestionClosed(id='task'))
 
         channel.answer(request, [AskUserAnswer(header='Approve?', selected=('Approve',))])
         assert 'Done after the tool.' in await tools.session_wait(workspace, timeout=10)

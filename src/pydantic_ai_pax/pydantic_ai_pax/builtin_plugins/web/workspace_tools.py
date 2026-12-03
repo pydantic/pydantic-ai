@@ -281,7 +281,10 @@ class WorkspaceTools:
         return '\n'.join(lines)
 
     async def session_wait(self, workspace: str, timeout: float = 300) -> str:
-        """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer."""
+        """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer.
+
+        It also returns when a tool call waits for the user's approval.
+        """
         view = await self.view(workspace)
         outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
         if outcome == 'asking':
