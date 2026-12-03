@@ -956,8 +956,8 @@ class TestSpritesSandbox:
 
         result = await backend.run('kill -9 0', shell=True)
 
-        # The fake reports the signal as `-9 % 256`; only that the result comes back is the backend's.
-        assert result.exit_code != 0
+        # The fake reports the killing signal as `-9 % 256`.
+        assert result.exit_code == -9 % 256
         assert transport.gets - gets > 1
 
     async def test_deletion_check_ends_by_the_command_deadline(

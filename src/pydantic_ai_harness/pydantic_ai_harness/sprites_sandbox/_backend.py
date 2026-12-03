@@ -806,7 +806,9 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         unconfirmed = _working_dir_to_confirm(code, directory, marker, exec_command, check=check_working_dir)
         if unconfirmed is not None:
             await self._check_working_dir(sandbox, unconfirmed, result, timeout=timeout, deadline=deadline.deadline)
-        finished = marker.encode() in exec_command.get_stdout()
+        # Without the marker the wrapper was killed or never ran; a working-directory check that ran since shows
+        # the Sprite was still there, so only an unexplained missing marker is looked up again.
+        finished = unconfirmed is not None or marker.encode() in exec_command.get_stdout()
         await _check_sprite_deleted(sandbox, deadline=deadline.deadline, finished=finished)
         return result
 
