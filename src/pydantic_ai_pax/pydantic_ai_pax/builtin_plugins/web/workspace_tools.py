@@ -36,7 +36,7 @@ MAX_WAIT = 3600.0
 ITEM_CHARS = 600
 ANSWER_CHARS = 4000
 _HUMAN_APPROVAL = (
-    'Waiting on a tool approval. Ask the user to answer it in the workspace session, then end your turn. '
+    'Workspace {workspace} is waiting on a tool approval. Ask the user to answer it in that session, then end your turn. '
     'Resume waiting only after the user confirms they have answered.'
 )
 
@@ -286,7 +286,7 @@ class WorkspaceTools:
         if asked:
             lines.append(asked)
         if needs_approval:
-            lines.append(_HUMAN_APPROVAL)
+            lines.append(_HUMAN_APPROVAL.format(workspace=workspace))
         shown = items[-last:] if last > 0 else []
         lines.append(f'Last {len(shown)} of {len(items)} items:')
         lines += [summarize(item) for item in shown]
@@ -302,7 +302,7 @@ class WorkspaceTools:
             if asked:
                 lines.append(f'Workspace {workspace} asks:\n{asked}\nAnswer with `session_answer`.')
             if needs_approval:
-                lines.append(_HUMAN_APPROVAL)
+                lines.append(_HUMAN_APPROVAL.format(workspace=workspace))
             return '\n'.join(lines)
         if outcome == 'timeout':
             return f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
@@ -330,7 +330,7 @@ class WorkspaceTools:
         if questions is None:
             return f'Workspace {workspace} has no open question {request!r}.'
         if _is_approval(questions):
-            return _HUMAN_APPROVAL
+            return _HUMAN_APPROVAL.format(workspace=workspace)
         given = None if answers is None else [_answer(answer) for answer in answers]
         await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'
