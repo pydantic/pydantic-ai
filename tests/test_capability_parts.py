@@ -3047,20 +3047,21 @@ class _ClearsAReturn(AbstractCapability[Any]):
         for message in request_context.messages:
             if not isinstance(message, ModelRequest):
                 continue
-            for index, part in enumerate(list(message.parts)):
+            parts = list(message.parts)
+            for index, part in enumerate(message.parts):
                 if not isinstance(part, _ClearableReturnPart):
                     continue
                 if self.edit == 'in_place':
                     part.content = '[cleared]'
                     part.metadata = {**part.metadata, 'cleared': True}
                 elif self.edit == 'rebuilt':
-                    message.parts[index] = replace(
-                        part, content='[cleared]', metadata={**part.metadata, 'cleared': True}
-                    )
+                    parts[index] = replace(part, content='[cleared]', metadata={**part.metadata, 'cleared': True})
                 elif self.edit == 'tool_name':
-                    message.parts[index] = replace(part, content='[cleared]', tool_name='other_tool')
+                    parts[index] = replace(part, content='[cleared]', tool_name='other_tool')
                 else:
-                    message.parts.append(_ClearableReturnPart(content='new', tool_name='read', tool_call_id='new'))
+                    parts.append(_ClearableReturnPart(content='new', tool_name='read', tool_call_id='new'))
+            if self.edit != 'in_place':
+                message.parts = parts
         return request_context
 
 
@@ -3101,15 +3102,16 @@ class _ConfirmsAComputerReturn(AbstractCapability[Any]):
         for message in request_context.messages:
             if not isinstance(message, ModelRequest):
                 continue
-            for index, part in enumerate(list(message.parts)):
+            parts = list(message.parts)
+            for index, part in enumerate(message.parts):
                 if not isinstance(part, ComputerReturnPart):
                     continue
                 if self.edit == 'in_place':
                     cast(dict[str, Any], part.metadata)['confirmed'] = True
                 else:
-                    message.parts[index] = replace(
-                        part, metadata={**cast(dict[str, Any], part.metadata), 'confirmed': True}
-                    )
+                    parts[index] = replace(part, metadata={**cast(dict[str, Any], part.metadata), 'confirmed': True})
+            if self.edit != 'in_place':
+                message.parts = parts
         return request_context
 
 

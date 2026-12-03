@@ -10,7 +10,7 @@ import threading
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
 from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
@@ -857,7 +857,12 @@ def _copy_typed(part: ModelRequestPart) -> ModelRequestPart:
     return said
 
 
-def _declares_metadata(part: ToolReturnPart) -> bool:
+def _is_typed_return(value: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
+    """Whether `value` is a typed tool return: a subclass of `ToolReturnPart` a tool kind registered, not the plain class."""
+    return isinstance(value, ToolReturnPart) and type(value) is not ToolReturnPart
+
+
+def _declares_metadata(part: ToolReturnPart[Any, Any]) -> bool:
     kind = _TOOL_KINDS.get(part.tool_kind) if part.tool_kind is not None else None
     return kind is not None and kind.metadata is not None
 
@@ -989,13 +994,13 @@ class _Added:
             return self._changed_declared_metadata(item)
         return not says_the_same(item, said) or self._changed_declared_metadata(item)
 
-    def _changed_declared_metadata(self, item: object) -> bool:
+    def _changed_declared_metadata(self, item: ModelMessage | ModelRequestPart) -> bool:
         """Whether `item` is a typed tool return the hook received whose `metadata`, which its kind declares, changed.
 
         `says_the_same` ignores metadata, which a durable engine rebuilds without it equaling the original; a shape the
         framework acts on is plain data, so it is compared here.
         """
-        if not isinstance(item, ToolReturnPart) or type(item) is ToolReturnPart or not _declares_metadata(item):
+        if not _is_typed_return(item) or not _declares_metadata(item):
             return False
         original = self._received_original(item)
         return original is not None and item.metadata != original.metadata
@@ -1018,19 +1023,17 @@ class _Added:
         rebuilt = replace(part, content=original.content) if kind.content is None else part
         return says_the_same(rebuilt, original)
 
-    def _received_original(self, part: ToolReturnPart) -> ToolReturnPart | None:
+    def _received_original(self, part: ToolReturnPart[Any, Any]) -> ToolReturnPart[Any, Any] | None:
         """What `part`, a typed tool return, said when the hook received it: itself edited in place, or its rebuild."""
         said = self._snapshot.said.get(id(part), _NOT_RECEIVED)
-        if isinstance(said, ToolReturnPart):
+        if _is_typed_return(said):
             return said
-        candidates = (
-            old
-            for key, olds in self._snapshot.copies.items()
-            if key[0] is type(part)
-            for old in olds
-            if isinstance(old, ToolReturnPart) and old.tool_call_id == part.tool_call_id
-        )
-        return next(candidates, None)
+        for (part_type, _), olds in self._snapshot.copies.items():
+            if part_type is type(part):
+                for old in olds:
+                    if _is_typed_return(old) and old.tool_call_id == part.tool_call_id:
+                        return old
+        return None
 
 
 def held_part(part: ModelRequestPart, capability_id: str, ceiling: Authority) -> ModelRequestPart:
