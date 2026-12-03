@@ -102,6 +102,15 @@ class _ActiveOutputToolSpec(BaseModel):
     json_schema: dict[str, object]
 
 
+class _ModuleSourceSnapshot(BaseModel):
+    """Serializable snapshot of a module file read in a durable operation for deterministic workflow replay."""
+
+    resolved_path: str
+    mtime_ns: int
+    size: int
+    source: str
+
+
 def _ensure_dependencies() -> None:
     missing = [
         pkg
@@ -340,8 +349,12 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             return await handler(output)
         await self._check_workspace(ctx.workspace)
         await self._check_module_path(ctx.workspace, target[0])
-        model_cls = await anyio.to_thread.run_sync(
-            self.store.load_model_type, target[0], target[1], abandon_on_cancel=True
+        snapshot = await self._read_module_source(target[0])
+        model_cls = self.store.load_model_from_source(
+            resolved_path=snapshot.resolved_path,
+            source=snapshot.source,
+            class_name=target[1],
+            stamp=(snapshot.mtime_ns, snapshot.size),
         )
         token = _ACTIVE_OUTPUT_MODEL.set((model_cls, ctx.partial_output))
         try:
@@ -372,6 +385,25 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     @durable_operation('deactivate')
     async def _deactivate(self, name: str) -> bool:
         return await anyio.to_thread.run_sync(self.store.deactivate, name, abandon_on_cancel=True)
+
+    @durable_operation('read_module_source')
+    async def _read_module_source(self, module_file: str) -> _ModuleSourceSnapshot:
+        return await anyio.to_thread.run_sync(self._snapshot_module_source, module_file, abandon_on_cancel=True)
+
+    def _snapshot_module_source(self, module_file: str) -> _ModuleSourceSnapshot:
+        path = self.store.module_path(module_file)
+        try:
+            resolved = path.resolve()
+            stat = resolved.stat()
+            source = resolved.read_text(encoding='utf-8')
+        except OSError as exc:  # pragma: no cover
+            raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
+        return _ModuleSourceSnapshot(
+            resolved_path=str(resolved),
+            mtime_ns=stat.st_mtime_ns,
+            size=stat.st_size,
+            source=source,
+        )
 
     @durable_operation('active_record')
     async def _active_record(self) -> OutputModelRecord | None:

@@ -1,3 +1,12 @@
+"""Unit and integration tests for `pydantic_ai_harness.DynamicOutput`.
+
+Not VCR cassette tests: `TestSchemaLint`, `TestCodegen`, and `TestOutputModelStore` exercise local
+schema linting, code generation, AST checks, and disk persistence directly and make no model requests,
+so there is nothing for a cassette to record. `TestDynamicOutputToolset` and `TestDynamicOutput` drive
+deterministic `FunctionModel` / `TestModel` runs to verify tool schemas, retries, workspace authority,
+and hook composition without provider-specific wire behavior.
+"""
+
 from __future__ import annotations
 
 import importlib.util
@@ -29,7 +38,6 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness import DynamicOutput, GuardrailResult, ToolGuardrail
-from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.dynamic_output import (
     DynamicOutputToolset,
     OutputModelError,
@@ -37,7 +45,6 @@ from pydantic_ai_harness.dynamic_output import (
     generate_pydantic_model,
     lint_json_schema,
 )
-from pydantic_ai_harness.dynamic_output._codegen import normalize_schema_name, validate_generated_ast
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -253,9 +260,10 @@ class TestCodegen:
         ],
     )
     def test_normalize_schema_name_linear_camel_to_snake(
-        self, raw: str, expected_slug: str, expected_class: str
+        self, tmp_path: Path, raw: str, expected_slug: str, expected_class: str
     ) -> None:
-        assert normalize_schema_name(raw) == (expected_slug, expected_class)
+        authored = OutputModelStore(tmp_path).author(raw, _GRADING_SCHEMA)
+        assert (authored.record.name, authored.record.class_name) == (expected_slug, expected_class)
 
     def test_codegen_blocks_custom_type_path_even_without_lint(self) -> None:
         malicious: dict[str, object] = {
@@ -265,7 +273,7 @@ class TestCodegen:
         with pytest.raises(OutputModelError, match='Code generation failed'):
             generate_pydantic_model(malicious, class_name='Malicious')
 
-    def test_validate_generated_ast_accepts_declarative_pydantic_constructs(self) -> None:
+    def test_generate_accepts_declarative_pydantic_constructs(self, monkeypatch: pytest.MonkeyPatch) -> None:
         valid_source = (
             '"""Module docstring."""\n'
             'from __future__ import annotations\n'
@@ -293,7 +301,12 @@ class TestCodegen:
             '\n'
             'Full.model_rebuild()\n'
         )
-        validate_generated_ast(valid_source)
+
+        def fake_generate(*_args: object, **_kwargs: object) -> str:
+            return valid_source
+
+        monkeypatch.setattr(datamodel_code_generator, 'generate', fake_generate)
+        assert generate_pydantic_model(_GRADING_SCHEMA, class_name='Full') == valid_source
 
     @pytest.mark.parametrize(
         ('source', 'match'),
@@ -326,9 +339,15 @@ class TestCodegen:
             ('class A(BaseModel):\n    __annotations__: dict[str, int] = {}\n', 'disallowed assignment target'),
         ],
     )
-    def test_validate_generated_ast_rejects_disallowed_constructs(self, source: str, match: str) -> None:
+    def test_generate_rejects_disallowed_ast_constructs(
+        self, monkeypatch: pytest.MonkeyPatch, source: str, match: str
+    ) -> None:
+        def fake_generate(*_args: object, **_kwargs: object) -> str:
+            return source
+
+        monkeypatch.setattr(datamodel_code_generator, 'generate', fake_generate)
         with pytest.raises(OutputModelError, match=match):
-            validate_generated_ast(source)
+            generate_pydantic_model(_GRADING_SCHEMA, class_name='Unsafe')
 
 
 class TestOutputModelStore:
@@ -675,7 +694,7 @@ class TestDynamicOutput:
 
         # Schema exposed to the model uses by_alias=False snake_case field names.
         props = seen_schemas[0]['properties']
-        assert is_str_keyed_dict(props)
+        assert isinstance(props, dict)
         assert 'student_name' in props
         assert 'studentName' not in props
         assert seen_output_tools == [[], ['final_result'], ['final_result']]
@@ -803,7 +822,7 @@ class TestDynamicOutput:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             assert len(info.output_tools) == 1
             props = info.output_tools[0].parameters_json_schema['properties']
-            assert is_str_keyed_dict(props) and 'old_field' in props
+            assert isinstance(props, dict) and 'old_field' in props
             return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'old_field': 'kept'})])
 
         agent = Agent(

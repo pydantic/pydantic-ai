@@ -117,7 +117,7 @@ async def run_downstream() -> None:
 
 ## Durable execution
 
-Under [durable execution](../durable_execution/overview.md), each authoring, listing, deactivation, and active-schema lookup runs as a durable operation named under the capability's `id` (default `'dynamic_output'`), so recovery reuses recorded results instead of re-running codegen or re-writing files.
+Under [durable execution](../durable_execution/overview.md), each authoring, listing, deactivation, active-schema lookup, and module-source read for output validation runs as a durable operation named under the capability's `id` (default `'dynamic_output'`), so recovery and workflow replay reuse recorded results and reconstruct the authored model from recorded source without touching disk.
 
 ## Trust boundary
 

@@ -66,9 +66,9 @@ def _is_model_subclass(obj: object) -> TypeGuard[type[BaseModel]]:
     return isinstance(obj, type) and issubclass(obj, BaseModel) and obj is not BaseModel
 
 
-def _module_name(path: Path, code: bytes) -> str:
-    digest = hashlib.sha256(str(path.resolve()).encode() + b'\0' + code).hexdigest()[:12]
-    return f'_dynamic_output_{path.stem}_{digest}'
+def _module_name(resolved: str, code: bytes) -> str:
+    digest = hashlib.sha256(resolved.encode() + b'\0' + code).hexdigest()[:12]
+    return f'_dynamic_output_{Path(resolved).stem}_{digest}'
 
 
 @contextmanager
@@ -110,19 +110,20 @@ def _find_model_in_module(module: ModuleType, class_name: str | None) -> type[Ba
     return found[-1]
 
 
-def _load_model_from_source(
-    source: Path,
+def _load_model_from_bytes(
+    code: bytes,
     *,
     file: Path,
     class_name: str | None,
     keep: bool,
+    resolved_str: str | None = None,
 ) -> type[BaseModel]:
-    """Compile and execute `source` as `file`, returning the validated root `BaseModel` subclass."""
+    """Compile and execute `code` as `file`, returning the validated root `BaseModel` subclass."""
     try:
-        code = source.read_bytes()
-        mod_name = _module_name(file, code) if keep else f'_dynamic_output_validation_{uuid.uuid4().hex}'
+        resolved = resolved_str if resolved_str is not None else str(file.resolve())
+        mod_name = _module_name(resolved, code) if keep else f'_dynamic_output_validation_{uuid.uuid4().hex}'
         module = ModuleType(mod_name)
-        module.__file__ = str(file.resolve())
+        module.__file__ = resolved
         compiled = compile(code, str(file), 'exec', dont_inherit=True)
         turn: AbstractContextManager[object] = _load_lock(mod_name) if keep else nullcontext()
         with turn, _registered(module, keep=keep):
@@ -235,8 +236,8 @@ class OutputModelStore:
         candidate = staging / f'{slug}.py'
         try:
             candidate.write_text(source, encoding='utf-8')
-            root_cls = _load_model_from_source(
-                candidate, file=self.directory / f'{slug}.py', class_name=None, keep=False
+            root_cls = _load_model_from_bytes(
+                source.encode('utf-8'), file=self.directory / f'{slug}.py', class_name=None, keep=False
             )
             actual_class_name = root_cls.__name__
 
@@ -333,6 +334,33 @@ class OutputModelStore:
         active = [record for record in self._load_manifest().models if record.status == 'active']
         return active[-1] if active else None
 
+    def load_model_from_source(
+        self,
+        *,
+        resolved_path: str,
+        source: str,
+        class_name: str,
+        stamp: tuple[int, int],
+    ) -> type[BaseModel]:
+        """Compile and cache `class_name` from already-read module `source` with no filesystem I/O."""
+        resolved = Path(resolved_path)
+        cache_key = (resolved, class_name)
+        with _MODEL_CACHE_GUARD:
+            cached = _MODEL_CACHE.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+
+        model_cls = _load_model_from_bytes(
+            source.encode('utf-8'),
+            file=resolved,
+            class_name=class_name,
+            keep=True,
+            resolved_str=resolved_path,
+        )
+        with _MODEL_CACHE_GUARD:
+            _MODEL_CACHE[cache_key] = (stamp, model_cls)
+        return model_cls
+
     def load_model_type(self, module_file: str, class_name: str) -> type[BaseModel]:
         """Load `class_name` from `module_file`, caching by `(resolved_path, mtime_ns, size)`.
 
@@ -343,20 +371,16 @@ class OutputModelStore:
         try:
             resolved = path.resolve()
             stat = resolved.stat()
+            source = resolved.read_text(encoding='utf-8')
         except OSError as exc:
             raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
 
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        cache_key = (resolved, class_name)
-        with _MODEL_CACHE_GUARD:
-            cached = _MODEL_CACHE.get(cache_key)
-            if cached is not None and cached[0] == stamp:
-                return cached[1]
-
-        model_cls = _load_model_from_source(path, file=path, class_name=class_name, keep=True)
-        with _MODEL_CACHE_GUARD:
-            _MODEL_CACHE[cache_key] = (stamp, model_cls)
-        return model_cls
+        return self.load_model_from_source(
+            resolved_path=str(resolved),
+            source=source,
+            class_name=class_name,
+            stamp=(stat.st_mtime_ns, stat.st_size),
+        )
 
     def load_record(self, record: OutputModelRecord) -> type[BaseModel]:
         """Load the model for `record`, recording or clearing `last_error` in `manifest.json`.

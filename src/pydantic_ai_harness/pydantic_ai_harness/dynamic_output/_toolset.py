@@ -83,7 +83,7 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
         sections = [
             f'Authored output schema {record.name!r} v{record.version} '
             f'(`{record.class_name}` in `{record.module_file}`, status: `{record.status}`). '
-            'This model is now the active output type for this run.',
+            'This model is now active and will be used by any dynamic output slot on this agent.',
         ]
         if authored.warnings:
             warning_lines = '\n'.join(f'- {warning}' for warning in authored.warnings)

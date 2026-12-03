@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any
 
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_str_keyed_dict
 
@@ -42,15 +41,6 @@ class SchemaLintResult:
     def ok(self) -> bool:
         """Whether the schema passed all blocking checks."""
         return not self.errors
-
-
-def _require_jsonschema() -> tuple[Any, type[Exception]]:
-    try:
-        from jsonschema.exceptions import SchemaError
-        from jsonschema.validators import validator_for
-    except ImportError as exc:
-        raise ImportError(_INSTALL_HINT) from exc
-    return validator_for, SchemaError
 
 
 def _subschemas(schema: Mapping[object, object]) -> Iterator[object]:
@@ -124,7 +114,11 @@ def lint_json_schema(schema: object) -> SchemaLintResult:
     - Missing or blank root `description`.
     - Missing or empty root `required` when root `properties` is non-empty.
     """
-    validator_for, schema_error_cls = _require_jsonschema()
+    try:
+        from jsonschema.exceptions import SchemaError
+        from jsonschema.validators import validator_for
+    except ImportError as exc:
+        raise ImportError(_INSTALL_HINT) from exc
 
     if not is_mapping(schema):
         return SchemaLintResult(errors=('Schema must be a JSON object.',))
@@ -139,12 +133,11 @@ def lint_json_schema(schema: object) -> SchemaLintResult:
     assert is_str_keyed_dict(plain)
     errors: list[str] = []
 
-    validator_cls: Any = validator_for(plain)
+    validator_cls = validator_for(plain)
     try:
         validator_cls.check_schema(plain)
-    except schema_error_cls as exc:
-        message = getattr(exc, 'message', str(exc))
-        errors.append(f'Invalid JSON Schema: {message}')
+    except SchemaError as exc:
+        errors.append(f'Invalid JSON Schema: {exc.message}')
 
     if plain.get('type') != 'object':
         errors.append("Root schema must have `'type': 'object'`.")
