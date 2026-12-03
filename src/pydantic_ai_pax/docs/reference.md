@@ -897,9 +897,9 @@ branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
-by them, and Pax says so. On Windows, wherever Pax runs Git or the GitHub CLI, it
-looks for `git.exe` and `gh.exe` only in absolute `PATH` directories other than its
-working directory, and never for a batch file such as `gh.cmd`.
+by them, and Pax says so. On Windows, Pax's own Git and GitHub CLI calls look for
+`git.exe` and `gh.exe` only in absolute `PATH` directories other than its working
+directory, and never for a batch file such as `gh.cmd`.
 
 First select `openai-codex:gpt-6-astra` with `/model`, then open `/model settings openai-codex:gpt-6-astra`
 (or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol,
