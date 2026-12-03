@@ -280,7 +280,12 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
 
     result = await agent.run('Thanks. Just say done.', message_history=_LATE_TOOL_SEARCH_RESULT_HISTORY)
 
-    assert message_shape(request_capture.body('/v1/messages')) == snapshot(
+    body = request_capture.body('/v1/messages')
+    if model_settings:
+        assert body['thinking'] == snapshot({'type': 'enabled', 'budget_tokens': 1024})
+    else:
+        assert 'thinking' not in body
+    assert message_shape(body) == snapshot(
         [
             ('user', ['text']),
             ('assistant', ['server_tool_use', 'tool_use']),
