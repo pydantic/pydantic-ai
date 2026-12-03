@@ -190,7 +190,7 @@ from .abstract import (
     _RealtimeSessionLifecycle,  # pyright: ignore[reportPrivateUsage]
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from .spec import AgentSpec, get_capability_registry
+from .spec import AgentSpec, CapabilityNamespace, get_capability_registry
 from .wrapper import WrapperAgent
 
 if TYPE_CHECKING:
@@ -1313,6 +1313,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1340,6 +1341,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1366,6 +1368,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1394,6 +1397,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1421,6 +1425,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1460,6 +1465,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 reach the model as framed data at that authority, never in the application's voice. This is
                 best-effort voice, not a security boundary, and does not yet refuse a spec's side effects.
                 The `instructions` argument and the other arguments stay the application's.
+            capability_namespace: Where the spec's capability names resolve to classes, beyond the
+                built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
+                See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
             model: Override the model from the spec.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
@@ -1502,7 +1510,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         merged_instructions.extend(_instructions.normalize_instructions(instructions))
 
         all_capabilities: list[AgentCapability[Any]] = list(
-            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, authority)
+            _capabilities_from_spec(
+                validated_spec, custom_capability_types, template_context, capability_namespace, authority
+            )
         )
         if capabilities:
             all_capabilities.extend(capabilities)
@@ -1543,6 +1553,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1571,6 +1582,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1598,6 +1610,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1627,6 +1640,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1655,6 +1669,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1689,6 +1704,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
             authority=authority,
+            capability_namespace=capability_namespace,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -2864,7 +2880,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         validated_spec, template_context = _validate_spec(spec, self._deps_type)
 
         capabilities = list(
-            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, authority)
+            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, None, authority)
         )
         combined = CombinedCapability(capabilities) if capabilities else None
 
@@ -3600,7 +3616,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -3782,7 +3798,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -5134,7 +5150,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the agent can be entered cleanly.
+            return None
+        async with _utils.acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0 and self._exit_stack is not None:
                 try:
@@ -6325,6 +6344,7 @@ def _capabilities_from_spec(
     spec: AgentSpec,
     custom_capability_types: Sequence[type[AbstractCapability[Any]]],
     template_context: dict[str, Any],
+    capability_namespace: CapabilityNamespace | None,
     authority: _messages.Authority = 'operator',
 ) -> list[AbstractCapability[Any]]:
     """Instantiate capabilities from an AgentSpec using the capability registry.
@@ -6335,7 +6355,7 @@ def _capabilities_from_spec(
     """
     from pydantic_ai.agent import spec as _agent_spec
 
-    registry = get_capability_registry(custom_capability_types)
+    registry = get_capability_registry(custom_capability_types, capability_namespace)
 
     def _instantiate_cap(
         cap_cls: type[AbstractCapability[Any]],
@@ -6355,7 +6375,7 @@ def _capabilities_from_spec(
                 registry,
                 cap_spec,
                 label='capability',
-                custom_types_param='custom_capability_types',
+                custom_types_param=('custom_capability_types', 'capability_namespace'),
                 instantiate=_instantiate_cap,
             )
             capabilities.append(capability)
