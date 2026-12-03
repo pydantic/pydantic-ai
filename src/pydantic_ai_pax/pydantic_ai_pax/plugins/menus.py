@@ -18,7 +18,6 @@ from pydantic_core import to_jsonable_python
 _SettingsT = TypeVar('_SettingsT', bound=BaseModel)
 _ModelT = TypeVar('_ModelT', bound=BaseModel)
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-_NOT_SET = '(not set)'
 
 
 class _SettingsHost(Protocol):
@@ -91,11 +90,6 @@ class FieldSource(Protocol):
         ...
 
 
-def _first_error(exc: ValueError) -> str:
-    """The first validation message, which is all a one-line hint has room for."""
-    return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
-
-
 def _leaf_types(annotation: object) -> tuple[object, ...]:
     """Flatten `Annotated`, unions, and `Literal` values into their runtime leaf types."""
     origin = get_origin(annotation)
@@ -147,11 +141,13 @@ class ModelFieldSource(Generic[_SettingsT]):
         return self._rows() if callable(self._rows) else self._rows
 
     def current(self, row: FieldRow) -> str:
-        """The active value as the user would type it."""
+        """The active value as the user would type it, or `(hidden)` for a set secret row."""
         value: object = getattr(self.settings, row.key)
         if value is None:
             field_info = self._model.model_fields.get(row.key)
-            return row.default if field_info is not None and field_info.default is None else _NOT_SET
+            return row.default if field_info is not None and field_info.default is None else '(not set)'
+        if row.secret:
+            return '(hidden)'
         if isinstance(value, str):
             return value
         return json.dumps(to_jsonable_python(value))
@@ -183,7 +179,7 @@ class ModelFieldSource(Generic[_SettingsT]):
         try:
             self.updated(row, text)
         except ValueError as exc:
-            return _first_error(exc)
+            return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
         return None
 
     def apply(self, row: FieldRow, raw: str) -> str:

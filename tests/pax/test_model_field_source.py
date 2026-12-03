@@ -16,6 +16,7 @@ from pydantic import (
 )
 from rich.console import Console
 
+from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info
 from pydantic_ai_pax.plugins import ModelFieldSource, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, FieldSource, ModelFieldSource as MenusModelFieldSource, SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
@@ -129,6 +130,20 @@ def test_current_formats_all_field_types() -> None:
     assert source.current(row('ratio', '0.5')) == '0.25'
     assert source.current(row('tags', '[]')) == '["a", "b"]'
     assert source.current(row('nested', '{}')) == '{"k": {"value": 7}}'
+    secret_set = FieldRow(key='name', description='Secret', default='(not set)', secret=True)
+    secret_unset = FieldRow(key='optional_text', description='Secret', default='(not set)', secret=True)
+    assert source.current(secret_set) == '(hidden)'
+    assert source.current(secret_unset) == '(not set)'
+
+    secret_source = ModelFieldSource(host, _SampleSettings, title='Secrets', rows=(secret_set, secret_unset))
+    secret_menu = FieldMenu(secret_source)
+    items = secret_menu.items()
+    assert 'alice' not in items[0].label
+    assert '(hidden)' in items[0].label
+    assert 'alice' not in secret_menu.details(items[0])
+    assert '(not set)' in items[1].label
+    web_fields = {field.key: field.value for field in menu_info(SettingsMenu(source=secret_source), ()).fields}
+    assert web_fields == {'name': '(hidden)', 'optional_text': '(not set)'}
 
 
 def test_parse_and_apply_across_types() -> None:

@@ -221,8 +221,6 @@ class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
             return f'{settings.token.name} in /keys'
         if row.key == 'toolsets':
             return ','.join(settings.toolsets) if settings.toolsets else 'default'
-        if row.key == 'enterprise_url':
-            return settings.url
         return super().current(row)
 
     def parse(self, row: FieldRow, raw: str) -> JsonValue:
