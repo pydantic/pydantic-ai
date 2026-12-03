@@ -109,9 +109,15 @@ class MCPStore:
         self.save(data.model_copy(update={'servers': {k: v for k, v in data.servers.items() if k != name}}))
         return True
 
-    def project_files(self) -> list[Path]:
-        """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`)."""
-        return list(self._project_files())
+    def project_files(self, *, include_shadowed: bool = False) -> list[Path]:
+        """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`).
+
+        With `include_shadowed=True`, also includes any `.clai/mcp_servers.json` shadowed by `.pax/mcp_servers.json`.
+        """
+        if not include_shadowed:
+            return list(self._project_files())
+        found = (find_project_file(self.workspace, name) for names, _ in _MCP_SOURCES for name in names)
+        return list(dict.fromkeys(path for path in found if path is not None))
 
     def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
         found = ((find_project_file(self.workspace, names), model) for names, model in _MCP_SOURCES)
@@ -141,10 +147,9 @@ class MCPStore:
         self.save(data.model_copy(update={'trusted_projects': trusted}))
 
     def revoke(self, *paths: Path) -> list[Path]:
-        """Withdraw acceptance for `paths` and any shadowed `.pax`/`.clai` alias; the paths that had it."""
+        """Withdraw acceptance; the paths that had it."""
         data = self.load()
-        expanded = dict.fromkeys(alias for path in paths for alias in _pax_mcp_aliases(path))
-        revoked = [path for path in expanded if _key(path) in data.trusted_projects]
+        revoked = [path for path in paths if _key(path) in data.trusted_projects]
         if revoked:
             keys = {_key(path) for path in revoked}
             trusted = {k: v for k, v in data.trusted_projects.items() if k not in keys}
@@ -196,15 +201,6 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
         else server
         for name, server in servers.items()
     }
-
-
-def _pax_mcp_aliases(path: Path) -> tuple[Path, ...]:
-    """`path` plus its same-folder `.pax`/`.clai` sibling when `path` names a Pax project MCP file."""
-    for candidate in PAX_MCP_FILES:
-        if path.parts[-len(candidate.parts) :] == candidate.parts:
-            root = path.parents[len(candidate.parts) - 1]
-            return tuple(dict.fromkeys((path, *(root / other for other in PAX_MCP_FILES))))
-    return (path,)
 
 
 def _key(path: Path) -> str:
