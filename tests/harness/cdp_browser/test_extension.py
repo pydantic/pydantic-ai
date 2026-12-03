@@ -96,9 +96,11 @@ class TestInstallRelay:
         }
         assert capsys.readouterr().out == snapshot(f"""\
 Relay installed. Wrote:
+
   {state_dir / 'cdp_relay.py'}
   {wrapper}
   {profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'}
+
 Install the Pydantic AI Browser Control extension in the browser if it is not there yet,
 then click the extension's toolbar button to check that it is connected.
 """)
@@ -117,12 +119,15 @@ then click the extension's toolbar button to check that it is connected.
         assert sorted(path.name for path in state_dir.iterdir()) == ['cdp-relay.sh', 'cdp_relay.py']
         assert capsys.readouterr().out == snapshot(f"""\
 Relay uninstalled. Removed:
+
   {profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'}
+
 Remove the extension itself at chrome://extensions.
 """)
         assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
         assert capsys.readouterr().out == snapshot("""\
 Nothing to remove.
+
 Remove the extension itself at chrome://extensions.
 """)
 
