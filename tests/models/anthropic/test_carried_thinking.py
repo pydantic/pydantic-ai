@@ -265,7 +265,7 @@ def _tool_search_agent(model: AnthropicModel, model_settings: AnthropicModelSett
         # opens with text.
         pytest.param(
             'claude-sonnet-4-6',
-            AnthropicModelSettings(anthropic_thinking={'type': 'enabled', 'budget_tokens': 1024}),
+            {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}},
             id='sonnet-4-6-thinking',
         ),
     ],
