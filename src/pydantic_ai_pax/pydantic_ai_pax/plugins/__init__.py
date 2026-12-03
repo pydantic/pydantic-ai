@@ -72,6 +72,11 @@ class Conversation(Protocol):
         """The conversation's title; `None` until its first prompt is saved."""
         ...
 
+    @property
+    def model(self) -> Model | str | None:
+        """The model configured for this conversation, or `None` for the agent default."""
+        ...
+
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist and publish a between-turn history replacement."""
         ...

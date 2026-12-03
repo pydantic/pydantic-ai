@@ -3931,10 +3931,12 @@ On Windows, the agent's workspace is a `WindowsWorkspace` on the launch director
 in PowerShell; Pax does not provide repository context or skills there yet.
 `coder` clears old tool results as the context fills, and exposes Harness
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
-scoped to the current conversation and earlier saved sessions in the same repository (including
-verified linked and removed worktrees) or directory outside Git, so the model can recall turns
-compaction dropped or prior decisions without reaching other repositories. Set **Session recall**
-(`session_recall`, on by default) to `false` in `/plugins configure coder` to turn recall off.
+scoped to the current conversation and earlier unarchived saved sessions in the same repository
+(including verified linked and removed worktrees) or directory outside Git, so the model can recall
+turns compaction dropped or prior decisions without reaching other repositories. While **Session
+recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
+with the current model (excluding imported sessions whose model is unknown); saving `true` in
+`/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool with strict mode off, whatever the
 provider, and relies on argument repair and retries instead. A `NativeOutput` schema keeps
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`

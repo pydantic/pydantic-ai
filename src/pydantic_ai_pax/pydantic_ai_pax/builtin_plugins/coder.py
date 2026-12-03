@@ -192,7 +192,11 @@ class CoderSettings(BaseModel):
     )
     session_recall: bool = Field(
         default=True,
-        description='Let the model search this conversation and earlier saved sessions in this repository.',
+        description=(
+            'Let the model search this conversation and earlier saved sessions in this repository. By default only '
+            'sessions held with the current model are searched; once saved, even as true, every unarchived session '
+            'in this repository is.'
+        ),
     )
 
     @field_validator('agent_folders', 'skill_folders')
@@ -609,7 +613,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
             )
         if settings.session_recall:
-            capabilities.extend(recall_capabilities(self.host))
+            capabilities.extend(
+                recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
+            )
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:

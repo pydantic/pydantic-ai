@@ -1356,10 +1356,13 @@ counts as an edit and a check, and the instruction the model gets.
 
 `session_recall=true` (the default) adds repo-scoped harness `ConversationSearch`
 (`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
-covering this conversation (including messages dropped by compaction) and earlier saved sessions in
-the same repository and its verified worktrees (or the exact directory outside Git). Turn it off in
-`/plugins configure coder` (`session_recall=false`) to omit the tool and its instructions. The
-setting is tagged `coder-session-recall`, so older builds ignore a saved opt-out without deleting it.
+covering this conversation (including messages dropped by compaction) and earlier unarchived saved
+sessions in the same repository and its verified worktrees (or the exact directory outside Git).
+While it is on only by default, earlier sessions are restricted to those held with the current model
+(excluding imported sessions with no recorded model), matching background naming's privacy default;
+saving `session_recall=true` in `/plugins configure coder` opts in to searching across all models in
+the repository, and `session_recall=false` omits the tool and its instructions. The setting is
+tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
 `open_stock_agent` has no session catalog or step store and leaves the tool out.
 
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined

@@ -189,9 +189,10 @@ def _coder_host(
     conversation_id: str,
     steps: SessionStepStore | InMemoryStepStore | None,
     sessions: SessionCatalog | None,
+    model: str | None = None,
     extra_settings: dict[str, JsonValue] | None = None,
 ) -> PluginHost[None]:
-    transcript = Transcript(conversation_id=conversation_id)
+    transcript = Transcript(conversation_id=conversation_id, model=model)
     transcript.step_store = steps
     settings: dict[str, JsonValue] = {'repo_context': False, 'sub_agents': False, 'skill_folders': []}
     if extra_settings:
@@ -984,6 +985,85 @@ async def test_session_recall_setting_disables_tool_when_false(tmp_path: Path) -
     )
     assert 'search_conversation_history' not in seen_tools
     assert REPO_RECALL_INSTRUCTIONS not in seen_instructions[0]
+
+
+async def test_same_model_default_excludes_other_models_and_imports_until_opted_in(tmp_path: Path) -> None:
+    """Unsaved `session_recall` restricts recall to the active model and skips unrun imports; saving `true` recalls all models."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+
+    hosted_msgs = _exchange('Note opal-hosted-same', 'Saved opal-hosted-same')
+    ollama_msgs = _exchange('Note opal-ollama-local', 'Saved opal-ollama-local')
+    default_msgs = _exchange('Note opal-default-model', 'Saved opal-default-model')
+    imported_msgs = _exchange('Note opal-claude-import', 'Saved opal-claude-import')
+    continued_import_msgs = _exchange('Note opal-continued-import', 'Saved opal-continued-import')
+
+    for conv_id, model, tags, msgs in (
+        ('conv-hosted', 'anthropic:claude-sonnet-4-6', (), hosted_msgs),
+        ('conv-ollama', 'ollama:llama3', (), ollama_msgs),
+        ('conv-default', None, (), default_msgs),
+        ('conv-import', None, ('claude',), imported_msgs),
+        ('conv-import-continued', 'anthropic:claude-sonnet-4-6', ('claude',), continued_import_msgs),
+    ):
+        await store.save(
+            summary=ConversationSummary(id=conv_id, workspace=str(repo), model=model, tags=tags),
+            messages=msgs,
+        )
+        await _record_step_run(steps, run_id=f'run-{conv_id}', conversation_id=conv_id, messages=msgs)
+
+    # Default (unsaved `session_recall`) on a hosted model: sees same-model and already-continued import only.
+    hosted_host = _coder_host(
+        workspace=repo,
+        conversation_id='conv-hosted-now',
+        steps=steps,
+        sessions=catalog,
+        model='anthropic:claude-sonnet-4-6',
+    )
+    hosted_out, _ = await _run_search(host=hosted_host, query='opal')
+    assert 'opal-hosted-same' in hosted_out
+    assert 'opal-continued-import' in hosted_out
+    assert 'opal-ollama-local' not in hosted_out
+    assert 'opal-default-model' not in hosted_out
+    assert 'opal-claude-import' not in hosted_out
+
+    # Step-run direct run_id request for an excluded other-model run also fails closed.
+    blocked, _ = await _run_search(host=hosted_host, query='opal-ollama-local', run_id='run-conv-ollama')
+    assert "No persisted history for run 'run-conv-ollama'." in blocked
+
+    # Default (unsaved `session_recall`) on agent default (`model=None`): sees default-model sessions, excludes imports and other models.
+    default_host = _coder_host(
+        workspace=repo,
+        conversation_id='conv-default-now',
+        steps=steps,
+        sessions=catalog,
+        model=None,
+    )
+    default_out, _ = await _run_search(host=default_host, query='opal')
+    assert 'opal-default-model' in default_out
+    assert 'opal-claude-import' not in default_out
+    assert 'opal-ollama-local' not in default_out
+    assert 'opal-hosted-same' not in default_out
+
+    # Explicitly saving `session_recall=True` opts into cross-model recall (including Ollama and unrun imports).
+    opted_in_host = _coder_host(
+        workspace=repo,
+        conversation_id='conv-opted-in',
+        steps=steps,
+        sessions=catalog,
+        model='anthropic:claude-sonnet-4-6',
+        extra_settings={'session_recall': True},
+    )
+    opted_in_out, _ = await _run_search(host=opted_in_host, query='opal')
+    for token in (
+        'opal-hosted-same',
+        'opal-ollama-local',
+        'opal-default-model',
+        'opal-claude-import',
+        'opal-continued-import',
+    ):
+        assert token in opted_in_out
 
 
 async def test_step_store_without_sessions_uses_conversation_scope_and_stock_agent_omits_recall(tmp_path: Path) -> None:
