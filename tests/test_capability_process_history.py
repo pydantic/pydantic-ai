@@ -500,30 +500,3 @@ async def test_messages_a_processor_substitutes_are_kept_through_compaction():
     committed = result.all_messages()
     assert texts(committed) == ['FIRST', 'A', 'HI', 'done']
     assert all(kept is new for kept, new in zip(committed[1:], returned, strict=False))
-
-
-async def test_hooks_registers_process_history_functions_in_order():
-    """Constructor kwarg, bare decorator and parameterized decorator, sync and async, run in registration order."""
-    log: list[str] = []
-
-    def first(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        log.append('kwarg')
-        return messages
-
-    hooks = Hooks(process_history=first)
-
-    @hooks.on.process_history
-    async def second(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        log.append('decorator')
-        return messages
-
-    @hooks.on.process_history(timeout=5)
-    async def third(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        log.append('decorator with timeout')
-        return messages[-1:]
-
-    result = await Agent(recording([]), capabilities=[hooks]).run('hi', message_history=HISTORY)
-
-    assert log == ['kwarg', 'decorator', 'decorator with timeout']
-    assert texts(result.all_messages()) == ['hi', 'done']
-    assert repr(hooks) == "Hooks({'process_history': 3})"

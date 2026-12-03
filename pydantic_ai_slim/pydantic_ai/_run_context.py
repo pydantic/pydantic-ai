@@ -1292,8 +1292,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         hooks for the model that will serve it, in capability order, and sends the history the first one
         returns. Called from a `prepare_model_request` hook, that's the attempt being prepared; from
         `process_history` or `before_model_request`, the step's first attempt; from a tool or
-        `after_model_request`, the next request's. A suspended response being resumed is never compacted, so the request waits for the
-        step after it.
+        `after_model_request`, the next request's. A suspended response being resumed is never compacted, so
+        the request waits for the step after it.
 
         The request stays pending until an attempt is sent with it: if the attempt it was made for fails
         and another model serves the request, that attempt compacts again, for its own model. A
