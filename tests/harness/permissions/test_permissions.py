@@ -2447,8 +2447,12 @@ async def _decisions(
     rules: Sequence[PermissionRule],
     mode: PermissionMode,
     *calls: tuple[str, Mapping[str, object]],
+    max_mode: PermissionMode = 'full',
+    managed_rules: Sequence[PermissionRule] = (),
+    protected_commands: Sequence[str] = (),
     include_content: bool = False,
     person: _Person | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
 ) -> list[dict[str, object]]:
     """Run `calls` with core instrumentation on, and return the `permissions.*` attributes of each tool span."""
     exporter = InMemorySpanExporter()
@@ -2456,12 +2460,19 @@ async def _decisions(
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     settings = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
     handler = [] if person is None else [HandleDeferredToolCalls[None](approval_ask(person))]
+    permissions = Permissions[None](
+        mode,
+        rules=rules,
+        max_mode=max_mode,
+        managed_rules=managed_rules,
+        protected_commands=protected_commands,
+    )
     agent = Agent[None, 'str | DeferredToolRequests'](
         _calls(*calls),
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         tools=[_SHELL_TOOL, Tool(_lookup, name='lookup')],
-        capabilities=[Instrumentation(settings), Permissions(mode, rules=rules), *handler],
+        capabilities=[Instrumentation(settings), permissions, *extra, *handler],
     )
     await agent.run('go', conversation_id='c')
     return [
@@ -2480,7 +2491,15 @@ class TestPermissionsTelemetry:
 
         assert await _decisions(
             _RULES, 'full', ('run_command', {'command': 'rm -rf /'}), include_content=include_content
-        ) == [{'permissions.decision': 'deny', 'permissions.source': 'rule', 'permissions.mode': 'full', **reason}]
+        ) == [
+            {
+                'permissions.decision': 'deny',
+                'permissions.source': 'rule',
+                'permissions.mode': 'full',
+                'permissions.managed': False,
+                **reason,
+            }
+        ]
 
     @pytest.mark.parametrize(
         ('mode', 'call', 'expected'),
@@ -2502,6 +2521,7 @@ class TestPermissionsTelemetry:
                 'permissions.decision': expected['decision'],
                 'permissions.source': expected['source'],
                 'permissions.mode': mode,
+                'permissions.managed': False,
             }
         ]
 
@@ -2546,11 +2566,13 @@ class TestPermissionsTelemetry:
                 'permissions.decision': 'deny',
                 'permissions.source': 'rule',
                 'permissions.mode': 'full',
+                'permissions.managed': False,
             },
             'execute_tool run_code': {
                 'permissions.decision': 'allow',
                 'permissions.source': 'mode',
                 'permissions.mode': 'full',
+                'permissions.managed': False,
             },
         }
 
@@ -2573,8 +2595,232 @@ class TestPermissionsTelemetry:
 
         decisions = await _decisions([], 'read-only', call, call, person=person)
 
-        assert [(d['permissions.decision'], d['permissions.source']) for d in decisions] == [
-            ('ask', 'mode'),
-            ('allow', 'approved'),
-            ('allow', 'remembered'),
+        assert [(d['permissions.decision'], d['permissions.source'], d['permissions.managed']) for d in decisions] == [
+            ('ask', 'mode', False),
+            ('allow', 'approved', False),
+            ('allow', 'remembered', False),
+        ]
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_a_managed_deny_records_managed_true(self, include_content: bool) -> None:
+        reason = {'permissions.reason': 'Org policy.'} if include_content else {}
+        managed = [PermissionRule('deny', command='rm -rf', reason='Org policy.')]
+
+        assert await _decisions(
+            [], 'full', ('run_command', {'command': 'rm -rf /'}), managed_rules=managed, include_content=include_content
+        ) == [
+            {
+                'permissions.decision': 'deny',
+                'permissions.source': 'rule',
+                'permissions.mode': 'full',
+                'permissions.managed': True,
+                **reason,
+            }
+        ]
+
+    async def test_a_user_deny_records_managed_false_even_beside_a_managed_ask(self) -> None:
+        assert await _decisions(
+            [PermissionRule('deny', command='echo')],
+            'full',
+            ECHO,
+            managed_rules=[PermissionRule('ask', command='echo')],
+        ) == [
+            {
+                'permissions.decision': 'deny',
+                'permissions.source': 'rule',
+                'permissions.mode': 'full',
+                'permissions.managed': False,
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ('rules', 'mode', 'max_mode', 'managed_rules', 'expected'),
+        [
+            pytest.param(
+                [],
+                'full',
+                'read-only',
+                [PermissionRule('allow', command='echo', reason='Org allows.')],
+                {
+                    'permissions.decision': 'allow',
+                    'permissions.source': 'rule',
+                    'permissions.mode': 'read-only',
+                    'permissions.managed': True,
+                    'permissions.reason': 'Org allows.',
+                },
+                id='managed-allow-over-max-mode',
+            ),
+            pytest.param(
+                [PermissionRule('allow', command='echo', reason='User allows.')],
+                'full',
+                'read-only',
+                [PermissionRule('allow', command='echo', reason='Org allows.')],
+                {
+                    'permissions.decision': 'allow',
+                    'permissions.source': 'rule',
+                    'permissions.mode': 'read-only',
+                    'permissions.managed': True,
+                    'permissions.reason': 'Org allows.',
+                },
+                id='managed-allow-precedes-user-allow',
+            ),
+            pytest.param(
+                [],
+                'full',
+                'auto',
+                [],
+                {
+                    'permissions.decision': 'allow',
+                    'permissions.source': 'mode',
+                    'permissions.mode': 'auto',
+                    'permissions.managed': False,
+                },
+                id='mode-allow-under-non-holding-max-mode',
+            ),
+            pytest.param(
+                [],
+                'read-only',
+                'full',
+                [PermissionRule('allow', command='echo', reason='Org allows.')],
+                {
+                    'permissions.decision': 'ask',
+                    'permissions.source': 'mode',
+                    'permissions.mode': 'read-only',
+                    'permissions.managed': False,
+                    'permissions.reason': 'Read-only mode asks before every command.',
+                },
+                id='user-mode-ask-under-managed-allow',
+            ),
+        ],
+    )
+    async def test_managed_allow_and_mode_decisions_record_whether_managed_decided(
+        self,
+        rules: list[PermissionRule],
+        mode: PermissionMode,
+        max_mode: PermissionMode,
+        managed_rules: list[PermissionRule],
+        expected: dict[str, object],
+    ) -> None:
+        assert await _decisions(
+            rules, mode, ECHO, max_mode=max_mode, managed_rules=managed_rules, include_content=True
+        ) == [expected]
+
+    @pytest.mark.parametrize(
+        ('mode', 'max_mode', 'managed_rules', 'protected_commands', 'expected'),
+        [
+            pytest.param(
+                'full',
+                'full',
+                [PermissionRule('ask', command='echo', reason='Watched.')],
+                (),
+                {
+                    'permissions.decision': 'ask',
+                    'permissions.source': 'rule',
+                    'permissions.mode': 'full',
+                    'permissions.managed': True,
+                    'permissions.reason': 'Watched.',
+                },
+                id='managed-ask',
+            ),
+            pytest.param(
+                'full',
+                'read-only',
+                [],
+                (),
+                {
+                    'permissions.decision': 'ask',
+                    'permissions.source': 'mode',
+                    'permissions.mode': 'read-only',
+                    'permissions.managed': True,
+                    'permissions.reason': "The maximum permission mode, 'read-only', asks before every command.",
+                },
+                id='max-mode-hold',
+            ),
+            pytest.param(
+                'auto',
+                'full',
+                [],
+                ('echo',),
+                {
+                    'permissions.decision': 'ask',
+                    'permissions.source': 'protected',
+                    'permissions.mode': 'auto',
+                    'permissions.managed': False,
+                    'permissions.reason': 'This command may change a protected path, so only a person can approve it.',
+                },
+                id='protected-command',
+            ),
+        ],
+    )
+    async def test_person_only_holds_re_held_at_execution_record_whether_managed_decided(
+        self,
+        mode: PermissionMode,
+        max_mode: PermissionMode,
+        managed_rules: list[PermissionRule],
+        protected_commands: tuple[str, ...],
+        expected: dict[str, object],
+    ) -> None:
+        """An earlier deferral approved by `ApprovalReviewer` reaches `before_tool_execute`, where `Permissions` re-holds."""
+        assert await _decisions(
+            [],
+            mode,
+            ECHO,
+            max_mode=max_mode,
+            managed_rules=managed_rules,
+            protected_commands=protected_commands,
+            include_content=True,
+            extra=[_DefersFirst(), _approving_reviewer()],
+        ) == [expected]
+
+    @pytest.mark.parametrize(
+        ('mode', 'max_mode', 'managed_rules', 'protected_commands', 'expected_mode', 'expected_managed'),
+        [
+            pytest.param('full', 'full', [PermissionRule('ask', command='echo')], (), 'full', True, id='managed-ask'),
+            pytest.param('full', 'read-only', [], (), 'read-only', True, id='max-mode-hold'),
+            pytest.param('auto', 'full', [], ('echo',), 'auto', False, id='protected-command'),
+        ],
+    )
+    async def test_approved_person_only_holds_preserve_whether_managed_decided(
+        self,
+        mode: PermissionMode,
+        max_mode: PermissionMode,
+        managed_rules: list[PermissionRule],
+        protected_commands: tuple[str, ...],
+        expected_mode: PermissionMode,
+        expected_managed: bool,
+    ) -> None:
+        person = _Person(PermissionDecision(approved=True))
+
+        assert await _decisions(
+            [],
+            mode,
+            ECHO,
+            max_mode=max_mode,
+            managed_rules=managed_rules,
+            protected_commands=protected_commands,
+            person=person,
+        ) == [
+            {
+                'permissions.decision': 'allow',
+                'permissions.source': 'approved',
+                'permissions.mode': expected_mode,
+                'permissions.managed': expected_managed,
+            }
+        ]
+
+    async def test_a_second_permissions_overwrites_managed_instead_of_leaving_it_true(self) -> None:
+        """A later non-managed decision on the same tool span clears `permissions.managed` to `False`."""
+        assert await _decisions(
+            [],
+            'full',
+            ECHO,
+            managed_rules=[PermissionRule('allow', command='echo')],
+            extra=[Permissions(rules=[PermissionRule('deny', command='echo')])],
+        ) == [
+            {
+                'permissions.decision': 'deny',
+                'permissions.source': 'rule',
+                'permissions.mode': 'full',
+                'permissions.managed': False,
+            }
         ]
