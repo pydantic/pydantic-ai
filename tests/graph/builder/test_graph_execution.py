@@ -127,11 +127,10 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     async def items(ctx: StepContext[None, None, None]) -> list[int]:
         return [1]
 
-    # Each join's parent fork is its own map, so neither join's last item can finalize the other: both finalize
-    # together once the run is idle. The farthest parent fork, the default, is the start node for both, which would
-    # finalize the first join without yielding its output.
-    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', preferred_parent_fork='closest')
-    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', preferred_parent_fork='closest')
+    # A join that receives its last item finalizes on its own, so the caller drops every item task: each join then
+    # fires on the initial value its map's `downstream_join_id` gave it, and both finalize together once no task runs.
+    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', parent_fork_id='left_items')
+    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', parent_fork_id='right_items')
 
     @g.step
     async def tail(ctx: StepContext[None, None, list[int]]) -> str:
@@ -144,8 +143,8 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
 
     g.add(
         g.edge_from(g.start_node).to(items),
-        g.edge_from(items).map().to(left),
-        g.edge_from(items).map().to(right),
+        g.edge_from(items).map(fork_id='left_items', downstream_join_id=left.id).to(left),
+        g.edge_from(items).map(fork_id='right_items', downstream_join_id=right.id).to(right),
         g.edge_from(left, right).to(tail),
         g.edge_from(tail).to(g.end_node),
     )
@@ -155,11 +154,14 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     with fail_after(READINESS_WAIT_TIMEOUT):
         async with g.build().iter() as run:
             async for batch in run:
-                if isinstance(batch, EndMarker) or not any(task.node_id == tail.id for task in batch):
+                if isinstance(batch, EndMarker):
                     continue
-                join_outputs += 1
-                if join_outputs == 2:
-                    run.override_next(EndMarker('ended'))
+                if any(task.node_id in (left.id, right.id) for task in batch):
+                    run.override_next([task for task in batch if task.node_id not in (left.id, right.id)])
+                elif any(task.node_id == tail.id for task in batch):
+                    join_outputs += 1
+                    if join_outputs == 2:
+                        run.override_next(EndMarker('ended'))
             # A `tail` the end left running would finish once released, failing the asserts below.
             release.set()
             await anyio.lowlevel.checkpoint()
@@ -167,7 +169,7 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
 
     assert run.output == 'ended'
     assert resumed_after_end
-    assert cancelled == [[1]]
+    assert cancelled == [[]]
 
 
 async def test_map_non_iterable_raises_error():
