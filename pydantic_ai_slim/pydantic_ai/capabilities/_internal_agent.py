@@ -29,7 +29,7 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
     An uninstrumented parent gets settings that record nothing rather than none at all: an agent run without
     instrumentation settings shows Pydantic AI's first-run banner, which would then describe the internal agent
     instead of the agent the user wrote. A durable engine's worker doesn't carry the run's capabilities, so
-    there the internal agent follows the worker's own instrumentation (`Agent.instrument_all`), recording content
+    there the internal agent follows the worker agent's own instrumentation, recording content
     only if the run allowed it too: `ctx.trace_include_content`, which counts as `False` when the context doesn't
     carry it. A worker without instrumentation records nothing.
     """
@@ -55,20 +55,27 @@ def _uninstrumented() -> InstrumentationSettings:
 
 
 def _worker_instrumentation(ctx: DurableRunContext[Any]) -> list[AbstractCapability[Any]]:
-    """The worker's own instrumentation for an internal agent, with content only if the run allowed it."""
+    """The worker's own instrumentation for an internal agent, with content only if the run allowed it.
+
+    Resolved from the worker's agent the way the rest of a durable unit resolves it: an `Instrumentation`
+    capability on the agent, then `agent.instrument`, then `Agent.instrument_all()`.
+    """
     from pydantic_ai.agent import Agent
+    from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
-    default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
-    if default is False:
+    if ctx.agent is not None:
+        worker = agent_instrumentation_settings(ctx.agent)
+    else:
+        default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
+        worker = InstrumentationSettings() if default is True else default or None
+    if worker is None:
         return [Instrumentation(settings=_uninstrumented())]
     try:
         run_include_content = ctx.trace_include_content
     except UserError:  # a custom serializer that doesn't carry the field
         run_include_content = False
-    if default is True:
-        return [Instrumentation(settings=InstrumentationSettings(include_content=run_include_content))]
     # A shallow copy: the tracer and meters are shared, and `include_content` is read at use time.
-    settings = copy(default)
-    settings.include_content = default.include_content and run_include_content
+    settings = copy(worker)
+    settings.include_content = worker.include_content and run_include_content
     return [Instrumentation(settings=settings)]
