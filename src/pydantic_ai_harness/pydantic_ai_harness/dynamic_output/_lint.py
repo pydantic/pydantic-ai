@@ -37,6 +37,9 @@ class SchemaLintResult:
     warnings: tuple[str, ...] = ()
     """Non-blocking warnings returned to the model alongside generated code."""
 
+    normalized_json: str = ''
+    """Canonical JSON string produced during linting, ready for code generation."""
+
     @property
     def ok(self) -> bool:
         """Whether the schema passed all blocking checks."""
@@ -121,7 +124,8 @@ def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
         raise ImportError(_INSTALL_HINT) from exc
 
     try:
-        plain: object = json.loads(json.dumps(dict(schema), allow_nan=False))
+        normalized_json = json.dumps(dict(schema), allow_nan=False)
+        plain: object = json.loads(normalized_json)
     except (TypeError, ValueError, RecursionError) as exc:
         return SchemaLintResult(errors=(f'Schema is not valid JSON: {exc}',))
 
@@ -146,4 +150,4 @@ def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
         errors.append(f'Schema extension keywords are not allowed: {joined}.')
 
     warnings = _check_warnings(plain)
-    return SchemaLintResult(errors=tuple(errors), warnings=tuple(warnings))
+    return SchemaLintResult(errors=tuple(errors), warnings=tuple(warnings), normalized_json=normalized_json)

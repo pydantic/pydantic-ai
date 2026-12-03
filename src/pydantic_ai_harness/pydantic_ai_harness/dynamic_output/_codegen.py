@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
 import keyword
 import re
 from collections.abc import Mapping
@@ -577,8 +576,8 @@ def validate_generated_ast(source: str) -> None:
         _check_top_level_stmt(stmt, scope)
 
 
-def generate_pydantic_model(schema: Mapping[str, object], *, class_name: str) -> str:
-    """Compile `schema` into a Pydantic v2 Python module defining `class_name`.
+def generate_pydantic_model(schema_json: str, *, class_name: str) -> str:
+    """Compile normalized JSON Schema string `schema_json` into a Pydantic v2 Python module defining `class_name`.
 
     Uses a deterministic `datamodel-code-generator` preset with `untrusted_input=True`,
     Pydantic v2 `BaseModel`, Python 3.11+ typing syntax, `snake_case` field names with
@@ -595,11 +594,6 @@ def generate_pydantic_model(schema: Mapping[str, object], *, class_name: str) ->
         )
     except ImportError as exc:
         raise ImportError(_INSTALL_HINT) from exc
-
-    try:
-        schema_json = json.dumps(dict(schema), allow_nan=False)
-    except (TypeError, ValueError, RecursionError) as exc:  # pragma: no cover
-        raise OutputModelError(f'Schema is not valid JSON: {exc}') from exc
 
     try:
         generated = generate(

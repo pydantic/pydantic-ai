@@ -189,8 +189,8 @@ def load_model_from_source(
     return model_cls
 
 
-def load_model_type(directory: Path, module_file: str, class_name: str) -> type[BaseModel]:
-    """Load `class_name` from `module_file` under `directory`, caching by `(resolved_path, mtime_ns, size)`."""
+def read_module_source(directory: Path, module_file: str) -> tuple[str, tuple[int, int], str]:
+    """Read `module_file` under `directory`, returning `(resolved_path, (mtime_ns, size), source)`."""
     path = module_path(directory, module_file)
     try:
         resolved = path.resolve()
@@ -198,13 +198,7 @@ def load_model_type(directory: Path, module_file: str, class_name: str) -> type[
         source = resolved.read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError) as exc:
         raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
-
-    return load_model_from_source(
-        resolved_path=str(resolved),
-        source=source,
-        class_name=class_name,
-        stamp=(stat.st_mtime_ns, stat.st_size),
-    )
+    return str(resolved), (stat.st_mtime_ns, stat.st_size), source
 
 
 def _load_manifest(directory: Path, *, for_update: bool = False) -> _Manifest:
@@ -248,18 +242,24 @@ def _record_load_error(directory: Path, loaded: OutputModelRecord, digest: str |
                 return
 
 
-def load_record(store: OutputModelStore, record: OutputModelRecord) -> type[BaseModel]:
-    """Load `record` from `store`, recording or clearing `last_error` in `manifest.json`."""
+def load_record(store: OutputModelStore, record: OutputModelRecord) -> tuple[type[BaseModel], tuple[int, int]]:
+    """Load `record` from `store`, recording or clearing `last_error`, and return `(model_cls, (mtime_ns, size))`."""
     digest = _source_digest(store.directory, record)
     try:
-        model_cls = load_model_type(store.directory, record.module_file, record.class_name)
+        resolved_path, stamp, source = read_module_source(store.directory, record.module_file)
+        model_cls = load_model_from_source(
+            resolved_path=resolved_path,
+            source=source,
+            class_name=record.class_name,
+            stamp=stamp,
+        )
     except OutputModelError as exc:
         if record.last_error != str(exc):
             _record_load_error(store.directory, record, digest, str(exc))
         raise
     if record.last_error is not None:
         _record_load_error(store.directory, record, digest, None)
-    return model_cls
+    return model_cls, stamp
 
 
 def _source_digest(directory: Path, record: OutputModelRecord) -> str | None:
@@ -319,7 +319,7 @@ class OutputModelStore:
         if not lint.ok:
             raise OutputModelError('; '.join(lint.errors))
 
-        source = generate_pydantic_model(json_schema, class_name=desired_class)
+        source = generate_pydantic_model(lint.normalized_json, class_name=desired_class)
         _load_manifest(self.directory, for_update=True)
         self.directory.mkdir(parents=True, exist_ok=True)
 

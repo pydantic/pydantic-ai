@@ -32,6 +32,7 @@ from pydantic_ai_harness.dynamic_output._store import (
     load_model_from_source,
     load_record,
     module_path,
+    read_module_source,
 )
 from pydantic_ai_harness.dynamic_output._toolset import (
     DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY,
@@ -50,7 +51,7 @@ _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
 """Schema marker identifying `DynamicOutput.placeholder_output_type()` without relying on tool position."""
 
 _REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
-"""Metadata key placed on rewritten placeholder tool definitions, pinning `(module_file, class_name)`."""
+"""Metadata key placed on rewritten placeholder tool definitions, pinning `(module_file, class_name, mtime_ns, size)`."""
 
 _ACTIVE_OUTPUT_MODEL: ContextVar[tuple[type[BaseModel], bool] | None] = ContextVar(
     '_dynamic_output_active_model', default=None
@@ -109,6 +110,8 @@ class _ActiveOutputToolSpec(BaseModel):
 
     module_file: str
     class_name: str
+    mtime_ns: int
+    size: int
     description: str | None
     json_schema: dict[str, object]
 
@@ -140,7 +143,7 @@ def _is_placeholder_tool(tool_def: ToolDefinition) -> bool:
     return tool_def.parameters_json_schema.get(_PLACEHOLDER_SCHEMA_MARKER) is True
 
 
-def _target_from_output_context(output_context: OutputContext) -> tuple[str, str] | None:
+def _target_from_output_context(output_context: OutputContext) -> tuple[str, str, int, int] | None:
     tool_def = output_context.tool_def
     if tool_def is None or not tool_def.metadata:
         return None
@@ -149,8 +152,15 @@ def _target_from_output_context(output_context: OutputContext) -> tuple[str, str
         return None
     module_file = target.get('module_file')
     class_name = target.get('class_name')
-    assert isinstance(module_file, str) and isinstance(class_name, str)
-    return module_file, class_name
+    mtime_ns = target.get('mtime_ns')
+    size = target.get('size')
+    assert (
+        isinstance(module_file, str)
+        and isinstance(class_name, str)
+        and isinstance(mtime_ns, int)
+        and isinstance(size, int)
+    )
+    return module_file, class_name, mtime_ns, size
 
 
 @dataclass
@@ -223,10 +233,10 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     _run_initialized: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has captured its starting active record from `manifest.json`."""
 
-    _validated_models: dict[tuple[str, str], type[BaseModel]] = field(
-        default_factory=dict[tuple[str, str], type[BaseModel]], init=False, repr=False, compare=False
+    _validated_models: dict[tuple[str, str, int, int], type[BaseModel]] = field(
+        default_factory=dict[tuple[str, str, int, int], type[BaseModel]], init=False, repr=False, compare=False
     )
-    """Per-run cache of `(module_file, class_name)` already authority-checked and loaded for output validation."""
+    """Per-run cache of `(module_file, class_name, mtime_ns, size)` already checked and loaded for output validation."""
 
     @staticmethod
     def placeholder_output_type(*, name: str | None = None) -> ToolOutput[BaseModel]:
@@ -270,7 +280,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if record is None:
             return None
         await self._check_module_path(ws, record.module_file)
-        return await anyio.to_thread.run_sync(load_record, self.store, record, abandon_on_cancel=True)
+        model_cls, _ = await anyio.to_thread.run_sync(load_record, self.store, record, abandon_on_cancel=True)
+        return model_cls
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Check optional dependencies and workspace trust boundary before the run starts."""
@@ -391,6 +402,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             _REWRITTEN_OUTPUT_METADATA_KEY: {
                 'module_file': spec.module_file,
                 'class_name': spec.class_name,
+                'mtime_ns': spec.mtime_ns,
+                'size': spec.size,
             },
         }
         return replace(
@@ -461,17 +474,11 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return await anyio.to_thread.run_sync(self._snapshot_module_source, module_file, abandon_on_cancel=True)
 
     def _snapshot_module_source(self, module_file: str) -> _ModuleSourceSnapshot:
-        path = module_path(Path(self.directory), module_file)
-        try:
-            resolved = path.resolve()
-            stat = resolved.stat()
-            source = resolved.read_text(encoding='utf-8')
-        except (OSError, UnicodeDecodeError) as exc:  # pragma: no cover
-            raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
+        resolved_path, (mtime_ns, size), source = read_module_source(Path(self.directory), module_file)
         return _ModuleSourceSnapshot(
-            resolved_path=str(resolved),
-            mtime_ns=stat.st_mtime_ns,
-            size=stat.st_size,
+            resolved_path=resolved_path,
+            mtime_ns=mtime_ns,
+            size=size,
             source=source,
         )
 
@@ -484,13 +491,15 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return await anyio.to_thread.run_sync(self._read_output_schema, record, abandon_on_cancel=True)
 
     def _read_output_schema(self, record: OutputModelRecord) -> _ActiveOutputToolSpec:
-        model_cls = load_record(self.store, record)
+        model_cls, (mtime_ns, size) = load_record(self.store, record)
         schema: dict[str, object] = dict(model_cls.model_json_schema(by_alias=False))
         raw_description = schema.pop('description', None)
         description = raw_description.strip() if isinstance(raw_description, str) and raw_description.strip() else None
         return _ActiveOutputToolSpec(
             module_file=record.module_file,
             class_name=record.class_name,
+            mtime_ns=mtime_ns,
+            size=size,
             description=description,
             json_schema=schema,
         )

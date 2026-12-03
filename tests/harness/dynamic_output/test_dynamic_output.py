@@ -1189,6 +1189,51 @@ class TestDynamicOutput:
         # prepare_output_tools and once on the first wrap_output_validate, then cached for later chunks.
         assert module_realpath_calls == 4
 
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_mid_run_hand_edit_invalidates_validation_cache(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        module_file = store_dir / 'grading.v1.py'
+
+        def _hand_edit() -> None:
+            edited = module_file.read_text(encoding='utf-8') + '\n    bonus: int\n'
+            module_file.write_text(edited, encoding='utf-8')
+            stat = module_file.stat()
+            os.utime(module_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+        class _EditOnValidationError(AbstractCapability[object]):
+            async def on_output_validate_error(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: str | dict[str, object],
+                error: ValidationError | ModelRetry,
+            ) -> BaseModel:
+                await anyio.to_thread.run_sync(_hand_edit)
+                raise error
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            out_tool = info.output_tools[0]
+            props = out_tool.parameters_json_schema.get('properties')
+            assert isinstance(props, dict)
+            if step == 0:
+                assert 'bonus' not in props
+                # Out-of-range grade triggers validation error after populating _validated_models for v1's initial stamp.
+                return ModelResponse(parts=[ToolCallPart(out_tool.name, {'student_name': 'Ada', 'grade': 99})])
+            assert 'bonus' in props
+            return ModelResponse(parts=[ToolCallPart(out_tool.name, {'student_name': 'Ada', 'grade': 8, 'bonus': 5})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), _EditOnValidationError(), DynamicOutput(directory=store_dir)],
+            output_type=DynamicOutput.placeholder_output_type(),
+        )
+        result = await agent.run('submit after mid-run hand-edit')
+        assert isinstance(result.output, BaseModel)
+        assert result.output.model_dump() == {'student_name': 'Ada', 'grade': 8, 'bonus': 5}
+
     async def test_guidance_and_serialization_and_tool_approval(self, tmp_path: Path) -> None:
         assert DynamicOutput.get_serialization_name() is None
         default_cap = DynamicOutput[object](directory=tmp_path)
