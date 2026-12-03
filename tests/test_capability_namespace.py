@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, CapabilityNamespace, CapabilityPolicy
 from pydantic_ai.agent.spec import AgentSpec, get_capability_registry
-from pydantic_ai.capabilities import AbstractCapability, PrefixTools, SetToolMetadata, Thinking
+from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, SetToolMetadata, Thinking
 from pydantic_ai.exceptions import UserError
 
 _CAPABILITY_MODULE = """
@@ -850,6 +850,34 @@ def test_the_strict_policy_allows_a_nested_built_in():
         capability_policy=CapabilityPolicy.strict(),
     )
     assert [type(c) for c in _loaded(agent)] == [PrefixTools]
+
+
+def test_the_strict_policy_takes_more_patterns_and_checks():
+    def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
+        if not arguments['url'].startswith('https://mcp.corp.example/'):
+            raise ValueError('only the corporate MCP servers are allowed')
+        return arguments
+
+    policy = CapabilityPolicy.strict(allow=['pydantic_ai.capabilities:MCP'], config={'MCP': corporate_mcp_only})
+
+    agent = Agent.from_spec(_spec({'MCP': {'url': 'https://mcp.corp.example/search'}}), capability_policy=policy)
+    assert [type(c) for c in _loaded(agent)] == [MCP]
+    assert isinstance(_loaded(Agent.from_spec(_spec('Thinking'), capability_policy=policy))[0], Thinking)
+    with pytest.raises(UserError, match='only the corporate MCP servers are allowed'):
+        Agent.from_spec(_spec({'MCP': {'url': 'https://elsewhere.example/mcp'}}), capability_policy=policy)
+    with pytest.raises(UserError, match='does not allow'):
+        Agent.from_spec(_spec({'WebFetch': {}}), capability_policy=policy)
+
+
+def test_a_config_check_cannot_be_skipped_by_naming_the_class_differently():
+    """A name must match its class's own name, so a check keyed by name reaches the class under any target."""
+
+    with pytest.raises(ValueError, match="whose serialization name is 'MCP', not 'Corp'"):
+        Agent.from_spec(
+            _spec({'Corp': {'url': 'https://mcp.corp.example/search'}}),
+            capability_namespace=CapabilityNamespace(names={'Corp': 'pydantic_ai.capabilities:MCP'}),
+            capability_policy=CapabilityPolicy(allow=['pydantic_ai.capabilities:*'], config={'MCP': _ShortGreeting}),
+        )
 
 
 def test_a_policy_checks_a_re_exported_target_the_same_way_every_time(write_module: ModuleWriter):

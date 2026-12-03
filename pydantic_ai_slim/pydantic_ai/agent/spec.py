@@ -35,7 +35,7 @@ from pydantic_ai.template import TemplateStr
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
-__all__ = ['CapabilityNamespace', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
+__all__ = ['CapabilityNamespace', 'CapabilityPolicy', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
 
 DEFAULT_SCHEMA_PATH_TEMPLATE = './{stem}_schema.json'
 """Default template for schema file paths, where {stem} is replaced with the spec filename stem."""
@@ -358,20 +358,31 @@ class CapabilityPolicy:
     as a dict of keyword arguments and returns the ones to use, or raises a `ValueError` or `TypeError` to
     refuse them. Arguments given positionally are passed by the names of the capability's `from_spec`
     parameters. A checked capability's arguments can't be `{{ ... }}` templates, which render per run,
-    after the check."""
+    after the check. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP`
+    whichever target it's loaded from."""
 
     @classmethod
-    def strict(cls) -> CapabilityPolicy:
+    def strict(
+        cls, *, allow: Sequence[str] = (), config: Mapping[str, CapabilityArgumentCheck] | None = None
+    ) -> CapabilityPolicy:
         """A policy for specs from callers you don't trust: built-in capabilities that only shape the model's requests.
 
         It allows the built-ins that can't pick a model, a network endpoint or a way onto this machine, and
         nothing else. That leaves out `MCP`, `NativeTool` and `WebFetch`, which connect to what the spec names;
         `ModelFallback`, `FileUnderstanding`, `ImageGeneration` and `XSearch`, which take the models to call;
         `LocalWorkspace` and `WindowsWorkspace`, which run commands here; and `Instrumentation`, which decides
-        where traces go. A built-in added later isn't allowed until it's added here. To let such specs use
-        `MCP`, allow it with a [`config`][pydantic_ai.agent.CapabilityPolicy.config] check of the servers you trust.
+        where traces go. A built-in added later isn't allowed until it's added here.
+
+        Args:
+            allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
+                together with a `config` check of the servers you trust.
+            config: Checks for the arguments of capabilities, as in
+                [`config`][pydantic_ai.agent.CapabilityPolicy.config].
         """
-        return cls(allow=[f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS])
+        return cls(
+            allow=[*(f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS), *allow],
+            config=config or {},
+        )
 
 
 def _admit(policy: CapabilityPolicy, name: str, target: str) -> None:
