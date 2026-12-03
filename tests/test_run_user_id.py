@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, _run_user
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
+
+from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
 
 def _recording_agent(seen: list[str | None]) -> Agent[None, str]:
@@ -253,3 +260,40 @@ async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_ru
 
     # The hook fires once per run, as the run's own user whichever opened last or finished first.
     assert sorted(seen, key=str) == ['alice', 'bob']
+
+
+class _UserRecordingContinuationModel(ScriptedContinuationModel):
+    """Records the `user_id` a run started while each streamed segment opens would inherit."""
+
+    def __init__(self, segments: list[StreamSegment]) -> None:
+        super().__init__(segments=segments)
+        self.seen: list[str | None] = []
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        self.seen.append(_run_user.resolve_user_id(None))
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as sr:
+            yield sr
+
+
+async def test_streamed_continuation_segments_open_as_the_runs_user():
+    # Later segments open lazily while the caller iterates the stream, outside any node binding.
+    model = _UserRecordingContinuationModel(
+        [
+            StreamSegment(['a'], 'suspended', 'r1', input_tokens=1, output_tokens=1),
+            StreamSegment(['b'], 'complete', 'r1', input_tokens=1, output_tokens=1),
+        ]
+    )
+    agent = Agent(model)
+
+    async with agent.run_stream('hi', user_id='u-1') as result:
+        await result.get_output()
+
+    assert model.seen == ['u-1', 'u-1']
+    assert _run_user.resolve_user_id(None) is None
