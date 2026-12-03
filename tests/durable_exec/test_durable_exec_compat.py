@@ -1404,6 +1404,60 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
     assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
 
 
+async def test_tool_return_non_list_content_plain_matches_durable() -> None:
+    """A journal round trip preserves a single dict so the plain-path `ValueError` remains unchanged."""
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=cast(Any, {'x': 1}))
+
+    async def run(*capabilities: AbstractCapability[Any]) -> ValueError:
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([tool], id='functions')],
+            capabilities=list(capabilities),
+        )
+        with pytest.raises(ValueError) as exc_info:
+            await agent.run('go')
+        return exc_info.value
+
+    plain = await run()
+    durable = await run(JournalDurability())
+
+    assert type(durable) is type(plain) is ValueError
+    assert str(durable) == str(plain)
+    assert str(plain).startswith(
+        '`UserPromptPart.content` must be a `str` or a sequence of `UserContent` items, got `dict`.'
+    )
+
+
+async def test_tool_return_bytes_content_plain_matches_durable() -> None:
+    """A journal round trip preserves raw bytes so the plain-path `ValueError` remains unchanged."""
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=cast(Any, b'ab'))
+
+    async def run(*capabilities: AbstractCapability[Any]) -> ValueError:
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([tool], id='functions')],
+            capabilities=list(capabilities),
+        )
+        with pytest.raises(ValueError) as exc_info:
+            await agent.run('go')
+        return exc_info.value
+
+    plain = await run()
+    durable = await run(JournalDurability())
+
+    assert type(durable) is type(plain) is ValueError
+    assert str(durable) == str(plain)
+    assert str(plain).startswith(
+        '`UserPromptPart.content` must be a `str` or a sequence of `UserContent` items, got `bytes`.'
+    )
+
+
 async def test_valid_tool_return_content_payload_is_unchanged() -> None:
     """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before raw items were kept.
 
