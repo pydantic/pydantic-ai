@@ -346,6 +346,7 @@ class TestDriveModels:
         chrome.driver_op_handler = _page()
         toolset = CDPBrowserToolset[None](driver=CDPDriver(choice_model(['type_2', 'done'])))
         ctx = RunContext[None](deps=None, model=_RealtimeModel(), usage=RunUsage())
+        assert ctx.model.model_id == 'test:realtime'
         async with toolset:
             report = await toolset.drive(ctx, 'Search for shoes')
         assert 'Type into "Search" failed: no language model available to compose text' in report

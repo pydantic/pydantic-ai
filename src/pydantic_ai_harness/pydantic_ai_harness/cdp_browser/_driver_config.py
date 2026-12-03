@@ -8,7 +8,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 
 DriverModel = Model | KnownModelName | str
-"""A model accepted by `CDPDriver`: an instance or a `provider:model` name."""
+"""A model `CDPDriver` accepts: an instance or a `provider:model` name. Internal; the fields spell the union out."""
 
 DEFAULT_MAX_STEPS = 15
 MIN_STEPS = 1
@@ -51,15 +51,15 @@ class CDPDriver:
     `CDPDriver(...)` instance to override the text/tiebreak models or step limits.
     """
 
-    model: DriverModel
+    model: Model | KnownModelName | str
     """The decision model that picks the next browser action at each step."""
 
     _: KW_ONLY
 
-    text_model: DriverModel | None = None
+    text_model: Model | KnownModelName | str | None = None
     """Language model used to write text into form fields. Defaults to the outer run's model."""
 
-    tiebreak_model: DriverModel | None = None
+    tiebreak_model: Model | KnownModelName | str | None = None
     """Language model used to break close ties when the decision model is uncertain.
 
     Defaults to `text_model`, then the outer run's model.

@@ -70,25 +70,13 @@ class TestOverlay:
         chrome.overlay_reports = [
             {'name': 'someOtherBinding', 'payload': json.dumps({'cursor': [1, 2]})},
             {'name': OVERLAY_BINDING, 'payload': 'not json'},
+            {'name': OVERLAY_BINDING, 'payload': json.dumps({})},
             {'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': 'top left'})},
         ]
         chrome.overlay_cursor = 'nowhere'
         await _run([CLICK], [NAVIGATE])
         # No cursor was ever reported, so a navigation has none to put back.
         assert 'place' not in chrome.overlay_ops
-
-    @pytest.mark.parametrize('cursor', [[3, 4], None], ids=['cursor', 'no-cursor'])
-    async def test_a_command_waits_for_a_staged_click_to_land(
-        self, chrome: FakeChrome, cursor: list[int] | None
-    ) -> None:
-        # Staged for 300 ms on `arm`, and landed when the page is disarmed: the wait ends on the page's report, not
-        # on the clock.
-        chrome.overlay_reports = [{'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': cursor, 'eta': 300})}]
-        chrome.overlay_reports_on_disarm = [{'name': OVERLAY_BINDING, 'payload': json.dumps({'eta': 0})}]
-        chrome.overlay_cursor = None
-        await _run([EVALUATE])
-        # The cursor is put back where the page last reported it, once the click has landed.
-        assert ('place' in chrome.overlay_ops) == (cursor is not None)
 
     async def test_an_overlay_that_does_not_answer_in_time_is_no_longer_waited_on(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch

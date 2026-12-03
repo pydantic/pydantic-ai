@@ -23,10 +23,9 @@ from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPError, CDP
 OVERLAY_JS = Path(__file__).with_name('_overlay.js').read_text(encoding='utf-8')
 BINDING = '__agentOverlayShown'
 CALL_TIMEOUT = 0.5
-STAGED_GRACE = 1.5
 DRIVER_OVERLAY_DELAY = 0.2
 OVERLAY_DELAY = 0.4
-"""Seconds each interaction is shown before it takes effect, unless `OverlaySession` is given `delay`."""
+"""Seconds each interaction is shown before it takes effect."""
 
 _T = TypeVar('_T')
 
@@ -41,8 +40,6 @@ class _Shown(BaseModel):
     """What the overlay in the page reports through `BINDING` once it has shown an interaction."""
 
     cursor: Point | None = None
-    eta: float = 0
-    """Milliseconds until a staged click lands, or 0 when nothing is staged."""
 
 
 def _as_point(value: object) -> Point | None:
@@ -54,24 +51,15 @@ def _as_point(value: object) -> Point | None:
 
 
 class OverlaySession(CDPSession):
-    """A `CDPSession` that shows the agent's interactions on the page.
+    """A `CDPSession` that shows the agent's interactions on the page, each for `OVERLAY_DELAY` seconds."""
 
-    `cursor` and `box` turn on the moving dot and the labelled box. `delay` is the seconds each interaction is shown
-    before it takes effect; with 0 nothing waits and clicks aren't staged, so only what has just happened is shown.
-    """
-
-    def __init__(
-        self, session: CDPSession, *, cursor: bool = True, box: bool = True, delay: float | None = None
-    ) -> None:
+    def __init__(self, session: CDPSession) -> None:
         super().__init__(session.client, session.session_id)
-        self._delay: float = OVERLAY_DELAY if delay is None else delay
-        config = {'cursor': cursor, 'box': box, 'delay': self._delay * 1000}
-        self._source = f'{OVERLAY_JS}({json.dumps(config)})'
+        self._delay: float = OVERLAY_DELAY
+        self._source = f'{OVERLAY_JS}({json.dumps({"delay": self._delay * 1000})})'
         self._armed = 0
         self._cursor: Point | None = None
         self._shown_at = 0.0
-        self._staged_until = 0.0
-        self._nothing_staged = anyio.Event()
         self._stuck = False
         self._calls: set[asyncio.Task[object]] = set()
         self._input_lock = anyio.Lock()
@@ -127,12 +115,7 @@ class OverlaySession(CDPSession):
         """Send a command that can interact with the page, with the overlay showing what it does."""
         started = time.monotonic()
         self._armed += 1
-        arm: tuple[object, ...] = (
-            'arm',
-            False,
-            method == 'Input.dispatchMouseEvent',
-            *(self._cursor or ()),
-        )
+        arm: tuple[object, ...] = ('arm', method == 'Input.dispatchMouseEvent', *(self._cursor or ()))
         try:
             # Awaited, so the page's report of what it showed is in before the command runs and the pause below is
             # measured from this command's interaction rather than an earlier one.
@@ -147,33 +130,21 @@ class OverlaySession(CDPSession):
         if real_input:
             return result
         now = time.monotonic()
-        if self._staged_until > now:
-            with anyio.move_on_after(self._staged_until - now + STAGED_GRACE):
-                await self._nothing_staged.wait()
-            if self._cursor:
-                await self._post('place', *self._cursor)
-        elif self._shown_at >= started and (wait := self._delay - (now - self._shown_at)) > 0:
+        if self._shown_at >= started and (wait := self._delay - (now - self._shown_at)) > 0:
             await anyio.sleep(wait)
         return result
 
     async def _on_binding(self, session_id: str | None, params: dict[str, object]) -> None:
-        """Note what the page has shown, and when a staged click will land, so commands wait for it."""
+        """Note what the page has shown and when, so the command that showed it can be paced."""
         if session_id != self.session_id or params.get('name') != BINDING:
             return
         try:
             shown = _Shown.model_validate_json(str(params.get('payload')))
         except ValidationError:
             return
-        now = time.monotonic()
         if shown.cursor is not None:
             self._cursor = shown.cursor
-        self._shown_at = now
-        if shown.eta > 0:
-            self._staged_until = now + shown.eta / 1000
-            self._nothing_staged = anyio.Event()
-        else:
-            self._staged_until = 0.0
-            self._nothing_staged.set()
+        self._shown_at = time.monotonic()
 
     async def _announce(self, method: str, params: dict[str, object]) -> None:
         """Show where a command is about to act, and give the person watching `delay` seconds to see it."""

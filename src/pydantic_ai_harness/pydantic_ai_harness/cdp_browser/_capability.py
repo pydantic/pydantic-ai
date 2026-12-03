@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING, ClassVar
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver, DriverModel
+from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
 from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
 
 if TYPE_CHECKING:
@@ -111,7 +112,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     each interaction waits briefly so it can be seen.
     """
 
-    driver: CDPDriver | DriverModel | None = None
+    driver: CDPDriver | Model | KnownModelName | str | None = None
     """A decision model that drives the page toward a goal, adding the `drive` tool next to `browser_cdp`.
 
     Pass a model or model name for the defaults, or a `CDPDriver` to set the text and tiebreak models or the step

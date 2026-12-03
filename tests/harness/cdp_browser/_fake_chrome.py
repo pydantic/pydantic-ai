@@ -119,7 +119,7 @@ class FakeChrome:
     overlay_ops: list[str] = field(default_factory=list[str])
     """Every call into the page's overlay, by op."""
     overlay_reports: list[dict[str, object]] = field(
-        default_factory=lambda: [{'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': [12.0, 34.0], 'eta': 0})}]
+        default_factory=lambda: [{'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': [12.0, 34.0]})}]
     )
     """`Runtime.bindingCalled` params the overlay sends after it shows an interaction (`arm` or `place`)."""
     overlay_cursor: object = field(default_factory=lambda: [12.0, 34.0])
@@ -128,8 +128,6 @@ class FakeChrome:
     """Overlay ops answered with a protocol error, as when a navigation destroys the page mid-call."""
     hanging_overlay_ops: set[str] = field(default_factory=set[str])
     """Overlay ops never answered, as when the page's main thread is busy."""
-    overlay_reports_on_disarm: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
-    """`Runtime.bindingCalled` params the overlay sends when it is disarmed, as when a staged click lands."""
     overlay_at_answer: object = None
     """What the overlay answers to `at`: truthy when it shows the point and asks for the pause before the action."""
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
@@ -348,9 +346,6 @@ class FakeChrome:
             return
         if op in ('arm', 'place'):
             for report in self.overlay_reports:
-                await self._event('Runtime.bindingCalled', report, session_id)
-        if op == 'disarm':
-            for report in self.overlay_reports_on_disarm:
                 await self._event('Runtime.bindingCalled', report, session_id)
         value = self.overlay_cursor if op == 'disarm' else self.overlay_at_answer if op == 'at' else None
         await self._reply(message, {'result': {'type': 'object', 'value': value}})
