@@ -163,7 +163,9 @@ constraint-dependencies = [
     "python-multipart>=0.0.31",
     "pyjwt>=2.15.0",
     "torch>=2.13.0",
-    "transformers>=5.5.0",
+    # GHSA-x9r9-c232-4q39's affected range ends at 5.8.1, but its fix
+    # (huggingface/transformers#48620) first shipped in 5.17.0.
+    "transformers>=5.17.0",
     "mcp>=1.30.0",
     "apprise>=1.11.0",
     "pymongo>=4.18.2",
@@ -386,6 +388,7 @@ include = [
     ".github/scripts/test_lint_exemptions.py",
     ".github/scripts/test_ci_content_classifier.py",
     ".github/scripts/test_ci_matrix.py",
+    ".github/scripts/test_harness_integration_paths.py",
     ".github/scripts/test_gh_aw_engine_pin_bump.py",
     ".github/scripts/test_clai2_web_bundle.py",
     ".github/scripts/douwebot_usage_limit.py",

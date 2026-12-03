@@ -49,6 +49,13 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
+from tests.harness._recording_durability import RecordingDurability
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -1052,11 +1059,36 @@ class TestPeers:
 
             durability = PrefectDurability()
         network = ScriptedNetwork([])
-        with pytest.raises(UserError, match='Peers does not support durable execution'):
+        with pytest.raises(
+            UserError,
+            match=r'`Peers` does not support durable execution with \w+: inbox reads and peer sends are not recorded',
+        ):
             Agent(
                 text_model(), name='peers', deps_type=object, capabilities=[Peers[object](network=network), durability]
             )
         assert network.sent == []
+
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(TestModel(), name='peers_legacy', capabilities=[Peers(InMemoryPeerNetwork())])
+        engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`Peers` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
+                'wrap an agent '
+                'that uses it: inbox reads and peer sends are not recorded, so a replay could deliver different '
+                'messages'
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
+
+    def test_a_refused_durable_agent_leaves_its_network_handle_free(self) -> None:
+        """The agent refuses `Peers` before it binds, so it never joins the network."""
+        network = InMemoryPeerNetwork()
+        with pytest.raises(UserError, match='`Peers` does not support durable execution'):
+            Agent(TestModel(), name='peers', capabilities=[Peers(network), RecordingDurability()])
+        Agent(TestModel(), name='peers', capabilities=[Peers(network)])
 
     async def test_accepting_flag_controls_new_messages_without_discarding_pending(self) -> None:
         inbox = LocalPeerInbox(accepting=False)
