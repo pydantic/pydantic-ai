@@ -433,7 +433,7 @@ print(result.response.provider_details['scores'])
 
 #### The position as a `float`
 
-A rubric field typed `int` gets the nearest level, and a field typed `Annotated[float, MyRubric]`, where `MyRubric` is a [`Rubric()`][pydantic_ai.output.Rubric], gets the position itself: `1.5` where the `int` field gets `2`. Use it where the position matters more than the level, such as a threshold or a sort within one level. Plain `Annotated[float, Field(ge=0, le=1)]` is still a probability; it is the rubric that makes the `float` a position. The position is in the field's own numbers, so a rubric numbered from 1 gives a position between 1 and 3. The levels are the field's `minimum` and `maximum`, so a value outside them fails validation, and `provider_details['scores']` and `['probabilities']` are the same as for the `int` field.
+A rubric field typed `int` gets the nearest level, and a field typed `Annotated[float, MyRubric]`, where `MyRubric` is a [`Rubric()`][pydantic_ai.output.Rubric], gets the position itself: `1.5` where the `int` field gets `2`. Use it where the position matters more than the level, such as a threshold or a sort within one level. Plain `Annotated[float, Field(ge=0, le=1)]` is still a probability; it is the rubric that makes the `float` a position. The position is in the field's own numbers, so a rubric numbered from 1 gives a position between 1 and 3. The lowest and highest levels are the field's `minimum` and `maximum`, so a value outside them fails validation, and `provider_details['scores']` and `['probabilities']` are the same as for the `int` field.
 
 ```python {title="rubric_position.py"}
 from typing import Annotated
