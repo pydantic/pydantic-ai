@@ -101,6 +101,11 @@ class _ModelDeps(BaseModel):
     tenant: str
 
 
+@dataclass
+class _ProgressEvent(CustomEvent, name='azure_durable_task_progress'):
+    done: int
+
+
 class TestAzureDurableTaskDurability:
     @pytest.mark.parametrize('decision', ['approve', 'deny', 'retry', 'case-sensitive'])
     def test_deferred_calls_resume_after_external_event(self, durable_worker: InMemoryWorker, decision: str) -> None:
@@ -1370,20 +1375,23 @@ def test_unbound_capability_cannot_register() -> None:
         AzureDurableTaskDurability().get_durable_operation_backend()
 
 
-def test_activity_cannot_emit_live_events(durable_worker: InMemoryWorker) -> None:
-    @dataclass
-    class DurableTaskProgressEvent(CustomEvent):
-        done: int
-
+def test_tool_activity_events_are_carried_to_the_run(durable_worker: InMemoryWorker) -> None:
+    """A tool's activity result carries what it emits, and the orchestrator emits it into the run's event stream."""
     agent = Agent(TestModel(), name='emit', capabilities=[AzureDurableTaskDurability()])
+    observed: list[tuple[int, str | None]] = []
 
     @agent.tool
     async def emit(ctx: RunContext[object]) -> None:
-        await ctx.emit(DurableTaskProgressEvent(done=1))
+        await ctx.emit(_ProgressEvent(done=1))
+
+    @agent.on_event(_ProgressEvent)
+    async def record(ctx: RunContext[object], event: _ProgressEvent) -> None:
+        observed.append((event.done, event.tool_name))
 
     with registered_agent(durable_worker, agent):
-        with pytest.raises(OrchestrationFailedError, match='Emitting events from a tool'):
-            run_agent(durable_worker, agent, 'Hi', deps=None)
+        run_agent(durable_worker, agent, 'Hi', deps=None)
+    # The orchestrator, and so its listeners, re-run on every replay.
+    assert set(observed) == {(1, 'emit')}
 
 
 def test_same_tool_calls_keep_replay_identity_when_completion_order_changes(durable_worker: InMemoryWorker) -> None:
