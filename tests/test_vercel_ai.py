@@ -13038,6 +13038,9 @@ async def test_adapter_roundtrip_preserves_file_vendor_metadata():
     `ImageUrl`/`AudioUrl`/`VideoUrl`/`DocumentUrl`/`BinaryContent` because the
     `FileUIPart` was built without `provider_metadata`, even though the adjacent
     `UploadedFile` branch already round-tripped it.
+
+    Restoring `vendor_metadata` onto a data-URI image must also leave the image without an identifier
+    of its own, so `replace(data=...)` computes the new content hash.
     """
     messages = [
         ModelRequest(
@@ -13148,7 +13151,7 @@ async def test_adapter_roundtrip_preserves_file_vendor_metadata():
             )
         ]
     )
-    # Restoring `vendor_metadata` must not store the content hash as an identifier of its own.
+    # The restore passes the computed hash as `identifier`; it must not be stored as an identifier of its own.
     loaded_content = message_part(loaded, UserPromptPart).content
     assert isinstance(loaded_content, list)
     loaded_image = loaded_content[-1]

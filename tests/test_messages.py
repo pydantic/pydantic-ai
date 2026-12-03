@@ -1585,9 +1585,7 @@ def test_binary_content_from_path(tmp_path: Path):
     test_jpg_file = tmp_path / 'test.jpg'
     test_jpg_file.write_bytes(b'\xff\xd8\xff\xe0' + b'0' * 100)  # minimal JPEG header + padding
     binary_content = BinaryContent.from_path(test_jpg_file)
-    assert binary_content == snapshot(
-        BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg', _identifier='bc8d49')
-    )
+    assert binary_content == snapshot(BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg'))
 
     # test yaml file
     test_yaml_file = tmp_path / 'config.yaml'
