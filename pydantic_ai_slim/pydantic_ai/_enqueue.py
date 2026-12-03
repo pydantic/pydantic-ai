@@ -19,6 +19,7 @@ from ._utils import fill_run_metadata
 from ._uuid import uuid7
 from .exceptions import ModelRetry, UserError
 from .messages import (
+    _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     Authority,
     BinaryContent,
     CapabilityLoadDeltaPart,
@@ -239,9 +240,10 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
     An allowlist, so a part type added later is refused until it's decided how it reads below the application's voice: a
     capability part is lowered when it's stamped, a system prompt becomes an instruction at `ceiling`, user text at
     `'none'` becomes data, retry feedback becomes the capability's own text (user text at `'user'`, data at `'none'`),
-    and a plain tool return is tool output whatever its sender. Anything else is refused, such as the framework's
-    records of the run's own state, which the model reads in the application's voice, a summary standing in for earlier
-    history, a typed tool return the framework acts on, and speech below `'user'`.
+    and a plain tool return is tool output whatever its sender (as are the fields of a typed one a hook received that
+    its kind declares no shape for, which `hold_added_messages` lets through). Anything else is refused, such as the
+    framework's records of the run's own state, which the model reads in the application's voice, a summary standing in
+    for earlier history, a typed tool return the framework acts on, and speech below `'user'`.
     """
     if ceiling == 'operator':
         return part
@@ -901,8 +903,9 @@ def hold_added_messages(
     A part or response counts as added when it's a new one equal to none the hook received, or one it received and
     changed in place, so a hook that copies the history or only removes from it adds nothing. Each added request part
     is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
-    received had, raises `UserError`. Held in place, so the history the deprecated mirroring already appended them to
-    is held too.
+    received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
+    declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
+    place, so the history the deprecated mirroring already appended them to is held too.
     """
     added = _Added(snapshot)
     for message in messages:
@@ -917,7 +920,10 @@ def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, 
 
     The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
     """
-    parts = [held_part(part, capability_id, ceiling) if added(part) else part for part in request.parts]
+    parts = [
+        held_part(part, capability_id, ceiling) if added(part) and not added.only_changed_plain_fields(part) else part
+        for part in request.parts
+    ]
     if any(new is not old for new, old in zip(parts, request.parts)):
         request.parts = parts
 
@@ -963,6 +969,38 @@ class _Added:
         if said is _NOT_RECEIVED:
             return not any(says_the_same(item, old) for old in self._snapshot.copies.get(_fingerprint(item), ()))
         return not says_the_same(item, said)
+
+    def only_changed_plain_fields(self, part: ModelRequestPart) -> bool:
+        """Whether `part` is a typed tool return the hook received that only changed fields its kind declares no shape for.
+
+        Those are `content` if the kind declares no content shape and `metadata` if it declares no metadata shape: the
+        framework doesn't act on them, so they're tool output whoever writes them, as a plain `ToolReturnPart`'s are. A
+        hook that changed the type or any other field, or one the kind does declare a shape for, isn't covered.
+        """
+        if not isinstance(part, ToolReturnPart) or type(part) is ToolReturnPart or part.tool_kind is None:
+            return False
+        kind = _TOOL_KINDS.get(part.tool_kind)
+        original = self._received_original(part)
+        if kind is None or original is None:
+            return False
+        if kind.metadata is not None and part.metadata != original.metadata:
+            return False
+        rebuilt = replace(part, content=original.content) if kind.content is None else part
+        return says_the_same(rebuilt, original)
+
+    def _received_original(self, part: ToolReturnPart) -> ToolReturnPart | None:
+        """What `part`, a typed tool return, said when the hook received it: itself edited in place, or its rebuild."""
+        said = self._snapshot.said.get(id(part), _NOT_RECEIVED)
+        if isinstance(said, ToolReturnPart):
+            return said
+        candidates = (
+            old
+            for key, olds in self._snapshot.copies.items()
+            if key[0] is type(part)
+            for old in olds
+            if isinstance(old, ToolReturnPart) and old.tool_call_id == part.tool_call_id
+        )
+        return next(candidates, None)
 
 
 def held_part(part: ModelRequestPart, capability_id: str, ceiling: Authority) -> ModelRequestPart:

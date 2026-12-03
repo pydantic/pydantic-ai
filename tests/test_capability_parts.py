@@ -84,6 +84,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolKind,
     ToolResultSource,
     ToolReturn,
     ToolReturnPart,
@@ -3015,6 +3016,89 @@ def test_a_capability_below_operator_cannot_edit_a_typed_tool_return_in_place() 
     agent = Agent(model, capabilities=[_DiscoversATool(id='plugin').with_authority('none')])
     with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `ToolSearchReturnPart`"):
         agent.run_sync('Run the tests.', message_history=history)
+
+
+_CLEARABLE_KIND = ToolKind('test_parts', 'clearable')
+"""A kind that declares no shape for its tool's result or metadata, like `read_file`'s."""
+
+
+class _ClearableReturnPart(ToolReturnPart, kind=_CLEARABLE_KIND): ...
+
+
+_ClearEdit = Literal['in_place', 'rebuilt', 'tool_name', 'new_return']
+
+
+@dataclass
+class _ClearsAReturn(AbstractCapability[Any]):
+    """Clears a typed return it received in `before_model_request`, as compaction does, or changes it as `edit` names."""
+
+    edit: _ClearEdit
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for message in request_context.messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for index, part in enumerate(list(message.parts)):
+                if not isinstance(part, _ClearableReturnPart):
+                    continue
+                if self.edit == 'in_place':
+                    part.content = '[cleared]'
+                    part.metadata = {**part.metadata, 'cleared': True}
+                elif self.edit == 'rebuilt':
+                    message.parts[index] = replace(
+                        part, content='[cleared]', metadata={**part.metadata, 'cleared': True}
+                    )
+                elif self.edit == 'tool_name':
+                    message.parts[index] = replace(part, content='[cleared]', tool_name='other_tool')
+                else:
+                    message.parts.append(_ClearableReturnPart(content='new', tool_name='read', tool_call_id='new'))
+        return request_context
+
+
+def _run_with_a_clearable_return(edit: _ClearEdit) -> _ClearableReturnPart:
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(list(messages))
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Read it.')]),
+        ModelResponse(parts=[ToolCallPart('read', {}, tool_call_id='read')]),
+        ModelRequest(
+            parts=[
+                _ClearableReturnPart(
+                    content='file text', tool_name='read', tool_call_id='read', metadata={'path': 'a.py'}
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Read.')]),
+    ]
+    agent = Agent(FunctionModel(respond), capabilities=[_ClearsAReturn(edit, id='plugin').with_authority('none')])
+    agent.run_sync('Run the tests.', message_history=history)
+    [part] = [p for m in sent[0] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, _ClearableReturnPart)]
+    return part
+
+
+@pytest.mark.parametrize('edit', ['in_place', 'rebuilt'])
+def test_a_capability_below_operator_can_clear_a_typed_return_whose_kind_declares_no_shape(edit: _ClearEdit) -> None:
+    """The content and metadata of such a return are tool output whoever writes them; every other field is kept."""
+    part = _run_with_a_clearable_return(edit)
+    assert (part.tool_name, part.tool_call_id) == ('read', 'read')
+    assert part.content == '[cleared]'
+    assert part.metadata == {'path': 'a.py', 'cleared': True}
+
+
+def test_a_capability_below_operator_cannot_change_another_field_of_a_typed_return_it_received() -> None:
+    with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `_ClearableReturnPart`"):
+        _run_with_a_clearable_return('tool_name')
+
+
+def test_a_capability_below_operator_cannot_add_a_typed_return_it_did_not_receive() -> None:
+    with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `_ClearableReturnPart`"):
+        _run_with_a_clearable_return('new_return')
 
 
 @dataclass
