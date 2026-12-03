@@ -244,6 +244,11 @@ def unloaded_reveals(messages: Sequence[ModelMessage]) -> set[int]:
     the reveals of its loads before it, so its tools are no longer revealed or announced, and a later load
     reveals them afresh.
     """
+    if not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for message in messages for part in message.parts
+    ):
+        # Only a per-step capability that left records an unload, so most histories skip the fold.
+        return set()
     reveals = _LoadReveals()
     for message in messages:
         for part in message.parts:
