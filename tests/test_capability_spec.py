@@ -27,6 +27,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
     MCP,
+    AvailableModels,
     BatchModelRequests,
     Caching,
     Capability,
@@ -107,6 +108,7 @@ def test_capability_top_level_export() -> None:
 def test_capability_types() -> None:
     assert CAPABILITY_TYPES == snapshot(
         {
+            'AvailableModels': AvailableModels,
             'NativeTool': NativeTool,
             'BatchModelRequests': BatchModelRequests,
             'Caching': Caching,
@@ -1920,6 +1922,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'short_spec_WindowsWorkspace',
                     'type': 'object',
                 },
+                'spec_AvailableModels': {
+                    'additionalProperties': False,
+                    'properties': {'AvailableModels': {'$ref': '#/$defs/spec_params_AvailableModels'}},
+                    'required': ['AvailableModels'],
+                    'title': 'spec_AvailableModels',
+                    'type': 'object',
+                },
                 'spec_BatchModelRequests': {
                     'additionalProperties': False,
                     'properties': {'BatchModelRequests': {'$ref': '#/$defs/spec_params_BatchModelRequests'}},
@@ -2085,6 +2094,98 @@ def test_model_json_schema_with_capabilities():
                     'properties': {'WebSearch': {'$ref': '#/$defs/spec_params_WebSearch'}},
                     'required': ['WebSearch'],
                     'title': 'spec_WebSearch',
+                    'type': 'object',
+                },
+                'spec_params_AvailableModels': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'models': {
+                            'anyOf': [
+                                {'$ref': '#/$defs/KnownModelName'},
+                                {'type': 'string'},
+                                {
+                                    'items': {'anyOf': [{'$ref': '#/$defs/KnownModelName'}, {'type': 'string'}]},
+                                    'type': 'array',
+                                },
+                                {'type': 'null'},
+                            ],
+                            'title': 'Models',
+                        },
+                        'credentials': {
+                            'anyOf': [
+                                {
+                                    'additionalProperties': {
+                                        'anyOf': [{'type': 'string'}, {'items': {'type': 'string'}, 'type': 'array'}]
+                                    },
+                                    'type': 'object',
+                                },
+                                {'type': 'null'},
+                            ],
+                            'title': 'Credentials',
+                        },
+                        'fallback_on': {
+                            'anyOf': [
+                                {
+                                    'enum': [
+                                        'ModelAPIError',
+                                        'ModelHTTPError',
+                                        'ModelRateLimitError',
+                                        'ModelQuotaExceededError',
+                                        'ModelUnavailableError',
+                                        'ModelOverloadedError',
+                                        'ModelServerError',
+                                        'ModelConnectionError',
+                                        'ModelTimeoutError',
+                                        'ModelRequestRejectedError',
+                                        'ModelContextWindowExceededError',
+                                        'ModelAuthenticationError',
+                                        'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
+                                        'ModelFeatureUnsupportedError',
+                                        'ModelRequestTimeout',
+                                        'ModelEmptyResponseError',
+                                        'ModelInvalidResponseError',
+                                        'ContentFilterError',
+                                        'OutputTokenLimitExceeded',
+                                        'UnsupportedSettingWarning',
+                                    ],
+                                    'type': 'string',
+                                },
+                                {
+                                    'items': {
+                                        'enum': [
+                                            'ModelAPIError',
+                                            'ModelHTTPError',
+                                            'ModelRateLimitError',
+                                            'ModelQuotaExceededError',
+                                            'ModelUnavailableError',
+                                            'ModelOverloadedError',
+                                            'ModelServerError',
+                                            'ModelConnectionError',
+                                            'ModelTimeoutError',
+                                            'ModelRequestRejectedError',
+                                            'ModelContextWindowExceededError',
+                                            'ModelAuthenticationError',
+                                            'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
+                                            'ModelFeatureUnsupportedError',
+                                            'ModelRequestTimeout',
+                                            'ModelEmptyResponseError',
+                                            'ModelInvalidResponseError',
+                                            'ContentFilterError',
+                                            'OutputTokenLimitExceeded',
+                                            'UnsupportedSettingWarning',
+                                        ],
+                                        'type': 'string',
+                                    },
+                                    'type': 'array',
+                                },
+                            ],
+                            'title': 'Fallback On',
+                        },
+                        'sticky': {'title': 'Sticky', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_AvailableModels',
                     'type': 'object',
                 },
                 'spec_params_BatchModelRequests': {
@@ -2577,6 +2678,8 @@ def test_model_json_schema_with_capabilities():
                         'prefix': {'title': 'Prefix', 'type': 'string'},
                         'capability': {
                             'anyOf': [
+                                {'const': 'AvailableModels', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_AvailableModels'},
                                 {'const': 'NativeTool', 'type': 'string'},
                                 {'$ref': '#/$defs/short_spec_NativeTool'},
                                 {'const': 'BatchModelRequests', 'type': 'string'},
@@ -2860,6 +2963,8 @@ def test_model_json_schema_with_capabilities():
                     'default': [],
                     'items': {
                         'anyOf': [
+                            {'const': 'AvailableModels', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_AvailableModels'},
                             {'const': 'NativeTool', 'type': 'string'},
                             {'$ref': '#/$defs/short_spec_NativeTool'},
                             {'const': 'BatchModelRequests', 'type': 'string'},

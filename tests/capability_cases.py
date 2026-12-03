@@ -30,6 +30,7 @@ from unittest.mock import patch
 
 from pydantic_ai.capabilities import (
     MCP,
+    AvailableModels,
     Caching,
     Citations,
     CombinedCapability,
@@ -648,6 +649,11 @@ CASES: dict[str, CapabilityCase] = {
     'SelectModel': CapabilityCase(
         Anonymous('receives the lower-precedence model; chaining is designed'),
         build=lambda _: SelectModel(_keep_model),
+    ),
+    'AvailableModels': CapabilityCase(
+        Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
+        # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
+        build=lambda _: AvailableModels(TestModel()),
     ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),

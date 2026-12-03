@@ -23,6 +23,8 @@ from pydantic_ai.capabilities import ModelFallback
 agent = Agent(capabilities=[ModelFallback('{{ openai:medium }}', '{{ anthropic:medium }}')])
 ```
 
+To fall back across the providers whose API keys are set when a run starts, rather than a fixed list, use [`AvailableModels`](available-models.md), a `ModelFallback` that picks its models from the credentials in the environment.
+
 A model that was already attempted in the step is skipped, whichever capability attempted it, so listing the agent's own model among the candidates doesn't cause a duplicate request.
 
 Falling back is not retrying: the next model usually can't use the prompt cache that earlier requests built on the first one, and can answer differently and at a different price. Leave a transient failure, like a dropped connection, to a retry of the same model, with a budget small enough that it doesn't hold up the fallback when the model stays down: add [`RetryOnModelErrors`](retry-on-model-errors.md), and each model in the chain is retried before the request moves on to the next one (see [Retry or fall back](retry-on-model-errors.md#retry-or-fall-back)). See [Recovery scopes compared](../retries.md#recovery-scopes) and [Choosing one retry owner](../retries.md#choosing-one-retry-owner).
