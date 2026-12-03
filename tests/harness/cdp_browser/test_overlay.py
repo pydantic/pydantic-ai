@@ -73,6 +73,8 @@ class TestOverlay:
         chrome.overlay_reports = [
             {'name': 'someOtherBinding', 'payload': json.dumps({'cursor': [1, 2]})},
             {'name': OVERLAY_BINDING, 'payload': 'not json'},
+            # A valid cursor, but padded past what the overlay ever sends, so it is never parsed.
+            {'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': [1, 2], 'pad': 'x' * 300})},
             {'name': OVERLAY_BINDING, 'payload': json.dumps({})},
             {'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': 'top left'})},
         ]

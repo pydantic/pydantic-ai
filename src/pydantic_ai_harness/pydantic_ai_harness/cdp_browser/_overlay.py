@@ -24,6 +24,8 @@ from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPError, CDP
 OVERLAY_JS = Path(__file__).with_name('_overlay.js').read_text(encoding='utf-8')
 BINDING = '__agentOverlayShown'
 CALL_TIMEOUT = 0.5
+MAX_REPORT_CHARS = 200
+"""The longest binding report read; the overlay's own, `{"cursor":[x,y]}`, is far shorter."""
 DRIVER_OVERLAY_DELAY = 0.2
 OVERLAY_DELAY = 0.4
 """Seconds each interaction is shown before it takes effect."""
@@ -132,11 +134,18 @@ class OverlaySession(CDPSession):
         return result
 
     async def _on_binding(self, session_id: str | None, params: dict[str, object]) -> None:
-        """Note what the page has shown and when, so the command that showed it can be paced."""
-        if session_id != self.session_id or params.get('name') != BINDING:
+        """Note what the page has shown and when, so the command that showed it can be paced.
+
+        The page's own scripts can call the binding too, so only a short report that arrives while a command is armed
+        is read: the overlay's own is a cursor position, and a page can't make this parse on its own schedule.
+        """
+        if session_id != self.session_id or params.get('name') != BINDING or not self._armed:
+            return
+        payload = params.get('payload')
+        if not isinstance(payload, str) or len(payload) > MAX_REPORT_CHARS:
             return
         try:
-            shown = _Shown.model_validate_json(str(params.get('payload')))
+            shown = _Shown.model_validate_json(payload)
         except ValidationError:
             return
         if shown.cursor is not None:
