@@ -1,8 +1,9 @@
 """`DurableEngineSuite` under Temporal, `TestTemporal`: every capability case's calls and every scenario, in a workflow.
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
-construction, and what can go wrong is around it: an id-less toolset, which Temporal refuses, and workflow code
-(hooks, instructions, workflow-side tools) that doesn't replay the way it ran. `TemporalEngine` runs each agent in a
+construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
+doesn't replay the way it ran. Every case's toolsets carry an `id`; Temporal refuses an id-less toolset when the agent
+is built, which the suite records as the case's outcome. `TemporalEngine` runs each agent in a
 workflow, and recovers it by replaying the recorded history with a `Replayer`, which must succeed without a request.
 Temporal can't resume a workflow from part of its history, so it recovers only from the whole record.
 `pydantic_ai.durable_exec.temporal._conformance` declares the cells that aren't `supported`.

@@ -35,6 +35,7 @@ from pydantic_ai.durable_exec.conformance import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
@@ -96,6 +97,7 @@ class _Script:
     made: tuple[tuple[str, dict[str, object]], ...] = (('work', {}),)
     follow_ups: int = 0
     observed: tuple[str, ...] = ()
+    model_profile: ModelProfile | None = None
 
     def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
         return []

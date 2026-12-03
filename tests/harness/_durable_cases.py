@@ -19,6 +19,7 @@ import pytest
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
@@ -51,6 +52,7 @@ class SuiteCase:
     name: str
     made: tuple[ToolCall, ...]
     follow_ups: int = 0
+    model_profile: ModelProfile | None = None
 
     def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
         skip_unless_installed(self.name, CASES[self.name].requires)
@@ -64,6 +66,7 @@ class SuiteScenario:
     name: Scenario
     made: tuple[ToolCall, ...] = (('work', {}),)
     follow_ups: int = 0
+    model_profile: ModelProfile | None = None
 
     @property
     def observed(self) -> tuple[str, ...]:
@@ -77,7 +80,7 @@ class SuiteScenario:
 def suite_cases(contract: Contract) -> dict[str, SuiteCase]:
     """The public cases `contract` applies to, for the suite to run."""
     return {
-        name: SuiteCase(name, case.calls.made, case.calls.follow_ups)
+        name: SuiteCase(name, case.calls.made, case.calls.follow_ups, case.calls.model_profile)
         for name, case in CASES.items()
         if name in PUBLIC and contract.applies(name, case) and case.calls is not None
     }

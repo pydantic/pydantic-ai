@@ -37,6 +37,7 @@ from ..messages import (
     UserPromptPart,
 )
 from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from ..profiles import ModelProfile
 from ..run import AgentRunResult
 from ..tools import RunContext
 from ..toolsets import AbstractToolset
@@ -87,6 +88,11 @@ class _Script(Protocol):
         """How many more model requests the calls' results cause in all, such as a background call's later result."""
         ...
 
+    @property
+    def model_profile(self) -> ModelProfile | None:
+        """The profile of the suite's model, for a capability that reads it, such as the image types a model accepts."""
+        ...
+
     def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
         """The capabilities and toolsets the calls run against, built offline in `directory`."""
         ...
@@ -103,6 +109,11 @@ class _ScenarioScript(Protocol):
     @property
     def follow_ups(self) -> int:
         """How many more model requests the calls' results cause in all, such as a background call's later result."""
+        ...
+
+    @property
+    def model_profile(self) -> ModelProfile | None:
+        """The profile of the suite's model, for a capability that reads it, such as the image types a model accepts."""
         ...
 
     def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
@@ -146,14 +157,14 @@ class DurableEngine(Protocol):
         ...
 
 
-def _scripted_model(made: Sequence[_ToolCall]) -> FunctionModel:
+def _scripted_model(made: Sequence[_ToolCall], profile: ModelProfile | None) -> FunctionModel:
     """A model that makes the calls in `made`, one per response, then answers `ANSWER`; call `i` has the ID `call_{i}`.
 
     Every request past the calls, such as one a call's follow-up causes, gets the answer. It streams when the run
     does, as it does when a capability listens for events.
 
     A request whose first message isn't the run's `PROMPT` is a capability's own run on the run's model: it gets the
-    answer and is counted, as recovery must not make it again.
+    answer and is counted, as recovery must not make it again. `profile` is the model's profile.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -175,7 +186,7 @@ def _scripted_model(made: Sequence[_ToolCall]) -> FunctionModel:
                 assert isinstance(part, ToolCallPart)
                 yield {0: DeltaToolCall(part.tool_name, json.dumps(part.args), tool_call_id=part.tool_call_id)}
 
-    return FunctionModel(respond, stream_function=stream_response)
+    return FunctionModel(respond, stream_function=stream_response, profile=profile)
 
 
 def _prompts(messages: Sequence[ModelMessage]) -> list[str]:
@@ -360,7 +371,7 @@ class DurableEngineSuite:
             # A script may write the files its stand-ins read, so it's built off the event loop. A capability that
             # refuses the engine may already refuse when it's built, which the cell's level judges like any refusal.
             built = await anyio.to_thread.run_sync(script.build, directory)  # workflow-nondeterminism-ok: test-side
-            agent = _agent(agent_name, script.made, built, engine.durability(), observer=observer)
+            agent = _agent(agent_name, script, built, engine.durability(), observer=observer)
         except UserError as error:
             run = EngineRun('', error)
         else:
@@ -484,18 +495,18 @@ class DurableEngineSuite:
 
 def _agent(
     name: str,
-    made: Sequence[_ToolCall],
+    script: _Script,
     built: Sequence[AbstractCapability[None] | AbstractToolset[None]],
     durability: BaseDurabilityCapability[None],
     *,
     observer: str | None,
 ) -> Agent[None, str]:
-    """The agent that makes the calls in `made` against `built`, under `durability`.
+    """The agent that makes the calls of `script` against `built`, under `durability`.
 
     With an `observer`, it streams, and records what it observes under that name.
     """
     return Agent(
-        _scripted_model(made),
+        _scripted_model(script.made, script.model_profile),
         name=name,
         deps_type=type(None),
         toolsets=[part for part in built if isinstance(part, AbstractToolset)],
