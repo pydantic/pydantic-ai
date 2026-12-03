@@ -31,6 +31,7 @@ from pydantic_ai.external_events import (
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
 
+from ._sequence import next_flow_sequence
 from ._types import default_task_config
 
 _KEY_PREFIX = 'pydantic-ai-external-event-'
@@ -65,16 +66,6 @@ _input_adapter: TypeAdapter[_Resolution | _Failure] = TypeAdapter(_Resolution | 
 `create_flow_run_input` under the wait's key, fails validation instead of resolving the wait with nothing."""
 
 
-def _next_wait_ordinal(sequence_key: str) -> int:
-    """Return the next zero-based count of `sequence_key` in this flow attempt; retries rebuild the counters."""
-    context = FlowRunContext.get()
-    assert context is not None, 'the waiter is installed only in flow code'
-    sequence = context.task_run_dynamic_keys.get(sequence_key, 0)
-    assert isinstance(sequence, int)
-    context.task_run_dynamic_keys[sequence_key] = sequence + 1
-    return sequence
-
-
 @dataclass
 class PrefectExternalEventWaiter(ExternalEventWaiter):
     """Waits for an external event in a Prefect flow.
@@ -101,7 +92,7 @@ class PrefectExternalEventWaiter(ExternalEventWaiter):
         # Scoped to the run, whose ID is stable across retries, so waits that reach this point in a different
         # order on retry, in concurrent runs, still find their own cached tasks.
         sequence_key = f'pydantic_ai:external_event:{self.agent_name}:{len(run.run_id)}:{run.run_id}:{name}'
-        ordinal = _next_wait_ordinal(sequence_key)
+        ordinal = next_flow_sequence(context, sequence_key)
         task_name = f'{self.agent_name}__external_event.{name}'
 
         @task
