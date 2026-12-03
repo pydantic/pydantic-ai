@@ -279,11 +279,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: lint
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install dependencies
         id: install
@@ -329,6 +331,8 @@ jobs:
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
+          .github/scripts/test_harness_integration_paths.py
+          .github/scripts/test_uv_caches.py
           scripts/test_gather_pydantic_ai_review_context.py
 
       - name: Test threat detector telemetry
@@ -776,11 +780,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: docs-only
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install documentation test dependencies
         run: uv sync --all-extras --all-packages
@@ -1223,6 +1229,11 @@ jobs:
             exit 1
           fi
 
+      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
+      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
+      # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
+      # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
+      # job saves the key, and the cache holds this whole environment.
       - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
@@ -1844,11 +1855,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-          cache-suffix: examples
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: uv run --all-extras python tests/import_examples.py
 
@@ -1872,11 +1885,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: harness-browser-use
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: mkdir .coverage
 
@@ -2205,9 +2220,11 @@ jobs:
 
       - id: detect
         env:
+          # A pull request's `base.sha` can predate the base its merge commit was built on, and then every base
+          # change since counts as the PR's: diff the merge commit against its first parent, that base.
           # A merge group has no `before`: diff it against the `main` commit it was built on.
           BASE_SHA: >-
-            ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha
+            ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha)
                 || github.event_name == 'merge_group' && github.event.merge_group.base_sha
                 || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
@@ -2226,19 +2243,29 @@ jobs:
             fi
           }
           detect localstack "$H/pydantic_ai_harness/localstack" tests/harness/localstack "$H/integration_tests/localstack"
+          # `.github/scripts/test_harness_integration_paths.py` checks each line against the packages and
+          # `tests/` helpers its suite imports. The modules a store or backend imports, such as
+          # `_history.py`, are listed by hand.
           detect mongodb "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            tests/harness/step_persistence tests/harness/media "$H/integration_tests/mongodb"
+            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_history.py" \
+            "$H/pydantic_ai_harness/_mongo_driver_info.py" tests/harness/step_persistence tests/harness/media \
+            tests/harness/conversation_store "$H/integration_tests/mongodb"
           detect postgres "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            "$H/pydantic_ai_harness/spend_limits" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
-            tests/harness/_postgres_sqlite.py "$H/integration_tests/postgres"
+            "$H/pydantic_ai_harness/spend_limits" "$H/pydantic_ai_harness/conversation_store" \
+            "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
+            "$H/pydantic_ai_harness/_history.py" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
+            tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
+            tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"
           detect azure_durable_task "$H/pydantic_ai_harness/azure_durable_task" tests/harness/azure_durable_task \
-            "$H/integration_tests/azure_durable_task"
+            "$H/pydantic_ai_harness/_retry_after.py" "$H/integration_tests/azure_durable_task"
           detect kubernetes "$H/pydantic_ai_harness/kubernetes_sandbox" tests/harness/kubernetes_sandbox \
             "$H/pydantic_ai_harness/_workspace_provider.py" "$H/pydantic_ai_harness/_workspace.py" \
             "$H/integration_tests/kubernetes" pydantic_ai_slim/pydantic_ai/workspaces
           detect bubblewrap "$H/pydantic_ai_harness/bubblewrap_sandbox" tests/harness/bubblewrap_sandbox \
-            tests/harness/_fake_remote_tools.py .github/actions/install-subprocess-isolation-deps
+            "$H/pydantic_ai_harness/ssh_workspace" tests/harness/ssh_workspace "$H/pydantic_ai_harness/_workspace_provider.py" \
+            tests/harness/_fake_remote_tools.py pydantic_ai_slim/pydantic_ai/workspaces \
+            .github/actions/install-subprocess-isolation-deps
 
   harness-localstack-integration:
     name: harness LocalStack integration tests
