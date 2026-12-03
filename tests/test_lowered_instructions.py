@@ -604,6 +604,9 @@ async def test_a_lowered_dynamic_capabilitys_deferred_child_states_its_instructi
             id=InstructionId(CapabilityInstructionSource('plugin')), content='Plugin note.', authority='none'
         )
     ]
+    assert last_request_texts(received.messages[-1])[-1] == (
+        '<capability_instructions>Plugin note.</capability_instructions>'
+    )
     assert not any('Plugin note.' in (instructions or '') for instructions in received.instructions)
 
 
