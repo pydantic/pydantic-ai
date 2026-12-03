@@ -3081,8 +3081,7 @@ async def _after_streamed_model_request(
             raise
         raise exceptions.UserError(
             '`RetryModelRequest` cannot be raised from `after_model_request` on a streamed response that the '
-            'consumer stopped reading or cancelled before it ended: no other attempt can be streamed to it. '
-            "Check `response.state`: such a response is never `'complete'`."
+            'consumer stopped reading or cancelled before it ended: no other attempt can be streamed to it.'
         ) from retry
 
 

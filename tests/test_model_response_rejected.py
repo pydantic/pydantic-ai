@@ -53,6 +53,7 @@ from .rejected_response_utils import (
     ANNOUNCEMENT,
     ANSWER,
     FEEDBACK,
+    CompletedStreamModel,
     ReattemptAnnouncements,
     RejectAnnouncements,
     RetryAnnouncements,
@@ -938,6 +939,28 @@ async def test_consumer_leaving_after_a_rejection_still_ends_the_step_with_the_n
     assert run.result is not None
     assert run.result.output == ANSWER
     assert [attempt.model_name for attempt in run.result.response.failed_attempts or []] == ['announcing']
+
+
+@pytest.mark.parametrize('source', ['RetryModelRequest', 'ModelFallback'])
+async def test_response_the_provider_cut_off_gets_another_attempt_once_read_to_the_end(source: str):
+    """A streamed response the provider cut off is judged once the consumer read it to the end, like any other.
+
+    Its `state` is `'incomplete'`, as is that of a response the consumer stopped reading partway, but only the latter
+    can't be followed by another attempt.
+    """
+    cut_off = ModelResponse(parts=[TextPart(ANNOUNCEMENT)], state='incomplete', model_name='announcing')
+    agent = Agent(CompletedStreamModel(cut_off), capabilities=reattempting(source))
+
+    events = await collect(agent)
+
+    assert summarize(events) == [
+        ('text', ANNOUNCEMENT),
+        ('rejected', ANNOUNCEMENT, 1, 1),
+        ('text', ANSWER),
+        ('output', ANSWER),
+    ]
+    rejected = next(event for event in events if isinstance(event, ModelResponseRejectedEvent))
+    assert rejected.response.state == 'incomplete'
 
 
 @pytest.mark.parametrize('stop', ['leave', 'cancel'])
