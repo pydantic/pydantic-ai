@@ -7,7 +7,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -17,6 +19,13 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).parents[3]
 ENGINE = ROOT / 'src' / 'pydantic_ai_harness' / 'gh-aw'
+
+
+@cache
+def _committed_root_pyproject() -> str:
+    return subprocess.run(
+        ['git', 'show', 'HEAD:pyproject.toml'], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
 
 
 @runtime_checkable
@@ -30,7 +39,17 @@ class _EngineLockModule(Protocol):
 
 
 @pytest.fixture
-def engine_lock(monkeypatch: pytest.MonkeyPatch) -> _EngineLockModule:
+def engine_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _EngineLockModule:
+    root_project = _committed_root_pyproject()
+    project_root = tmp_path / 'project'
+    project_root.mkdir()
+    (project_root / 'pyproject.toml').write_text(root_project)
+    members = tomllib.loads(root_project)['tool']['uv']['workspace']['members']
+    for member in members:
+        member_pyproject = project_root / member / 'pyproject.toml'
+        member_pyproject.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / member / 'pyproject.toml', member_pyproject)
+
     script = ROOT / 'src' / 'pydantic_ai_harness' / 'scripts' / 'gh_aw_engine_lock.py'
     spec = importlib.util.spec_from_file_location('gh_aw_engine_lock', script)
     assert spec is not None and spec.loader is not None
@@ -39,6 +58,7 @@ def engine_lock(monkeypatch: pytest.MonkeyPatch) -> _EngineLockModule:
     monkeypatch.setitem(sys.modules, 'gh_aw_engine_lock', module)
     spec.loader.exec_module(module)
     assert isinstance(module, _EngineLockModule)
+    monkeypatch.setattr(module, 'ROOT', project_root)
     return module
 
 
@@ -76,7 +96,7 @@ members = []
     [
         (
             _BUMPED_LOCK,
-            (ROOT / 'pyproject.toml').read_text(),
+            _committed_root_pyproject(),
             "requirements.txt pins pydantic-ai-harness at ['9.9.9'], not at engine.version ",
             'Regenerate the lock with '
             '`uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`.',
@@ -222,7 +242,7 @@ def test_pinned_points_the_definition_at_a_new_lock(engine_lock: _EngineLockModu
 
 
 def test_the_compile_applies_the_root_projects_exclude_newer_window(engine_lock: _EngineLockModule) -> None:
-    arguments = engine_lock.exclude_newer_arguments((ROOT / 'pyproject.toml').read_text())
+    arguments = engine_lock.exclude_newer_arguments(_committed_root_pyproject())
 
     assert arguments[:2] == ['--exclude-newer', '7 days']
     assert set(arguments[2::2]) == {'--exclude-newer-package'}
@@ -256,7 +276,7 @@ def test_compile_pins_the_runtime_and_points_the_definition_at_the_new_lock(
         *('uv', 'pip', 'compile', '--no-config', '--quiet', '--upgrade', '--universal'),
         *('--python-version', '3.12', '--only-binary', ':all:', '--generate-hashes'),
     ]
-    assert arguments[12:-5] == engine_lock.exclude_newer_arguments((ROOT / 'pyproject.toml').read_text())
+    assert arguments[12:-5] == engine_lock.exclude_newer_arguments(_committed_root_pyproject())
     assert arguments[-5:] == [
         '--custom-compile-command',
         'uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>',
@@ -298,7 +318,7 @@ members = []
 
 
 def test_the_committed_lock_meets_the_root_projects_requirements(engine_lock: _EngineLockModule) -> None:
-    root_project = (ROOT / 'pyproject.toml').read_text()
+    root_project = _committed_root_pyproject()
     assert engine_lock.outside_root_requirements(root_project, (ENGINE / 'requirements.txt').read_bytes()) == []
 
 
