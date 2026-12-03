@@ -3,6 +3,9 @@
 The run draws the wait's key in a step, and calls the handler with a token that names the workflow in another
 step that records its answer. When the handler answers, the run continues. Otherwise the workflow receives the
 message a test sends with `resolve_external_event` or `fail_external_event`, or the timeout elapses.
+
+Not VCR tests: the behavior under test is which steps a workflow records for a wait and what a resumed
+execution replays, which only the DBOS system database can show.
 """
 
 from __future__ import annotations
