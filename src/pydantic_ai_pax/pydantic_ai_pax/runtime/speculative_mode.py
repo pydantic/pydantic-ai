@@ -289,9 +289,10 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     included, keeps the mount read-only. `Permissions` mode/rules (`_permitted`) narrow the mount
     in `_MountWorkspace.for_run`, and `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow
     it in `WorkspaceCodeMode.get_wrapper_toolset`; an `.approval_required()` wrapper on or inside
-    a `DynamicToolset` (`@agent.toolset` or `Toolset(func)`) isn't inspected, so the mount follows
-    the other rules. `leaves` is `None` when the agent does not expose its capabilities, which may
-    guard tools too: nothing is mounted.
+    a `DynamicToolset` (`@agent.toolset` or `Toolset(func)`), on an opaque toolset, or applied by
+    a capability ordered outside `CodeMode` (`CapabilityOrdering(position='outermost', wraps=[CodeMode])`)
+    isn't inspected, so the mount follows the other rules. `leaves` is `None` when the agent does
+    not expose its capabilities, which may guard tools too: nothing is mounted.
     """
     if leaves is None:
         return None
@@ -386,7 +387,9 @@ def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT])
 
     Opaque toolsets such as `MCPToolset` or `DynamicToolset` (`@agent.toolset`, `Toolset(func)`)
     aren't inspected: `FileSystem`'s own tools are always a `FunctionToolset`, so an approval wrapper
-    around an unrelated MCP server keeps the workspace mounted.
+    around an unrelated MCP server keeps the workspace mounted. An `.approval_required()` wrapper
+    applied by a capability ordered outside `CodeMode` (`CapabilityOrdering(position='outermost', wraps=[CodeMode])`)
+    runs after `WorkspaceCodeMode.get_wrapper_toolset` and isn't visible here either.
     """
     if mode is None or _toolset_requires_approval(toolset, _READ_TOOLS):
         return None
@@ -463,6 +466,7 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """`CodeMode`'s toolset, mounted per run by `_MountWorkspace`."""
+        # Safe to update in place because `for_run` always returns a fresh per-run clone.
         self.mount_mode = _toolset_mode(self.mount_mode, toolset)
         code_mode = super().get_wrapper_toolset(toolset)
         assert code_mode is not None

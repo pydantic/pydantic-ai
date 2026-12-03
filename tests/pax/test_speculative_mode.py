@@ -950,6 +950,39 @@ class TestWorkspaceMount:
         assert all(phrase in (text or '') for text in instructions)
         assert content == ('original' if kept else 'overwritten')
 
+    async def test_create_directory_rule_blocks_pathlib_mkdir(self, tmp_path: Path) -> None:
+        """A `Permissions` rule on `create_directory` mounts read-only so `pathlib.Path.mkdir()` fails."""
+        target = tmp_path.resolve() / 'blocked_dir'
+        snippet = (
+            f'import pathlib\n'
+            f'try:\n'
+            f'    pathlib.Path({str(target)!r}).mkdir()\n'
+            f'    out = "created"\n'
+            f'except Exception as error:\n'
+            f'    out = type(error).__name__\n'
+            f'out\n'
+        )
+        calls = iter([ToolCallPart('run_code', {'code': snippet})])
+        returned: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned.extend(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        file_system = FileSystem[object](read_only_patterns=[])
+        permissions = Permissions[object]('full', rules=[PermissionRule[object]('deny', tools=['create_directory'])])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
+            'go'
+        )
+        assert returned == ['PermissionError']
+        assert not target.exists()
+
     @pytest.mark.parametrize(
         ('rule', 'seen', 'phrase'),
         [

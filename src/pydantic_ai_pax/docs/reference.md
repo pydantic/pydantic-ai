@@ -2420,9 +2420,10 @@ not the filesystem the file tools act on there.
   chosen by metadata or a function: which tools they check can't be read before
   the run. An `after_tool` table only reports, so it keeps the mount, and an
   `.approval_required()` wrapper on or inside a dynamic toolset (such as
-  `@agent.toolset` or `Toolset(func)`) or an opaque toolset (such as an MCP
-  server) isn't inspected, so the mount follows the other rules. File access
-  then goes through the file tools only.
+  `@agent.toolset` or `Toolset(func)`), on an opaque toolset (such as an MCP
+  server), or applied by a capability ordered outside `CodeMode` isn't
+  inspected, so the mount follows the other rules. File access then goes
+  through the file tools only.
 
 While the model writes:
 
