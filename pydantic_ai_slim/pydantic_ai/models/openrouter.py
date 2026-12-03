@@ -313,7 +313,11 @@ class OpenRouterProviderConfig(TypedDict, total=False):
     """Represents the 'Provider' object from the OpenRouter API."""
 
     order: list[OpenRouterProviderName]
-    """List of provider slugs to try in order (e.g. ["anthropic", "openai"]). [See details](https://openrouter.ai/docs/features/provider-routing#ordering-specific-providers)"""
+    """List of provider slugs or endpoint slugs to try in order (e.g. ["anthropic", "openai"]). [See details](https://openrouter.ai/docs/features/provider-routing#ordering-specific-providers)
+
+    A provider slug such as `'deepinfra'` matches all of that provider's endpoints. An endpoint slug such as
+    `'deepinfra/turbo'` matches only that endpoint. [See endpoint slugs](https://openrouter.ai/docs/features/provider-routing#targeting-specific-provider-endpoints)
+    """
 
     allow_fallbacks: bool
     """Whether to allow backup providers when the primary is unavailable. [See details](https://openrouter.ai/docs/features/provider-routing#disabling-fallbacks)"""
@@ -328,10 +332,18 @@ class OpenRouterProviderConfig(TypedDict, total=False):
     """Restrict routing to only ZDR (Zero Data Retention) endpoints. [See details](https://openrouter.ai/docs/features/provider-routing#zero-data-retention-enforcement)"""
 
     only: list[OpenRouterProviderName]
-    """List of provider slugs to allow for this request. [See details](https://openrouter.ai/docs/features/provider-routing#allowing-only-specific-providers)"""
+    """List of provider slugs or endpoint slugs to allow for this request. [See details](https://openrouter.ai/docs/features/provider-routing#allowing-only-specific-providers)
+
+    A provider slug such as `'deepinfra'` allows any of that provider's endpoints. To pin one endpoint, pass its
+    endpoint slug, such as `'deepinfra/turbo'`. [See endpoint slugs](https://openrouter.ai/docs/features/provider-routing#targeting-specific-provider-endpoints)
+    """
 
     ignore: list[str]
-    """List of provider slugs to skip for this request. [See details](https://openrouter.ai/docs/features/provider-routing#ignoring-providers)"""
+    """List of provider slugs or endpoint slugs to skip for this request. [See details](https://openrouter.ai/docs/features/provider-routing#ignoring-providers)
+
+    A provider slug such as `'deepinfra'` skips all of that provider's endpoints. An endpoint slug such as
+    `'deepinfra/turbo'` skips only that endpoint. [See endpoint slugs](https://openrouter.ai/docs/features/provider-routing#targeting-specific-provider-endpoints)
+    """
 
     quantizations: list[
         Literal['int4', 'int8', 'fp4', 'mxfp4', 'nvfp4', 'fp6', 'fp8', 'mxfp8', 'fp16', 'bf16', 'fp32', 'unknown']
