@@ -1207,8 +1207,10 @@ async def test_a_retry_prompt_continues_the_session():
     )
 
 
-async def test_an_image_url_tool_result_is_downloaded_and_continues_the_session(monkeypatch: pytest.MonkeyPatch):
-    """Claude Code takes a tool's files only as data, so an image by URL is downloaded and sent over MCP as an image."""
+async def test_a_force_download_image_url_tool_result_is_downloaded_and_continues_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Claude Code takes a tool's files only as data, so an image marked `force_download` is sent over MCP as one."""
     downloaded: list[str] = []
 
     async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
@@ -1224,7 +1226,7 @@ async def test_an_image_url_tool_result_is_downloaded_and_continues_the_session(
 
     @agent.tool_plain(name='snapshot')
     def take_snapshot() -> ImageUrl:
-        return ImageUrl(url='https://example.com/kiwi.png')
+        return ImageUrl(url='https://example.com/kiwi.png', force_download=True)
 
     result = await agent.run('Take a snapshot.')
 
@@ -1233,6 +1235,35 @@ async def test_an_image_url_tool_result_is_downloaded_and_continues_the_session(
     [session] = fake.sessions
     assert session.tool_results[0]['content'] == snapshot(
         [{'type': 'image', 'data': 'iVBORw==', 'mimeType': 'image/png'}]
+    )
+
+
+async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.MonkeyPatch):
+    """A tool result's URL is the tool's (or a client's) to choose, so without `force_download` it isn't fetched."""
+
+    async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
+        raise AssertionError('not downloaded')  # pragma: no cover
+
+    monkeypatch.setattr('pydantic_ai.models.anthropic.download_item', download_item)
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
+        FakeResponse([text('I could not see it.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain(name='snapshot')
+    def take_snapshot() -> list[object]:
+        return ['Here it is:', ImageUrl(url='https://example.com/kiwi.png')]
+
+    result = await agent.run('Take a snapshot.')
+
+    assert result.output == 'I could not see it.'
+    [session] = fake.sessions
+    assert [item['text'] for item in session.tool_results[0]['content']] == snapshot(
+        [
+            'Here it is:',
+            'File 854570 (https://example.com/kiwi.png) was not sent: this model reads an image a tool returns only as data, not by URL.',
+        ]
     )
 
 

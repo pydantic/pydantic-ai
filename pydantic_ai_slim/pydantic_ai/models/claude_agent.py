@@ -152,7 +152,7 @@ class ClaudeAgentModel(AnthropicModel):
         # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
             prepared = super().prepare_messages(messages, model_request_parameters)
-        return [_with_tool_files_downloaded(message) for message in prepared]
+        return [_with_tool_image_urls_noted(message) for message in prepared]
 
     @override
     def prepare_request(
@@ -283,26 +283,31 @@ class ClaudeAgentModel(AnthropicModel):
         return prepared
 
 
-def _with_tool_files_downloaded(message: ModelMessage) -> ModelMessage:
-    """The message with the images its tool results give by URL marked to be downloaded.
+def _with_tool_image_urls_noted(message: ModelMessage) -> ModelMessage:
+    """The message with a note in place of each image its tool results give by URL without `force_download`.
 
-    A tool result reaches Claude Code over MCP, which carries an image only as data: by URL, it would reach the model
-    as a link. (A document a tool returns is replaced by a note, as the profile says.)
+    A tool result reaches Claude Code over MCP, which carries an image only as data. An image marked
+    `force_download` is downloaded and sent as one. Any other URL isn't fetched: a tool result can come from a third
+    party or a client, and its URL is theirs to choose. (A document a tool returns is replaced by a note, as the
+    profile says.)
     """
     if not isinstance(message, ModelRequest):
         return message
-    parts = [_tool_return_downloaded(part) if isinstance(part, ToolReturnPart) else part for part in message.parts]
+    parts = [_tool_return_noted(part) if isinstance(part, ToolReturnPart) else part for part in message.parts]
     return replace(message, parts=parts)
 
 
-def _tool_return_downloaded(part: ToolReturnPart) -> ToolReturnPart:
+def _tool_return_noted(part: ToolReturnPart) -> ToolReturnPart:
     if isinstance(part.content, list):
         items: list[object] = part.content
-        return replace(part, content=[_downloaded(item) for item in items])
-    return replace(part, content=_downloaded(part.content))
+        return replace(part, content=[_noted(item) for item in items])
+    return replace(part, content=_noted(part.content))
 
 
-def _downloaded(item: object) -> object:
+def _noted(item: object) -> object:
     if isinstance(item, ImageUrl) and not item.force_download:
-        return replace(item, force_download=True)
+        return (
+            f'File {item.identifier} ({item.url}) was not sent: '
+            'this model reads an image a tool returns only as data, not by URL.'
+        )
     return item
