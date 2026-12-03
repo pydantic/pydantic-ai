@@ -1,5 +1,7 @@
 """Tests for Vertex streamed function-call arguments (`google_stream_function_call_arguments`)."""
 
+from __future__ import annotations
+
 import json
 from collections.abc import AsyncIterator
 from typing import Any, cast
@@ -21,7 +23,7 @@ from pydantic_ai.tools import ToolDefinition
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from google import genai
+    from google.genai import Client
     from google.genai.types import GenerateContentResponse
 
     from pydantic_ai.models.google import (
@@ -97,7 +99,7 @@ async def _stream_chunks(
 
 @pytest.fixture
 def vertex_model() -> GoogleModel:
-    client = genai.Client(vertexai=True, project='test-project', location='us-central1')
+    client = Client(vertexai=True, project='test-project', location='us-central1')
     provider = GoogleProvider(client=client)
     return GoogleModel(
         'gemini-2.5-flash',
@@ -213,7 +215,7 @@ async def test_google_model_iter_stream_function_call_arguments_gating(
     )
 
     # Vertex streaming without the flag: option absent.
-    client = genai.Client(vertexai=True, project='p', location='l')
+    client = Client(vertexai=True, project='p', location='l')
     vertex_model_no_flag = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client))
     tool_config = vertex_model_no_flag._get_tool_config(  # pyright: ignore[reportPrivateUsage]
         ModelRequestParametersStub.parameters(), GoogleModelSettings(), stream=True
