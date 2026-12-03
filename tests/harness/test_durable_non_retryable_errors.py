@@ -1,8 +1,9 @@
 """Every durable engine fails a unit that raised an error `is_non_retryable` counts once, without retrying it.
 
-Each engine is driven in process: through its retry policy where the engine decides from one (Temporal, Prefect),
-through a real in-process engine (DBOS on SQLite), or through the in-process fakes the engine's own tests use (AWS
-Lambda, Azure Durable Task, Render), which run the agent through the capability as a deployed worker would.
+Each engine is driven in process: through its retry policy where the engine decides from one (Temporal; Prefect's
+is tested in `tests/durable_exec/test_prefect.py`), through a real in-process engine (DBOS on SQLite), or through the
+in-process fakes the engine's own tests use (AWS Lambda, Azure Durable Task, Render), which run the agent through the
+capability as a deployed worker would.
 
 Absurd and pgtask have no in-process engine: their own tests need PostgreSQL. So this module adds a stand-in for one
 task attempt of each, journaling step checkpoints in a dict with a JSON round-trip, as the engine stores them.
@@ -47,7 +48,6 @@ pytest.importorskip('aws_durable_execution_sdk_python')
 pytest.importorskip('dbos')
 pytest.importorskip('durabletask')
 pytest.importorskip('pgtask')
-pytest.importorskip('prefect')
 pytest.importorskip('render')
 pytest.importorskip('temporalio')
 
