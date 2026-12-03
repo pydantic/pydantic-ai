@@ -3656,7 +3656,7 @@ async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
         ),
     ],
 )
-async def test_wrapper_toolset_leaf_of_a_nested_or_outermost_capability_runs_in_a_durable_unit(
+async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_unit(
     adds: Callable[[], list[AbstractCapability[Any]]],
 ) -> None:
     """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
