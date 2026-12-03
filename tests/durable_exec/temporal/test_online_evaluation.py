@@ -271,6 +271,7 @@ class ContentWorkflow:
         ('worker_not_instrumented', True, 'judged prompt-sentinel'),
         ('worker_not_instrumented', False, None),
         ('worker_without_content', True, None),
+        ('worker_with_content', True, 'judged prompt-sentinel'),
         ('worker_with_content', None, 'judged prompt-sentinel'),
     ],
 )

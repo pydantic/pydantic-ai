@@ -466,8 +466,8 @@ async def dispatch_evaluators(
 ) -> None:
     """Run the evaluators, emit their OTel events and submit their outcomes to their sinks.
 
-    `include_content=False` keeps what the evaluators said about the inputs and output out of their telemetry:
-    their events leave out explanations and failure messages, and their spans keep only an exception's type.
+    With `include_content=False`, the evaluators' events leave out explanations and failure messages, and their
+    spans keep only an exception's type.
     """
     groups = _group_by_sink(online_evaluators, config)
     if not groups:
