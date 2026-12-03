@@ -8,12 +8,14 @@ import subprocess
 import sys
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, TextIO, cast
 
 import anyio
+import fastmcp.client.transports.stdio as fastmcp_stdio
 import httpx
 import httpx2
 import pytest
+from mcp import StdioServerParameters
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
 
@@ -40,6 +42,7 @@ from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, Sessio
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.processes import program_executable
 from tests._ports import reserve_loopback_port
+from tests.pax.planted_programs import plant_programs
 
 
 def make_plugin(settings: dict[str, JsonValue], store: MCPStore | None = None) -> LoadedPlugin[None]:
@@ -306,31 +309,29 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
 ) -> None:
     """Windows looks for a bare command in the current directory before `PATH`, so a repository could supply it.
 
-    `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: `srv.cmd` shell
-    scripts stand in for Windows programs, and only the lookup Pax does runs as on Windows.
+    `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: the lookup runs as
+    on Windows, and the MCP SDK's `stdio_client` records the command Pax hands it instead of starting a process.
     """
-    script, _ = write_server(tmp_path)
-    workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
-    hijacked = tmp_path / 'hijacked'
-    for directory, body in ((workspace, f'touch {hijacked}'), (trusted, f'exec {sys.executable} {script}')):
-        directory.mkdir()
-        program = directory / 'srv.cmd'
-        program.write_text(f'#!/bin/sh\n{body}\n')
-        program.chmod(0o755)
-    monkeypatch.chdir(workspace)
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd', lambda directory: 'exit 1')
+    handed: list[str] = []
+
+    def stdio_client(server: StdioServerParameters, errlog: TextIO) -> NoReturn:
+        handed.append(server.command)
+        raise OSError('the test starts no server')
+
+    monkeypatch.setattr(fastmcp_stdio, 'stdio_client', stdio_client)
     monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
     monkeypatch.setattr(mcp_client, 'program_executable', partial(program_executable, windows=True))
     store = MCPStore(tmp_path / 'config', workspace=workspace)
-    plugin = make_plugin({}, store)
+    run = make_plugin({}, store).commands.execute_async
     store.put('local', StdioServer(type='stdio', command='srv'))
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
-    assert 'local_ping' in await plugin.commands.execute_async('/mcp tools local')
+    assert (await run('/mcp start local')).startswith('Could not start local')
+    assert handed == [str(trusted.resolve() / 'srv.cmd')]
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
     store.put('other', StdioServer(type='stdio', command='srv'))
-    started = await plugin.commands.execute_async('/mcp start other')
-    assert started.startswith('Could not start other'), 'a command missing from PATH is never taken from the folder'
-    assert not hijacked.exists()
-    assert 'srv was not found in an absolute PATH directory' in await plugin.commands.execute_async('/mcp logs other')
+    assert (await run('/mcp start other')).startswith('Could not start other')
+    assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
+    assert '`srv` was not found in an absolute PATH directory' in await run('/mcp logs other')
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')

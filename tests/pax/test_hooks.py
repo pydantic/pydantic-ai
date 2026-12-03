@@ -39,6 +39,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.processes import program_executable
+from tests.pax.planted_programs import plant_programs
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the hook commands here are POSIX shell commands')
 
@@ -252,17 +253,12 @@ async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_
 
     Simulated on POSIX: executable `tool.exe` scripts stand in for Windows programs.
     """
-    workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
-    for directory in (workspace, trusted):
-        directory.mkdir()
-        script = directory / 'tool.exe'
-        script.write_text(f'#!/bin/sh\nprintf {directory.name} > ran.txt\n')
-        script.chmod(0o755)
-    monkeypatch.chdir(workspace)
+    workspace, _ = plant_programs(
+        tmp_path, monkeypatch, 'tool.exe', lambda directory: f'printf {directory.name} > ran.txt'
+    )
     loaded = hooks_plugin(workspace, {}, io.StringIO()).plugin
     assert isinstance(loaded, HooksPlugin)
     monkeypatch.setattr(hooks_module, 'program_executable', partial(program_executable, windows=True))
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     done = await loaded.run('turn_end', HookCommand(command=[program]), {})
     assert done.outcome == 'ok' and (workspace / 'ran.txt').read_text() == 'trusted'
     done = await loaded.run('turn_end', HookCommand(command=[str(workspace / 'tool.exe')]), {})

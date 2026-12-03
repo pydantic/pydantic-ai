@@ -38,6 +38,7 @@ from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
+from tests.pax.planted_programs import plant_programs
 
 ESC = MenuResult(cancelled=True)
 
@@ -307,16 +308,14 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
 
     Simulated on POSIX: executable `edit.exe` scripts stand in for Windows programs.
     """
-    workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
-    for directory in (workspace, trusted):
-        directory.mkdir()
-        program = directory / 'edit.exe'
-        program.write_text(f'#!/bin/sh\n[ "$1" = --wait ] && printf \'{{"from": "{directory.name}"}}\' > "$2"\n')
-        program.chmod(0o755)
-    monkeypatch.chdir(workspace)
+    plant_programs(
+        tmp_path,
+        monkeypatch,
+        'edit.exe',
+        lambda directory: f'[ "$1" = --wait ] && printf \'{{"from": "{directory.name}"}}\' > "$2"',
+    )
     monkeypatch.setenv('VISUAL', 'edit --wait')
     monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     assert edit_in_editor('{}') == '{"from": "trusted"}', 'the arguments after the program are kept'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
     assert edit_in_editor('{}') is None, 'an editor missing from PATH is never taken from the working directory'

@@ -16,10 +16,6 @@ def taskkill_path() -> str:
     return ntpath.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'taskkill.exe')
 
 
-DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC'
-"""The extensions `shutil.which` tries on Windows when `PATHEXT` is unset."""
-
-
 def windows_program(name: str, *, pathext: bool = False) -> str | None:
     """The first file for `name` in an absolute `PATH` directory but the working directory.
 
@@ -37,7 +33,9 @@ def _program_files(name: str, *, pathext: bool) -> list[str]:
     """The file names `windows_program` looks for in each directory, in order."""
     if not pathext:
         return [name if ntpath.splitext(name)[1] else f'{name}.exe']
-    extensions = tuple(ext.lower() for ext in (os.environ.get('PATHEXT') or DEFAULT_PATHEXT).split(';') if ext)
+    # What `shutil.which` assumes when `PATHEXT` is unset.
+    pathexts = os.environ.get('PATHEXT') or '.COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC'
+    extensions = tuple(ext.lower() for ext in pathexts.split(';') if ext)
     return [name] if name.lower().endswith(extensions) else [name + ext for ext in extensions]
 
 
@@ -61,7 +59,9 @@ def program_executable(program: str, *, pathext: bool = False, windows: bool = o
     if not windows or ntpath.dirname(program):
         return program
     if (executable := windows_program(program, pathext=pathext)) is None:
-        raise FileNotFoundError(f'{program} was not found in an absolute PATH directory outside the working directory.')
+        raise FileNotFoundError(
+            f'`{program}` was not found in an absolute PATH directory outside the working directory.'
+        )
     return executable
 
 

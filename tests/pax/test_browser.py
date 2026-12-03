@@ -15,6 +15,7 @@ import pytest
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui import browser
 from pydantic_ai_pax.ui.browser import open_browser
+from tests.pax.planted_programs import plant_programs
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the fake openers are POSIX shell scripts')
 
@@ -82,16 +83,9 @@ def test_a_browser_on_windows_comes_from_path_never_the_working_directory(
 
     Simulated on POSIX: executable `opener.exe` scripts stand in for Windows programs.
     """
-    workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
-    for directory in (workspace, trusted):
-        directory.mkdir()
-        script = directory / 'opener.exe'
-        script.write_text(f'#!/bin/sh\nprintf {directory.name} > {opened}\n', encoding='utf-8')
-        script.chmod(0o755)
-    monkeypatch.chdir(workspace)
+    plant_programs(tmp_path, monkeypatch, 'opener.exe', lambda directory: f'printf {directory.name} > {opened}')
     monkeypatch.setenv('BROWSER', 'opener')
     monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=True))
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     assert open_browser(URL) is True
     assert opened.read_text(encoding='utf-8') == 'trusted'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
