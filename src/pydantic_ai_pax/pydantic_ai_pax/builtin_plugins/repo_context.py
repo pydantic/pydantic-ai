@@ -128,17 +128,15 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
 
         Codex's file is preceded by the `AGENTS.override.md` beside it, which Codex reads instead when it exists.
         """
+        return with_codex_override(self._configured_global_file_paths(), codex_global_instruction_file())
+
+    def _configured_global_file_paths(self) -> Sequence[str]:
         if not self.settings.global_files:
             return ()
         paths: Sequence[str] = default_global_instruction_files()
         with suppress(KeyError):
             paths = _PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True)
-        codex = codex_global_instruction_file()
-        return tuple(
-            dict.fromkeys(
-                entry for path in paths for entry in ((_codex_override(codex), path) if path == codex else (path,))
-            )
-        )
+        return paths
 
     async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
         # Read once per run: settings edits apply to the next run, not its cached instructions.
@@ -154,11 +152,12 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         settings = self.settings
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
         home = Path.home()
-        paths = self.global_file_paths()
-        override = _codex_override(codex_global_instruction_file())
-        if override in paths and await anyio.Path(Path(override).expanduser()).is_file():
+        codex = codex_global_instruction_file()
+        paths = with_codex_override(self._configured_global_file_paths(), codex)
+        codex_path = Path(codex).expanduser()
+        if await anyio.Path(codex_path.with_name('AGENTS.override.md')).is_file():
             # Codex reads one file per directory, the override when it exists.
-            paths = tuple(path for path in paths if path != codex_global_instruction_file())
+            paths = tuple(path for path in paths if Path(path).expanduser() != codex_path)
         extra_sources = tuple(_global_source(path, home) for path in paths)
         return RepoContext[DepsT](
             home_dir=home_dir,
@@ -188,8 +187,21 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         )
 
 
-def _codex_override(codex_file: str) -> str:
-    return str(Path(codex_file).with_name('AGENTS.override.md'))
+def with_codex_override(paths: Sequence[str], codex_file: str) -> tuple[str, ...]:
+    """`paths` with the `AGENTS.override.md` beside Codex's global file before it, which Codex reads instead when it exists.
+
+    A path names Codex's file however it's written, such as `~/.codex/AGENTS.md` for a `CODEX_HOME` of `~/.codex`.
+    """
+    codex = Path(codex_file).expanduser()
+    return tuple(
+        dict.fromkeys(
+            entry
+            for path in paths
+            for entry in (
+                (str(Path(path).with_name('AGENTS.override.md')), path) if Path(path).expanduser() == codex else (path,)
+            )
+        )
+    )
 
 
 def _global_source(raw: str, home: Path) -> ContextSource:

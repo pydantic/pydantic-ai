@@ -240,3 +240,9 @@ async def test_saved_codex_path_gets_the_override_only_where_codex_reads_it(
     sent = await _sent_after_first_turn((await _shell(tmp_path / 'two', global_file_paths=saved))[0])
     assert 'Saved codex rule.' in sent
     assert 'Codex override rule.' not in sent
+
+    # With `CODEX_HOME` naming `~/.codex` in full, the saved `~/.codex/AGENTS.md` is the Codex global file again.
+    monkeypatch.setenv('CODEX_HOME', str(codex))
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'three', global_file_paths=saved))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Saved codex rule.' not in sent
