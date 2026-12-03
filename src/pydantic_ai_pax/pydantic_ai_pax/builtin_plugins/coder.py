@@ -88,6 +88,9 @@ REVIEW_AGENT_FEATURE = 'coder-review-agent'
 REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 """Builds without required verification ignore its saved opt-in."""
 
+SESSION_RECALL_FEATURE = 'coder-session-recall'
+"""Builds without session recall ignore its saved opt-out."""
+
 
 class DelegateModel(BaseModel):
     """One named option in the delegate model menu."""
@@ -186,6 +189,10 @@ class CoderSettings(BaseModel):
     require_verification: bool = Field(
         default=False,
         description='Send the model back to run tests, lint, type checks, or a build when it finishes after editing code.',
+    )
+    session_recall: bool = Field(
+        default=True,
+        description='Expose `search_conversation_history` over this conversation and saved sessions in this repository.',
     )
 
     @field_validator('agent_folders', 'skill_folders')
@@ -331,6 +338,14 @@ class CoderSource(Generic[DepsT]):
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
+            FieldRow(
+                key='session_recall',
+                label='Session recall',
+                description=CoderSettings.model_fields['session_recall'].description or '',
+                default='true',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
         )
 
     def current(self, row: FieldRow) -> str:
@@ -340,6 +355,7 @@ class CoderSource(Generic[DepsT]):
             'sub_agents': settings.sub_agents,
             'review_agent': settings.review_agent,
             'require_verification': settings.require_verification,
+            'session_recall': settings.session_recall,
             'agent_folders': list[JsonValue](settings.agent_folders),
             'skill_folders': list[JsonValue](settings.skill_folders),
             'disabled_skills': list[JsonValue](settings.disabled_skills),
@@ -449,6 +465,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             'delegate_models': [DELEGATE_MODELS_FEATURE],
             'review_agent': [REVIEW_AGENT_FEATURE],
             'require_verification': [REQUIRE_VERIFICATION_FEATURE],
+            'session_recall': [SESSION_RECALL_FEATURE],
         }
         return cls(host, host.settings(CoderSettings, requires=requires))
 
@@ -591,7 +608,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
             )
-        capabilities.extend(recall_capabilities(self.host))
+        if settings.session_recall:
+            capabilities.extend(recall_capabilities(self.host))
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:

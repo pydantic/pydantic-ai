@@ -1,20 +1,30 @@
 """`/refine` reviews the last answer and `/reflect` turns session friction into harness edits."""
 
 import io
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 from rich.console import Console
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
-from pydantic_ai_harness import DEFAULT_REFINE_OUTPUT_INSTRUCTIONS
-from pydantic_ai_harness.step_persistence.conversations import (
-    ConversationOrder,
-    ConversationSummary,
-    SavedConversation,
+from pydantic_ai import Agent
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
 )
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness import DEFAULT_REFINE_OUTPUT_INSTRUCTIONS
+from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.refinement import REFLECT_INSTRUCTIONS, RefinementPlugin
-from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionCatalog, Transcript, load_plugin
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, Transcript, load_plugin
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 ANSWERED: list[ModelMessage] = [
     ModelRequest.user_text_prompt('Explain the change'),
@@ -22,58 +32,25 @@ ANSWERED: list[ModelMessage] = [
 ]
 
 
-class _FakeCatalog:
-    def __init__(self, entries: Sequence[ConversationSummary]) -> None:
-        self._entries = list(entries)
+def _streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        for index, part in enumerate(respond(messages, info).parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
 
-    @property
-    def follows_workspace(self) -> bool:
-        return False  # pragma: no cover
-
-    async def listing(
-        self,
-        *,
-        query: str = '',
-        limit: int = 200,
-        archived: bool | None = False,
-        order_by: ConversationOrder = 'updated_at',
-    ) -> list[ConversationSummary]:
-        return list(self._entries[:limit])
-
-    async def saved(self, conversation_id: str) -> SavedConversation:
-        raise LookupError(conversation_id)  # pragma: no cover
-
-    async def rename(self, conversation_id: str, title: str) -> None:
-        raise NotImplementedError  # pragma: no cover
-
-    async def delete(self, conversation_id: str) -> None:
-        raise NotImplementedError  # pragma: no cover
-
-    async def fork(self, conversation_id: str) -> ConversationSummary:
-        raise NotImplementedError  # pragma: no cover
-
-    async def archive(self, conversation_id: str) -> ConversationSummary:
-        raise NotImplementedError  # pragma: no cover
-
-    async def unarchive(self, conversation_id: str) -> ConversationSummary:
-        raise NotImplementedError  # pragma: no cover
+    return FunctionModel(respond, stream_function=stream)
 
 
-def refinement(
-    messages: list[ModelMessage],
-    submitted: list[str],
-    *,
-    sessions: SessionCatalog | None = None,
-    workspace: Path | None = None,
-) -> LoadedPlugin[None]:
+def refinement(messages: list[ModelMessage], submitted: list[str]) -> LoadedPlugin[None]:
     host = PluginHost[None](
         name='refinement',
         console=Console(file=io.StringIO()),
         settings={},
         conversation=Transcript(messages=messages),
         submit_prompt=submitted.append,
-        sessions=sessions,
-        workspace=(lambda: workspace) if workspace is not None else Path.cwd,
     )
     return load_plugin(RefinementPlugin, host)
 
@@ -119,37 +96,67 @@ async def test_reflect_adds_the_focus_as_typed() -> None:
     assert submitted == [f'{REFLECT_INSTRUCTIONS}\n\nFocus on: the "flaky" test']
 
 
-async def test_reflect_needs_an_answer_when_no_repo_sessions_exist(tmp_path: Path) -> None:
+async def test_reflect_needs_an_answer() -> None:
     submitted: list[str] = []
-    other_dir = tmp_path / 'other'
-    other_dir.mkdir()
-    this_dir = tmp_path / 'this'
-    this_dir.mkdir()
-    catalog = _FakeCatalog(
-        [
-            ConversationSummary(id='other-conv', workspace=str(other_dir), message_count=4),
-            ConversationSummary(id='empty-conv', workspace=str(this_dir), message_count=0),
-        ]
-    )
+    plugin = refinement([ModelRequest.user_text_prompt('Hello')], submitted)
 
-    bare = refinement([ModelRequest.user_text_prompt('Hello')], submitted)
-    assert await bare.commands.execute_async('/reflect') == 'Nothing to reflect on: the model has not answered yet.'
+    assert await plugin.commands.execute_async('/reflect') == 'Nothing to reflect on: the model has not answered yet.'
 
-    with_other_repo = refinement([], submitted, sessions=catalog, workspace=this_dir)
-    assert (
-        await with_other_repo.commands.execute_async('/reflect')
-        == 'Nothing to reflect on: the model has not answered yet.'
-    )
     assert submitted == []
 
 
-async def test_reflect_runs_on_fresh_session_when_earlier_repo_sessions_exist(tmp_path: Path) -> None:
-    submitted: list[str] = []
-    repo = tmp_path / 'repo'
+async def test_reflect_command_end_to_end_with_repo_recall_in_shell(tmp_path: Path) -> None:
+    """In a real Pax shell, `/reflect` submits reflection instructions and the model can recall earlier repo sessions."""
+    repo = (tmp_path / 'repo').resolve()
     (repo / '.git').mkdir(parents=True)
-    catalog = _FakeCatalog([ConversationSummary(id='earlier', workspace=str(repo), message_count=4)])
+    store = SettingsStore(tmp_path / 'config.db')
 
-    plugin = refinement([], submitted, sessions=catalog, workspace=repo)
-    assert await plugin.commands.execute_async('/reflect test retries') == ''
+    seen_prompts: list[str] = []
+    recalled: list[str] = []
 
-    assert submitted == [f'{REFLECT_INSTRUCTIONS}\n\nFocus on: test retries']
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        assert isinstance(last, ModelRequest)
+        tool_returns = [
+            str(part.content)
+            for part in last.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'search_conversation_history'
+        ]
+        if tool_returns:
+            recalled.extend(tool_returns)
+            return ModelResponse(parts=[TextPart('Proposed AGENTS.md edit based on earlier session.')])
+        prompt = next(
+            part.content for part in last.parts if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        )
+        seen_prompts.append(prompt)
+        if prompt.startswith('Reflect on the friction'):
+            assert 'search_conversation_history' in {tool.name for tool in info.function_tools}
+            return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'obsidian-flake-note'})])
+        return ModelResponse(parts=[TextPart(f'Ack: {prompt}')])
+
+    plugins = [p for p in DEFAULT_PLUGINS if p.id in ('coder', 'refinement', 'persistence')]
+    shell = create_shell(
+        Agent(_streamed(respond), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, code_mode=False),
+        store=store,
+        builtin_plugins=plugins,
+        project=ProjectSettings(),
+        workspace=repo,
+        headless=True,
+    )
+    try:
+        await shell.loader.load_all()
+        shell.send_input('We hit obsidian-flake-note when running pytest.')
+        shell.send_input('/new')
+        shell.send_input('Check the test run.')
+        shell.send_input('/reflect pytest flakes')
+        shell.send_input('/exit')
+        await shell.run()
+        assert any(prompt == f'{REFLECT_INSTRUCTIONS}\n\nFocus on: pytest flakes' for prompt in seen_prompts)
+        assert any('obsidian-flake-note' in content for content in recalled)
+    finally:
+        await shell.close('exit')
