@@ -2183,10 +2183,6 @@ class TestRestateChangedInstructions:
         class SourceToolset(AbstractToolset[None]):
             id = 'source'
 
-            @property
-            def label(self) -> str:
-                return 'source'
-
             async def get_instructions(self, ctx: RunContext[None]):
                 return InstructionPart(content=text['value'], name='ts', on_change='append')
 
