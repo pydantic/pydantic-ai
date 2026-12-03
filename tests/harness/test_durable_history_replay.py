@@ -49,7 +49,8 @@ async def test_recorded_histories_replay_on_the_current_code(name: str) -> None:
     )
     try:
         agent = case_agent(name, history_case_directory(name))
-    except UserError as error:  # pragma: no cover - only a regression in a recorded case gets here
+    # Only a regression in a recorded case gets here.
+    except UserError as error:  # pragma: no cover
         pytest.fail(
             f'a release recorded a history for `{name}`, whose agent Temporal now refuses, so its workflows in '
             f'flight across an upgrade fail (agent_docs/capability-conformance.md, "Durable execution"): {error}'
