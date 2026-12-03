@@ -34,6 +34,7 @@ Cite principles by ID ("per CORE-5") in proposals and reviews.
 - **CORE-9 Trace the interactions before committing a design**: compaction, UI round trips, durable execution, forks, realtime, fallback models and code mode.
 - **CORE-10 Evidence before design.** Check provider docs, peer implementations and earlier experiments. Don't re-propose an alternative that was already tested and rejected without saying what changed.
 - **CORE-11 Cache prefix stability is a constraint.** Proven reliability beats token cost.
+- **CORE-13 Bridge tools are one family.** Code Mode and the MCP tool bridge are both a single tool that calls many tools. They share how deferred calls, parallelism, hooks, spans, advertising tools to the model, and toolset changes work. Check every fix, bug or vulnerability in one against the other, and prefer sharing the mechanism.
 - **CORE-12 Cost reports what was billed.** Work the provider billed for still shows in cost, even when it was rejected or discarded.
 
 ## Harness, Pax and durable execution
