@@ -329,6 +329,9 @@ navigation:
           - page: "File Understanding"
             path: "capabilities/file-understanding.md"
             slug: "capabilities/file-understanding"
+          - page: "Convert Files"
+            path: "harness/convert-files.md"
+            slug: "harness/convert-files"
       - section: "Integrations"
         slug: ""
         contents:

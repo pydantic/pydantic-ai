@@ -60,6 +60,8 @@ When the run's [`UsageLimits`][pydantic_ai.usage.UsageLimits] leave room for one
 
 `WrapUpAtLimits` is opt-in: a run without it raises at its limits as before.
 
+Two `WrapUpAtLimits` on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win, so neither reserve is cut short. A `WrapUpAtLimits` passed to a run replaces the agent's instead of combining with it. Pass a distinct `id` to keep them apart.
+
 ## When the final request is made
 
 | Limit | The final request |
@@ -108,6 +110,7 @@ The span carries no prompt text. The final request itself shows as an ordinary m
 
 ## Composition
 
+- [`Coder`](coder.md) already bundles `WrapUpAtLimits()`. Another `WrapUpAtLimits` on the same agent [combines with it](#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `Coder(wrap_up_at_limits=False)` to configure it directly (including `timeout_margin=None`, which combining with `Coder`'s default `0.0` would override) or turn it off. When you bind a capability after `Coder` that spends from the run's usage before a request (such as `SummarizingCompaction`), list `WrapUpAtLimits()` after it so it sits after that capability and sees what it spent.
 - [`WarnNearLimits`](compaction.md#warnnearlimits-warn-instead-of-rewrite) warns the model as limits approach. `WrapUpAtLimits` acts on the last request. Use both to have the model wind down first.
 - It decides on the usage when its hook runs. List it after capabilities that spend from the run's usage before a request, such as `SummarizingCompaction`, so it sees what they spent.
 - [Compaction](compaction.md) still runs on the final request. A strategy that makes a model request of its own, such as `SummarizingCompaction`, has no request left there and raises `UsageLimitExceeded`; wrap it in `FallbackCompaction(fallback_on=(UnexpectedModelBehavior, UsageLimitExceeded))` with a strategy that makes no model requests. Skipping compaction on the final request needs a core ordering hook ([#11454](https://github.com/pydantic/pydantic-ai/pull/11454)).
