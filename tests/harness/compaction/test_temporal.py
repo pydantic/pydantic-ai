@@ -32,7 +32,7 @@ from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
+from temporalio.worker import Replayer, Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
@@ -189,12 +189,23 @@ async def test_temporal_composed_strategy_emits_one_pair_from_the_workflow() -> 
             workflows=[ComposedCompactOnRequestWorkflow],
             workflow_runner=runner,
         ):
-            summaries = await client.execute_workflow(
+            handle = await client.start_workflow(
                 ComposedCompactOnRequestWorkflow.run,
                 id=uuid4().hex,
                 task_queue='composed-compact-on-request',
                 execution_timeout=timedelta(seconds=30),
             )
+            summaries = await handle.result()
+            recorded = await handle.fetch_history()
 
-    assert summaries == ['requested summary']
+        assert summaries == ['requested summary']
+        assert _events == ['compaction_start', 'compaction_end']
+
+        # Replaying the recorded history runs the workflow code again, including the hooks that emit the events, and
+        # fails with a nondeterminism error if that schedules different commands.
+        _events.clear()
+        await Replayer(
+            workflows=[ComposedCompactOnRequestWorkflow], workflow_runner=runner, plugins=[PydanticAIPlugin()]
+        ).replay_workflow(recorded)
+
     assert _events == ['compaction_start', 'compaction_end']
