@@ -362,6 +362,65 @@ Inside a workflow, the deprecated `TemporalAgent` refuses a per-run capability t
 
 [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.root_capability.capabilities` to keep the bound [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a workflow, the capabilities the list adds are held to the same rule as `agent.run(capabilities=[...])`.
 
+### Instructions that read external data
+
+Inside a workflow, [instruction functions](../agent.md#instructions), like one registered with [`@agent.instructions`][pydantic_ai.agent.Agent.instructions], run in workflow code rather than in an activity, so they have to be deterministic: they can't query a database or call an API. A function that only formats `ctx.deps` is fine.
+
+To put external data in the instructions, read it in an async method of a [`Capability`][pydantic_ai.capabilities.Capability] subclass with a stable `id`, decorate the method with [`@durable_operation`][pydantic_ai.capabilities.durable_operation], and register it with [`self.instructions(...)`][pydantic_ai.capabilities.Capability.instructions]. The method then runs in an activity, and on replay the workflow uses its recorded result instead of reading again:
+
+```python {title="temporal_durable_instructions.py"}
+from dataclasses import dataclass
+
+from temporalio import workflow
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability, durable_operation
+from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow, TemporalDurability
+
+
+async def fetch_user_name(user_id: int) -> str:
+    return 'Jane'  # Stand-in for a database query.
+
+
+@dataclass
+class UserDeps:
+    user_id: int
+
+
+class UserProfile(Capability[UserDeps]):
+    def __init__(self) -> None:
+        super().__init__(id='user_profile')  # (1)!
+        self.instructions(self.user_name)
+
+    @durable_operation('user_name')
+    async def user_name(self, ctx: RunContext[UserDeps]) -> str:  # (2)!
+        name = await fetch_user_name(ctx.deps.user_id)
+        return f"The user's name is {name}."
+
+
+agent = Agent(
+    '{{ openai:medium }}',
+    name='support',
+    deps_type=UserDeps,
+    capabilities=[UserProfile(), TemporalDurability()],
+)
+
+
+@workflow.defn
+class SupportWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [agent]
+
+    @workflow.run
+    async def run(self, prompt: str, user_id: int) -> str:
+        result = await agent.run(prompt, deps=UserDeps(user_id))
+        return result.output
+```
+
+1. The agent's `name`, the capability's `id` and the operation's name identify the activity, so keep all three stable once workflows that use them are running. See [Durable capability operations](../capabilities/custom.md#durable-capability-operations).
+2. Like any instruction function, the method runs before every model request, so every request adds an activity. It receives the activity's [`RunContext`](#agent-run-context-and-dependencies), so `deps` must be serializable.
+
+Run the workflow as in the [example above](#durable-agent). Outside a workflow, the method runs directly, as part of a normal run.
+
 ### Waiting for approvals and answers
 
 A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](../harness/ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `TemporalDurability`, the workflow records the wait and holds no worker while it lasts, so a person can take days and a worker restart doesn't lose it. [The same agent on Temporal](../capabilities/handle-deferred-tool-calls.md#the-same-agent-on-temporal) shows an approval flow end to end.
