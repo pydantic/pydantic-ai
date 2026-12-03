@@ -3649,7 +3649,6 @@ async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
 @pytest.mark.parametrize(
     'adds',
     [
-        pytest.param(lambda: [OutermostAddsWrapperTool()], id='outermost-before-the-engine'),
         pytest.param(lambda: [CombinedCapability([AddsWrapperTool()]).prefix_tools('p')], id='wrapper-around-group'),
         pytest.param(
             lambda: [CombinedCapability([AddsWrapperTool()], id='group', description='Group.', defer_loading=True)],
@@ -3660,7 +3659,7 @@ async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
 async def test_wrapper_toolset_leaf_of_a_nested_or_outermost_capability_runs_in_a_durable_unit(
     adds: Callable[[], list[AbstractCapability[Any]]],
 ) -> None:
-    """The hook is called once per branch of the agent's capabilities, and the swap happens outside every wrapper."""
+    """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
     capabilities = adds()
     agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
     added = [
@@ -3699,6 +3698,12 @@ async def test_wrapper_toolset_leaf_of_a_nested_or_outermost_capability_runs_in_
             FunctionsInContainerDurability,
             snapshot('agent_tool=container wrapper_tool=container'),
             id='kind-the-engine-does-not-wrap',
+        ),
+        pytest.param(
+            [OutermostAddsWrapperTool()],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='added-by-an-outermost-capability',
         ),
         pytest.param(
             [AddsWrapperTool()],

@@ -3124,11 +3124,13 @@
         "temporal"
       ],
       "kinds": [
+        "attribute_read",
         "override"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.get_ordering",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_WrapperToolsetLeafRecorder.get_ordering",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_in_outermost_tier",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::WorkspaceEnsurer.get_ordering",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::_TerminalEventPublisher.get_ordering",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::_TerminalEventPublisher.get_ordering"
@@ -3359,6 +3361,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.get_ordering",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_WrapperToolsetLeafRecorder.get_ordering",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_in_outermost_tier",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::WorkspaceEnsurer.get_ordering",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::_TerminalEventPublisher.get_ordering",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::_TerminalEventPublisher.get_ordering"
@@ -3373,17 +3376,6 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.get_ordering"
-      ]
-    },
-    "CapabilityOrdering.wraps": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_WrapperToolsetLeafRecorder.get_ordering"
       ]
     },
     "WrapModelRequestHandler": {
