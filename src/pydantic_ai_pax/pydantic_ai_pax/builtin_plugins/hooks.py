@@ -42,7 +42,7 @@ SHOWN_CHARS = 1000
 """How much of a command, with its filled arguments, a warning or span shows."""
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
-"""What a value filled into the arguments of a `.bat` or `.cmd` program may hold on Windows."""
+"""What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -219,23 +219,24 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
     ) -> HookRun | None:
         """The refusal of a command that does not run as filled, or `None` to run it.
 
-        On Windows, a `.bat` or `.cmd` program takes only filled values that `_BATCH_VALUE` matches whole. A
-        project program runs only with the bytes `/plugins enable` approved. The approval is read each time,
-        so `/plugins enable` takes effect at once. Like an argument the OS cannot take, a refusal stops a
-        `before_tool` call, so editing a guard does not skip it.
+        On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
+        matches whole. A project program runs only with the bytes `/plugins enable` approved. The approval is
+        read each time, so `/plugins enable` takes effect at once. Like an argument the OS cannot take, a
+        refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         if isinstance(argv, str):
             return None
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
         # Windows drops trailing dots and spaces from a file name.
-        if sys.platform == 'win32' and ntpath.splitext(argv[0].rstrip('. '))[1].lower() in ('.bat', '.cmd'):
+        base = ntpath.basename(argv[0].rstrip('. ')).lower()
+        if sys.platform == 'win32' and (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
             for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
                 value = args.get(name)
                 if isinstance(value, str) and not _BATCH_VALUE.fullmatch(value):
                     return HookRun(
                         outcome=refused,
-                        stderr=f'The hook cannot take these arguments: {argv[0]} is a batch file, which takes only'
-                        f' ASCII letters, digits, spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
+                        stderr=f'The hook cannot take these arguments: {argv[0]} takes only ASCII letters, digits,'
+                        f' spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
                     )
         program = Path(argv[0])
         if str(program) not in self.programs:

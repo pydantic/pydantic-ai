@@ -261,16 +261,20 @@ async def test_an_argument_the_os_cannot_take_keeps_a_guard_closed(
     assert len(output.getvalue()) < 2000, 'a warning shows the start of a long command'
 
 
+@pytest.mark.parametrize(('event', 'outcome'), [('before_tool', 'blocked'), ('after_tool', 'failed')])
 @pytest.mark.parametrize(
-    ('name', 'on_path', 'event', 'outcome'),
+    ('name', 'on_path'),
     [
-        ('mark.cmd', False, 'before_tool', 'blocked'),
-        ('MARK.BAT', False, 'after_tool', 'failed'),
-        ('mark.cmd.', False, 'before_tool', 'blocked'),
-        ('mark.cmd', True, 'after_tool', 'failed'),
+        ('mark.cmd', False),
+        ('MARK.BAT', False),
+        ('mark.cmd.', False),
+        ('mark.cmd', True),
+        ('cmd', True),
+        ('CMD.EXE', True),
+        ('cmd.exe', False),
     ],
 )
-async def test_which_filled_values_a_batch_file_hook_takes_on_windows(
+async def test_which_filled_values_a_batch_file_or_cmd_hook_takes_on_windows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
@@ -294,7 +298,7 @@ async def test_which_filled_values_a_batch_file_hook_takes_on_windows(
     assert (tmp_path / 'marked.txt').read_text() == f'{plain}\n-3\n{{missing}}&\n', 'only filled values are checked'
     (tmp_path / 'marked.txt').unlink()
     refusal = (
-        f'The hook cannot take these arguments: {listed} is a batch file, which takes only ASCII letters, digits,'
+        f'The hook cannot take these arguments: {listed} takes only ASCII letters, digits,'
         ' spaces and _-.:/\\@+ in a filled value, and {path} has others.'
     )
     for value in ['a&b', 'a,b', 'a=b', 'Ünïcode.py']:
@@ -304,7 +308,9 @@ async def test_which_filled_values_a_batch_file_hook_takes_on_windows(
     assert refusal in ' '.join(output.getvalue().split()), 'the warning wraps'
 
 
-@pytest.mark.parametrize(('platform', 'name'), [('win32', 'mark.sh'), ('linux', 'mark.cmd')])
+@pytest.mark.parametrize(
+    ('platform', 'name'), [('win32', 'mark.sh'), ('win32', 'cmd.sh'), ('linux', 'mark.cmd'), ('linux', 'cmd')]
+)
 async def test_other_hooks_take_any_filled_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, name: str
 ) -> None:
