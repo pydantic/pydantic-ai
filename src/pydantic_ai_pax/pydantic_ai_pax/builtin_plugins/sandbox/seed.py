@@ -19,6 +19,7 @@ from typing import Protocol
 from anyio import to_thread
 
 from pydantic_ai.workspaces import SupportsCommands, Workspace, WorkspaceBackend
+from pydantic_ai_pax.runtime.processes import git_executable
 
 _SEED_REFS = 'refs/clai-seed/'
 """Where `_bundle` names the commit it bundles, one ref per call, so concurrent snapshots of linked worktrees never share one."""
@@ -68,7 +69,7 @@ def github_clone_url(remote: str) -> str | None:
 
 def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
-        ['git', '-C', str(root), *args],
+        [git_executable(), '-C', str(root), *args],
         capture_output=True,
         text=True,
         encoding='utf-8',
@@ -150,7 +151,7 @@ def _present(root: Path, commits: list[str]) -> list[str]:
     if not commits:
         return []
     result = subprocess.run(
-        ['git', '-C', str(root), 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+        [git_executable(), '-C', str(root), 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
         input='\n'.join(commits),
         capture_output=True,
         text=True,

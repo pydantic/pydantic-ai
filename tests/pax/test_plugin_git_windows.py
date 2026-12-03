@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai_pax.plugins import git
-from pydantic_ai_pax.plugins.git import git_executable
+from pydantic_ai_pax.runtime.processes import git_executable
 
 from .test_plugin_loader import Harness
 

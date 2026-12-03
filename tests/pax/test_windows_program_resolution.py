@@ -12,6 +12,7 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 
@@ -19,7 +20,7 @@ import pytest
 from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins import logfire_session
-from pydantic_ai_pax.builtin_plugins.sandbox import seed
+from pydantic_ai_pax.builtin_plugins.sandbox.seed import snapshot
 from pydantic_ai_pax.builtin_plugins.web import changes, files
 from pydantic_ai_pax.gh_cli import gh_command
 from pydantic_ai_pax.runtime import git_actions, project_identity, worktrees
@@ -35,7 +36,7 @@ class Raises:
     """The call raises `error` with a message matching `match`."""
 
     error: type[Exception]
-    match: str = ''
+    match: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -82,7 +83,7 @@ async def _paths(repo: Path) -> object:
 
 
 async def _snapshot(repo: Path) -> object:
-    return (await to_thread.run_sync(seed.snapshot, repo)).branch
+    return (await to_thread.run_sync(snapshot, repo)).branch
 
 
 async def _email(repo: Path) -> object:
@@ -141,7 +142,7 @@ CASES = [
     ),
     Case(
         id='sandbox_snapshot',
-        module=seed,
+        module=import_module('pydantic_ai_pax.builtin_plugins.sandbox.seed'),
         call=_snapshot,
         found=lambda repo: 'main',
         missing=Raises(FileNotFoundError),

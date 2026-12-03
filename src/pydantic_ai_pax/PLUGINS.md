@@ -2084,7 +2084,9 @@ GitHub Enterprise Cloud.
 `GITHUB_TOKEN`, and their enterprise variants are removed from the environment
 `gh` sees. Without that, `gh` would hand back the variable's token instead of
 your login, and it refuses to sign in while one is set. If `gh` is not installed,
-the menu says so; install it from <https://cli.github.com> or use `/keys`.
+the menu says so; install it from <https://cli.github.com> or use `/keys`. On
+Windows, Pax looks for `gh.exe` only in absolute `PATH` directories other than its
+working directory.
 
 #### Using a token saved in `/keys`
 
