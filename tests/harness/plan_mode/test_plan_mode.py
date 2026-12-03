@@ -216,6 +216,26 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
     async with tasks.opened():
         with tasks.bind():
             result = await agent.run('go')
+            # Custom `tool_name='task'` shares a `_task` suffix with `message_task`/`answer_task`;
+            # task-control checks must still deny messaging/answering writable workers.
+            suffix_agent = Agent(
+                _calls(
+                    ('message_task', {'task_id': worker_task_id[0], 'message': 'still blocked'}),
+                    ('answer_task', {'task_id': worker_task_id[0], 'answer': 'still blocked'}),
+                ),
+                deps_type=type(None),
+                capabilities=[
+                    LocalWorkspace(tmp_path),
+                    SubAgents(
+                        agents=[rw_agent],
+                        tool_name='task',
+                        task_control=TaskControl(auto_background_after=None),
+                        agent_folders=None,
+                    ),
+                    PlanMode(planning=False),
+                ],
+            )
+            suffix_result = await suffix_agent.run('suffix check')
 
     returns = _returns(result.all_messages())
     assert [part.outcome for part in returns] == ['success', 'success', 'success', 'success', 'denied', 'denied']
@@ -224,6 +244,7 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
     assert 'not read-only' in str(returns[4].content)
     assert 'answering task' in str(returns[5].content)
     assert 'not read-only' in str(returns[5].content)
+    assert [part.outcome for part in _returns(suffix_result.all_messages())] == ['denied', 'denied']
 
 
 async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path: Path) -> None:

@@ -411,7 +411,7 @@ def _denied_delegation(
                 f'Plan mode is active: delegating to {agent_name!r} is disabled because it is not read-only. '
                 'Use a read-only delegate or explore directly until the user approves the plan.',
             )
-    elif tool_name_exposes(tool_def.name, MESSAGE_TASK_TOOL_NAME) or tool_name_exposes(
+    if tool_name_exposes(tool_def.name, MESSAGE_TASK_TOOL_NAME) or tool_name_exposes(
         tool_def.name, ANSWER_TASK_TOOL_NAME
     ):
         task_id = args.get('task_id')
