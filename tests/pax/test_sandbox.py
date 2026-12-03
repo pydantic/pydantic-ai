@@ -51,6 +51,7 @@ from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     SupportsFilesystem,
+    Workspace,
     WorkspaceCommand,
     WorkspaceRef,
     WorkspaceUnavailableError,
@@ -104,8 +105,10 @@ from pydantic_ai_pax.plugins import (
     collect,
     load_plugin,
 )
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
+from pydantic_ai_pax.runtime.session import ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
@@ -3065,3 +3068,58 @@ async def test_provider_reopen_desktop_wiring(
     # Only these can't add a desktop to a running sandbox, so `/computer-use on` asks for a new one.
     assert prov.desktop_at_create is (prov.name in {'e2b', 'modal', 'local boxlite'}), prov.name
     await prov.close(backend)
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_a_shell_line_s_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path,
+    provider: FakeProvider,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted: bool,
+    authority: Authority,
+) -> None:
+    """A `!` line runs in the same sandbox workspace as the agent's commands, with the same trust."""
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    await plugin_of(loaded).command(['fake'])
+    seen: list[Authority] = []
+
+    async def run(command: str, *, place: ShellLineWorkspace, **kwargs: object) -> None:
+        seen.append(await Workspace(place.workspace).authority_of('AGENTS.md'))
+
+    monkeypatch.setattr(session_runtime, 'run_workspace_command', run)
+    await shell._shell_line('pwd')  # pyright: ignore[reportPrivateUsage]
+
+    assert seen == [authority]
+
+
+@pytest.mark.parametrize(
+    ('started', 'resumed', 'authority'),
+    [(False, True, 'none'), (True, False, 'none'), (True, True, 'operator'), (False, False, 'none')],
+)
+async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
+    checkout: Path, provider: FakeProvider, started: bool, resumed: bool, authority: Authority
+) -> None:
+    """A sandbox conversation run from an untrusted clone stays untrusted when resumed from a trusted repo."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=started)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=resumed)
+    await session.prompt('again')
+
+    assert seen == [('operator' if started else 'none'), authority]

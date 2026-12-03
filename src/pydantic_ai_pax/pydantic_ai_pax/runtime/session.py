@@ -1397,6 +1397,13 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @contextmanager
+    def shell_line_scope(self) -> Generator[None]:
+        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        with self._folder_authority():
+            _FOLDER_AUTHORITY.set((self.workspace, 'operator' if self.trust is None else self.trust.authority))
+            yield
+
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
