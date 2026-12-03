@@ -25,7 +25,7 @@ from pydantic import (
     model_serializer,
 )
 
-from pydantic_ai import ModelMessage, ModelResponse, RunContext
+from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
@@ -49,7 +49,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
-from pydantic_ai_pax.plugins import ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
+from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus import dialogs
@@ -312,7 +312,12 @@ def _trigger(settings: CompactionSettings) -> str:
 
 
 def build_chain(
-    config: CompactionSettings, *, judge: Model | None = None, explicit: bool = False
+    config: CompactionSettings,
+    *,
+    judge: Model | None = None,
+    explicit: bool = False,
+    summarization_capabilities: Sequence[AbstractCapability[None]] = (),
+    judge_capabilities: Sequence[AbstractCapability[None]] = (),
 ) -> FallbackCompaction[None]:
     """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
 
@@ -334,7 +339,10 @@ def build_chain(
     summarizer: SummarizingCompaction[None] | None = None
     if config.strategy == 'summarization':
         summarizer = SummarizingCompaction(
-            model=config.summarization_model, max_messages=1, keep_tokens=config.protected_tokens
+            model=config.summarization_model,
+            max_messages=1,
+            keep_tokens=config.protected_tokens,
+            summarization_capabilities=summarization_capabilities,
         )
     chain: list[CompactionStrategy[None]] = [] if summarizer is None else [summarizer]
     if judge is not None:
@@ -345,6 +353,7 @@ def build_chain(
             max_fraction=max_fraction,
             context_window=config.context_window,
             keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+            judge_capabilities=judge_capabilities,
         )
         chain = [relevance, *chain]
     return FallbackCompaction(
@@ -380,6 +389,19 @@ class _ContextGauge(AbstractCapability[None]):
             self.status.context_alert = event.used_tokens > self.threshold_tokens
 
 
+@dataclass
+class _RecordCompactionUsage(AbstractCapability[None]):
+    """Record each compaction model response (summary or relevance judgement) as auxiliary usage."""
+
+    conversation: Conversation
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        await self.conversation.record_usage('compaction', (response,), conversation_id=ctx.conversation_id)
+        return response
+
+
 class CompactionPlugin(Plugin[CompactionSettings]):
     """Automatic compaction, a gauge of the remaining context, and `/compact [focus]`.
 
@@ -396,7 +418,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
-        self.chain = build_chain(settings)
+        self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
+        self.chain = build_chain(settings, summarization_capabilities=self._recorder)
 
     async def prepare(self) -> None:
         try:
@@ -407,7 +430,12 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             )
             return
         if judge is not None:
-            self.chain = build_chain(self.settings, judge=judge)
+            self.chain = build_chain(
+                self.settings,
+                judge=judge,
+                summarization_capabilities=self._recorder,
+                judge_capabilities=self._recorder,
+            )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
@@ -527,8 +555,14 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
             # The kept messages can still exceed it by the whole message that crosses it.
             tail = min(self.settings.protected_tokens, tokens // 2)
-            chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}), explicit=True)
-            after = await compact_now(chain, before, model=model, focus=focus, tracer=tracer)
+            chain = build_chain(
+                self.settings.model_copy(update={'protected_tokens': tail}),
+                explicit=True,
+                summarization_capabilities=self._recorder,
+            )
+            after = await compact_now(
+                chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
+            )
         remaining = sum(estimate_message_tokens(after))
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
