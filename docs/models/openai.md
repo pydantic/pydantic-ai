@@ -4,6 +4,8 @@ description: "Use OpenAI GPT models with Pydantic AI via the Responses, Chat Com
 
 # OpenAI
 
+To choose between OpenAI's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=openai). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use OpenAI models or OpenAI-compatible APIs, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openai` optional group:
@@ -369,6 +371,7 @@ What happened to earlier reasoning in testing:
 - **History edits:** [history processors](../message-history.md#processing-message-history) and [Pydantic AI Harness compaction](../harness/compaction.md) strategies that edit or drop earlier messages, such as clearing old tool results or dropping the oldest messages, dropped the reasoning after the edit. [OpenAI's own compaction](#message-compaction) [keeps it](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged). To shorten a large tool result, shorten it before it's first sent.
 - **Tool changes:** removing a tool between requests, or changing [`tool_choice`][pydantic_ai.settings.ModelSettings.tool_choice] between requests, including narrowing it to a subset of the tools, dropped the reasoning after the change. Tools added partway through a run kept it.
 - **Model switches:** switching from `gpt-6.2-astra` to `gpt-6.2-sol`, or from `gpt-6.2-sol` to `gpt-6.1-sol`, dropped every earlier reasoning item, with `'reason': 'model_mismatch'`. Switching from `gpt-6.2-sol` to `gpt-6.2-astra` kept it. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or a run-level `model=` that makes such a switch continues without that reasoning.
+- **Cut-off streams:** OpenAI answered a request with a 404 when it sent back an unfinished reasoning item. Even with storage on (the default), OpenAI doesn't store a response whose HTTP stream drops, is cancelled, or ends without OpenAI reporting that the response finished, while the model is reasoning. Pydantic AI sends the part of the reasoning summary it received as text in the model's thinking tags instead. [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sets [`openai_responses_rejects_cut_off_reasoning`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_rejects_cut_off_reasoning] for this, including through a custom `base_url`, as a proxy to OpenAI needs, but not for an Azure OpenAI client. Another server that accepts the unfinished item turns it off with `openai_responses_rejects_cut_off_reasoning=False` in the model's [profile](overview.md#models-and-providers).
 
 ### Native tools
 

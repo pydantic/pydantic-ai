@@ -159,7 +159,9 @@ def _fold(events: list[dict[str, Any]], *, keeps_whitespace_blocks: bool) -> dic
 
 def _comparable(response: ModelResponse) -> dict[str, Any]:
     fields = {field.name: getattr(response, field.name) for field in dataclasses.fields(response)}
-    del fields['timestamp']
+    # Measured per request, so the streamed and complete requests differ.
+    for name in ('timestamp', 'request_timestamp', 'duration'):
+        del fields[name]
     # A return part stamps the time it was built.
     fields['parts'] = [
         {'type': type(part).__name__, **dataclasses.asdict(part), 'timestamp': None} | _comparable_args(part)

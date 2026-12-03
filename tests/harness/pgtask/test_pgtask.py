@@ -1117,9 +1117,10 @@ class TestRetryAfter:
         agent = Agent(rate_limited_once(counter, 5.0), name='last', capabilities=[PGTaskDurability()])
 
         async def body(attempt: int) -> None:
-            # pgtask raises a step's failure as a `RuntimeError` naming the error.
-            with pytest.raises(RuntimeError, match='ModelRateLimitError'):
+            # pgtask 0.4 raises the model error itself. Earlier versions raise a `RuntimeError` naming it.
+            with pytest.raises(RuntimeError) as failure:
                 await agent.run('hi')
+            assert 'ModelRateLimitError' in repr(failure.value)
 
         task_id = await run_in_task(pgtask_db, body, attempts=1)
 
