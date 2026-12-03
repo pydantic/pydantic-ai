@@ -645,12 +645,17 @@ async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: 
 
 
 def test_form_json_fallbacks_for_large_or_deep_values() -> None:
-    from pydantic_ai_pax.mcp.form import _json_problem, _one_line
+    from pydantic_ai_pax.mcp.form import _json_problem, _one_line  # pyright: ignore[reportPrivateUsage]
 
+    # An integer longer than `sys.get_int_max_str_digits()` raises `ValueError` on parse, and
+    # nesting deeper than the recursion limit raises `RecursionError`; the form must treat both
+    # as invalid JSON without crashing, and keep the original text for the user to fix.
     oversized = '{"value": ' + '9' * 5000 + '}'
-    deeply_nested = '[' * 20000 + ']' * 20000
+    deeply_nested = '[' * 100000 + ']' * 100000
     assert _json_problem(oversized) == 'Invalid JSON'
     assert _json_problem(deeply_nested) == 'Invalid JSON'
-    assert _json_problem('not json').startswith('Invalid JSON: ')
+    syntax_problem = _json_problem('not json')
+    assert syntax_problem is not None
+    assert syntax_problem.startswith('Invalid JSON: ')
     assert _one_line(oversized).startswith('{"value": ')
     assert _one_line(deeply_nested).startswith('[')

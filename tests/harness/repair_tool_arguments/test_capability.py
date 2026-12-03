@@ -70,7 +70,7 @@ class TestRepairToolArguments:
         await self.test_invalid_schema_still_retries(capabilities, tmp_path, '{"path": "hello.txt",}')
 
     @pytest.mark.parametrize('payload_kind', ['oversized_integer', 'deeply_nested'])
-    async def test_oversized_integer_args_fall_back_to_repair(
+    async def test_json_parse_failure_args_fall_back_to_repair(
         self,
         capabilities: list[AbstractCapability[object]],
         tmp_path: Path,
@@ -84,10 +84,12 @@ class TestRepairToolArguments:
             return '{"path": "hello.txt", "content": "hello"}'
 
         monkeypatch.setattr(json_repair, 'repair_json', repair_json)
+        # An integer longer than `sys.get_int_max_str_digits()` raises `ValueError`, and nesting
+        # deeper than the recursion limit raises `RecursionError`; both must reach repair.
         if payload_kind == 'oversized_integer':
             arguments = '{"path": "hello.txt", "content": "hello", "extra": ' + '9' * 5000 + '}'
         else:
-            arguments = '{"path": "hello.txt", "content": "hello", "extra": ' + '[' * 20000 + '0' + ']' * 20000 + '}'
+            arguments = '{"path": "hello.txt", "content": "hello", "extra": ' + '[' * 100000 + '0' + ']' * 100000 + '}'
 
         calls = 0
 
