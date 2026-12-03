@@ -197,8 +197,8 @@ Gotchas:
   `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model) is started once more without it
   (under a new run ID when recorded as a task). Under durable execution, a delegation to `self` can
   count through the engine, where an `openai-codex:` or `openai-chatgpt:` child's count fails as a
-  `UserError` and is not retried: on DBOS and Prefect always, on Temporal when `self` is the only
-  delegate or `dynamic_agents` or `task_control` is set
+  `UserError` and is not retried: on every engine when `self` is the only delegate, on DBOS and
+  Prefect always, and on Temporal also when `dynamic_agents` or `task_control` is set
   ([#14194](https://github.com/pydantic/pydantic-ai/issues/14194)). A `SubAgent.usage_limits` that
   sets the flag itself is kept and fails like a top-level run, and a remote worker applies the
   announced limits as received.
@@ -257,6 +257,11 @@ orchestrator = Agent(
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
+- Under durable execution, keep `self` as the only delegate: `delegate_task` then runs outside a durable unit on
+  every engine, and the child's requests become the parent's own units. Next to other delegates, a delegation to
+  `self` runs in a unit, which works on DBOS, Prefect and Render Workflows, and on Temporal with a `models` option.
+  AWS Lambda and Azure Durable Task raise an error, and Absurd and pgtask replay the wrong results on a retry
+  ([#13204](https://github.com/pydantic/pydantic-ai/issues/13204)).
 
 ## DelegationReports
 
@@ -329,8 +334,9 @@ or title `list_peers` shows; pass the returned connection and the same inbox to 
   for tools with side effects: a peer message can steer the run into any unapproved tool.
 - Joining `InMemoryPeerNetwork` without an inbox is send-only; incoming messages are rejected.
   `LocalPeerInbox(accepting=False)` refuses new messages and retains already-pending messages.
-- Do not combine `Peers` with durable-execution capabilities. Construction raises `UserError` because
-  the engine records neither inbox reads nor sends, so a replay could diverge.
+- Do not combine `Peers` with durable-execution capabilities or the deprecated wrapper agents
+  (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`). Construction raises `UserError` because the engine
+  records neither inbox reads nor sends, so a replay could diverge.
 
 ## DynamicWorkflow
 
