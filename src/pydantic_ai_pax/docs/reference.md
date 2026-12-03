@@ -3734,11 +3734,14 @@ many sessions run at once.
   move the caret, and with command suggestions open they pick one. Queued
   messages are edited in the list above the composer instead.
 - **Unsent text drafts.** Each session's unsent text draft is saved in the
-  browser's `localStorage` for that address (up to the 50 most recently edited
-  sessions and 200,000 characters total), so reloading or reopening the page
-  restores it without sending it. Clearing a draft or having a sent message
-  accepted removes the saved copy; pasted images stay in memory for the open
-  page only.
+  browser's `localStorage` for that origin (host and port), up to the 50 most
+  recently edited sessions and 200,000 characters total, so reloading or
+  reopening the page restores it without sending it. A saved draft stays in the
+  browser profile after its session closes or is deleted until it ages out, and
+  another app later served on the same host and port can read it; clearing the
+  composer, having a sent message accepted, or clearing site data for the
+  address removes the saved copy. Pasted images stay in memory for the open page
+  only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or

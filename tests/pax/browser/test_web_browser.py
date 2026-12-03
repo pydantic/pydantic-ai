@@ -2021,7 +2021,33 @@ async def test_sent_draft_clears_only_after_ack_and_preserves_newer_edits(page: 
     await page.reload()
     await expect(composer).to_have_value('newer draft while waiting')
 
-    await _send_draft(page, web_ui.beta, 'newer draft while waiting')
+    # 4. Editing while a send is pending keeps the newer draft even after the server accepts the earlier request.
+    release_ack = asyncio.Event()
+
+    async def hold_then_continue(route: Route) -> None:
+        await release_ack.wait()
+        await route.continue_()
+
+    await page.route(f'**/api/sessions/{web_ui.beta}/input', hold_then_continue)
+    try:
+        async with page.expect_request(f'**/api/sessions/{web_ui.beta}/input'):
+            await composer.press('Enter')
+        await expect(composer).to_have_value('')
+        await composer.fill('newer draft surviving ack')
+        async with page.expect_response(f'**/api/sessions/{web_ui.beta}/input') as acked:
+            release_ack.set()
+        assert (await acked.value).ok
+    finally:
+        release_ack.set()
+        await page.unroute(f'**/api/sessions/{web_ui.beta}/input', hold_then_continue)
+    await expect(page.locator('.topbar-status .activity')).to_have_text('ready')
+    await expect(composer).to_have_value('newer draft surviving ack')
+    assert await _saved_drafts(page) == {web_ui.beta: 'newer draft surviving ack'}
+    await page.reload()
+    await expect(composer).to_have_value('newer draft surviving ack')
+
+    # 5. An accepted send with no newer edit clears the saved draft.
+    await _send_draft(page, web_ui.beta, 'newer draft surviving ack')
     assert await _saved_drafts(page) == {}
     await page.reload()
     await expect(composer).to_have_value('')
@@ -2112,16 +2138,21 @@ async def test_text_drafts_respect_character_budget(page: Page, web_ui: WebUI) -
     """Cumulative drafts over 200,000 chars evict older entries; one oversized draft stays in memory only."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await _open_draft_session(page, 'Browser Beta')
-    old_draft = 'a' * 90_000
+    oldest_draft = 'a' * 55_000
+    older_draft = 'e' * 55_000
     gamma_draft = 'b' * 90_000
-    await _seed_drafts(page, [('seed-old', old_draft, 1), (web_ui.gamma, gamma_draft, 2)])
+    await _seed_drafts(
+        page, [('seed-oldest', oldest_draft, 1), ('seed-older', older_draft, 2), (web_ui.gamma, gamma_draft, 3)]
+    )
     await page.reload()
 
     await _open_draft_session(page, 'Browser Beta')
     composer = page.get_by_role('combobox', name='Message Pax')
     beta_draft = 'c' * 60_000
     await composer.fill(beta_draft)
-    assert await _saved_drafts(page) == {web_ui.gamma: gamma_draft, web_ui.beta: beta_draft}
+    saved = await _saved_drafts(page)
+    assert saved == {web_ui.gamma: gamma_draft, web_ui.beta: beta_draft}
+    assert sum(len(text) for text in saved.values()) <= 200_000
 
     # A single draft over the cap stays editable in memory without evicting Gamma or keeping stale Beta text.
     oversized = 'd' * 200_001
