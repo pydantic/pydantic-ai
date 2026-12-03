@@ -121,6 +121,8 @@ A run's `timeout=` counts from the time the durable task first started the run, 
     - the IDs that [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] gives the content it enqueues, which an `event_stream_handler` task gets with the [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent], and later model requests with the enqueued parts, e.g. from Pydantic AI Harness's `ReportRemainingBudget`
     - the `request_timeout` that [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] gives a retry, which is what's left of the first attempt's when a `request_timeout` is set
 
+With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
+
 ### Streaming
 
 `event_stream_handler` sees the run's events: model events are handled live inside the model request task, and every other event in a task of its own that the durable task spawns.
