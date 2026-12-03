@@ -2595,7 +2595,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
     @staticmethod
-    def _is_item_sequence(content: object) -> TypeGuard[list[Any] | tuple[Any, ...]]:
+    def _is_item_sequence(content: object) -> TypeGuard[list[ToolReturnContent] | tuple[ToolReturnContent, ...]]:
         """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
 
         A tuple without a file stays one value, rendered as a single JSON array: see

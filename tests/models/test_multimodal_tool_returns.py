@@ -1902,7 +1902,11 @@ async def _tuple_photo_tool_message(
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_tuple_tool_return_history_roundtrip_preserves_file_behavior(allow_model_requests: None):
-    """A tuple holding a file goes out as a file live, and a reloaded history sends the same messages again."""
+    """A tuple holding a file goes out as a file live, and a reloaded history sends the same messages again.
+
+    Mocked rather than recorded: the claim compares two requests built from one history, which no single recorded
+    exchange holds, and the cassette matchers ignore the request body.
+    """
     mock_client = MockOpenAI.create_mock(
         [_tuple_tool_call_completion(), _tuple_test_completion('The photo shows a kiwi.')]
     )
@@ -1983,7 +1987,10 @@ async def test_tuple_tool_return_media_renders_like_a_list(case: ToolMediaWireCa
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_tuple_tool_return_file_the_model_cannot_read_is_noted(allow_model_requests: None):
-    """A file in a returned tuple that the model can't read is replaced with a note, and the caption stays."""
+    """A file in a returned tuple that the model can't read is replaced with a note, and the caption stays.
+
+    Mocked rather than recorded: the profile override makes the model refuse images, which no live model does.
+    """
     content = await _tuple_photo_tool_message(profile=ModelProfile(supports_image_input=False))
 
     assert content == snapshot(
@@ -1997,7 +2004,10 @@ def _describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_tuple_tool_return_file_is_described_for_a_model_that_cannot_read_it(allow_model_requests: None):
-    """`FileUnderstanding` describes a file in a returned tuple for a text-only model, and the caption stays."""
+    """`FileUnderstanding` describes a file in a returned tuple for a text-only model, and the caption stays.
+
+    Mocked rather than recorded: the profile override makes the model refuse images, which no live model does.
+    """
     content = await _tuple_photo_tool_message(
         profile=ModelProfile(supports_image_input=False),
         capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_describe))],
@@ -2016,14 +2026,6 @@ _FILELESS_TOOL_RETURNS: dict[str, object] = {
     'empty_tuple': (),
     'tuple_of_dicts': ({'x': 1}, {'y': 2}),
 }
-
-
-def _single_tool_return(content: object) -> list[ModelMessage]:
-    return [
-        ModelRequest(parts=[UserPromptPart(content='check the status')]),
-        ModelResponse(parts=[ToolCallPart(tool_name='status', args={}, tool_call_id='status1')]),
-        ModelRequest(parts=[ToolReturnPart(tool_name='status', content=content, tool_call_id='status1')]),
-    ]
 
 
 async def _tool_result_openai_chat(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
@@ -2275,8 +2277,15 @@ async def test_tool_return_without_a_file_keeps_a_tuple_as_one_value(
     Bedrock and Google Interactions send a list item by item, so there the two shapes render differently.
     Rendered rather than recorded: the cassette matchers ignore the request body, so a recording would not pin it.
     """
+    call: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='check the status')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='status', args={}, tool_call_id='status1')]),
+    ]
     rendered = {
-        name: await case.mapper(_single_tool_return(content), request)
+        name: await case.mapper(
+            [*call, ModelRequest(parts=[ToolReturnPart(tool_name='status', content=content, tool_call_id='status1')])],
+            request,
+        )
         for name, content in _FILELESS_TOOL_RETURNS.items()
     }
 

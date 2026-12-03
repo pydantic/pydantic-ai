@@ -143,7 +143,7 @@ class TestConvertFiles:
 
         @agent.tool_plain
         def snapshot() -> tuple[str, BinaryContent]:
-            return 'a snapshot', BinaryContent(_image('BMP'), media_type='image/bmp')
+            return 'a snapshot', BinaryContent(_image('BMP'), media_type='image/bmp', identifier='shot-2')
 
         await agent.run('Take a snapshot')
 
@@ -158,6 +158,7 @@ class TestConvertFiles:
         assert caption == 'a snapshot'
         assert isinstance(sent, BinaryContent)
         assert sent.media_type == 'image/png'
+        assert sent.identifier == 'shot-2'
 
     @pytest.mark.parametrize('with_image', [True, False], ids=['supported_image', 'no_file'])
     async def test_tool_result_tuple_with_nothing_to_convert_is_left_a_tuple(self, with_image: bool) -> None:
