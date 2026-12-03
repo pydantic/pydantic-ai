@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._state import RESTATE_AFTER, json_patch, json_patch_within
@@ -65,6 +66,10 @@ INLINE = ModelProfile(supports_inline_system_prompts=True)
 # --- JSON Patch --------------------------------------------------------------------------------------------------
 
 
+def _is_list(value: Any) -> TypeIs[list[Any]]:
+    return isinstance(value, list)
+
+
 def apply_patch(document: Any, patch: str) -> Any:
     """A tiny RFC 6902 applier for `add`, `remove` and `replace`, to check the patches against."""
     for operation in json.loads(patch):
@@ -75,7 +80,7 @@ def apply_patch(document: Any, patch: str) -> Any:
             continue
         parent: Any = document
         for token in tokens[:-1]:
-            parent = parent[int(token)] if isinstance(parent, list) else parent[token]
+            parent = parent[int(token) if _is_list(parent) else token]
         last = tokens[-1]
         match operation['op']:
             case 'remove':
@@ -83,9 +88,8 @@ def apply_patch(document: Any, patch: str) -> Any:
             case 'replace':
                 parent[int(last) if isinstance(parent, list) else last] = operation['value']
             case 'add':
-                if isinstance(parent, list):
-                    items: list[Any] = parent
-                    items.insert(int(last), operation['value'])
+                if _is_list(parent):
+                    parent.insert(int(last), operation['value'])
                 else:
                     parent[last] = operation['value']
             case _:  # pragma: no cover
@@ -950,10 +954,16 @@ async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_i
     class Stated(AbstractCapability[Any]):
         def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             calls.append(len(ctx.messages))
-            return {'doc': 'The document.'}
+            # The default states nothing, so a subclass can build on it.
+            return {'doc': 'The document.', **(super().get_state(ctx) or {})}
+
+    def document(ctx: RunContext[Any]) -> str:
+        calls.append(len(ctx.messages))
+        return 'The document.'
 
     for capability in (
         Stated(id='solo', description='Solo.', defer_loading=True),
+        ContextState(key='doc', value=document, authority='operator', id='ctx', description='Ctx.', defer_loading=True),
         CombinedCapability([Stated(id='member')], id='group', description='Group.', defer_loading=True),
         WrapperCapability(Stated(id='inner'), id='wrapper', description='Wrapper.', defer_loading=True),
     ):
