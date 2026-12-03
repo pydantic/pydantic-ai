@@ -787,6 +787,14 @@ def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monk
         mimetypes.init()
 
 
+@pytest.mark.parametrize(
+    'media_type,extension',
+    [('text/x-typescript', 'ts'), ('text/x-c++src', 'cpp'), ('text/x-c++hdr', 'hpp'), ('text/x-tex', 'tex')],
+)
+def test_document_format_uses_the_common_extension(media_type: str, extension: str):
+    assert BinaryContent(data=b'x', media_type=media_type).format == extension
+
+
 def test_media_type_table_shape():
     from pydantic_ai._media_types import EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS
 

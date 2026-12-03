@@ -341,8 +341,9 @@ EXTENSION_MEDIA_TYPES: dict[str, str] = {
     '.zone': 'text/dns',
 }
 
-# One canonical extension per media type: the subtype when it is an extension of the type (so `application/xml` is
-# `.xml`), otherwise the first extension the type had in Python 3.14's table.
+# One canonical extension per media type, used as the file name suffix where a provider needs one: the subtype when
+# it is an extension of the type (so `application/xml` is `.xml`), otherwise the first extension the type had in
+# Python 3.14's table, and for types 3.14 doesn't know, the most common extension (`text/x-typescript` is `.ts`).
 MEDIA_TYPE_EXTENSIONS: dict[str, str] = {
     'application/dicom': '.dcm',
     'application/efi': '.efi',
@@ -518,8 +519,8 @@ MEDIA_TYPE_EXTENSIONS: dict[str, str] = {
     'text/vnd.graphviz': '.gv',
     'text/vnd.hans': '.hans',
     'text/vnd.hgl': '.hgl',
-    'text/vnd.in3d.3dml': '.3dm',
-    'text/vnd.in3d.spot': '.spo',
+    'text/vnd.in3d.3dml': '.3dml',
+    'text/vnd.in3d.spot': '.spot',
     'text/vnd.ms-mediapackage': '.mpf',
     'text/vnd.net2phone.commcenter.command': '.ccc',
     'text/vnd.senx.warpscript': '.mc2',
@@ -537,8 +538,8 @@ MEDIA_TYPE_EXTENSIONS: dict[str, str] = {
     'text/x-asciidoc': '.asciidoc',
     'text/x-bibtex': '.bib',
     'text/x-boo': '.boo',
-    'text/x-c++hdr': '.h++',
-    'text/x-c++src': '.c++',
+    'text/x-c++hdr': '.hpp',
+    'text/x-c++src': '.cpp',
     'text/x-component': '.htc',
     'text/x-dart': '.dart',
     'text/x-diff': '.diff',
@@ -551,9 +552,9 @@ MEDIA_TYPE_EXTENSIONS: dict[str, str] = {
     'text/x-literate-haskell': '.lhs',
     'text/x-lua': '.lua',
     'text/x-moc': '.moc',
-    'text/x-pascal': '.p',
+    'text/x-pascal': '.pas',
     'text/x-pcs-gcd': '.gcd',
-    'text/x-perl': '.pm',
+    'text/x-perl': '.pl',
     'text/x-python': '.py',
     'text/x-r': '.r',
     'text/x-rst': '.rst',
@@ -564,8 +565,8 @@ MEDIA_TYPE_EXTENSIONS: dict[str, str] = {
     'text/x-sfv': '.sfv',
     'text/x-sgml': '.sgm',
     'text/x-swift': '.swift',
-    'text/x-tex': '.cls',
-    'text/x-typescript': '.cts',
+    'text/x-tex': '.tex',
+    'text/x-typescript': '.ts',
     'text/x-vcalendar': '.vcs',
     'text/x-vcard': '.vcf',
     'text/xml': '.xml',
