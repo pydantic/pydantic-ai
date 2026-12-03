@@ -29,6 +29,7 @@ from typing import Literal, TypeGuard
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.dynamic_output._codegen import (
     OutputModelError,
     generate_pydantic_model,
@@ -110,6 +111,17 @@ def _find_model_in_module(module: ModuleType, class_name: str | None) -> type[Ba
     return found[-1]
 
 
+def _resolved_root_schema(schema: Mapping[str, object]) -> Mapping[str, object]:
+    """Resolve a root `$ref` into `$defs` (emitted by Pydantic for self-recursive models)."""
+    ref = schema.get('$ref')
+    defs = schema.get('$defs')
+    if isinstance(ref, str) and ref.startswith('#/$defs/') and is_str_keyed_dict(defs):
+        target = defs.get(ref.removeprefix('#/$defs/'))
+        assert is_str_keyed_dict(target)
+        return target
+    return schema
+
+
 def _load_model_from_bytes(
     code: bytes,
     *,
@@ -130,10 +142,10 @@ def _load_model_from_bytes(
             exec(compiled, module.__dict__)
             model_cls = _find_model_in_module(module, class_name)
             model_cls.model_rebuild()
-            schema = model_cls.model_json_schema(by_alias=False)
-            if schema.get('type') != 'object':
+            root_schema = _resolved_root_schema(model_cls.model_json_schema(by_alias=False))
+            if root_schema.get('type') != 'object':
                 raise OutputModelError(
-                    f'Model {model_cls.__name__!r} must produce an object JSON schema, got {schema.get("type")!r}.'
+                    f'Model {model_cls.__name__!r} must produce an object JSON schema, got {root_schema.get("type")!r}.'
                 )
     except (OutputModelError, KeyboardInterrupt):
         raise

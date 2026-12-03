@@ -434,6 +434,25 @@ class TestOutputModelStore:
         assert model_cls.__name__ == authored.record.class_name
         assert 'child' in model_cls.model_fields
 
+    def test_recursive_object_model_resolves_root_ref(self, tmp_path: Path) -> None:
+        store = OutputModelStore(tmp_path)
+        recursive_schema: dict[str, object] = {
+            'title': 'Node',
+            'description': 'A recursive tree node.',
+            'type': 'object',
+            'properties': {
+                'label': {'type': 'string'},
+                'children': {'type': 'array', 'items': {'$ref': '#'}},
+            },
+            'required': ['label'],
+        }
+        authored = store.author('Node', recursive_schema)
+        assert authored.record.class_name == 'Node'
+        model_cls = store.active_output_type()
+        assert model_cls is not None
+        parsed = model_cls.model_validate({'label': 'root', 'children': [{'label': 'leaf'}]})
+        assert parsed.model_dump() == {'label': 'root', 'children': [{'label': 'leaf', 'children': None}]}
+
     @pytest.mark.parametrize('bad_name', ['', '123abc', 'bad-name', '../escape', 'None', 'True', 'a' * 65, '_leading'])
     def test_invalid_schema_name_raises_value_error(self, tmp_path: Path, bad_name: str) -> None:
         store = OutputModelStore(tmp_path)

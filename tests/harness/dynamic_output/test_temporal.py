@@ -122,12 +122,6 @@ class DynamicOutputWorkflow:
 
 
 @pytest.fixture(scope='module')
-def anyio_backend() -> str:
-    """Temporal's Python SDK runs on asyncio."""
-    return 'asyncio'
-
-
-@pytest.fixture(scope='module')
 async def client() -> AsyncIterator[Client]:
     shutil.rmtree(_STORE_DIR, ignore_errors=True)
     try:
