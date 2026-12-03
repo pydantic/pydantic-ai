@@ -523,7 +523,7 @@ jobs:
           #
           # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
           # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
-          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          # running out of memory and of flushing.
           PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
           PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
           NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
@@ -558,7 +558,11 @@ jobs:
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
           # A pull request reaches this step only when pyright-rs did not run or did not pass. The
           # budget times this step alone, so a pyright-rs run before it never counts against it.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
+          # From 2026-11-28 to 30 the 23 pull request runs that reached this step took 125 to 598 s
+          # (median about 360 s), so 370 failed runs with zero type errors at 378 to 538 s. 600 is just
+          # above that maximum. pyright-rs's own budget above is the first check for a slowdown now,
+          # since a pull request only gets here when pyright-rs did not pass.
+          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '600' || '' }}
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
 from abc import abstractmethod
@@ -86,6 +87,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
+from .._model_request_attempts import AttemptStart, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -94,6 +96,7 @@ from ._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
     CapabilityOperationResult,
+    HookHistoryWatch,
     ModelRequestContextProjection,
     _ResolvedModelRequestContext,  # pyright: ignore[reportPrivateUsage]
     bind_arguments,
@@ -711,14 +714,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             durable_ctx,
                         ):
                             request_context = projection.build_context(model)
+                            history_watch = (
+                                HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
+                            )
                             usage_before = copy.copy(durable_ctx.usage)
                             result = await call_declaration(
                                 declaration,
                                 recovered,
-                                params=semantic_params,
+                                params=replace(semantic_params, run_context=durable_ctx),
                                 model_request_context=request_context,
                             )
-                            operation_result = self._model_request_hook_result(declaration, result, model)
+                            operation_result = self._model_request_hook_result(result, model, history_watch)
                         return CapabilityOperationResult(
                             value=operation_result, usage_delta=durable_ctx.usage - usage_before
                         )
@@ -838,15 +844,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return value
 
-    def _model_request_hook_result(self, declaration: CapabilityMethodDeclaration, result: Any, model: Model) -> Any:
+    def _model_request_hook_result(self, result: Any, model: Model, history_watch: HookHistoryWatch | None) -> Any:
         """What a durable model request hook sends back across the boundary.
 
-        The request context it returned, projected, or any other value, such as the response `after_model_request`
-        returns, as it is.
+        The request context it returned, projected with what it did to the history's objects, which `history_watch`
+        watched, or any other value, such as the response `after_model_request` returns, as it is.
         """
-        if not declaration.returns_model_request_context:
+        if history_watch is None:
             return result
-        projection = ModelRequestContextProjection.from_context(result)
+        projection = history_watch.result(result)
         if result.model is not model:
             projection.model_id = self._find_registered_model_id_for_hook(result.model)
         return projection
@@ -2065,10 +2071,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_operation(self, params: ModelRequestParams) -> ModelResponse:
         response: ModelResponse | None = None
+        start = AttemptStart()
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, Exception):
+                # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
+                # failed unit again on recovery instead, like Prefect, times it again, as the request ran again.
+                mark_attempt_timing(error, start)
             await self._withdraw_unreturned_response(params, response)
             raise
         self._stamp_response(response, params.messages)
@@ -2078,6 +2089,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
         produced_output = False
+        start = AttemptStart()
 
         run_id = params.run_context.run_id
         origin = (
@@ -2115,18 +2127,37 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
         except BaseException as error:
+            if isinstance(error, Exception):
+                # Timed here, as a replay raises the recorded error without running the unit.
+                mark_attempt_timing(error, start)
             if response is None and streamed is not None:
                 # The stream failed while it was consumed: its request may already have been submitted.
                 with suppress(Exception):
                     response = streamed.get()
             await self._withdraw_unreturned_response(params, response)
-            if produced_output and response is not None and isinstance(error, Exception):
-                # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall
-                # back from it as from a stream that failed to open, and should count the usage of what it produced.
-                mark_streamed_before_failing(error, response)
+            if produced_output and response is not None:
+                interrupted = self._settle_streamed_failure(error, response, params)
+                if interrupted is not None:
+                    return interrupted
             raise
         self._stamp_response(response, params.messages)
         return response
+
+    def _settle_streamed_failure(
+        self, error: BaseException, response: ModelResponse, params: ModelRequestParams
+    ) -> ModelResponse | None:
+        """Handle a stream that produced output before `error`: the interrupted response to return, or `None` to raise."""
+        if isinstance(error, Exception):
+            # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall back
+            # from it as from a stream that failed to open, and should count the usage of what it produced.
+            mark_streamed_before_failing(error, response)
+        elif isinstance(error, asyncio.CancelledError) and response.parts and self._returns_cancelled_stream_output():
+            # The run was cancelled, and waits for this result to record what the stream produced, as a stream
+            # cancelled outside durable execution is recorded.
+            response = replace(response, state='interrupted')
+            self._stamp_response(response, params.messages)
+            return response
+        return None
 
     async def _withdraw_unreturned_response(self, params: ModelRequestParams, response: ModelResponse | None) -> None:
         """Withdraw a pending batch request whose unit failed after the request returned it, once it was sent.
@@ -2181,6 +2212,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             if key not in before or before[key] != value
         }
         return CountTokensResult(usage=usage, framework_metadata=updates)
+
+    def _returns_cancelled_stream_output(self) -> bool:
+        """Whether a model stream unit cancelled after it produced output returns that output, rather than failing.
+
+        An engine answers `True` only for a cancellation the run requested, whose unit result the run waits for, and
+        not for one that ends the unit to be retried, such as a worker shutting down. The unit then returns what the
+        stream produced as an `'interrupted'` response.
+        """
+        return False
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         """Whether a count ahead of a request runs in its own durable unit, rather than where the run runs.

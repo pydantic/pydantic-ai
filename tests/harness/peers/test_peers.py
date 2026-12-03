@@ -49,6 +49,11 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -1054,6 +1059,19 @@ class TestPeers:
                 text_model(), name='peers', deps_type=object, capabilities=[Peers[object](network=network), durability]
             )
         assert network.sent == []
+
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(TestModel(), name='peers_legacy', capabilities=[Peers(InMemoryPeerNetwork())])
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`Peers` does not support durable execution, so the deprecated `{wrapper}` cannot wrap an agent '
+                'that uses it: inbox reads and peer sends are not recorded, so a replay could deliver different '
+                'messages'
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
     async def test_accepting_flag_controls_new_messages_without_discarding_pending(self) -> None:
         inbox = LocalPeerInbox(accepting=False)

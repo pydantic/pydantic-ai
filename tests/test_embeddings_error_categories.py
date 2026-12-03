@@ -41,7 +41,14 @@ from .conftest import gave_up_on, try_import
 
 with try_import() as imports_successful:
     import httpx
-    from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError, ReadTimeoutError
+    from botocore.exceptions import (
+        BotoCoreError,
+        ClientError,
+        CredentialRetrievalError,
+        EndpointConnectionError,
+        MetadataRetrievalError,
+        ReadTimeoutError,
+    )
     from cohere import AsyncClientV2
     from openai import AsyncOpenAI
 
@@ -584,6 +591,18 @@ def _bedrock_error(code: str, message: str, status_code: int) -> ClientError:
             {ModelConnectionError},
             {'phase': 'connect'},
             id='connection',
+        ),
+        pytest.param(
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
+            id='credential-retrieval',
+        ),
+        pytest.param(
+            lambda: MetadataRetrievalError(error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`MetadataRetrievalError`)'},
+            id='metadata-retrieval',
         ),
     ],
 )
