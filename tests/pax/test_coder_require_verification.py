@@ -91,12 +91,16 @@ def session(workspace: Path, steps: Sequence[Step], plugins: Sequence[AgentCapab
     return Session(create_stock_agent(scripted(steps)), deps=None, workspace=workspace, plugins=list(plugins))
 
 
-def test_off_by_default_binds_only_coder() -> None:
+def test_off_by_default_binds_require_verification_only_when_enabled() -> None:
     assert CoderSettings().require_verification is False
-    [coder] = coder_capabilities()
-    assert isinstance(coder, Coder)
-    [coder, verification] = coder_capabilities(require_verification=True)
-    assert isinstance(coder, Coder) and isinstance(verification, RequireVerification)
+    default = coder_capabilities()
+    assert any(isinstance(capability, Coder) for capability in default)
+    assert not any(isinstance(capability, RequireVerification) for capability in default)
+    enabled = coder_capabilities(require_verification=True)
+    assert [type(capability) for capability in enabled] == [
+        *(type(capability) for capability in default),
+        RequireVerification,
+    ]
 
 
 @pytest.mark.parametrize('enabled', [False, True])
