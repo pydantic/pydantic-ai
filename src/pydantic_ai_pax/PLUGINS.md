@@ -2014,7 +2014,8 @@ it and the model asks you to type it yourself. A settings dialog you open in the
 shows to the orchestrator.
 
 **Tool approvals stay with you.** When a workspace session waits for approval, the orchestrator
-asks you to open that session and answer its approval card. Its `session_read` and `session_wait`
+asks you to open that session and answer its approval card, then ends its turn. Tell it when you have
+answered so it can resume waiting for the session. Its `session_read` and `session_wait`
 tools omit approval choices, and `session_answer` refuses approvals, including declines.
 Ordinary questions still reach the orchestrator and can be answered with `session_answer`.
 

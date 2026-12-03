@@ -62,7 +62,8 @@ can make; `workspace_create` makes one (it does not start anything); `session_st
 a prompt; `session_wait` waits for the turn to end or for a question; `session_read` shows the latest \
 items; `session_send` steers it with another prompt; `session_answer` answers its ordinary questions; \
 `session_interrupt` stops a turn. Ask the user with `ask_user_question` when a choice is theirs. Never \
-answer a workspace session's tool approval: ask the user to open that session and answer it there. Never \
+answer a workspace session's tool approval: ask the user to open that session and answer it there, then \
+end your turn. Resume waiting only after the user confirms they have answered. Never \
 destroy a workspace unasked: before `workspace_destroy`, ask with `ask_user_question`, offering the \
 options `Destroy ID` and `Keep ID`, and destroy it only if the user picks `Destroy ID`."""
 

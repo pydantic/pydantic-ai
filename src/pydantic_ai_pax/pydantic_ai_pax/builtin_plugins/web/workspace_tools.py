@@ -35,7 +35,10 @@ CONNECT_TIMEOUT = 15.0
 MAX_WAIT = 3600.0
 ITEM_CHARS = 600
 ANSWER_CHARS = 4000
-_HUMAN_APPROVAL = 'Waiting on a tool approval. Ask the user to answer it in the workspace session.'
+_HUMAN_APPROVAL = (
+    'Waiting on a tool approval. Ask the user to answer it in the workspace session, then end your turn. '
+    'Resume waiting only after the user confirms they have answered.'
+)
 
 
 class SessionAnswer(BaseModel):
@@ -67,10 +70,12 @@ def summarize(item: Item) -> str:
     return f'- {item.kind}: {_cut(item.text, ITEM_CHARS)}'
 
 
-def _asked(view: SessionView) -> str:
+def _asked(view: SessionView) -> tuple[str, bool]:
     lines: list[str] = []
+    needs_approval = False
     for request in view.questions.values():
         if _is_approval(request):
+            needs_approval = True
             continue
         lines.append(f'Question request {request.id}:')
         lines += [
@@ -78,7 +83,7 @@ def _asked(view: SessionView) -> str:
             + ', '.join(option.label for option in question.options)
             for question in request.questions
         ]
-    return '\n'.join(lines)
+    return '\n'.join(lines), needs_approval
 
 
 def _is_approval(request: Questions) -> bool:
@@ -277,9 +282,10 @@ class WorkspaceTools:
                 + (f' ({view.last_turn.error})' if view.last_turn.error else '')
                 + '.'
             )
-        if asked := _asked(view):
+        asked, needs_approval = _asked(view)
+        if asked:
             lines.append(asked)
-        if any(_is_approval(request) for request in view.questions.values()):
+        if needs_approval:
             lines.append(_HUMAN_APPROVAL)
         shown = items[-last:] if last > 0 else []
         lines.append(f'Last {len(shown)} of {len(items)} items:')
@@ -292,9 +298,10 @@ class WorkspaceTools:
         outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
         if outcome == 'asking':
             lines: list[str] = []
-            if asked := _asked(view):
+            asked, needs_approval = _asked(view)
+            if asked:
                 lines.append(f'Workspace {workspace} asks:\n{asked}\nAnswer with `session_answer`.')
-            if any(_is_approval(request) for request in view.questions.values()):
+            if needs_approval:
                 lines.append(_HUMAN_APPROVAL)
             return '\n'.join(lines)
         if outcome == 'timeout':

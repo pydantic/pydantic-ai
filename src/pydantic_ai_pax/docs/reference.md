@@ -3738,9 +3738,6 @@ looking at.
 Pax never changes its own working directory to do this. There is no limit on how
 many sessions run at once.
 
-When the [workspace orchestrator](../PLUGINS.md#orchestrator-an-agent-that-runs-workspaces) reports a pending
-tool approval, open that workspace's session and answer its approval card there.
-
 - **A stable sidebar.** Sessions are listed by project, or all together under
   **Recent**, newest created first. Selecting, renaming, or a turn ending never
   moves a row. Sessions whose folder is gone fold into **Removed worktrees**.
@@ -3748,6 +3745,8 @@ tool approval, open that workspace's session and answer its approval card there.
   turn here, a hollow ring while another Pax runs it, **Needs input** while it asks
   you a question, and a bold title while it has changes you have not seen.
   **Attention** (Cmd/Ctrl+Alt+U) lists only those sessions.
+  When the [workspace orchestrator](../PLUGINS.md#orchestrator-an-agent-that-runs-workspaces) reports a
+  tool approval, open that workspace's session and answer its approval card there.
 - **Archiving.** A session's menu archives it, or every session of its branch, and a
   project's menu archives all its chats. The sidebar's **Archived** view lists them
   with **Unarchive**.
