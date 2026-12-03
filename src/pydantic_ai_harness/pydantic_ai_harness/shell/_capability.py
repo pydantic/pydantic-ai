@@ -13,7 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Wra
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._conjoin import RecordsStated, intersection, merged_mapping, stated_or_own_tools, union
+from pydantic_ai_harness._conjoin import RecordsStated, intersection, merged_mapping, union
 from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     positional_args_deprecated,
@@ -207,7 +207,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
         shells = [capability for capability in capabilities if isinstance(capability, Shell)]
         assert len(shells) == len(capabilities)
         allowed, denied = _combined_commands(shells)
-        tools = stated_or_own_tools(shells, owner='Shell')
+        tools = cls._stated_or_own_tools(shells, lambda shell: shell.tools, owner='Shell')
         merged = replace(
             shells[-1],
             cwd=None,

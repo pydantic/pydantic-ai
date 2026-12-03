@@ -84,30 +84,29 @@ class RecordsStated:
         assert default is not MISSING, f'`{cls.__name__}.{name}` needs a default to fall back on'
         return None if given else default
 
+    @classmethod
+    def _stated_or_own_tools(
+        cls, capabilities: Sequence[R], get: Callable[[R], Sequence[str]], *, owner: str
+    ) -> list[str]:
+        """The tools every one of `capabilities` registers, as those that state `tools` say, else as each one's own.
+
+        An instance that leaves `tools` unstated has its class's default, which a subclass may restrict, so the
+        combination doesn't fall back to the full set when none states them.
+        """
+        stated = intersection(
+            cls._stated_values(capabilities, 'tools', get), owner=owner, field='tools', empty_means_all=False
+        )
+        if stated is not None:
+            return stated
+        return (
+            intersection(
+                [get(capability) for capability in capabilities], owner=owner, field='tools', empty_means_all=False
+            )
+            or []
+        )
+
 
 C = TypeVar('C', bound=RecordsStated)
-
-
-def stated_or_own_tools(capabilities: Sequence[Any], *, owner: str) -> list[str]:
-    """The tools every one of `capabilities` registers, as those that state `tools` say, else as each instance's own.
-
-    An instance that leaves `tools` unstated has its class's default, which a subclass may restrict, so the
-    combination must not fall back to the full set when none states them.
-    """
-    stated = intersection(
-        RecordsStated._stated_values(capabilities, 'tools', lambda capability: capability.tools),  # pyright: ignore[reportPrivateUsage]
-        owner=owner,
-        field='tools',
-        empty_means_all=False,
-    )
-    if stated is not None:
-        return stated
-    return (
-        intersection(
-            [list(capability.tools) for capability in capabilities], owner=owner, field='tools', empty_means_all=False
-        )
-        or []
-    )
 
 
 def state_all(capability: C) -> C:

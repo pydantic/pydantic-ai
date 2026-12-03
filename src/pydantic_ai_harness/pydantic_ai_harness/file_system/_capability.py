@@ -11,7 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
-from pydantic_ai_harness._conjoin import RecordsStated, agreed, stated_or_own_tools, union
+from pydantic_ai_harness._conjoin import RecordsStated, agreed, union
 from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     positional_args_deprecated,
@@ -259,7 +259,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
                 f'have to apply, but one `FileSystem` holds one list: {", ".join(map(repr, allowed))}. State one '
                 'list, or give each `FileSystem` its own `id` to keep them apart.'
             )
-        tools = stated_or_own_tools(file_systems, owner='FileSystem')
+        tools = cls._stated_or_own_tools(file_systems, lambda fs: fs.tools, owner='FileSystem')
         root_dir = _innermost_root([fs.root_dir for fs in file_systems])
         # The default read-only patterns match at any depth, so only stated ones are tied to their root.
         patterned = [
