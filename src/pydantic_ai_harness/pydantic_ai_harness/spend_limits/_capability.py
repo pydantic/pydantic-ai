@@ -736,8 +736,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         from different sources. This also distinguishes responses when a provider repeats an id.
 
         Provider details and metadata are deliberately excluded because providers may put
-        arbitrary non-serializable objects there. Timestamps and attempt durations are excluded
-        because core measures them on the local clock, and the response's run stamp is excluded
+        arbitrary non-serializable objects there. Timestamps and durations, the response's and its
+        attempts', are excluded because core measures them on the local clock, and the response's run stamp is excluded
         because core adds it only after this wrapper returns. Length-prefixing prevents boundary
         collisions.
         """
@@ -748,6 +748,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 for part in response.parts
             ],
             timestamp=datetime.min.replace(tzinfo=response.timestamp.tzinfo),
+            request_timestamp=None,
+            duration=None,
             failed_attempts=response.failed_attempts and [_stable_attempt(a) for a in response.failed_attempts],
             run_id=None,
             conversation_id=None,

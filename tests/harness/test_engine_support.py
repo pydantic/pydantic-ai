@@ -94,6 +94,7 @@ def test_measured_cells_only_go_up() -> None:
             'pgtask': 0,
             'azure_durable_task': 0,
             'render': 0,
+            'hatchet': 0,
         }
     )
 
@@ -105,7 +106,7 @@ def test_measured_cells_only_go_up() -> None:
         (lambda: Support('refused', 'no id'), 'names what the engine raises'),
         (lambda: Support('supported', raises='boom'), 'names what the engine raises'),
         (lambda: Support('broken', 'wrong order'), 'a `broken` cell needs the `issue`'),
-        (lambda: Support('untested', 'no suite'), 'an? `untested` cell needs the `issue`'),
+        (lambda: Support('untested', 'no suite'), 'a `untested` cell needs the `issue`'),
     ],
 )
 def test_a_cell_says_what_its_level_needs(make: Callable[[], Support], error: str) -> None:
@@ -138,18 +139,16 @@ def test_every_scenario_has_a_cell_for_every_engine() -> None:
         assert set(cells) == set(ENGINES), scenario
 
 
-SCENARIO_OWNERS_BESIDES_CAPABILITIES = ('RunContext',)
-"""What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`."""
-
-
 def test_every_scenario_names_its_owner() -> None:
     """A scenario is `<owner>.<scenario>`, and it is no case: D1's exemptions and `calls` never see it.
 
     It reads test tables, with no provider exchange to record, so it isn't a VCR test.
     """
+    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`.
+    owners_besides_capabilities = ('RunContext',)
     for scenario in SCENARIOS:
         owner, _, name = scenario.partition('.')
-        assert (owner in PUBLIC or owner in SCENARIO_OWNERS_BESIDES_CAPABILITIES) and name, scenario
+        assert (owner in PUBLIC or owner in owners_besides_capabilities) and name, scenario
         assert scenario not in CASES and scenario not in ENGINE_SUPPORT, scenario
 
 
