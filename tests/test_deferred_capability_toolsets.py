@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from types import TracebackType
 from typing import Any, Self
 
 import pytest
@@ -52,12 +51,7 @@ class _Probe(FunctionToolset[Any]):
         self.enters += 1
         return self
 
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> bool | None:
+    async def __aexit__(self, *args: Any) -> bool | None:
         self.exits += 1
         return None
 

@@ -18,8 +18,12 @@ import pytest
 
 from pydantic_ai._unsupported_settings import suppress_warnings
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ToolAvailabilityDeltaPart
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    ToolAvailabilityDeltaPart,
+)
 from pydantic_ai.models import Model, ModelRequestParameters, override_allow_model_requests
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -87,10 +91,20 @@ class RequestRecorder:
             # ignored settings then.
             with suppress_warnings():
                 _, prepared = model.prepare_request(model_settings, model_request_parameters)
-            with warnings.catch_warnings():
-                # The history as authored may hold a deprecated part, which copying it would warn about.
-                warnings.simplefilter('ignore')
-                authored = copy.deepcopy(self.authored.get(id(model)))
+            authored = self.authored.get(id(model))
+            if authored is not None and any(
+                isinstance(part, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+                for message in authored
+                for part in message.parts
+            ):
+                # Copying a deprecated part constructs it again, which warns. Changing the warning filters resets
+                # Python's once-per-location registry, which would make a once-only warning show again, so the
+                # filters are only changed when there's such a part to copy.
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+                    authored = copy.deepcopy(authored)
+            else:
+                authored = copy.deepcopy(authored)
             recorded = RecordedRequest(
                 model,
                 copy.deepcopy(messages),
