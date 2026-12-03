@@ -4501,6 +4501,7 @@ def test_handler_answered_by_on_execute_tool_span(capfire: CaptureLogfire) -> No
 
     agent = Agent(
         TestModel(),
+        deps_type=type(None),
         capabilities=[HandleDeferredToolCalls(handler), Instrumentation(settings=InstrumentationSettings(version=5))],
     )
 
