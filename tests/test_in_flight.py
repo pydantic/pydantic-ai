@@ -409,8 +409,9 @@ async def test_pending_model_response_pause_waits_for_all_work(emitted: _Emitted
     assert isinstance(result.output, PendingModelResponse)
     assert {name: work.state for name, work in handles.items()} == {'a': 'succeeded', 'b': 'succeeded'}
     assert emitted.phases[:6] == ['started', 'started', 'draining', 'settled', 'settled', 'drained']
-    assert emitted.events[2].phase == 'draining'
-    assert len(emitted.events[2].work) == 2
+    assert emitted.events[2] == InFlightWorkEvent(
+        phase='draining', work=(_snapshot('a', 'running'), _snapshot('b', 'running')), live=2
+    )
 
 
 async def test_cancelling_the_run_cancels_all_but_detached_work(emitted: _Emitted):
