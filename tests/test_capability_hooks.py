@@ -2830,7 +2830,11 @@ class TestModelRequestErrorHooks:
     async def test_on_model_request_error_returning_a_non_response_raises_user_error(
         self, returned: str | None, expected: str, streaming: bool
     ):
-        """A hook that returns anything but a `ModelResponse` fails the run with an error naming the hook and the value."""
+        """A hook that returns anything but a `ModelResponse` fails the run with an error naming the hook and the value.
+
+        Not a VCR test: the defect is in the hook's return value, which any failed model call reaches, so a
+        `FunctionModel` failure stands in for a provider's.
+        """
 
         @dataclass
         class ReturnsNonResponseCap(AbstractCapability[None]):
