@@ -20,6 +20,7 @@ import pytest
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.memory import InMemoryMemoryStore
@@ -40,12 +41,13 @@ UNPROMPTED_REQUEST = 'model.unprompted_request'
 """What `REQUESTS` counts a request without `PROMPT` under: a nested run's, or one after compaction dropped it."""
 
 
-def one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel:
+def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
     """A model that makes the calls in order, one per response, then answers; call `i` gets the ID `call_{i}`.
 
     It doesn't stream, so a run makes one model request per call and one to answer. A request whose first message
     isn't the run's `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the
-    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again.
+    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the
+    model's profile, for a case whose capability reads it.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -59,7 +61,7 @@ def one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel:
         name, args = made[step]
         return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call_{step}')])
 
-    return FunctionModel(respond)
+    return FunctionModel(respond, profile=profile)
 
 
 def installed(name: str) -> bool:

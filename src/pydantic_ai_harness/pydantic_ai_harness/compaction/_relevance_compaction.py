@@ -257,6 +257,18 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     tokenizer: Callable[[str], int] | None = None
     """Optional token counter; defaults to the built-in text estimate."""
 
+    judge_capabilities: Sequence[AbstractCapability[None]] = ()
+    """Capabilities attached to the internal judge agent that scores each step.
+
+    The judge runs on its own `Agent`, so capabilities on the outer agent do not run on it.
+    Capabilities listed here do, with every hook of each judge request. Unlike
+    `SummarizingCompaction`, which builds its agent per call, the judge agent is constructed once
+    in `__post_init__`, so changing `judge_capabilities` after construction has no effect (calling
+    `with_focus` rebuilds it).
+
+    The judge agent has no `deps`, so these are `AbstractCapability[None]`.
+    """
+
     id: str | None = 'relevance_compaction'
     """Stable identity for durable operations; two on one agent merge into one."""
 
@@ -297,6 +309,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_JUDGE_INSTRUCTIONS,
             output_type=_StepRelevance,
+            capabilities=list(self.judge_capabilities),
         )
         # The judge's prompt carries the conversation, so it must not inherit global instrumentation that
         # could ignore the host agent's content settings.

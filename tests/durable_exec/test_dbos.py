@@ -75,6 +75,7 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     NativeCompaction,
     PrepareTools,
+    RetryOnModelErrors,
     SetToolMetadata,
     ToolSearch,
     ValidatedToolArgs,
@@ -131,6 +132,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ..conftest import IsDatetime, IsNow, IsStr
@@ -421,6 +423,36 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         UserError, match='Workspaces are not supported inside a DBOS workflow through the deprecated wrapper agent'
     ):
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
+
+
+async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+    dbos_agent = DBOSAgent(Agent(TestModel(), name='dbos_agent_run_capability'))  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+
+async def test_dbos_agent_rejects_a_durable_unsupported_override_capability_in_its_workflow(dbos: DBOS) -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+    agent = Agent(TestModel(), name='dbos_agent_override_capability')
+    dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with dbos_agent.override(capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]):
+            await dbos_agent.run('Hello')
 
 
 class Deps(BaseModel):
@@ -9183,3 +9215,53 @@ async def test_dbos_stateless_openai_compaction_events_are_steps(
         (True, 100): [f'{name}__model.request_stream'],
     }
     assert steps == expected[with_handler, threshold]
+
+
+@pytest.mark.parametrize('capability', ['fallback', 'retry'])
+async def test_dbos_failed_attempt_timing_survives_a_replay(
+    dbos: DBOS, capability: Literal['fallback', 'retry']
+) -> None:
+    """An attempt that failed with an error is timed in the model step, and the timing rides on the error DBOS records,
+    so a recovered or forked workflow, which replays the step without running it, records the attempt as it ran."""
+    calls: list[str] = []
+
+    async def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('primary')
+        if capability == 'retry' and len(calls) > 1:
+            return ModelResponse(parts=[TextPart('answered')])
+        # real-wait: the step must take measurable time, which a replay that re-measured it wouldn't reproduce
+        await asyncio.sleep(0.05)
+        raise ModelHTTPError(503, 'primary', 'unavailable')
+
+    def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('answered')])
+
+    agent = Agent(
+        FunctionModel(primary, model_name='primary'),
+        name=f'dbos_failed_attempt_timing_{capability}',
+        capabilities=[
+            ModelFallback('backup')
+            if capability == 'fallback'
+            else RetryOnModelErrors(retry_on=ModelHTTPError, initial_delay=0),
+            DBOSDurability(models={'backup': FunctionModel(backup, model_name='backup')}),
+        ],
+    )
+
+    @DBOS.workflow(name=f'dbos_failed_attempt_timing_{capability}')
+    async def run_durable_agent() -> list[tuple[str, datetime, timedelta]]:
+        result = await agent.run('Hello DBOS')
+        return [
+            (attempt.kind, attempt.timestamp, attempt.duration) for attempt in result.response.failed_attempts or []
+        ]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        recorded = await run_durable_agent()
+    assert [kind for kind, _, _ in recorded] == [capability]
+    assert recorded[0][2] >= timedelta(seconds=0.05)
+
+    # Forking after the last step replays every step, the failed one included, without running any.
+    steps = await dbos.list_workflow_steps_async(wfid)
+    handle = await DBOS.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
+    assert await handle.get_result() == recorded
+    assert len(calls) == (1 if capability == 'fallback' else 2)

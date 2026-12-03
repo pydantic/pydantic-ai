@@ -30,6 +30,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models._request_timeout import RequestDeadline
+from pydantic_ai.models._streamed_before_failing import mark_streamed_before_failing, streamed_before_failing
 from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
@@ -49,8 +50,10 @@ __all__ = [
     'disable_threads',
     'consume_event_stream',
     'managed_model_scope',
+    'mark_resolved_output_mode',
     'mark_streamed_before_failing',
     'reject_serving_wrapper',
+    'resolved_output_mode',
     'streamed_before_failing',
     'unwrap_model',
 ]
@@ -158,26 +161,23 @@ class CountTokensResult:
     error: tuple[Literal['NotImplementedError', 'UserError'], str] | None = None
 
 
-_STREAMED_BEFORE_FAILING = '_pydantic_ai_streamed_before_failing'
+_RESOLVED_OUTPUT_MODE = '_pydantic_ai_resolved_output_mode'
 
 
-def mark_streamed_before_failing(error: BaseException, streamed: ModelResponse | ResolvedOutputModeResult) -> None:
-    """Mark `error` as having ended a model stream in a durable unit after it produced output, with that output.
+def mark_resolved_output_mode(error: BaseException, output_mode: StructuredOutputMode) -> None:
+    """Mark `error`, which ended a model stream partway through, with the output mode its answering model resolved.
 
-    The unit consumes the stream, delivering its events to any in-boundary event handler, before the run sees any
-    of it. A failure partway through therefore reaches the run before the stream it opened, where it would read as
-    a failure to open one: something to retry or fall back from, with no response to count the usage of. The mark
-    lets the run treat it as the failure of a stream that had started, as it does outside durable execution. Like a
-    completed stream's result, the output comes with the output mode `'auto'` resolved to when the unit's model
-    answers through others.
+    Like a completed stream's `ResolvedOutputModeResult`, this is only set when the unit's model answers through
+    others, like a `FallbackModel`, alongside what the stream produced (see `mark_streamed_before_failing`). The
+    run replays that output against the parameters prepared with this mode, as it can't resolve `'auto'` itself.
     """
-    setattr(error, _STREAMED_BEFORE_FAILING, streamed)
+    setattr(error, _RESOLVED_OUTPUT_MODE, output_mode)
 
 
-def streamed_before_failing(error: BaseException) -> ModelResponse | ResolvedOutputModeResult | None:
-    """What a durable unit's model stream produced before `error` ended it, if `mark_streamed_before_failing` marked it."""
-    streamed = getattr(error, _STREAMED_BEFORE_FAILING, None)
-    return streamed if isinstance(streamed, ModelResponse | ResolvedOutputModeResult) else None
+def resolved_output_mode(error: BaseException) -> StructuredOutputMode | None:
+    """The output mode `mark_resolved_output_mode` put on `error`, if any."""
+    output_mode = getattr(error, _RESOLVED_OUTPUT_MODE, None)
+    return output_mode if output_mode in ('tool', 'native', 'prompted') else None
 
 
 def _completed_stream(
@@ -312,13 +312,8 @@ class DurableModel(WrapperModel):
                 raise
             # The stream failed after it produced output, so it's handed over as a stream that fails partway
             # through rather than one that failed to open.
-            response, output_mode = (
-                (partial.response, partial.output_mode)
-                if isinstance(partial, ResolvedOutputModeResult)
-                else (partial, None)
-            )
             stream: CompletedStreamedResponse = _StreamedThenFailed(
-                response, model_request_parameters=replay_request_parameters(output_mode), error=error
+                partial, model_request_parameters=replay_request_parameters(resolved_output_mode(error)), error=error
             )
         else:
             stream = _completed_stream(result, replay_request_parameters)
