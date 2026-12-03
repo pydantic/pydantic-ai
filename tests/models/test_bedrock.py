@@ -9934,6 +9934,7 @@ async def test_bedrock_sends_citations_only_to_models_that_cite(
     the request body is all there is to compare. Each probe builds its own provider: a probe's hook stays registered on
     the client it was given.
     """
+
     probe = botocore_probe(
         lambda: BedrockConverseModel(
             model_name,
@@ -9944,11 +9945,13 @@ async def test_bedrock_sends_citations_only_to_models_that_cite(
     )
 
     baseline = (await probe({}, DOCUMENT_REQUEST)).payload
-    with_citations = (await probe({'citations': True}, DOCUMENT_REQUEST)).payload
+    with_citations = await probe({'citations': True}, DOCUMENT_REQUEST)
 
     assert baseline is not None
-    assert with_citations is not None, f'{model_name} sent no request with citations'
-    assert (with_citations != baseline) is cites
+    assert with_citations.payload is not None, f'{model_name} sent no request with citations'
+    assert (with_citations.payload != baseline) is cites
+    # `citations` isn't a setting that warns, so its declaration shows only in what the model reports it ignores.
+    assert ('citations' in with_citations.observed.unsupported) is not cites
 
 
 async def test_bedrock_stop_sequences_dropped_where_converse_rejects_them(
