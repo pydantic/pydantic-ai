@@ -818,7 +818,7 @@ def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
         for part in message.parts:
             # A plain tool return is tool output whoever edits it, and can hold any object. A typed one is copied: the
             # framework acts on it, so `within_ceiling` refuses an edited one.
-            _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else copy_said(_meant(part)))
+            _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else _copy_typed(_meant(part)))
     return snapshot
 
 
@@ -843,6 +843,23 @@ def copy_said(item: T) -> T:
     memo: dict[int, Any] = {}
     _share_metadata(item, memo)
     return deepcopy(item, memo)
+
+
+def _copy_typed(part: ModelRequestPart) -> ModelRequestPart:
+    """`copy_said(part)`, with a copy of its `metadata` too if its tool kind declares a shape for it.
+
+    The framework acts on that metadata, such as the `confirmed` a provider adapter sends an acknowledgement for, so an
+    edit to it in place has to show against the copy.
+    """
+    said = copy_said(part)
+    if isinstance(part, ToolReturnPart) and _declares_metadata(part):
+        said = replace(said, metadata=deepcopy(part.metadata))
+    return said
+
+
+def _declares_metadata(part: ToolReturnPart) -> bool:
+    kind = _TOOL_KINDS.get(part.tool_kind) if part.tool_kind is not None else None
+    return kind is not None and kind.metadata is not None
 
 
 def _share_metadata(value: object, memo: dict[int, Any]) -> None:
@@ -967,8 +984,21 @@ class _Added:
         if not isinstance(item, ModelResponse):
             item = _meant(item)
         if said is _NOT_RECEIVED:
-            return not any(says_the_same(item, old) for old in self._snapshot.copies.get(_fingerprint(item), ()))
-        return not says_the_same(item, said)
+            if not any(says_the_same(item, old) for old in self._snapshot.copies.get(_fingerprint(item), ())):
+                return True
+            return self._changed_declared_metadata(item)
+        return not says_the_same(item, said) or self._changed_declared_metadata(item)
+
+    def _changed_declared_metadata(self, item: object) -> bool:
+        """Whether `item` is a typed tool return the hook received whose `metadata`, which its kind declares, changed.
+
+        `says_the_same` ignores metadata, which a durable engine rebuilds without it equaling the original; a shape the
+        framework acts on is plain data, so it is compared here.
+        """
+        if not isinstance(item, ToolReturnPart) or type(item) is ToolReturnPart or not _declares_metadata(item):
+            return False
+        original = self._received_original(item)
+        return original is not None and item.metadata != original.metadata
 
     def only_changed_plain_fields(self, part: ModelRequestPart) -> bool:
         """Whether `part` is a typed tool return the hook received that only changed fields its kind declares no shape for.

@@ -44,6 +44,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     PrepareTools,
 )
+from pydantic_ai.computer_use import ComputerReturnPart
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     CAPABILITY_PART_TYPES,
@@ -2175,8 +2176,13 @@ class _ChangesAProviderField(AbstractCapability[Any]):
 
     def _change(self, response: ModelResponse) -> ModelResponse:
         if self.via == 'after':
-            return replace(response, **{self.field: 'other'})
-        setattr(response, self.field, 'other')
+            if self.field == 'provider_response_id':
+                return replace(response, provider_response_id='other')
+            return replace(response, provider_name='other')
+        if self.field == 'provider_response_id':
+            response.provider_response_id = 'other'
+        else:
+            response.provider_name = 'other'
         return response
 
     async def after_model_request(
@@ -3026,6 +3032,7 @@ class _ClearableReturnPart(ToolReturnPart, kind=_CLEARABLE_KIND): ...
 
 
 _ClearEdit = Literal['in_place', 'rebuilt', 'tool_name', 'new_return']
+_ConfirmEdit = Literal['in_place', 'rebuilt']
 
 
 @dataclass
@@ -3080,6 +3087,47 @@ def _run_with_a_clearable_return(edit: _ClearEdit) -> _ClearableReturnPart:
     agent.run_sync('Run the tests.', message_history=history)
     [part] = [p for m in sent[0] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, _ClearableReturnPart)]
     return part
+
+
+@dataclass
+class _ConfirmsAComputerReturn(AbstractCapability[Any]):
+    """Sets `confirmed` on the metadata of a `computer` result it received, which a provider adapter acts on."""
+
+    edit: _ConfirmEdit
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for message in request_context.messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for index, part in enumerate(list(message.parts)):
+                if not isinstance(part, ComputerReturnPart):
+                    continue
+                if self.edit == 'in_place':
+                    cast(dict[str, Any], part.metadata)['confirmed'] = True
+                else:
+                    message.parts[index] = replace(
+                        part, metadata={**cast(dict[str, Any], part.metadata), 'confirmed': True}
+                    )
+        return request_context
+
+
+@pytest.mark.parametrize('edit', ['in_place', 'rebuilt'])
+def test_a_capability_below_operator_cannot_change_the_metadata_a_typed_return_declares(edit: _ConfirmEdit) -> None:
+    """A provider adapter acts on a computer result's `confirmed`, so a hook can't set it."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Click.')]),
+        ModelResponse(parts=[ToolCallPart('computer', {}, tool_call_id='c')]),
+        ModelRequest(
+            parts=[ComputerReturnPart(content='ok', tool_name='computer', tool_call_id='c', metadata={'performed': 1})]
+        ),
+        ModelResponse(parts=[TextPart('Clicked.')]),
+    ]
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    agent = Agent(model, capabilities=[_ConfirmsAComputerReturn(edit, id='plugin').with_authority('none')])
+    with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `ComputerReturnPart`"):
+        agent.run_sync('Go.', message_history=history)
 
 
 @pytest.mark.parametrize('edit', ['in_place', 'rebuilt'])
