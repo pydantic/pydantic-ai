@@ -65,12 +65,8 @@ class AWSLambdaEngine:
         """
         journal = self.journals[run.id]
         if after is not None:
-            kept = 0
-            for index, operation in enumerate(journal):
-                if kept == after:
-                    journal = journal[:index]
-                    break
-                kept += operation.status == 'succeeded'
+            succeeded = [index for index, operation in enumerate(journal) if operation.status == 'succeeded']
+            journal = journal[: succeeded[after - 1] + 1 if after else 0]
         agent, prompt = self.agents[run.id]
         recovered = str(uuid.uuid4())
         self.agent_names[recovered] = self.agent_names[run.id]
