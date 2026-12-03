@@ -25,7 +25,7 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -84,7 +84,7 @@ def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
     """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
     return next(
         (
-            capability.engine_spec.engine_name
+            capability.engine_name
             for capability in ctx.capabilities.values()
             if isinstance(capability, BaseDurabilityCapability)
             and capability.in_durable_context
