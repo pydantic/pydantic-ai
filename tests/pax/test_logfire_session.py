@@ -501,16 +501,20 @@ async def test_git_email_is_the_repositorys_own(tmp_path: Path, monkeypatch: pyt
 
 @pytest.mark.parametrize('unavailable', ['missing', 'timeout'])
 async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailable: str) -> None:
+    timeout_scope = anyio.CancelScope()
+
     async def run_process(command: list[str], *, cwd: Path, check: bool) -> None:
         if unavailable == 'missing':
             raise FileNotFoundError('git')
+        timeout_scope.cancel()
         await anyio.sleep_forever()
 
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
     if unavailable == 'timeout':
 
-        def immediate_timeout(delay: float) -> anyio.CancelScope:
-            return anyio.move_on_after(0)
+        def process_timeout(delay: float) -> anyio.CancelScope:
+            return timeout_scope
 
-        monkeypatch.setattr(logfire_session, 'move_on_after', immediate_timeout)
+        monkeypatch.setattr(logfire_session, 'move_on_after', process_timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
+    assert timeout_scope.cancel_called is (unavailable == 'timeout')
