@@ -10,7 +10,7 @@ import sys
 import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -36,6 +36,7 @@ from pydantic_ai import (
     FunctionToolset,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     ModelResponseRejectedEvent,
     ModelSettings,
@@ -67,6 +68,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     ImageGeneration,
     Instrumentation,
+    ModelFallback,
     ProcessHistory,
     durable_operation,
 )
@@ -138,7 +140,7 @@ try:
     from temporalio.exceptions import ApplicationError, CancelledError as TemporalCancelledError
     from temporalio.testing import ActivityEnvironment
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
-    from temporalio.workflow import ActivityCancellationType, ActivityConfig
+    from temporalio.workflow import ActivityCancellationType, ActivityConfig, NondeterminismError
 
     from pydantic_ai.durable_exec._utils import (
         ResolvedOutputModeResult,
@@ -222,7 +224,10 @@ with workflow.unsafe.imports_passed_through():
         ANNOUNCEMENT,
         ANSWER,
         RejectAnnouncements,
+        always_announce,
         announce_then_answer,
+        answer,
+        is_announcement,
         reject_announcements,
     )
     from ...workspace_fakes import FakeWorkspace
@@ -4963,6 +4968,132 @@ async def test_temporal_rejected_event_dispatch_is_gated_by_a_patch(
         workflow_runner=UnsandboxedWorkflowRunner(),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+_reattempt_durable_agent = Agent(
+    FunctionModel(stream_function=always_announce, model_name='announcing'),
+    name='durability_reattempt_agent',
+    capabilities=[
+        ModelFallback('answering', fallback_on=is_announcement),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            event_stream_handler=_durability_handler,
+            models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+        ),
+    ],
+)
+
+
+@workflow.defn
+class ReattemptDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, list[str]]:
+        result = await _reattempt_durable_agent.run(prompt)
+        return result.output, [attempt.model_name or '' for attempt in result.response.failed_attempts or []]
+
+
+async def test_temporal_streamed_response_rejected_for_another_attempt_is_reported_between_the_attempts(
+    client: Client,
+) -> None:
+    """Under Temporal, the rejected attempt's events, then `ModelResponseRejectedEvent`, then the next attempt's.
+
+    Each attempt streams inside its own request activity, and `ModelFallback` judges the response workflow-side once
+    the step's stream has read it, so the rejection is dispatched between the two activities.
+    """
+    _durability_handler_events.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ReattemptDurableAgentWorkflow],
+        plugins=[AgentPlugin(_reattempt_durable_agent)],
+    ):
+        handle = await client.start_workflow(
+            ReattemptDurableAgentWorkflow.run,
+            args=['When does the store open?'],
+            id=ReattemptDurableAgentWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == (ANSWER, ['announcing'])
+        history = await handle.fetch_history()
+
+    assert all(in_activity for _, in_activity in _durability_handler_events)
+    assert [event.event_kind for event, _ in _durability_handler_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+    rejected = next(event for event, _ in _durability_handler_events if isinstance(event, ModelResponseRejectedEvent))
+    assert rejected.response.text == ANNOUNCEMENT
+    assert isinstance(rejected.reason, ModelRequestAttempt)
+    assert rejected.reason.model_name == 'announcing'
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__durability_reattempt_agent__model_request_stream',
+            'agent__durability_reattempt_agent__event_stream_handler',
+            'agent__durability_reattempt_agent__model_request_stream',
+        ]
+    )
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_temporal_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker falls back from a streamed response `ModelFallback` rejected.
+
+    A history recorded while `ModelFallback` accepted streamed responses as is schedules one model activity, so
+    replaying it under this code must accept the response too, with the warning it gave then. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it. Replaying
+    that history with the patch forced on schedules the next attempt, which fails replay: the gate is what keeps it
+    replayable. Unsandboxed, so the fake reaches the workflow.
+    """
+    real_patched = workflow.patched
+
+    def before_the_patch(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:model_fallback_judges_streamed_responses' and real_patched(patch_id)
+
+    def judging_streamed_responses(patch_id: str) -> bool:
+        return patch_id == 'pydantic_ai:model_fallback_judges_streamed_responses' or real_patched(patch_id)
+
+    warns = (
+        nullcontext()
+        if patched
+        else pytest.warns(UserWarning, match='`ModelFallback` response handlers in `fallback_on` are not applied')
+    )
+    replayer = Replayer(
+        workflows=[ReattemptDurableAgentWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    )
+    with warns:
+        if not patched:
+            monkeypatch.setattr(workflow, 'patched', before_the_patch)
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[ReattemptDurableAgentWorkflow],
+            plugins=[AgentPlugin(_reattempt_durable_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await client.start_workflow(
+                ReattemptDurableAgentWorkflow.run,
+                args=['When does the store open?'],
+                id=f'{ReattemptDurableAgentWorkflow.__name__}-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )
+            output = await handle.result()
+        monkeypatch.undo()
+        history = await handle.fetch_history()
+        assert (await replayer.replay_workflow(history)).replay_failure is None
+
+    requests = scheduled_activity_types(history).count('agent__durability_reattempt_agent__model_request_stream')
+    if patched:
+        assert output == (ANSWER, ['announcing'])
+        assert requests == 2
+    else:
+        assert output == (ANNOUNCEMENT, [])
+        assert requests == 1
+        monkeypatch.setattr(workflow, 'patched', judging_streamed_responses)
+        replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
 
 
 async def test_temporal_event_stream_handler_rejects_enqueue(client: Client) -> None:

@@ -6,7 +6,9 @@ The attempt loop it drives (`prepare_model_request`, `RetryModelRequest`) is tes
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which model is attempted
 next, and what each attempt is sent and records, doesn't depend on the provider, and scripted models can fail, reject
 or suspend on cue. A few read internals no request shows, such as a model's provider name, the post-compaction window
-tool dispatch uses, and a run's cancellation.
+tool dispatch uses, and a run's cancellation. The exception is
+`test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_models`, which replays one recorded OpenAI
+(`gpt-5.6-sol`) stream to show that a real provider's streamed response is judged and followed in the same order.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from pydantic_ai import (
     Agent,
     AgentInstructionSource,
     AgentRunResult,
+    AgentRunResultEvent,
     AgentStreamEvent,
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -39,7 +42,9 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     NativeOutput,
+    PartStartEvent,
     PendingModelResponse,
     RunContext,
     TextPart,
@@ -105,9 +110,14 @@ from .batch_utils import FAST_BATCH_SETTINGS, FailingBatchTestModel, SlowBatchTe
 from .conftest import try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 from .model_lifecycle_utils import LifecycleTrackingModel
+from .rejected_response_utils import CompletedStreamModel
 
 with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
+
+with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 def failure(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1312,19 +1322,89 @@ async def test_a_wrapped_fallback_default_is_still_outranked():
     assert (await agent.run('x')).output == 'hello'
 
 
-async def test_response_handlers_are_not_consulted_for_a_streamed_response():
-    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'nope'
+@pytest.mark.parametrize(
+    ('text', 'output', 'failed'),
+    [pytest.param('nope', 'hello', ['primary'], id='rejected'), pytest.param('fine', 'fine', [], id='accepted')],
+)
+async def test_response_handlers_judge_a_streamed_response(text: str, output: str, failed: list[str]):
+    """A streamed response the handlers reject falls back to the next model, which streams after it, with no warning.
+
+    One they accept is the output, as without `ModelFallback`.
+    """
+
+    async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield text
 
     agent = Agent(
-        FunctionModel(stream_function=nope_stream),
-        capabilities=[ModelFallback(FunctionModel(stream_function=success_stream), fallback_on=reject_nope)],
+        FunctionModel(stream_function=primary_stream, model_name='primary'),
+        capabilities=[
+            ModelFallback(FunctionModel(stream_function=success_stream, model_name='success'), fallback_on=reject_nope)
+        ],
     )
-    with pytest.warns(
-        UserWarning, match='`ModelFallback` response handlers in `fallback_on` are not applied to streamed'
-    ):
-        async with agent.run_stream('x') as stream:
-            assert await stream.get_output() == 'nope'
+    async with agent.run_stream('x') as stream:
+        assert await stream.get_output() == output
+    assert [attempt.model_name for attempt in stream.response.failed_attempts or []] == failed
+
+
+async def test_a_streamed_refusal_is_accepted():
+    """A streamed refusal doesn't fall back, though `ContentFilterError` is in the default `fallback_on`.
+
+    Only the response handlers judge a streamed response, so falling back on a streamed refusal stays a separate
+    decision (#13175).
+    """
+    refusal = ModelResponse(
+        parts=[TextPart('I cannot help with that.')], finish_reason='content_filter', model_name='refusing'
+    )
+    agent = Agent(
+        CompletedStreamModel(refusal), capabilities=[ModelFallback(FunctionModel(stream_function=success_stream))]
+    )
+    async with agent.run_stream('x') as stream:
+        assert await stream.get_output() == 'I cannot help with that.'
+    assert stream.response.finish_reason == 'content_filter'
+    assert stream.response.failed_attempts is None
+
+
+@pytest.mark.vcr
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_models(
+    allow_model_requests: None, openai_api_key: str
+):
+    """A provider's streamed response the handlers reject is reported, then the next model's response streams after it.
+
+    The rejected response is a real provider stream, with its own parts, usage and finish reason, read to the end before
+    the handlers judge it.
+    """
+
+    def not_from_the_fallback(response: ModelResponse) -> bool:
+        return response.model_name != 'success'
+
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(api_key=openai_api_key)),
+        capabilities=[
+            ModelFallback(
+                FunctionModel(stream_function=success_stream, model_name='success'), fallback_on=not_from_the_fallback
+            )
+        ],
+    )
+    async with agent.run_stream_events('Reply with the single word "hi".') as stream:
+        events = [event async for event in stream]
+
+    rejected = next(event for event in events if isinstance(event, ModelResponseRejectedEvent))
+    position = events.index(rejected)
+    # Every event of the provider's response comes before the rejection, and the fallback's after it.
+    assert {
+        event.origin.attempt for event in events[:position] if isinstance(event, PartStartEvent) and event.origin
+    } == {1}
+    assert [
+        event.origin.attempt for event in events[position:] if isinstance(event, PartStartEvent) and event.origin
+    ] == [2]
+    assert (rejected.response.provider_name, rejected.response.finish_reason) == snapshot(('openai', 'stop'))
+    assert isinstance(rejected.reason, ModelRequestAttempt)
+    assert rejected.reason.model_name == rejected.response.model_name
+    run_result = events[-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    assert run_result.result.output == 'hello'
+    assert run_result.result.response.failed_attempts == [rejected.reason]
 
 
 async def failure_before_first_event_stream(

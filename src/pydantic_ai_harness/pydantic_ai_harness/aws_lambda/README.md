@@ -336,6 +336,11 @@ with extra steps; deploy under a new published version and let in-flight executi
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
 
+With [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) and a response handler in `fallback_on`, a
+streamed response the handlers reject now makes another attempt instead of being accepted, which adds steps to the run. An
+execution already in flight that streams with such a `ModelFallback` can therefore resume with extra steps; deploy under a
+new published version and let in-flight executions drain on the previous one.
+
 A run started without `run_id=` gets a default built from a hash of the durable execution ARN, the
 agent's `name`, and how many runs that agent has started in the invocation so far, across all its
 `run_durable` calls. Its default `conversation_id` follows from it, so a resumed execution gives each

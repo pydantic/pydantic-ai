@@ -491,6 +491,44 @@ async def test_streamed_compaction_failure_falls_back():
     assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
 
 
+async def test_compaction_committed_at_handover_stays_when_the_streamed_response_is_rejected():
+    """The compaction a streamed attempt committed when it was handed over stays when its response is rejected.
+
+    The consumer acts on what it streams, so the history is committed at handover, and the compaction request is
+    settled with it. The next attempt is sent the step's messages as `before_model_request` left them, without
+    compacting again, and the run's history keeps the compaction.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield 'hello'
+
+    def is_nope(response: ModelResponse) -> bool:
+        return response.text == 'nope'
+
+    summarize = Summarize()
+    events = RecordEvents()
+    agent = Agent(
+        FunctionModel(stream_function=nope_stream, model_name='primary'),
+        capabilities=[
+            RequestOnce(),
+            summarize,
+            events,
+            ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'), fallback_on=is_nope),
+        ],
+    )
+    async with agent.run_stream('hi') as result:
+        assert await result.get_output() == 'hello'
+    assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary']
+    assert [type(event).__name__ for event in events.events] == ['CompactionStartEvent', 'CompactionEndEvent']
+    assert not any(isinstance(part, CompactionPart) for message in seen[0] for part in message.parts)
+    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
+
+
 async def test_streamed_request_is_compacted():
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield f'saw {len(messages)} messages'

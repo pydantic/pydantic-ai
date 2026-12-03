@@ -424,7 +424,7 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
 
 RejectedResponseOutcome: TypeAlias = Literal['retried', 'replaced']
 """What followed a rejected response, as a UI rejection payload's `outcome` reports it: `'retried'` when the model was
-asked again, or `'replaced'` when a capability answered instead."""
+asked again, or `'replaced'` when a capability or another attempt at the request answered instead."""
 
 
 def model_response_rejected_payload(event: ModelResponseRejectedEvent) -> dict[str, Any]:

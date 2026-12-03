@@ -137,6 +137,10 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   `agent.run()` called twice, pgtask numbers them 0, 1, 2, and so on, in the order they happen.
   Finish one `agent.run()` before starting the next in the same task, so the numbers come out the
   same after a crash.
+- With [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) and a response handler in `fallback_on`, a
+  streamed response the handlers reject now makes another attempt instead of being accepted, which
+  adds steps to the run. A task already in flight that streams with such a `ModelFallback` can
+  therefore resume with extra steps; let it finish on the previous version before upgrading.
 - A run started without `run_id=` gets a default built from the task ID, the agent's `name`, and
   how many runs that agent has started in the task so far, and its default `conversation_id` follows
   from it, so after a crash each run gets the IDs it had before. Runs are numbered in the order they
