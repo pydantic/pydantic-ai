@@ -1,6 +1,7 @@
 """Choose a point in the conversation to fork into a new independent session."""
 
 from collections.abc import Sequence
+from functools import partial
 from typing import TypeVar
 
 from termflow.tui import MenuBuilder, MenuItem
@@ -25,33 +26,31 @@ _PREVIEW_CHARS = 180
 
 def build_fork_menu(messages: Sequence[ModelMessage]) -> Menu:
     """Offer the `fork_points` of `messages`, newest first, with `/`-to-search."""
-    points = fork_points(messages)
-    items = [_menu_item(point, messages) for point in reversed(points)]
-    total_messages = len(messages)
+    items = [
+        MenuItem(
+            _point_label(point, messages),
+            value=point,
+            disabled=bool(point.reason),
+            description=point.reason,
+        )
+        for point in reversed(fork_points(messages))
+    ]
     builder = (
         MenuBuilder('Fork conversation')
         .style(markdown_style())
         .items(items or [MenuItem('No turns to fork yet.', disabled=True)])
-        .preview(lambda item: _preview(item, total_messages=total_messages))
+        .preview(partial(_preview, total_messages=len(messages)))
     )
     return slash_search(builder, footer='Enter fork - Esc cancel', key_source=menu_key)
 
 
-def _menu_item(point: ForkPoint, messages: Sequence[ModelMessage]) -> MenuItem:
-    label = _turn_label(point) if point.turn > 0 else _earlier_label(point, messages)
-    return MenuItem(label, value=point, disabled=bool(point.reason), description=point.reason)
-
-
-def _turn_label(point: ForkPoint) -> str:
-    summary = ' '.join(terminal_text(point.prompt).split()) or '[attachment]'
-    if point.reason:
-        return f'{point.turn}. {summary} ({point.reason})'
-    if point.current:
-        return f'{point.turn}. {summary} (current)'
-    return f'{point.turn}. {summary}'
-
-
-def _earlier_label(point: ForkPoint, messages: Sequence[ModelMessage]) -> str:
+def _point_label(point: ForkPoint, messages: Sequence[ModelMessage]) -> str:
+    if point.turn > 0:
+        summary = ' '.join(terminal_text(point.prompt).split()) or '[attachment]'
+        base = f'{point.turn}. {summary}'
+        if point.reason:
+            return f'{base} ({point.reason})'
+        return f'{base} (current)' if point.current else base
     if point.current:
         return 'Current conversation'
     compacted = any(
@@ -111,22 +110,16 @@ async def fork_conversation(session: Session[DepsT, OutputT], *, runners: Runner
         return 'No changes.'
     point = result.item.value
     original = session.summary
-    forked = await session.fork(message_count=point.message_count)
-    return _fork_notice(
-        point=point, forked_id=forked.id, original_id=original.id if original.revision else None, total=len(messages)
-    )
-
-
-def _fork_notice(*, point: ForkPoint, forked_id: str, original_id: str | None, total: int) -> str:
+    forked = await session.fork(message_count=point.message_count, title_suffix=' (fork)')
     if point.current:
         detail = f'({_count_label(point.message_count)})'
     elif point.turn > 0:
-        detail = f'after turn {point.turn} ({point.message_count} of {total} messages)'
+        detail = f'after turn {point.turn} ({point.message_count} of {len(messages)} messages)'
     else:
-        detail = f'({point.message_count} of {total} messages)'
-    parts = [f'Forked into {forked_id} {detail}.']
-    if original_id is not None:
-        parts.append(f'Return to the original with /resume {original_id}.')
+        detail = f'({point.message_count} of {len(messages)} messages)'
+    parts = [f'Forked into {forked.id} {detail}.']
+    if original.revision:
+        parts.append(f'Return to the original with /resume {original.id}.')
     if not point.current:
         parts.append('Files and tool side effects were not undone.')
     return ' '.join(parts)

@@ -41,8 +41,7 @@ DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
 USAGE = (
-    'Usage: /fork                   pick a point in this conversation to fork into a new session\n'
-    '       /fork [@model] PROMPT   run a copy of this conversation in the background\n'
+    'Usage: /fork [@model] PROMPT   run a copy of this conversation in the background\n'
     '       /fork cancel ID         stop a running fork\n'
     '       /forks                  list forks'
 )

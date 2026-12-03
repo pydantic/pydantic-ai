@@ -54,7 +54,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_pax import DEFAULT_PLUGINS, create_agent
 from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from tests.pax.test_session_browser import repository
@@ -373,7 +373,7 @@ async def test_switching_or_committing_after_a_locked_turn_flushes_it(
     monkeypatch: pytest.MonkeyPatch,
     action: Literal['clear', 'resume_other', 'resume_self', 'fork', 'commit'],
 ) -> None:
-    """`clear`, `resume`, `_fork` and `commit_messages` flush a locked finished turn and clear its pending flag."""
+    """`clear`, `resume`, `fork` and `commit_messages` flush a locked finished turn and clear its pending flag."""
     database = tmp_path / 'sessions.db'
     monkeypatch.setattr(conversations_store, '_BUSY_TIMEOUT_SECONDS', 0.01)
     conversations = SqliteSessionStore(database=database)
@@ -405,7 +405,7 @@ async def test_switching_or_committing_after_a_locked_turn_flushes_it(
             elif action == 'resume_self':
                 await session.resume(first_id)
             elif action == 'fork':
-                await session._fork()  # pyright: ignore[reportPrivateUsage]
+                await session.fork()
             else:
                 await session.commit_messages(finished_messages[:1])
         assert session.summary.id == first_id
@@ -434,7 +434,7 @@ async def test_switching_or_committing_after_a_locked_turn_flushes_it(
         saved = await conversations.get(conversation_id=first_id)
         assert saved.summary.outcome == 'completed' and saved.messages == finished_messages
     elif action == 'fork':
-        await session._fork()  # pyright: ignore[reportPrivateUsage]
+        await session.fork()
         assert session.summary.id != first_id and session.messages == finished_messages
         saved = await conversations.get(conversation_id=first_id)
         assert saved.summary.outcome == 'completed' and saved.messages == finished_messages
@@ -708,7 +708,7 @@ async def test_a_session_saved_in_a_git_checkout_records_it(tmp_path: Path) -> N
     assert session.summary.checkout == checkout
     await session.commit_messages([])
     assert (await conversations.get(conversation_id=session.conversation_id)).summary.checkout == checkout
-    await session._fork()  # pyright: ignore[reportPrivateUsage]
+    await session.fork()
     assert session.summary.checkout == checkout
 
     # Elsewhere it keeps the checkout it saved; outside Git, a session records none.
@@ -1024,3 +1024,90 @@ async def test_running_stock_sessions_keep_independent_plugin_snapshots(tmp_path
 def test_stock_coder_enables_delegation() -> None:
     assert next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder').settings['sub_agents'] is True
     assert next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder').settings['sub_agents'] is False
+
+
+async def test_session_fork_at_earlier_point_keeps_original_and_diverges_independently(tmp_path: Path) -> None:
+    explicit_id = '1c5f6a2e-9d0b-4c8e-a132-7b4d9e8f0a12'
+    session = saved_session(tmp_path)
+    store = session.conversations
+    assert store is not None
+    assert session.repl_states is not None
+
+    changes: list[ConversationChanged] = []
+    deletes: list[ConversationDeleted] = []
+    replayed = 0
+
+    async def on_change(event: ConversationChanged) -> None:
+        changes.append(event)
+
+    async def on_delete(event: ConversationDeleted) -> None:
+        deletes.append(event)
+
+    async def on_resumed() -> None:
+        nonlocal replayed
+        replayed += 1
+
+    session.on_change = on_change
+    session.on_delete = on_delete
+    session.on_resumed = on_resumed
+
+    await session.prompt('turn 1')
+    await session.prompt('turn 2')
+    await session.prompt('turn 3')
+    original_id = session.conversation_id
+    original_messages = session.messages
+    assert len(original_messages) == 6
+    original_repl = session.repl_states.path(original_id)
+    assert original_repl is not None
+    original_repl.parent.mkdir(parents=True, exist_ok=True)
+    original_repl.write_bytes(b'repl-after-turn-3')
+
+    # Fork at turn 1 (first 2 messages): switches into new session, replays kept history, skips stale REPL copy.
+    forked = await session.fork(message_count=2, title_suffix=' (fork)')
+    assert forked.id != original_id
+    assert forked.title == 'turn 1 (fork)'
+    assert forked.forked_from is None
+    assert session.conversation_id == forked.id
+    assert session.messages == original_messages[:2]
+    assert replayed == 1
+    assert changes[-1] == ConversationChanged(conversation_id=forked.id, title='turn 1 (fork)')
+    forked_repl = session.repl_states.path(forked.id)
+    assert forked_repl is not None and not forked_repl.exists()
+
+    # Continuing in the fork adds messages only to the fork; original stays intact and resumable.
+    await session.prompt('branch B turn 2')
+    assert len(session.messages) == 4
+    original_saved = await store.get(conversation_id=original_id)
+    fork_saved = await store.get(conversation_id=forked.id)
+    assert original_saved.messages == original_messages
+    assert fork_saved.messages[:2] == original_messages[:2]
+    assert len(fork_saved.messages) == 4
+
+    # Resuming the original restores all 3 original turns, and resuming the fork restores the branch.
+    restored = saved_session(tmp_path)
+    await restored.resume(original_id)
+    assert restored.messages == original_messages
+    await restored.resume(forked.id)
+    assert restored.messages == fork_saved.messages
+
+    # Full-history fork copies REPL state, keeps live transcript (does not replay), and supports explicit ID.
+    forked_repl.write_bytes(b'branch-b-repl')
+    full_fork = await session.fork(explicit_id, title_suffix=' (fork)')
+    assert full_fork.id == explicit_id
+    assert session.messages == fork_saved.messages
+    explicit_repl = session.repl_states.path(explicit_id)
+    assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
+    assert replayed == 1
+    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused')]
+
+    # Out-of-range message counts fail fast; truncated fork with `repl_states = None` and no `on_resumed` works.
+    with pytest.raises(ValueError, match='out of range'):
+        await session.fork(message_count=-1)
+    with pytest.raises(ValueError, match='out of range'):
+        await session.fork(message_count=99)
+    session.repl_states = None
+    session.on_resumed = None
+    quiet_fork = await session.fork(message_count=2)
+    assert quiet_fork.id != explicit_id
+    assert len(session.messages) == 2
+    assert replayed == 1

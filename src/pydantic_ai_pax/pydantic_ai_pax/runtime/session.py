@@ -922,46 +922,22 @@ class Session(Generic[DepsT, OutputT]):
 
     async def fork(
         self,
-        *,
-        message_count: int | None = None,
         conversation_id: str | None = None,
-        notify: bool = True,
-        show: bool = True,
-    ) -> ConversationSummary:
-        """Save a copy of the conversation up to `message_count` under a new ID and switch to it.
-
-        The original stays saved and unchanged. When `message_count` is omitted, the full retained
-        history is copied along with any saved Monty REPL state; when truncated, the new session
-        starts with a clean REPL and replays the kept history if `show` is true.
-        """
-        _, forked = await self._fork_to(
-            conversation_id=conversation_id,
-            notify=notify,
-            message_count=message_count,
-            title_suffix=' (fork)',
-            show=show,
-        )
-        return forked
-
-    async def _fork(self, conversation_id: str | None = None, *, notify: bool = True) -> str:
-        """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
-
-        The original is left as it was saved. Raises `ValueError` when a saved conversation already
-        uses `conversation_id`. This is `--fork-session`, named after Claude Code's flag: unlike
-        `/fork PROMPT`, which runs a copy in the background, this session switches into the copy.
-        """
-        source, forked = await self._fork_to(conversation_id=conversation_id, notify=notify)
-        return f'Forked {source.title} ({source.id}) into {forked.id}.'
-
-    async def _fork_to(
-        self,
         *,
-        conversation_id: str | None = None,
-        notify: bool = True,
         message_count: int | None = None,
         title_suffix: str = '',
-        show: bool = False,
-    ) -> tuple[ConversationSummary, ConversationSummary]:
+        notify: bool = True,
+    ) -> ConversationSummary:
+        """Save a copy of this conversation under `conversation_id`, or a random ID, and switch to it.
+
+        The original stays saved and unchanged. Raises `ValueError` when a saved conversation already
+        uses `conversation_id`, persistence is unconfigured, or `message_count` is out of range.
+
+        `--fork-session` keeps `title_suffix=''` to match Claude Code's flag; interactive `/fork`
+        passes `' (fork)'` so the new branch stands apart from the original in `/resume`. When
+        `message_count` truncates the history, the new session starts with a clean Monty REPL and
+        replays the kept history; a full-history fork copies the REPL state and keeps the live transcript.
+        """
         if self._running:
             raise RuntimeError('Cannot fork a running conversation')
         if self.conversations is None:
@@ -1001,9 +977,9 @@ class Session(Generic[DepsT, OutputT]):
         if conversation_id is not None and notify:
             await self.deleted(conversation_id, reason='reused')
         await self._publish()
-        if show and truncated and self.on_resumed is not None:
+        if truncated and self.on_resumed is not None:
             await self.on_resumed()
-        return source, self.summary
+        return self.summary
 
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""

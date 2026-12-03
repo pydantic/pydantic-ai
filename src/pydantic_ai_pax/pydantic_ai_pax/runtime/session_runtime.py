@@ -1110,7 +1110,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             spawn=self.fork_session,
             fire=self.loader.fire,
             models=self.context.store.models,
-            branch=self.branch_session,
+            branch=lambda: fork_conversation(self.session),
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
@@ -1143,10 +1143,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def capability_failed(self, error: CapabilitySetupError) -> None:
         """Report that a failing settings-built capability is left out of later turns."""
         self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
-
-    async def branch_session(self) -> str:
-        """Open the fork-point picker for bare `/fork` and switch into the new independent session."""
-        return await fork_conversation(self.session)
 
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""

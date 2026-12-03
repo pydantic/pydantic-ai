@@ -14,6 +14,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai_harness.compaction._summary import summary_time
@@ -83,7 +84,7 @@ def fork_points(messages: Sequence[ModelMessage]) -> list[ForkPoint]:
         ]
     points: list[ForkPoint] = []
     first_index, first_prompts = starts[0]
-    if first_index > 0 and _has_prior_history(messages[:first_index]):
+    if first_index > 0 and any(isinstance(message, ModelResponse) for message in messages[:first_index]):
         points.append(
             ForkPoint(
                 turn=0,
@@ -101,7 +102,7 @@ def fork_points(messages: Sequence[ModelMessage]) -> list[ForkPoint]:
             ForkPoint(
                 turn=turn,
                 message_count=end,
-                prompt=_prompt_text(prompts),
+                prompt=_prompt_text(_prompt_content(prompts)),
                 response=_last_response_text(messages[index:end]),
                 current=is_current,
                 reason=reason,
@@ -162,8 +163,11 @@ def _context_reason(prompts: Sequence[UserPromptPart], context_time: datetime | 
     return ''
 
 
-def _prompt_text(prompts: Sequence[UserPromptPart]) -> str:
-    content = [item for part in prompts for item in ([part.content] if isinstance(part.content, str) else part.content)]
+def _prompt_content(prompts: Sequence[UserPromptPart]) -> list[UserContent]:
+    return [item for part in prompts for item in ([part.content] if isinstance(part.content, str) else part.content)]
+
+
+def _prompt_text(content: Sequence[UserContent]) -> str:
     return '\n'.join(item for item in content if isinstance(item, str))
 
 
@@ -176,14 +180,10 @@ def _last_response_text(messages: Sequence[ModelMessage]) -> str:
     return ''
 
 
-def _has_prior_history(messages: Sequence[ModelMessage]) -> bool:
-    return any(isinstance(message, ModelResponse) for message in messages)
-
-
 def _rewind_point(*, message_index: int, prompts: list[UserPromptPart], context_time: datetime | None) -> RewindPoint:
     """The point for the typed `prompts` of one request, with why it cannot be rewound to when it cannot."""
-    content = [item for part in prompts for item in ([part.content] if isinstance(part.content, str) else part.content)]
-    text = '\n'.join(item for item in content if isinstance(item, str))
+    content = _prompt_content(prompts)
+    text = _prompt_text(content)
     images = tuple(item for item in content if isinstance(item, BinaryContent))
     reason = _context_reason(prompts, context_time)
     if not reason and not all(isinstance(item, (str, BinaryContent)) for item in content):
