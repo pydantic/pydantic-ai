@@ -51,7 +51,8 @@ dependencies = [
     # `pydantic-ai-harness[code-mode]`, which also pulls a web-search client Pax does not use. 1.7.0 matches that
     # extra's floor: the first Monty to import every module the `run_code` description lists.
     "pydantic-monty>=1.7.0,<2",
-    # `/update` reads which extras of Pax, harness, and core the install's own extras require, from their metadata.
+    # `/update` reads which extras of Pax, harness, and core the install's own extras require, from their metadata,
+    # and offers a `stable` release only when it is newer than the running one.
     "packaging>=24",
     # Built-in MCP client: https://github.com/pydantic/pydantic-ai/issues/9267.
     "pydantic-ai-slim[anthropic,google,mcp,openai]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
@@ -67,8 +68,6 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.38.0",
     "genai-prices>=0.1.7",
-    # `/update` offers a `stable` release only when it is newer than the running one.
-    "packaging>=24",
     # 1.0 adds `termflow.live` (ScreenBuffer, render_diff, Widget), which paints the transcript panel.
     "termflow-md>=1.0.0,<2",
     "pyfiglet>=1.0.4",
