@@ -47,7 +47,8 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
-from pydantic_ai_harness.computer_use._events import ActionsPerformedEvent
+from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
+from pydantic_ai_harness.computer_use._events import ActionsPerformedEvent, DisplayRestartedEvent
 from pydantic_ai_harness.computer_use._png import latest_screenshot_size, png_size
 from pydantic_ai_harness.computer_use._protocol import (
     Display,
@@ -567,7 +568,9 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         run_buttons.pressed, run_buttons.maybe_pressed = pressed, maybe_pressed_before
         if 'error' not in result:
             run_buttons.halted_call_ids = set()
-        # Sent here, not inside the durable step, which can't send events. So a retried step doesn't send it twice.
+        # Sent here, not inside the durable step, which can't send events. So a retried step doesn't send them twice.
+        if result.get('display_restarted'):
+            await ctx.emit(DisplayRestartedEvent())
         await ctx.emit(ActionsPerformedEvent(result=result))
         return tool_return
 
@@ -666,6 +669,12 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             if released:
                 summary.append(released)
         png, size = await _final_screenshot(runner, summary)
+        # For the application only: the model sees the new screen in the screenshot. A restart on this display object
+        # since the last call that succeeded counts, such as one a shell command's start made on the same backend
+        # (in a durable run, each step has a fresh backend, so only restarts during this call are seen). Third-party
+        # displays that don't implement `SupportsRestartReporting` don't report restarts.
+        if isinstance(runner.display, SupportsRestartReporting) and runner.display.take_restart():
+            result['display_restarted'] = True
         if pressed := runner.pressed:
             summary.append(f'The {_mouse_buttons(pressed)} {"is" if len(pressed) == 1 else "are"} still pressed.')
         summary.append(f'Screenshot attached ({size[0]}x{size[1]}).')
