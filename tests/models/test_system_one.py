@@ -877,9 +877,8 @@ class Review(BaseModel):
 
 def eleven_levels(request: httpx2.Request) -> httpx2.Response:
     probabilities = {str(level): 0.8 if level == 3 else 0.1 if level in (2, 4) else 0.0 for level in range(11)}
-    if json.loads(request.content)['questions']['score']['type'] == 'score':
-        return answers(score={'type': 'score', 'score': 3.0, 'confidence': 0.5, 'probabilities': probabilities})
-    return answers(score={'type': 'choice', 'choice': '3', 'confidence': 0.5, 'probabilities': probabilities})
+    assert json.loads(request.content)['questions']['score']['type'] == 'score'
+    return answers(score={'type': 'score', 'score': 3.0, 'confidence': 0.5, 'probabilities': probabilities})
 
 
 async def test_score_limit_from_profile(allow_model_requests: None):

@@ -1133,13 +1133,20 @@ async def test_a_rubric_over_the_score_limit_is_refused(allow_model_requests: No
     assert not model.requests
 
 
+UnmarkedElevenLevels = Annotated[
+    Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    WithJsonSchema(
+        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+    ),
+]
+
+
 class UnmarkedElevenLevelReview(BaseModel):
-    score: Annotated[
-        Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        WithJsonSchema(
-            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
-        ),
-    ]
+    score: UnmarkedElevenLevels
+
+
+class OptionalUnmarkedElevenLevelReview(BaseModel):
+    score: UnmarkedElevenLevels | None
 
 
 async def test_unmarked_levels_over_score_limit_are_a_pick_one(allow_model_requests: None):
@@ -1150,6 +1157,23 @@ async def test_unmarked_levels_over_score_limit_are_a_pick_one(allow_model_reque
     question = model.requests[0].questions['score']
     assert isinstance(question, ChoiceQuestion)
     assert question.criteria == {str(level): f'Level {level}' for level in range(11)}
+
+
+async def test_unmarked_levels_over_score_limit_can_be_optional(allow_model_requests: None):
+    """Unmarked levels too many to score are a pick-one, so `None` is one more option to pick."""
+    model = TenLevelDecisionModel()
+    result = await Agent(model, output_type=OptionalUnmarkedElevenLevelReview).run('Score this.')
+
+    assert result.output == OptionalUnmarkedElevenLevelReview(score=0)
+    question = model.requests[0].questions['score']
+    assert isinstance(question, ChoiceQuestion)
+    assert len(question.criteria) == 12
+
+
+async def test_an_optional_inferred_rubric_is_refused(allow_model_requests: None):
+    """Unmarked levels within the score limit are still inferred as a rubric, which cannot be optional."""
+    with pytest.raises(UserError, match="Output field 'score' is a rubric, and a rubric cannot be optional"):
+        await Agent(InMemoryDecisionModel(), output_type=OptionalUnmarkedElevenLevelReview).run('Score this.')
 
 
 class Urgency(UseEnumMemberDocstrings, IntEnum):
@@ -1207,7 +1231,7 @@ class ScoringDecisionModel(InMemoryDecisionModel):
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         response = await super().decide(request, model_settings)
         for name, question in request.questions.items():
-            if isinstance(question, ScoreQuestion):
+            if isinstance(question, ScoreQuestion):  # pragma: no branch
                 count = len(question.criteria)
                 response.answers[name] = ScoreAnswer(
                     score=1.5,
@@ -1360,7 +1384,7 @@ async def test_a_marked_rubric_the_model_cannot_score_is_refused(
     annotation: Any, message: str, allow_model_requests: None
 ):
     class Review(BaseModel):
-        level: annotation
+        level: annotation  # pyright: ignore[reportInvalidTypeForm]
 
     model = InMemoryDecisionModel()
     with pytest.raises(UserError, match=f"Output field 'level' is a rubric, but {re.escape(message)}"):

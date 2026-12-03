@@ -618,7 +618,7 @@ async def test_a_rubric_over_the_limit_is_refused(allow_model_requests: None, ca
 
 
 @pytest.mark.vcr
-async def test_rubric_over_the_limit(
+async def test_unmarked_levels_over_the_limit_are_a_pick_one(
     allow_model_requests: None, capture_model: OpenAIDecisionsModel, request_capture: RequestCapture
 ):
     """Eleven levels not marked as a rubric are one more than a rubric takes, so they are asked as a pick-one."""

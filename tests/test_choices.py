@@ -528,7 +528,7 @@ def test_rubric_construction_is_checked():
         Rubric({0: 'Low.', 10**12: 'High.'})
 
     with pytest.raises(UserError, match=re.escape('numbered with whole numbers, but got [True, False].')):
-        Rubric({True: 'Yes.', False: 'No.'})  # pyright: ignore[reportArgumentType]
+        Rubric({True: 'Yes.', False: 'No.'})
 
     with pytest.raises(UserError, match=re.escape("numbered with whole numbers, but got ['a', 'b'].")):
         Rubric({'a': 'Low.', 'b': 'High.'})  # pyright: ignore[reportArgumentType]
