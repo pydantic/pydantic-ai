@@ -1,4 +1,4 @@
-"""How `drive` reports pages, dialogs and models that do not cooperate, and what it traces.
+"""How `browser_drive` reports pages, dialogs and models that do not cooperate, and what it traces.
 
 Chrome is `FakeChrome` and every model is a `FunctionModel`, so no provider request is made: each case is a page or
 model failure that a recorded provider response cannot produce on demand.
@@ -318,7 +318,7 @@ class TestDriveBudget:
         turns = iter(
             [
                 [
-                    ToolCallPart('drive', {'goal': 'Look'}),
+                    ToolCallPart('browser_drive', {'goal': 'Look'}),
                     # A navigation is checked against the egress policy first, so the drive has the tab by then.
                     ToolCallPart('browser_cdp', {'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}),
                 ]
@@ -332,11 +332,11 @@ class TestDriveBudget:
         assert (await agent.run('go')).output == 'ok'
         drive_commands = ('Runtime.callFunctionOn', 'Page.getFrameTree', 'Page.createIsolatedWorld')
         order = [
-            'browser_cdp' if m == 'Page.navigate' else 'drive'
+            'browser_cdp' if m == 'Page.navigate' else 'browser_drive'
             for _, m, _ in chrome.received
             if m in drive_commands or m == 'Page.navigate'
         ]
-        assert order == ['drive'] * 4 + ['browser_cdp']
+        assert order == ['browser_drive'] * 4 + ['browser_cdp']
 
     async def test_a_dialog_a_driver_op_opens_is_decided_by_the_model(self, chrome: FakeChrome) -> None:
         # A `select` whose `onchange` calls `confirm()`: Chrome holds the op until the dialog is answered, and the
@@ -418,6 +418,22 @@ class TestDriveBudget:
         assert 'status: done' in report
         assert offered == [['done', 'click_1', 'type_2']]
 
+    async def test_a_confident_pick_with_a_close_runner_up_goes_to_the_tiebreak(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        offered: list[list[str]] = []
+
+        def tiebreak(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            offered.append(sorted(page_state(messages).value['options']))
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'done'})])
+
+        # 0.55 clears `tiebreak_below` (0.5), but leads by 0.05, under `tiebreak_margin` (0.2).
+        probs = {'done': 0.55, 'click_1': 0.5, 'type_2': 0.1}
+        cap = CDPBrowser(
+            driver=CDPDriver(choice_model(['done'], probabilities=[probs]), tiebreak_model=FunctionModel(tiebreak))
+        )
+        assert 'status: done' in await _drive(cap)
+        assert offered == [['click_1', 'done', 'type_2']]
+
 
 class _RealtimeModel(AbstractModel):
     """A model that is not request-response, as a realtime session's is, so a drive has no text model to fall back on."""
@@ -438,7 +454,7 @@ class TestDriveModels:
         ctx = RunContext[None](deps=None, model=_RealtimeModel(), usage=RunUsage())
         assert ctx.model.model_id == 'test:realtime'
         async with toolset:
-            report = await toolset.drive(ctx, 'Search for shoes')
+            report = await toolset.browser_drive(ctx, 'Search for shoes')
         assert 'Type into "Search" failed: no language model available to compose text' in report
 
     async def test_an_unknown_model_name_fails_the_run(self, chrome: FakeChrome) -> None:
@@ -491,7 +507,7 @@ class TestDriveModels:
     async def test_nested_runs_keep_every_usage_limit(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         limits = UsageLimits(request_limit=10, tool_calls_limit=1)
-        # The outer `drive` call uses the one tool call, so a nested run that kept the limit would refuse any tool;
+        # The outer `browser_drive` call uses the one tool call, so a nested run that kept the limit would refuse any tool;
         # picking needs no tool call of its own, so the drive still finishes.
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))), usage_limits=limits)
         assert 'status: done' in report
@@ -512,10 +528,10 @@ class TestDriveModels:
             model_settings={'temperature': 0.25, 'extra_headers': {'x-tenant': 'acme'}},
             capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done'])))],
         )
-        # Forcing the outer model to call `drive` names a tool the text run doesn't have; it must not carry over.
+        # Forcing the outer model to call `browser_drive` names a tool the text run doesn't have; it must not carry over.
         report = drive_report(
             await agent.run(
-                'go', model_settings={'max_tokens': 99, 'tool_choice': ToolOrOutput(function_tools=['drive'])}
+                'go', model_settings={'max_tokens': 99, 'tool_choice': ToolOrOutput(function_tools=['browser_drive'])}
             )
         )
         assert 'Typed \'shoes\' into "Search"' in report

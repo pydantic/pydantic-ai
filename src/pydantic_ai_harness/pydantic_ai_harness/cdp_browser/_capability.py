@@ -30,7 +30,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
-    Adds the `browser_cdp` tool, and `drive` when `driver` is set. Each run launches its own Chrome with a throwaway
+    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a throwaway
     profile and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they write
     code that calls the tool in loops: combine it with `CodeMode`.
 
@@ -113,7 +113,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     driver: CDPDriver | Model | KnownModelName | str | None = None
-    """A decision model that drives the page toward a goal, adding the `drive` tool next to `browser_cdp`.
+    """A decision model that drives the page toward a goal, adding the `browser_drive` tool next to `browser_cdp`.
 
     Pass a model or model name for the defaults, or a `CDPDriver` to set the text and tiebreak models or the step
     limits. `None` (default) adds only `browser_cdp`.
@@ -178,7 +178,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return self
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
-        """Provide the `browser_cdp` tool, and `drive` when `driver` is set."""
+        """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
         return CDPBrowserToolset(
             headless=self.headless,
             chrome_path=self.chrome_path,

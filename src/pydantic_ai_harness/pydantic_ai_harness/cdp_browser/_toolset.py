@@ -111,8 +111,8 @@ so if what you need is missing, wait briefly and evaluate again.
 
 DRIVE_INSTRUCTIONS = """
 
-The `drive` tool takes a goal (and an optional starting `url`) and clicks, types, selects and scrolls on the page
-step by step until the goal is reached, then reports the steps and the page text. Use `drive` for interactive
+The `browser_drive` tool takes a goal (and an optional starting `url`) and clicks, types, selects and scrolls on the page
+step by step until the goal is reached, then reports the steps and the page text. Use `browser_drive` for interactive
 browsing, and `browser_cdp` for exact JavaScript extraction, screenshots, or fine-grained control.\
 """
 
@@ -151,7 +151,7 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 
 
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
-    """A toolset with a `browser_cdp` tool, which sends CDP commands to a Chrome tab, and `drive` when `driver` is set.
+    """A toolset with a `browser_cdp` tool, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
     Each run gets its own throwaway Chrome, launched when the run starts and closed when it ends. Every request
     any of its targets makes is paused until `policy` allows or refuses it.
@@ -180,7 +180,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.driver = driver
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
         if driver is not None:
-            self.add_function(self.drive, takes_ctx=True, name='drive')
+            self.add_function(self.browser_drive, takes_ctx=True, name='browser_drive')
         self._exit_stack: AsyncExitStack | None = None
         self._entered = 0
         self._client: CDPClient | None = None
@@ -308,7 +308,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _dialog_opening(self, session_id: str | None, params: dict[str, object]) -> None:
         """Dismiss a dialog, which would otherwise block the page until something answers it.
 
-        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through. While `drive` is
+        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through. While `browser_drive` is
         running on the tab, its driver answers instead.
         """
         if self._client is None or session_id is None:
@@ -351,7 +351,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
         tab = self._entered_tab()
-        # Only `drive` needs the tab to itself, so without a driver concurrent calls go through as before.
+        # Only `browser_drive` needs the tab to itself, so without a driver concurrent calls go through as before.
         async with self._tab_lock if self.driver is not None else nullcontext():
             result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
         if method == 'Page.captureScreenshot':
@@ -392,7 +392,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 event.cancel()
         return result, event_params
 
-    async def drive(
+    async def browser_drive(
         self,
         ctx: RunContext[AgentDepsT],
         goal: str,

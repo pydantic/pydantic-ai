@@ -30,6 +30,10 @@
   const MAX_OPTIONS = 30
   const MAX_TEXT = 4000
   const MAX_TITLE = 300
+  // page-set strings that aren't shown to a person, capped so a page can't send megabytes back in every snapshot
+  const MAX_KEY = 200
+  const MAX_URL = 2000
+  const key = (s) => String(s).slice(0, MAX_KEY)
 
   const identity = (e) => {
     if (!cache.ids.has(e)) cache.ids.set(e, cache.next++)
@@ -265,7 +269,7 @@
       }
       for (const state of ['checked', 'selected', 'expanded']) {
         const stated = el.getAttribute('aria-' + state)
-        if (stated !== null) element[state] = stated
+        if (stated !== null) element[state] = key(stated)
       }
       if (['checkbox', 'radio'].includes(el.type)) element.checked = String(el.checked)
       if (el.tagName === 'SELECT') {
@@ -273,7 +277,7 @@
         element.options = [...el.options]
           .filter((o) => !o.selected && !o.disabled)
           .slice(0, MAX_OPTIONS)
-          .map((o) => ({ value: o.value, label: tidy(o.label) }))
+          .map((o) => ({ value: key(o.value), label: tidy(o.label) }))
       } else {
         const readOnly = el.readOnly || el.getAttribute('aria-readonly') === 'true'
         const takesText =
@@ -396,7 +400,7 @@
     }
     const height = document.documentElement.scrollHeight
     return {
-      url: location.href,
+      url: location.href.slice(0, MAX_URL),
       title: document.title.slice(0, MAX_TITLE),
       text: [...inDialog, ...elsewhere].join('\n').slice(0, MAX_TEXT),
       elements,
@@ -537,9 +541,10 @@
   function select() {
     const e = cache.nodes.get(id)
     if (!e || !e.isConnected) return { error: 'gone', detail: 'it is no longer on the page' }
-    const option = [...e.options].find((o) => o.value === value)
+    // the snapshot sent each value capped, so the option is found by its capped value
+    const option = [...e.options].find((o) => key(o.value) === value)
     if (!option) return { error: 'gone', detail: 'that option is no longer offered' }
-    e.value = value
+    e.value = option.value
     e.dispatchEvent(new Event('input', { bubbles: true }))
     e.dispatchEvent(new Event('change', { bubbles: true }))
     return {}
@@ -557,7 +562,7 @@
     case 'text':
       // `id` is how many characters the report keeps, so a page's whole text never crosses the connection
       return {
-        url: location.href,
+        url: location.href.slice(0, MAX_URL),
         title: document.title.slice(0, MAX_TITLE),
         text: (document.body ? document.body.innerText : '').slice(0, id),
       }

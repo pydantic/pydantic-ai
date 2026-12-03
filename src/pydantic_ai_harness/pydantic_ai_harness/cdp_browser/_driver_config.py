@@ -1,4 +1,4 @@
-"""What configures `drive`: the `CDPDriver` a `CDPBrowser` takes, its limits, and its models' instructions."""
+"""What configures `browser_drive`: the `CDPDriver` a `CDPBrowser` takes, its limits, and its models' instructions."""
 
 from __future__ import annotations
 
@@ -66,10 +66,10 @@ class CDPDriver:
     """
 
     max_steps: int = DEFAULT_MAX_STEPS
-    """The most actions a `drive` call takes, from 1 to 40; the model can ask for fewer, not more."""
+    """The most actions a `browser_drive` call takes, from 1 to 40; the model can ask for fewer, not more."""
 
     max_page_chars: int = DEFAULT_MAX_PAGE_CHARS
-    """Maximum characters of visible page text returned at the end of a `drive` call."""
+    """Maximum characters of visible page text returned at the end of a `browser_drive` call."""
 
     tiebreak_below: float = 0.5
     """Ask the tiebreak model when the decision model's top choice has a probability under this.

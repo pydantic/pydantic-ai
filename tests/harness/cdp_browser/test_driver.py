@@ -1,4 +1,4 @@
-"""Tests for the decision-model browser driver (`CDPDriver` / `drive` tool) on `CDPBrowser`.
+"""Tests for the decision-model browser driver (`CDPDriver` / `browser_drive` tool) on `CDPBrowser`.
 
 No VCR cassettes are recorded here: Chrome is driven over a local websocket (`FakeChrome`), so no
 external LLM provider requests are made.
@@ -38,7 +38,7 @@ class TestCDPDriver:
         await agent.run('go')
         assert seen_tools == ['browser_cdp']
         assert seen_instructions[0] is not None
-        assert 'drive' not in seen_instructions[0]
+        assert 'browser_drive' not in seen_instructions[0]
 
     async def test_driver_shorthand_and_config_register_drive_tool(self, chrome: FakeChrome) -> None:
         _ = chrome
@@ -61,9 +61,9 @@ class TestCDPDriver:
 
             agent = Agent(FunctionModel(model), capabilities=[cap])
             await agent.run('go')
-            assert seen_tools == ['browser_cdp', 'drive']
+            assert seen_tools == ['browser_cdp', 'browser_drive']
             assert seen_instructions[0] is not None
-            assert 'drive' in seen_instructions[0]
+            assert 'browser_drive' in seen_instructions[0]
 
     async def test_from_spec_accepts_driver_string(self, chrome: FakeChrome) -> None:
         _ = chrome
@@ -75,7 +75,7 @@ class TestCDPDriver:
 
         cap: CDPBrowser[None] = CDPBrowser.from_spec(driver='system-one:nimble')
         await Agent(FunctionModel(model), capabilities=[cap]).run('go')
-        assert seen_tools == ['browser_cdp', 'drive']
+        assert seen_tools == ['browser_cdp', 'browser_drive']
 
     async def test_from_spec_accepts_overlay(self, chrome: FakeChrome) -> None:
         def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -272,6 +272,22 @@ class TestCDPDriver:
         assert 'status: stuck' in report
         assert 'repeated' in report
 
+    async def test_scrolling_an_unchanged_page_again_is_not_a_repeat(self, chrome: FakeChrome) -> None:
+        # Scrolling doesn't change the snapshot's text or controls, so the same scroll looks like no progress; it is
+        # exempt, since scrolling on to read more is how a long page is read.
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            {**base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'More'}]), 'canScrollDown': True}
+            if op == 'snapshot'
+            else {}
+        )
+        agent = Agent(
+            outer_agent_model('Read it all'),
+            capabilities=[CDPBrowser(driver=choice_model(['scroll_down', 'scroll_down', 'scroll_down', 'done']))],
+        )
+        report = drive_report(await agent.run('go'))
+        assert report.count('Scrolled down') == 3
+        assert 'status: done' in report
+
     async def test_drive_respects_max_steps(self, chrome: FakeChrome) -> None:
         counter = 0
 
@@ -318,7 +334,7 @@ class TestCDPDriver:
             if not called:
                 called = True
                 return ModelResponse(
-                    parts=[ToolCallPart(tool_name='drive', args={'goal': 'open', 'url': 'file:///etc/passwd'})]
+                    parts=[ToolCallPart(tool_name='browser_drive', args={'goal': 'open', 'url': 'file:///etc/passwd'})]
                 )
             return ModelResponse(parts=[TextPart(content='blocked')])
 
@@ -488,7 +504,9 @@ class TestCDPDriver:
             nonlocal calls
             calls += 1
             if calls == 1:
-                return ModelResponse(parts=[ToolCallPart(tool_name='drive', args={'goal': 'Open', 'url': 'http://['})])
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='browser_drive', args={'goal': 'Open', 'url': 'http://['})]
+                )
             return ModelResponse(parts=[TextPart(content='refused')])
 
         res = await Agent(

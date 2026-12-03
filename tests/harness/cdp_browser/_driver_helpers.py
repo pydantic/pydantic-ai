@@ -1,4 +1,4 @@
-"""Fake models and page snapshots shared by the `drive` tests."""
+"""Fake models and page snapshots shared by the `browser_drive` tests."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def text_entry_model(text: str, *, press_enter: bool = False) -> FunctionModel:
 
 
 def outer_agent_model(goal: str, *, url: str | None = None, max_steps: int | None = None) -> FunctionModel:
-    """Outer agent that calls `drive` once and echoes the returned report."""
+    """Outer agent that calls `browser_drive` once and echoes the returned report."""
     return FunctionModel(outer_agent_responses(goal, url=url, max_steps=max_steps))
 
 
@@ -76,7 +76,7 @@ def outer_agent_responses(goal: str, *, url: str | None = None, max_steps: int |
                 args['url'] = url
             if max_steps is not None:
                 args['max_steps'] = max_steps
-            return ModelResponse(parts=[ToolCallPart(tool_name='drive', args=args)])
+            return ModelResponse(parts=[ToolCallPart(tool_name='browser_drive', args=args)])
         return ModelResponse(parts=[TextPart(content='finished')])
 
     return respond
@@ -112,7 +112,7 @@ def drive_report(result: AgentRunResult[str]) -> str:
         str(part.content)
         for msg in result.all_messages()
         for part in msg.parts
-        if isinstance(part, ToolReturnPart) and part.tool_name == 'drive'
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_drive'
     ]
     return report
 

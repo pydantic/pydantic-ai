@@ -1,6 +1,6 @@
 """Fast browser driver backed by a decision model for `CDPBrowser`.
 
-The main agent calls `drive(goal, url=...)` with a high-level goal. Each step takes a compact DOM
+The main agent calls `browser_drive(goal, url=...)` with a high-level goal. Each step takes a compact DOM
 snapshot via `_driver.js`, asks the decision model to pick one action from the available controls
 (`Choices`), and executes it over CDP. Only two narrow sub-tasks call a language model: writing text
 into an input field, and breaking close ties when the decision model is split between candidates.
@@ -106,7 +106,7 @@ class _StepFailed(Exception):
 
 
 class PageDriver:
-    """Runs one `drive` session against a live `CDPSession`."""
+    """Runs one `browser_drive` session against a live `CDPSession`."""
 
     def __init__(
         self,
@@ -169,7 +169,7 @@ class PageDriver:
         return merge_model_settings(timeout, inherited_run_settings(self.ctx.model_settings)) or timeout
 
     async def handle_dialog(self, session_id: str, params: dict[str, object]) -> None:
-        """Answer a JS dialog opened during `drive`: accept an `alert`, ask the model about the rest.
+        """Answer a JS dialog opened during `browser_drive`: accept an `alert`, ask the model about the rest.
 
         Chrome delivers the dialog on its event loop, outside the drive's task, so the drive's trace context is
         attached here for the dialog model's run. The dialog is answered whatever happens, since an open dialog holds
@@ -332,7 +332,7 @@ class PageDriver:
     async def _input(self, method: str, params: dict[str, object]) -> None:
         """Send one input event, which Chrome answers only once the page has handled it.
 
-        A page whose handler never returns would hold the tab, and `drive`, forever, so the page script is stopped
+        A page whose handler never returns would hold the tab, and `browser_drive`, forever, so the page script is stopped
         after `INPUT_TIMEOUT_SECONDS`, as `browser_cdp` does.
         """
         with self._deadline(INPUT_TIMEOUT_SECONDS) as scope:

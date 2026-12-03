@@ -1,4 +1,4 @@
-"""The page state `drive` reads and the actions it can take, turned into `Choices` and back.
+"""The page state `browser_drive` reads and the actions it can take, turned into `Choices` and back.
 
 Everything here is pure: `PageDriver` in `_driver.py` does the I/O.
 """
