@@ -130,8 +130,9 @@ Every time an activity finishes, the SDK runs your orchestrator again from the s
 completed results from history. This shapes how you write agents for it:
 
 - **Activities run at least once.** A worker can fail after a tool's side effect but before its
-  result is recorded. Make tools and event handlers idempotent; `ctx.run_id` and `ctx.tool_call_id`
-  make good idempotency keys.
+  result is recorded. Make tools and event handlers idempotent. For a tool, build the
+  idempotency key from `ctx.run_id`, `ctx.run_step` and `ctx.tool_call_id`: some providers reuse
+  tool call IDs across responses, so the tool call ID isn't unique on its own.
 - **Orchestrator-side code runs on every replay.** Hooks, instruction functions, output validators and
   inline tools must be deterministic and do no network, file or thread I/O. Put I/O in tools or a
   capability's `@durable_operation` method.
