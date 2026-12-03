@@ -1219,6 +1219,40 @@ async def test_parallel_tool_calls_limit_enforced():
     assert len(executed_tools) == 5
 
 
+async def test_deferred_tool_calls_approved_inline_tool_calls_limit():
+    """Deferred tool calls approved inline must be checked against tool_calls_limit."""
+    from typing import Any
+
+    from pydantic_ai.capabilities import HandleDeferredToolCalls
+    from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved
+
+    executions = 0
+
+    async def approve_inline(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        # Simulate a tool call occurring while resolving the deferred request (e.g. a nested agent).
+        ctx.usage.incr(RunUsage(tool_calls=1))  # usage-attribution: ok
+        return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[ToolCallPart('my_tool', {}, 'call_1')])),
+        capabilities=[HandleDeferredToolCalls(approve_inline)],
+    )
+
+    @agent.tool(requires_approval=True)
+    async def my_tool(ctx: RunContext[Any]) -> str:
+        nonlocal executions
+        executions += 1
+        return 'ok'
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 1 (tool_calls=2).'),
+    ):
+        await agent.run('Use tool', usage_limits=UsageLimits(tool_calls_limit=1))
+
+    assert executions == 0
+
+
 def test_usage_unknown_provider():
     assert RequestUsage.extract({}, provider='unknown', provider_url='', provider_fallback='') == RequestUsage()
 

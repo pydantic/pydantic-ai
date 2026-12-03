@@ -1530,6 +1530,17 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
 
+        approved_count = sum(
+            1
+            for call in resolved_calls
+            if isinstance(handler_tool_call_results[call.tool_call_id], ToolApproved)
+        )
+        if self.ctx.deps.usage_limits.tool_calls_limit is not None and approved_count:
+            projected_usage = deepcopy(self.ctx.state.usage)
+            # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
+            projected_usage.tool_calls += approved_count
+            self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+
         new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
         new_deferred_metadata: dict[str, dict[str, Any]] = {}
         new_deferred_validated_args: dict[str, dict[str, Any]] = {}
