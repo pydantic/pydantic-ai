@@ -82,7 +82,7 @@ def case_agent(name: str, directory: Path) -> Agent[None, str]:
     calls = CASES[name].calls
     assert calls is not None
     return Agent(
-        one_call_per_response(calls.made),
+        one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[
