@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
-from pydantic_ai_harness.dynamic_output._codegen import OutputModelError, normalize_schema_name
+from pydantic_ai_harness.dynamic_output._codegen import normalize_schema_name
 from pydantic_ai_harness.dynamic_output._store import AuthoredOutputModel, OutputModelRecord
 
 DYNAMIC_OUTPUT_TOOL_METADATA_KEY = 'dynamic_output_tool'
@@ -70,10 +69,7 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             name: Identifier for the output schema (letters, digits, underscores, starting with a letter).
             json_schema: JSON Schema object (`"type": "object"`) describing the desired output shape.
         """
-        try:
-            authored = raise_retry(await self._operations.author(name, json_schema))
-        except (ValueError, OutputModelError) as exc:  # pragma: no cover
-            raise ModelRetry(str(exc)) from exc
+        authored = raise_retry(await self._operations.author(name, json_schema))
 
         record = authored.record
         sections = [
