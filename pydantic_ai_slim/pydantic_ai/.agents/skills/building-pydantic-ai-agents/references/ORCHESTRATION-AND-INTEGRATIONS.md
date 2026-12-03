@@ -110,6 +110,14 @@ Connect `g.start_node` explicitly. Node instances and constructor arguments stil
 For independent task functions, import the function and call `g.step(imported_function)` at the composition root.
 See [the graph guide](https://pydantic.dev/docs/ai/graph/graph/#registering-reachable-nodes) for recursive registration and module-qualified postponed annotations.
 
+A graph does not snapshot its own state (`pydantic_graph.persistence` was removed), so a graph that must survive a crash runs inside a [durable execution](#use-durable-execution) workflow. Graph steps then execute as workflow code, which the engine replays after a crash:
+
+- Call `await graph.run(...)` in the workflow, not `graph.run_sync()`: Temporal's workflow event loop can't run the synchronous entry point.
+- Keep step functions deterministic and free of I/O. Run an agent that has a durability capability (`TemporalDurability`, `DBOSDurability`, ...) from a step, so its model requests and tool calls are the durable units; put any other I/O in the engine's own unit (a Temporal activity, a `@DBOS.step`).
+- Don't let a join or reducer depend on arrival order, such as `ReduceFirstValue` or a list that later steps treat as ordered, when the steps run in parallel: key the outputs by index. See [Parallel execution in durable workflows](https://pydantic.dev/docs/ai/graph/builder/parallel/#in-durable-workflows).
+
+Use a graph for a fixed multi-step process and a single durable agent when the model decides the steps; for what a crash costs and which engine to pick, see [Production](./PRODUCTION.md#decide-what-a-crash-costs).
+
 
 ## Call the Model Without Using an Agent
 
