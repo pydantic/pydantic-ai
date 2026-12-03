@@ -18,6 +18,8 @@ AWS [recommends the `bedrock-runtime` endpoint for new applications](https://doc
 | [Converse](#bedrock-converse) | `bedrock:` | Anthropic, Amazon, Cohere, Meta, Mistral, selected OpenAI models, and [more][pydantic_ai.models.bedrock.BedrockModelName] | `bedrock` | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] |
 | [Mantle](#bedrock-mantle) | `bedrock-mantle:` | OpenAI GPT-5.x, GPT-6, and GPT-OSS | `bedrock-mantle` | [`BedrockMantleResponsesModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleResponsesModel], [`BedrockMantleChatModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleChatModel] |
 
+To choose between the models Bedrock serves, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?provider=aws). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## OpenAI model routes {#bedrock-openai-model-routes}
 
 GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
@@ -513,7 +515,7 @@ model = BedrockConverseModel(
 agent = Agent(model)
 ```
 
-Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled. An attempt boto3 already started still runs to its end in boto3's thread.
+Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled, and for a [`BedrockEmbeddingModel`][pydantic_ai.embeddings.bedrock.BedrockEmbeddingModel] request that was cancelled, for example by an `asyncio.timeout` or `anyio.fail_after` deadline. An attempt boto3 already started still runs to its end in boto3's thread.
 
 #### Retry Modes
 
@@ -561,7 +563,7 @@ It requires the `bedrock-mantle` optional group:
 pip/uv-add "pydantic-ai-slim[bedrock-mantle]"
 ```
 
-The [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] authenticates with the same AWS credentials as the [Converse route](#environment-variables) — a bearer token via `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys / profile via SigV4 — and derives its endpoint from `region_name` (or the `AWS_DEFAULT_REGION` / `AWS_REGION` environment variables).
+The [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] authenticates with the same AWS credentials as the [Converse route](#environment-variables) — a bearer token via `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys / profile via SigV4 — and derives its endpoint from `region_name` (or the `AWS_DEFAULT_REGION` / `AWS_REGION` environment variables). With SigV4, a failed refresh of temporary credentials raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], as on the [Converse route](#configuration). Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the OpenAI SDK's `OpenAIError` instead.
 
 The model name determines the endpoint family:
 

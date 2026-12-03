@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import TypedDict
 
-from . import _utils
+from ._file_input import InlinesTextFile, text_file_content
 from ._framing import (
     _NOTE_IDENTIFIER,  # pyright: ignore[reportPrivateUsage]
     CapabilityFrames,
@@ -36,7 +36,6 @@ from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
     AgentInstructionSource,
     Authority,
-    BinaryContent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -200,7 +199,9 @@ class RenderedCapabilityPart:
     """How a lookalike note about the body names it."""
 
 
-def render_capability_part(part: CapabilityPart) -> RenderedCapabilityPart:
+def render_capability_part(
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile = lambda _item: False
+) -> RenderedCapabilityPart:
     """The parts `part` reaches the model as, by its [effective authority][pydantic_ai.messages.Authority].
 
     - `'operator'`: a system message, in the part's own scope.
@@ -211,7 +212,8 @@ def render_capability_part(part: CapabilityPart) -> RenderedCapabilityPart:
 
     A data part's frame is its kind's tag; a downgraded instruction part's is its kind's name. The body is the content
     as written: text in it that resembles a framework frame, or opens or closes its own frame, gets a lookalike note
-    from `prepare_messages` naming the author its source gives.
+    from `prepare_messages` naming the author its source gives. `inlines_text_file` is the adapter's answer for each
+    text file in the body (`Model._inlines_text_file`), which decides whether the file is checked with its frame.
     """
     rendering = part.rendering
     content = part.model_content()
@@ -253,7 +255,7 @@ def render_capability_part(part: CapabilityPart) -> RenderedCapabilityPart:
             ],
             timestamp=part.timestamp,
         )
-    lookalikes = _body_lookalikes(part, items, tag)
+    lookalikes = _body_lookalikes(part, items, tag, inlines_text_file=inlines_text_file)
     naming = _lookalike_naming(part.source, tag)
     text = _note(part, authority, _note_frame(tag, attrs, open_tag))
     note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
@@ -494,7 +496,7 @@ def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
 
 
 def _body_lookalikes(
-    part: CapabilityPart, items: Sequence[UserContent], tag: str
+    part: CapabilityPart, items: Sequence[UserContent], tag: str, *, inlines_text_file: InlinesTextFile
 ) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote text in a framed part's body that resembles a framework frame or its own `tag`, with the tags it opens.
 
@@ -507,8 +509,8 @@ def _body_lookalikes(
         if author != 'application' and isinstance(item, str | TextContent):
             _record_body_lookalikes(found, author, item if isinstance(item, str) else item.content, tag)
     for item in items:
-        if isinstance(item, BinaryContent) and _utils.is_text_like_media_type(item.media_type):
-            _record_body_lookalikes(found, 'file', item.data.decode(errors='replace'), tag)
+        if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
+            _record_body_lookalikes(found, 'file', text, tag)
     return list(found.items())
 
 

@@ -165,6 +165,7 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
     _DBOS_DEFAULT_BACKOFF_RATE,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_INTERVAL_SECONDS,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_MAX_ATTEMPTS,  # pyright: ignore[reportPrivateUsage]
+    _should_retry,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 
@@ -5091,6 +5092,22 @@ async def test_dbos_durability_structured_output_after_preamble_text_in_workflow
         assert await structured_output_after_preamble_text_workflow() == await plain_run_and_stream()
 
 
+async def test_dbos_durability_fallback_model_structured_output_after_preamble_text_in_workflow(dbos: DBOS) -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the workflow leaves `'auto'` to the candidate, so the step returns the mode the
+    candidate that answered resolved it to with the response, and the workflow prepares the replay's parameters with it.
+    """
+    agents = preamble_text_agents(DBOSDurability, fallback=True)
+
+    @DBOS.workflow()
+    async def fallback_structured_output_after_preamble_text_workflow() -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in agents]
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await fallback_structured_output_after_preamble_text_workflow() == await plain_run_and_stream()
+
+
 async def test_dbos_durability_run_stream_warns_once_about_an_ignored_setting(dbos: DBOS) -> None:
     """A setting the model ignores is warned about once per request, by the step's model that sends it."""
 
@@ -5838,7 +5855,8 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
         name='event_handler_config',
         capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
     )
-    assert ('event_handler_config__event_stream_handler', config) in registered_steps
+    # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable error.
+    assert ('event_handler_config__event_stream_handler', {**config, 'should_retry': _should_retry}) in registered_steps
 
 
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:

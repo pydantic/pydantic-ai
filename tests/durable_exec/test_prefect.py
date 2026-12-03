@@ -111,6 +111,7 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelFeatureUnsupportedError,
     ModelHTTPError,
@@ -5575,6 +5576,21 @@ async def test_prefect_durability_structured_output_after_preamble_text_in_flow(
     assert await structured_output_after_preamble_text_flow() == await plain_run_and_stream()
 
 
+async def test_prefect_durability_fallback_model_structured_output_after_preamble_text_in_flow() -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the flow leaves `'auto'` to the candidate, so the task returns the mode the
+    candidate that answered resolved it to with the response, and the flow prepares the replay's parameters with it.
+    """
+    agents = preamble_text_agents(PrefectDurability, fallback=True)
+
+    @flow
+    async def fallback_structured_output_after_preamble_text_flow() -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in agents]
+
+    assert await fallback_structured_output_after_preamble_text_flow() == await plain_run_and_stream()
+
+
 async def test_prefect_durability_event_stream_handler() -> None:
     events_in_boundary: list[tuple[AgentStreamEvent, bool]] = []
 
@@ -6418,6 +6434,12 @@ async def test_prefect_with_non_retryable_errors_condition() -> None:
     ):
         assert await condition(None, None, _State(error)) is False
     assert await condition(None, None, _State(RuntimeError('boom'))) is True
+    # A fallback chain is refused only when every model in it failed with an error a retry can't fix.
+    unfixable_chain = FallbackExceptionGroup('all models failed', [UserError('bad'), UsageLimitExceeded('over')])
+    assert await condition(None, None, _State(unfixable_chain)) is False
+    rate_limited = ModelHTTPError(429, 'model', 'rate limited')
+    fixable_chain = FallbackExceptionGroup('all models failed', [UserError('bad'), rate_limited])
+    assert await condition(None, None, _State(fixable_chain)) is True
 
     def deny(task: Any, task_run: Any, state: Any) -> bool:
         return False

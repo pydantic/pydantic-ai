@@ -861,7 +861,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,
             _record_delegation=self._delegate
-            if self.dynamic_agents is not None or self.task_control is not None
+            if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
         )
 
