@@ -96,6 +96,7 @@ from . import (
     _display,
     _enqueue,
     _output,
+    _run_user,
     _system_prompt,
     _usage_attribution,
     exceptions,
@@ -1293,6 +1294,30 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
     """The context size the latest response in `messages` reported, or `None` without one."""
     latest = next((message for message in reversed(messages) if isinstance(message, _messages.ModelResponse)), None)
     return (context_tokens(latest) or None) if latest is not None else None
+
+
+class _UserBoundEvents:
+    """A node's event stream whose every step runs with the run's `user_id` bound.
+
+    The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user
+    however the consumer's own context is bound, and nothing stays bound across the consumer's own code.
+    """
+
+    def __init__(self, events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None) -> None:
+        self._events = events
+        self._user_id = user_id
+
+    def __aiter__(self) -> _UserBoundEvents:
+        return self
+
+    async def __anext__(self) -> _messages.AgentStreamEvent:
+        with _run_user.bind_user_id(self._user_id):
+            return await self._events.__anext__()
+
+    async def aclose(self) -> None:
+        aclose: Callable[[], Awaitable[None]] | None = getattr(self._events, 'aclose', None)
+        if aclose is not None:  # pragma: no branch
+            await aclose()
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -3391,7 +3416,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, T]],
     ) -> AsyncGenerator[result.AgentStream[DepsT, T]]:
         try:
-            async with self._stream(ctx) as agent_stream:
+            async with AsyncExitStack() as open_stack:
+                # The model request task `_stream` starts copies the context it's created in, so binding while
+                # it opens, and not across the yield to the caller, has it start nested runs as this run's user.
+                with _run_user.bind_user_id(ctx.state.user_id):
+                    agent_stream = await open_stack.enter_async_context(self._stream(ctx))
                 yield agent_stream
         except BaseException:
             # A stream interrupted after it opened has already committed its partial response, which
@@ -5856,7 +5885,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         stream = self._wrapped_stream(ctx)
         try:
-            yield stream
+            yield _UserBoundEvents(stream, ctx.state.user_id)
 
             # Run the stream to completion if it was not finished:
             async for _event in stream:

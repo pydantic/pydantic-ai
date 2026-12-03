@@ -11258,6 +11258,27 @@ async def test_agent_realtime_session_user_id() -> None:
         assert result.part.content == f'user={user_id}'
 
 
+async def test_run_started_from_a_realtime_run_hook_inherits_the_session_user_id() -> None:
+    seen: list[str | None] = []
+    inner: Agent[None, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    @dataclass
+    class StartsRun(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await inner.run('from before_run')
+
+    agent: Agent[None, str] = Agent(capabilities=[StartsRun()])
+    conn = FakeRealtimeConnection([ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn), user_id='u-rt').session() as session:
+        _ = [e async for e in session]
+    assert seen == ['u-rt']
+
+
 async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
     inner: Agent[None, str] = Agent(TestModel(call_tools=['whoami']))
 
