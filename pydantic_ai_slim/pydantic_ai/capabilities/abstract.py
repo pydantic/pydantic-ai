@@ -991,7 +991,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         repeatable and free of side effects. Calls to tools in a
         toolset it adds are recorded only when the toolset has an explicit, stable `id`, which names its durable units;
         any other tool it adds runs in the workflow or flow. The recorded tools are those of the toolset added at
-        construction, so they can't depend on the toolset this wraps or on per-run state.
+        construction, so it can't depend on the toolset this wraps, and the toolset added for a run must match it:
+        a `FunctionToolset` with the same tools and functions, or otherwise the same instance. If it doesn't, the run
+        raises a [`UserError`][pydantic_ai.exceptions.UserError].
         """
         return None
 

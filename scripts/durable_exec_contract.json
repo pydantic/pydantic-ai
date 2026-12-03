@@ -8503,6 +8503,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_wrapper_leaf",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::toolset_selects_child_workflow",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_runtime_toolsets.py::_all_tools_opt_out",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_validating_function_schema",

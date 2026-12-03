@@ -244,6 +244,22 @@ def _added_leaves(branch: AbstractCapability[AgentDepsT]) -> list[AbstractToolse
     return [leaf for leaf in _toolset_leaves(wrapped) if leaf is not placeholder]
 
 
+def _same_wrapper_leaf(run_leaf: AbstractToolset[Any], registered: AbstractToolset[Any]) -> bool:
+    """Whether a leaf a wrapper added for a run calls what the one registered at construction calls.
+
+    A `FunctionToolset` does when it has the same tools with the same functions; any other toolset only when it is
+    the registered one.
+    """
+    if run_leaf is registered:
+        return True
+    if not isinstance(run_leaf, FunctionToolset) or not isinstance(registered, FunctionToolset):
+        return False
+    run_tools, registered_tools = run_leaf.tools, registered.tools
+    return run_tools.keys() == registered_tools.keys() and all(
+        tool.function is registered_tools[name].function for name, tool in run_tools.items()
+    )
+
+
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
     leaves: list[AbstractToolset[AgentDepsT]] = []
     toolset.apply(leaves.append)
@@ -1217,7 +1233,19 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ts_id = ts._explicit_id  # pyright: ignore[reportPrivateUsage]
         if ts_id is None or ts_id not in self._wrapper_toolset_leaf_ids:
             return ts
-        return self._toolsets_by_id[ts_id]
+        registered = self._toolsets_by_id[ts_id]
+        if not _same_wrapper_leaf(ts, registered.wrapped):
+            # Only called inside the container: swapping would silently run the construction-time toolset's tools,
+            # with whatever state they were built with, in place of this run's.
+            raise UserError(
+                f"A toolset a capability's `get_wrapper_toolset` added under the `id` {ts_id!r} isn't the one it "
+                f"added when the agent was constructed. The `id` identifies which registered toolset's "
+                f'{self.durable_unit_noun} a tool call is dispatched to inside the {self.durable_container_noun}, so '
+                "this run would have called the construction-time toolset's tools instead. Under durable execution, "
+                'a toolset a wrapper adds under an `id` must not be rebuilt per run: give a `FunctionToolset` the same '
+                'module-level functions each time, or return a toolset the capability holds. Or give it no `id`.'
+            )
+        return registered
 
     def _wrap_and_register_leaf(self, ts: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         # Only an `id` chosen for the toolset names its durable units: one derived from a server URL could

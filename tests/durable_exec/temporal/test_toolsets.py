@@ -2977,3 +2977,53 @@ async def test_wrapper_toolset_leaf_runs_in_an_activity(client: Client, monkeypa
     monkeypatch.setattr(TemporalDurability, '_record_wrapper_toolset_leaves_in_run', always_records)
     replay = await replayer.replay_workflow(earlier_history, raise_on_replay_failure=False)
     assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+class _AddsPerRunClosureTool(AbstractCapability[None]):
+    """Adds a tool built as a new closure each call, like one bound to the run's tenant."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        def wrapper_tool() -> str:
+            return 'closure'  # pragma: no cover
+
+        return CombinedToolset([toolset, FunctionToolset([wrapper_tool], id='wrapper-tool')])
+
+
+rebuilt_wrapper_tool_agent = Agent(
+    FunctionModel(_call_wrapper_and_agent_tools),
+    name='rebuilt_wrapper_tool_agent',
+    deps_type=type(None),
+    toolsets=[FunctionToolset([Tool(_where_wrapper_tool_ran, name='agent_tool')], id='agent-tools')],
+    capabilities=[_AddsPerRunClosureTool(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class RebuiltWrapperToolWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await rebuilt_wrapper_tool_agent.run('go')).output
+
+
+async def test_wrapper_toolset_leaf_rebuilt_per_run_fails_the_workflow(client: Client):
+    """A leaf rebuilt per run isn't swapped for the registered one, whose tools the activity would run instead."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RebuiltWrapperToolWorkflow],
+        plugins=[AgentPlugin(rebuilt_wrapper_tool_agent)],
+    ):
+        with workflow_raises(
+            UserError,
+            "A toolset a capability's `get_wrapper_toolset` added under the `id` 'wrapper-tool' isn't the one it "
+            "added when the agent was constructed. The `id` identifies which registered toolset's activity a tool "
+            'call is dispatched to inside the workflow, so this run would have called the construction-time '
+            "toolset's tools instead. Under durable execution, a toolset a wrapper adds under an `id` must not be "
+            'rebuilt per run: give a `FunctionToolset` the same module-level functions each time, or return a '
+            'toolset the capability holds. Or give it no `id`.',
+        ):
+            await client.execute_workflow(
+                RebuiltWrapperToolWorkflow.run,
+                id=f'rebuilt-wrapper-tool-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )
