@@ -50,7 +50,7 @@ Give each sweep's searches and hit counts in the run notes.
 
 ## 4. Upgrade pass: from the release notes to the code
 
-Read [Upgrade notes](references/UPGRADE.md). In short: check every compatibility note between the installed and the latest version against the code, and read the features and bug fixes in the same range only where they touch the surface from step 1.4, then search the code for what each would change or replace.
+Read [Upgrade notes](references/UPGRADE.md). In short: date each agent's code to the release it was written against, then walk the release notes from that release to the latest for each agent, keeping what touches the APIs it uses: how they changed, built-ins that replace what it does by hand, fixes it doesn't have yet, and workarounds it no longer needs. Check every compatibility note against the code, then search the code for what each kept line would change or replace.
 
 ## 5. Feedback for Pydantic AI
 
@@ -92,7 +92,7 @@ Write it about Pydantic AI, not about the repository: no code, file paths, names
 
 Cite line numbers only from a read of the file at the reviewed commit (`grep -n`, `sed -n`), and re-check any a sub-agent supplies. For a change tied to a date, such as a model retirement or a provider reroute, say what the installed version does after that date. Before rating how severe an exposure is, check the other branches of the same function.
 
-Lead with one line: installed versions, latest versions, and the number of findings in each section. When a finding is a failure happening in production today, such as a retired model that now errors or is answered by another model, name it in that line and give it first, before section 1, whatever section it belongs to. Then these sections, in order:
+Lead with one line: installed versions, latest versions, and the number of findings in each section. When a finding is a failure happening in production today, such as a retired model that now errors or is answered by another model, name it in that line and give it first, before section 1, whatever section it belongs to. Then one short block per agent: where it's built, its written-against, installed and latest versions, its findings by number and kind (the API changed, a built-in replaces its code, a fix it doesn't have yet, a workaround it no longer needs), and the repository's issues that concern it. Then these sections, in order:
 
 1. **Available now:** adoption findings whose replacement the repository can already import.
 2. **After upgrading to X:** findings that need a newer release, grouped by the release that brings them, from both passes.

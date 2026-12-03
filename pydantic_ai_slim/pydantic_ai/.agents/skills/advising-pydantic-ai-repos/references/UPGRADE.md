@@ -20,12 +20,23 @@ Report the changes from that list whose APIs the repository uses, then continue 
 
 ## Date the code
 
-The installed version says what the code runs on, not what it was written against: code written for an older release keeps that release's assumptions after the dependency is bumped, and can already be broken at the installed version. Estimate when each part of the code was written:
+The installed version says what the code runs on, not what it was written against: code written for an older release keeps that release's assumptions after the dependency is bumped, and can already be broken at the installed version. Estimate when each agent's code was written:
 
-1. Run `git blame` on the lines that use Pydantic AI in each importing file and take their author dates. In a shallow clone, deepen it first (`git fetch --shallow-since=<date>` or `--unshallow`); if no history is available, say so under blind spots and fall back to the oldest version the dependency constraints allow.
+1. List the agents: each place an `Agent` is built (directly or through the repository's own factory), with the code it runs through: its tools, the model setup, wrappers and fallback code it uses, history handling, and the function that runs it. For each, record the Pydantic AI APIs it uses, directly or through the repository's wrappers: model classes and settings, capabilities, toolsets, output types, message types, run methods, and durable or UI integrations. Run `git blame` on the lines of that code that use Pydantic AI and take their author dates. In a shallow clone, deepen it first (`git fetch --shallow-since=<date>` or `--unshallow`); if no history is available, say so under blind spots and fall back to the oldest version the dependency constraints allow.
 2. Map each date to the latest Pydantic AI release of the installed major version published before it (the `upload_time` of each version in `https://pypi.org/pypi/pydantic-ai-slim/json`). That release is the version the code was most likely written against. Leave out other majors: maintenance releases of an older major keep coming out after a newer one, so a date-only match can map V2 code to a V1 release. Use an older major only for code dated before the installed major's first release.
-3. Cross-check across parts of the codebase: group the dates by package or directory, and take the oldest era that several lines support as that part's **written-against version**, not a single outlier line (a moved or reformatted file carries a misleading date). Confirm with the lockfile's history where you can (`git log -p` on it shows when the dependency was added and bumped).
-4. Give the written-against version of each part in the run notes, next to the installed version.
+3. Group the dates by agent (and code no agent owns by package or directory), and take the oldest era that several lines support as that agent's **written-against version**, not a single outlier line (a moved or reformatted file carries a misleading date). Confirm with the lockfile's history where you can (`git log -p` on it shows when the dependency was added and bumped).
+4. Agents with the same written-against version and similar APIs share the walk below, so release notes are read once per version range, not once per agent.
+
+## Walk each agent's changelog
+
+Code is written against the release it was written for, and what changed after that is what it misses. For each agent, read the release notes from its written-against version up to the target (fetched once, as in [Read the release notes](#read-the-release-notes-for-what-the-code-could-use)), and keep the compatibility notes, features and bug fixes that name an API the agent uses or that fix a symptom its code works around; a pull request's `Replaces:` line names the workaround it replaces. Confirm each one at the call site, then sort it:
+
+- **The API changed:** something the agent uses was deprecated or behaves differently from what its code assumes. Report it under the release that changed it, saying "already broken at the installed version" when it is.
+- **A built-in replaces its code:** a feature that does what the agent does by hand, such as per-request model fallback where the code restarts the whole run on another model. It is available now if it shipped by the installed version, otherwise after upgrading.
+- **A fix it doesn't have yet:** a bug fix after the installed version for a symptom the agent hits or works around.
+- **A workaround it no longer needs:** a bug fix between the written-against and the installed version for something the agent's code works around. Say what to remove, and check that the fix covers the agent's case.
+
+Attach to each agent the repository's own issues and pull requests that concern its code (from the [learn pass](../SKILL.md#learn-pass-what-the-repository-had-to-build)), so a problem already reported shows up next to the change that addresses it.
 
 ## Map each note to the code
 
@@ -51,7 +62,7 @@ For each subclass of a framework class, also check the other direction: every at
 
 ## Read the release notes for what the code could use
 
-Each release's notes on [GitHub Releases](https://github.com/pydantic/pydantic-ai/releases) list its changes, one line per pull request, under **Compatibility Notes**, **Features** and **Bug Fixes**. Fetch the releases between the installed version and the target, for example from `https://api.github.com/repos/pydantic/pydantic-ai/releases?per_page=100` (paged; newest first). Pydantic AI Harness releases from before it joined that repository, up to 0.36.0, are on [its own releases page](https://github.com/pydantic/pydantic-ai-harness/releases).
+Each release's notes on [GitHub Releases](https://github.com/pydantic/pydantic-ai/releases) list its changes, one line per pull request, under **Compatibility Notes**, **Features** and **Bug Fixes**. Fetch the releases between the oldest written-against version (see [Date the code](#date-the-code)) and the target, for example from `https://api.github.com/repos/pydantic/pydantic-ai/releases?per_page=100` (paged; newest first). Pydantic AI Harness releases from before it joined that repository, up to 0.36.0, are on [its own releases page](https://github.com/pydantic/pydantic-ai-harness/releases).
 
 1. **Compatibility Notes:** check every one, as above.
 2. **Features and Bug Fixes:** a jump across many releases holds hundreds of lines, most about providers, integrations or packages the repository doesn't use. Keep only the lines that name something on the surface from the inventory (a provider it calls, a module it imports, an integration it has) or that fix a symptom its code works around. Then search the code for what each kept line would replace or change, and confirm at the call site. Each line links its pull request: when the pull request's description has a line starting `Replaces:` outside an HTML comment, it names the hand-written workaround the change replaces, so search the code for that. Ignore `Replaces:` lines inside `<!-- -->` comments: those are the pull request template's example.
