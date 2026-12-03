@@ -590,13 +590,14 @@ def context_for_request(
     strategy driven from `before_model_request` has to see the model the request is going to
     rather than the one the run started with. Everything a strategy reads off the context
     follows: the window a fraction resolves against, the model a summarizing tier calls, and
-    the same for a `TieredCompaction` nested inside another one.
+    the same for a `TieredCompaction` nested inside another one. The request's model settings
+    follow too, both when they come with a replaced model and when a capability changed them.
 
-    Returns `ctx` itself when no capability replaced the model, which is the common case.
+    Returns `ctx` itself when no capability replaced the model or its settings, which is the common case.
     """
-    if request_context.model is ctx.model:
+    if request_context.model is ctx.model and request_context.model_settings is ctx.model_settings:
         return ctx
-    return replace(ctx, model=request_context.model)
+    return replace(ctx, model=request_context.model, model_settings=request_context.model_settings)
 
 
 def is_realtime_model(model: AbstractModel | str) -> bool:
@@ -970,6 +971,32 @@ def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
 
 def _include_tool_dependencies(messages: list[ModelMessage], cutoff: int) -> int:
     """Expand a suffix to include all original tool calls required by its results."""
+    dependencies = _tool_dependencies(messages)
+    # Dependencies only point backward, so one reverse pass also covers transitive pairs.
+    for index in range(len(messages) - 1, -1, -1):
+        if index < cutoff:
+            break
+        cutoff = min(cutoff, dependencies[index])
+    return cutoff
+
+
+def tool_pair_boundaries(messages: Sequence[ModelMessage]) -> list[int]:
+    """The indices, ascending and ending with `len(messages)`, at which *messages* can be split in two.
+
+    A split at one of them leaves every tool call on the same side as its replies.
+    """
+    dependencies = _tool_dependencies(messages)
+    boundaries = [len(messages)]
+    earliest = len(messages)
+    for index in range(len(messages) - 1, 0, -1):
+        earliest = min(earliest, dependencies[index])
+        if earliest >= index:
+            boundaries.append(index)
+    return boundaries[::-1]
+
+
+def _tool_dependencies(messages: Sequence[ModelMessage]) -> list[int]:
+    """For each message, the index of the earliest message it must stay with: the call a reply in it answers."""
     calls: dict[str, int] = {}
     dependencies: list[int] = []
     for index, message in enumerate(messages):
@@ -987,13 +1014,7 @@ def _include_tool_dependencies(messages: list[ModelMessage], cutoff: int) -> int
             dependencies.append(
                 min([index, *(calls.get(part.tool_call_id, index) for part in message.parts if _is_tool_reply(part))])
             )
-
-    # Dependencies only point backward, so one reverse pass also covers transitive pairs.
-    for index in range(len(messages) - 1, -1, -1):
-        if index < cutoff:
-            break
-        cutoff = min(cutoff, dependencies[index])
-    return cutoff
+    return dependencies
 
 
 def find_token_cutoff(

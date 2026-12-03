@@ -149,8 +149,13 @@ class MockOpenAIResponses:
         return SimpleNamespace(input_tokens=10)
 
     @classmethod
-    def create_mock(cls, responses: MockResponse | Sequence[MockResponse]) -> AsyncOpenAI:
-        return cast(AsyncOpenAI, cls(response=responses))
+    def create_mock(
+        cls,
+        responses: MockResponse | Sequence[MockResponse],
+        *,
+        retrieve_responses: Sequence[MockResponse] | None = None,
+    ) -> AsyncOpenAI:
+        return cast(AsyncOpenAI, cls(response=responses, retrieve_responses=retrieve_responses))
 
     @classmethod
     def create_mock_stream(
