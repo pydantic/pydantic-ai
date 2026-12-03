@@ -11,7 +11,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
 - [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
-- [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
+- [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Terminal status](#terminal-status), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
 
@@ -4040,6 +4040,32 @@ Use `/plugins disable notifications` to persistently turn them off and
 resets the built-in default. Missing services, nonzero exits, and a two-second
 submission timeout do not fail the turn. No notification-specific telemetry is
 emitted.
+
+### Terminal status
+
+The built-in `terminal_status` plugin is enabled by default. It reports the
+session's state to the terminal with
+[OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
+Protocol), which Ghostty-based terminals such as cmux show per pane:
+
+- `idle` at start
+- `working` while a turn (or a `/fork`) runs
+- `blocked` while Pax waits on you: `kind=permission` for a `/permissions`
+  approval, `kind=question` for an `ask_user` question, and `kind=auth` while a
+  sign-in waits for the browser
+- `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
+- `clear` on exit
+
+Each report carries `app=pax` and, where it has one, a generic message, not
+prompts, answers, or errors. Reports are escape sequences, so they reach the
+terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
+Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
+none. tmux and screen drop OSC sequences
+they do not know, so a Pax inside them does not update the outer terminal. With
+several live sessions, only the one the terminal shows reports, and a session
+reports its current state when the terminal switches to it.
+Use `/plugins disable terminal_status` to turn them off. See
+[the plugin guide](../PLUGINS.md#terminal-status) for details.
 
 ### Herdr integration
 
