@@ -17,7 +17,7 @@ from typing import Any, Literal
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._state import RESTATE_AFTER, json_patch
+from pydantic_ai._state import RESTATE_AFTER, json_patch, json_patch_within
 from pydantic_ai._state_parts import _DIFF_MAX_LINES  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -1042,6 +1042,25 @@ async def test_a_change_to_very_long_text_is_stated_in_full_rather_than_diffed()
     change = records(third.all_messages())[-1]
     assert (change.base_hash, change.change) == (None, None)
     assert received.texts(2)[-1].startswith('<state key="cart">\nline 0\n')
+
+
+async def test_a_patch_longer_than_the_new_value_is_cut_short_and_the_value_stated_in_full():
+    # A long key above many changed elements repeats in every pointer: the patch would be many times the value.
+    key = 'k' * 2_000
+    old, new = {key: list(range(500))}, {key: list(range(1, 501))}
+    full = json.dumps(new, separators=(',', ':'))
+    assert len(json_patch(old, new)) > 100 * len(full)
+    assert json_patch_within(old, new, len(full)) is None
+    assert json_patch_within({'a': [1, 2]}, {'a': [1, 3]}, 100) == json_patch({'a': [1, 2]}, {'a': [1, 3]})
+
+    received = Received()
+    agent = state_agent(received, authority='none')
+    deps = Deps(old)
+    first = await agent.run('One', deps=deps)
+    deps.state = new
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+    change = records(second.all_messages())[-1]
+    assert (change.base_hash, change.change, change.text) == (None, None, full)
 
 
 async def test_workspace_text_in_state_keeps_the_workspaces_authority(tmp_path: Path):

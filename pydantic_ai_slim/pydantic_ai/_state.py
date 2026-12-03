@@ -137,9 +137,43 @@ def json_patch(old: Any, new: Any) -> str:
     Pointers are escaped as [RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901) says, and the text is escaped like
     [`json_text`][pydantic_ai._state.json_text].
     """
-    operations: list[dict[str, Any]] = []
-    _diff(old, new, '', operations)
-    return json_text(operations)
+    patch = _Patch(limit=None)
+    _diff(old, new, '', patch)
+    return json_text(patch.operations)
+
+
+def json_patch_within(old: Any, new: Any, limit: int) -> str | None:
+    """[`json_patch`][pydantic_ai._state.json_patch] from `old` to `new`, or `None` once it would be longer than `limit`.
+
+    Generation stops as soon as the operations so far add up to more than `limit` characters, so a patch that repeats a
+    long pointer over many changed elements costs no more than the full value it would be stated instead of.
+    """
+    patch = _Patch(limit=limit)
+    try:
+        _diff(old, new, '', patch)
+    except _PatchTooLong:
+        return None
+    return json_text(patch.operations)
+
+
+class _PatchTooLong(Exception):
+    pass
+
+
+@dataclass
+class _Patch:
+    """The operations of a JSON Patch being generated, and roughly how long their JSON is, up to an optional limit."""
+
+    limit: int | None
+    operations: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    length: int = 0
+
+    def add(self, operation: dict[str, Any]) -> None:
+        if self.limit is not None:
+            self.length += len(operation['path']) + len(json_text(operation.get('value'))) + 32
+            if self.length > self.limit:
+                raise _PatchTooLong
+        self.operations.append(operation)
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -155,32 +189,34 @@ def _pointer(parent: str, token: str | int) -> str:
     return f'{parent}/{str(token).replace("~", "~0").replace("/", "~1")}'
 
 
-def _diff(old: Any, new: Any, path: str, operations: list[dict[str, Any]]) -> None:
+def _diff(old: Any, new: Any, path: str, patch: _Patch) -> None:
     if _same(old, new):
         return
     if isinstance(old, dict) and isinstance(new, dict):
-        _diff_object(old, new, path, operations)  # pyright: ignore[reportUnknownArgumentType]
+        _diff_object(old, new, path, patch)  # pyright: ignore[reportUnknownArgumentType]
     elif isinstance(old, list) and isinstance(new, list):
-        _diff_array(old, new, path, operations)  # pyright: ignore[reportUnknownArgumentType]
+        _diff_array(old, new, path, patch)  # pyright: ignore[reportUnknownArgumentType]
     else:
-        operations.append({'op': 'replace', 'path': path, 'value': new})
+        patch.add({'op': 'replace', 'path': path, 'value': new})
 
 
-def _diff_object(old: dict[str, Any], new: dict[str, Any], path: str, operations: list[dict[str, Any]]) -> None:
-    operations.extend({'op': 'remove', 'path': _pointer(path, key)} for key in old if key not in new)
+def _diff_object(old: dict[str, Any], new: dict[str, Any], path: str, patch: _Patch) -> None:
+    for key in old:
+        if key not in new:
+            patch.add({'op': 'remove', 'path': _pointer(path, key)})
     for key, value in new.items():
         if key in old:
-            _diff(old[key], value, _pointer(path, key), operations)
-    operations.extend(
-        {'op': 'add', 'path': _pointer(path, key), 'value': value} for key, value in new.items() if key not in old
-    )
+            _diff(old[key], value, _pointer(path, key), patch)
+    for key, value in new.items():
+        if key not in old:
+            patch.add({'op': 'add', 'path': _pointer(path, key), 'value': value})
 
 
-def _diff_array(old: list[Any], new: list[Any], path: str, operations: list[dict[str, Any]]) -> None:
+def _diff_array(old: list[Any], new: list[Any], path: str, patch: _Patch) -> None:
     shared = min(len(old), len(new))
     for index in range(shared):
-        _diff(old[index], new[index], _pointer(path, index), operations)
-    operations.extend(
-        {'op': 'add', 'path': _pointer(path, index), 'value': new[index]} for index in range(shared, len(new))
-    )
-    operations.extend({'op': 'remove', 'path': _pointer(path, index)} for index in range(len(old) - 1, shared - 1, -1))
+        _diff(old[index], new[index], _pointer(path, index), patch)
+    for index in range(shared, len(new)):
+        patch.add({'op': 'add', 'path': _pointer(path, index), 'value': new[index]})
+    for index in range(len(old) - 1, shared - 1, -1):
+        patch.add({'op': 'remove', 'path': _pointer(path, index)})

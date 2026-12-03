@@ -1806,6 +1806,35 @@ async def test_connect_seeds_each_state_statement_in_full_with_a_withdrawal_kept
     )
 
 
+async def test_connect_seeds_only_the_latest_statement_of_a_rewrite_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A statement of an `on_change='rewrite'` key that a later one replaces isn't seeded, nor is its withdrawal."""
+    ws = FakeWebSocket([_created(), _updated()])
+    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    history = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(content='hi'),
+                StatePart(key='token', content='old secret', source=OperatorSource(), on_change='rewrite'),
+                StatePart(key='token', content='new secret', source=OperatorSource(), on_change='rewrite'),
+                StatePart(key='gone', content='withdrawn secret', source=OperatorSource(), on_change='rewrite'),
+                StatePart(key='gone', content=None, source=OperatorSource(), on_change='rewrite'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content='hello')]),
+    ]
+    model = OpenAIRealtimeModel('gpt-realtime')
+    async with model.connect(
+        messages=[*history, ModelRequest(parts=[])],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+    ):
+        pass
+
+    sent = [content['text'] for item in map(json.loads, ws.sent[1:]) for content in item['item']['content']]
+    assert not any('old secret' in text or 'state:gone' in text for text in sent)
+    assert any('new secret' in text for text in sent)
+
+
 async def test_seed_items_drop_answered_request_scoped_system_prompts() -> None:
     """A request-scoped system prompt whose request was answered isn't seeded; the current request's still is.
 

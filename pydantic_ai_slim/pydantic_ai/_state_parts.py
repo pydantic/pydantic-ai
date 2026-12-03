@@ -163,6 +163,14 @@ def _jsonable(content: str | StructuredContent | None) -> Any:
     return _NOT_JSON
 
 
+_PATCH_ALLOWANCE = 512
+"""How much longer than the new value's text a JSON Patch may grow before it's cut short.
+
+A full statement carries a note a change doesn't, so a change a little longer than the value can still be the shorter
+of the two once rendered; `_statement` makes that call. Past this, the patch can't win, and generating it stops.
+"""
+
+
 _DIFF_MAX_LINES = 2_000
 """The most lines either side of a text change may have for it to be sent as a diff; a longer text is restated in full.
 
@@ -175,11 +183,13 @@ in the milliseconds.
 def _change(previous: StatePart, content: str | StructuredContent) -> str | None:
     """The change from `previous`'s text to `content`'s, a JSON Patch for two JSON values and a unified diff otherwise.
 
-    `None` when either text has more than `_DIFF_MAX_LINES` lines, for the full value to be stated instead.
+    `None` when either text has more than `_DIFF_MAX_LINES` lines, or a JSON Patch would be longer than the new value's
+    text, for the full value to be stated instead.
     """
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
-        return _state.json_patch(old, new)
+        text = content if isinstance(content, str) else content.content
+        return _state.json_patch_within(old, new, len(text) + _PATCH_ALLOWANCE)
     before, after = previous.text, content if isinstance(content, str) else content.content
     assert before is not None
     before_lines, after_lines = before.split('\n'), after.split('\n')
@@ -416,6 +426,38 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
                 parts.append(rendered)
         projected.append(replace(message, parts=parts))
     return projected
+
+
+def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` without the statements of `on_change='rewrite'` keys that `project_state` leaves out.
+
+    For a realtime session's seeded history, which sends every other statement in full: a rewrite key's earlier values
+    are never sent, and neither is its withdrawal.
+    """
+    if not has_state_parts(messages):
+        return messages
+    last: dict[StateKey, StatePart] = {}
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if isinstance(part, StatePart):
+                    last[state_key(part)] = part
+    return [
+        replace(message, parts=[part for part in message.parts if not _rewritten(part, last)])
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
+def _rewritten(part: ModelRequestPart, last: dict[StateKey, StatePart]) -> bool:
+    """Whether `part` is a statement of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
+    if not isinstance(part, StatePart):
+        return False
+    latest = last[state_key(part)]
+    if part.on_change != 'rewrite' and latest.on_change != 'rewrite':
+        return False
+    return part is not latest or part.content is None
 
 
 def _projected(part: StatePart, last: dict[StateKey, StatePart], fold: StateFold) -> StatePart | None:
