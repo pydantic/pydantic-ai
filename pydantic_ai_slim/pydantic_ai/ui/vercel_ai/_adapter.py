@@ -105,6 +105,7 @@ from ._utils import (
     MODEL_SETTINGS_DELTA_DATA_TYPE,
     PROVIDER_METADATA_KEY,
     TOOL_AVAILABILITY_DELTA_DATA_TYPE,
+    TOOL_OUTPUT_PART_TYPES,
     apply_message_metadata,
     dump_message_metadata,
     dump_provider_metadata,
@@ -694,17 +695,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         provider_details = load_provider_details(provider_meta.get('provider_details'))
         tool_kind = _claimed_tool_kind(provider_meta)
         call_meta = return_meta = {}
-        has_tool_output = isinstance(
-            part,
-            (
-                ToolOutputAvailablePart,
-                ToolOutputErrorPart,
-                ToolOutputDeniedPart,
-                DynamicToolOutputAvailablePart,
-                DynamicToolOutputErrorPart,
-                DynamicToolOutputDeniedPart,
-            ),
-        )
+        has_tool_output = isinstance(part, TOOL_OUTPUT_PART_TYPES)
 
         if has_tool_output:
             call_meta, return_meta = cls._load_builtin_tool_meta(provider_meta)
