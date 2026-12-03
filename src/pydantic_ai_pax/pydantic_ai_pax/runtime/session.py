@@ -75,6 +75,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.diff_review import delete_checkpoint
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
@@ -909,6 +910,7 @@ class Session(Generic[DepsT, OutputT]):
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
+                await delete_checkpoint(Path(self.workspace), conversation_id)
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
@@ -949,6 +951,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
+                await delete_checkpoint(Path(self.workspace), conversation_id)
             await self._flush_unsaved_turn()
             source = self.summary
             copied = list(self._messages[:count])
