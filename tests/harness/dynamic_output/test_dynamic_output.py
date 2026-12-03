@@ -97,6 +97,10 @@ class _FixedModel(BaseModel):
     old_field: str
 
 
+async def _load_active(directory: Path) -> type[BaseModel] | None:
+    return await DynamicOutput[None](directory=directory).active_output_type(LocalWorkspaceBackend(directory))
+
+
 class TestSchemaLint:
     def test_valid_schema_has_no_warnings(self, tmp_path: Path) -> None:
         authored = OutputModelStore(tmp_path).author('Grading', _GRADING_SCHEMA)
@@ -243,7 +247,7 @@ class TestCodegen:
             ('a1B2', 'a1_b2', 'A1B2'),
         ],
     )
-    def test_normalize_schema_name_linear_camel_to_snake(
+    def test_normalize_schema_name_camel_to_snake(
         self, tmp_path: Path, raw: str, expected_slug: str, expected_class: str
     ) -> None:
         authored = OutputModelStore(tmp_path).author(raw, _GRADING_SCHEMA)
@@ -388,10 +392,10 @@ class TestCodegen:
 
 
 class TestOutputModelStore:
-    def test_author_evolves_versions_and_preserves_prior_files(self, tmp_path: Path) -> None:
+    async def test_author_evolves_versions_and_preserves_prior_files(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
 
-        v1 = store.author('Grading', _GRADING_SCHEMA)
+        v1 = await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
         assert v1.record.name == 'grading'
         assert v1.record.version == 1
         assert v1.record.module_file == 'grading.v1.py'
@@ -401,7 +405,7 @@ class TestOutputModelStore:
         assert (tmp_path / 'grading.v1.py').exists()
 
         # Case/style-normalized spelling evolves the same series instead of colliding on case-insensitive filesystems.
-        v2 = store.author('grading', _GRADING_V2_SCHEMA)
+        v2 = await anyio.to_thread.run_sync(store.author, 'grading', _GRADING_V2_SCHEMA)
         assert v2.record.name == 'grading'
         assert v2.record.version == 2
         assert v2.record.module_file == 'grading.v2.py'
@@ -409,16 +413,16 @@ class TestOutputModelStore:
         assert (tmp_path / 'grading.v1.py').exists()
         assert (tmp_path / 'grading.v2.py').exists()
 
-        records = store.list_all()
+        records = await anyio.to_thread.run_sync(store.list_all)
         assert [(r.name, r.version, r.status) for r in records] == [
             ('grading', 1, 'inactive'),
             ('grading', 2, 'active'),
         ]
-        active_cls = store.active_output_type()
+        active_cls = await _load_active(tmp_path)
         assert active_cls is not None
         assert 'feedback' in active_cls.model_fields
 
-    def test_defs_name_collision_selects_root_model(self, tmp_path: Path) -> None:
+    async def test_defs_name_collision_selects_root_model(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
         schema: dict[str, object] = {
             'title': 'Report',
@@ -428,13 +432,13 @@ class TestOutputModelStore:
             'properties': {'child': {'$ref': '#/$defs/Report'}},
             'required': ['child'],
         }
-        authored = store.author('Report', schema)
-        model_cls = store.active_output_type()
+        authored = await anyio.to_thread.run_sync(store.author, 'Report', schema)
+        model_cls = await _load_active(tmp_path)
         assert model_cls is not None
         assert model_cls.__name__ == authored.record.class_name
         assert 'child' in model_cls.model_fields
 
-    def test_recursive_object_model_resolves_root_ref(self, tmp_path: Path) -> None:
+    async def test_recursive_object_model_resolves_root_ref(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
         recursive_schema: dict[str, object] = {
             'title': 'Node',
@@ -446,9 +450,9 @@ class TestOutputModelStore:
             },
             'required': ['label'],
         }
-        authored = store.author('Node', recursive_schema)
+        authored = await anyio.to_thread.run_sync(store.author, 'Node', recursive_schema)
         assert authored.record.class_name == 'Node'
-        model_cls = store.active_output_type()
+        model_cls = await _load_active(tmp_path)
         assert model_cls is not None
         parsed = model_cls.model_validate({'label': 'root', 'children': [{'label': 'leaf'}]})
         assert parsed.model_dump() == {'label': 'root', 'children': [{'label': 'leaf', 'children': None}]}
@@ -470,32 +474,33 @@ class TestOutputModelStore:
         assert store.active_record() == v1.record
         assert len(store.list_all()) == 1
 
-    def test_author_and_deactivate_lifecycle(self, tmp_path: Path) -> None:
+    async def test_author_and_deactivate_lifecycle(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
-        assert store.active_output_type() is None
-        assert store.deactivate() is False
-        assert store.deactivate('bad-name!') is False
+        assert not hasattr(store, 'active_output_type')
+        assert await _load_active(tmp_path) is None
+        assert await anyio.to_thread.run_sync(store.deactivate) is False
+        assert await anyio.to_thread.run_sync(store.deactivate, 'bad-name!') is False
 
-        v1 = store.author('StudentGrade', _GRADING_SCHEMA)
+        v1 = await anyio.to_thread.run_sync(store.author, 'StudentGrade', _GRADING_SCHEMA)
         assert v1.record.name == 'student_grade'
         assert v1.record.class_name == 'StudentGrade'
 
-        assert store.deactivate('other') is False
-        assert store.deactivate('StudentGrade') is True
-        assert store.active_record() is None
-        assert store.active_output_type() is None
+        assert await anyio.to_thread.run_sync(store.deactivate, 'other') is False
+        assert await anyio.to_thread.run_sync(store.deactivate, 'StudentGrade') is True
+        assert await anyio.to_thread.run_sync(store.active_record) is None
+        assert await _load_active(tmp_path) is None
 
         # Deactivating with name=None deactivates whichever schema is active.
-        store.author('student_grade', _GRADING_V2_SCHEMA)
-        assert store.deactivate() is True
-        assert store.active_record() is None
+        await anyio.to_thread.run_sync(store.author, 'student_grade', _GRADING_V2_SCHEMA)
+        assert await anyio.to_thread.run_sync(store.deactivate) is True
+        assert await anyio.to_thread.run_sync(store.active_record) is None
 
-    def test_module_cache_hits_and_picks_up_hand_edits_on_disk(self, tmp_path: Path) -> None:
+    async def test_module_cache_hits_and_picks_up_hand_edits_on_disk(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
-        store.author('Grading', _GRADING_SCHEMA)
+        await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
 
-        first_cls = store.active_output_type()
-        second_cls = store.active_output_type()
+        first_cls = await _load_active(tmp_path)
+        second_cls = await _load_active(tmp_path)
         assert first_cls is not None
         assert first_cls is second_cls
 
@@ -506,26 +511,26 @@ class TestOutputModelStore:
         stat = module_path.stat()
         os.utime(module_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
 
-        reloaded_cls = store.active_output_type()
+        reloaded_cls = await _load_active(tmp_path)
         assert reloaded_cls is not None
         assert reloaded_cls is not first_cls
         assert 'bonus_points' in reloaded_cls.model_fields
 
-    def test_broken_hand_edit_records_last_error_and_fixing_clears_it(self, tmp_path: Path) -> None:
+    async def test_broken_hand_edit_records_last_error_and_fixing_clears_it(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
         # Broken active v2 with an earlier inactive v1 exercises manifest scan and repeated error caching.
-        store.author('Grading', _GRADING_SCHEMA)
-        store.author('Grading', _GRADING_V2_SCHEMA)
+        await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
+        await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_V2_SCHEMA)
         module_path = tmp_path / 'grading.v2.py'
         original = module_path.read_text(encoding='utf-8')
 
         # Syntax error in active module (called twice to verify unchanged last_error is not rewritten).
         module_path.write_text('class Grading(BaseModel:\n', encoding='utf-8')
         with pytest.raises(OutputModelError, match='SyntaxError'):
-            store.active_output_type()
+            await _load_active(tmp_path)
         with pytest.raises(OutputModelError, match='SyntaxError'):
-            store.active_output_type()
-        record = store.active_record()
+            await _load_active(tmp_path)
+        record = await anyio.to_thread.run_sync(store.active_record)
         assert record is not None and record.last_error is not None and 'SyntaxError' in record.last_error
 
         # Missing target class name.
@@ -533,20 +538,20 @@ class TestOutputModelStore:
             'from pydantic import BaseModel\nclass Other(BaseModel):\n    x: int\n', encoding='utf-8'
         )
         with pytest.raises(OutputModelError, match="Model class 'Grading' was not found"):
-            store.active_output_type()
+            await _load_active(tmp_path)
 
         # Non-object RootModel.
         module_path.write_text(
             'from pydantic import RootModel\nclass Grading(RootModel[int]):\n    pass\n', encoding='utf-8'
         )
         with pytest.raises(OutputModelError, match='must produce an object JSON schema'):
-            store.active_output_type()
+            await _load_active(tmp_path)
 
         # Invalid UTF-8 bytes in active module are wrapped as OutputModelError and recorded in last_error.
         module_path.write_bytes(b'\xff\xfe')
         with pytest.raises(OutputModelError, match='could not be read'):
-            store.active_output_type()
-        utf8_record = store.active_record()
+            await _load_active(tmp_path)
+        utf8_record = await anyio.to_thread.run_sync(store.active_record)
         assert (
             utf8_record is not None
             and utf8_record.last_error is not None
@@ -555,37 +560,37 @@ class TestOutputModelStore:
 
         # Restoring valid source clears last_error.
         module_path.write_text(original, encoding='utf-8')
-        restored = store.active_output_type()
+        restored = await _load_active(tmp_path)
         assert restored is not None
-        repaired_record = store.active_record()
+        repaired_record = await anyio.to_thread.run_sync(store.active_record)
         assert repaired_record is not None and repaired_record.last_error is None
 
-    def test_missing_file_and_manifest_path_traversal_rejected(self, tmp_path: Path) -> None:
+    async def test_missing_file_and_manifest_path_traversal_rejected(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
-        store.author('Grading', _GRADING_SCHEMA)
+        await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
         (tmp_path / 'grading.v1.py').unlink()
         with pytest.raises(OutputModelError, match='could not be read'):
-            store.active_output_type()
+            await _load_active(tmp_path)
 
         manifest_path = tmp_path / 'manifest.json'
         data = json.loads(manifest_path.read_text(encoding='utf-8'))
         data['models'][0]['module_file'] = '../escape.py'
         manifest_path.write_text(json.dumps(data), encoding='utf-8')
         with pytest.raises(OutputModelError, match=r'is not a `\.py` file in the directory'):
-            store.active_output_type()
+            await _load_active(tmp_path)
 
-    def test_unreadable_manifest_reads_empty_and_refuses_writes(self, tmp_path: Path) -> None:
+    async def test_unreadable_manifest_reads_empty_and_refuses_writes(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
         (tmp_path / 'manifest.json').write_text('{not-json', encoding='utf-8')
 
-        assert store.list_all() == []
-        assert store.active_record() is None
-        assert store.active_output_type() is None
+        assert await anyio.to_thread.run_sync(store.list_all) == []
+        assert await anyio.to_thread.run_sync(store.active_record) is None
+        assert await _load_active(tmp_path) is None
 
         with pytest.raises(UserError, match='cannot be read'):
-            store.author('Grading', _GRADING_SCHEMA)
+            await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
         with pytest.raises(UserError, match='cannot be read'):
-            store.deactivate('Grading')
+            await anyio.to_thread.run_sync(store.deactivate, 'Grading')
         assert (tmp_path / 'manifest.json').read_text(encoding='utf-8') == '{not-json'
 
     def test_manifest_save_failure_rolls_back_module_file(
@@ -640,9 +645,9 @@ class TestOutputModelStore:
         with pytest.raises(OutputModelError, match='No `BaseModel` subclass found'):
             store.author('Grading', _GRADING_SCHEMA)
 
-    def test_failed_reload_restores_previous_sys_modules_entry(self, tmp_path: Path) -> None:
+    async def test_failed_reload_restores_previous_sys_modules_entry(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
-        store.author('Grading', _GRADING_SCHEMA)
+        await anyio.to_thread.run_sync(store.author, 'Grading', _GRADING_SCHEMA)
         module_path = tmp_path / 'grading.v1.py'
         sentinel_path = tmp_path / 'fail_once.flag'
         # Module loads cleanly on first load, then raises once the flag file appears while bytes stay identical.
@@ -655,7 +660,7 @@ class TestOutputModelStore:
             '    student_name: str\n',
             encoding='utf-8',
         )
-        first = store.active_output_type()
+        first = await _load_active(tmp_path)
         assert first is not None
         original_module = sys.modules[first.__module__]
 
@@ -664,7 +669,7 @@ class TestOutputModelStore:
         os.utime(module_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
 
         with pytest.raises(OutputModelError, match='boom on reload'):
-            store.active_output_type()
+            await _load_active(tmp_path)
         assert sys.modules[first.__module__] is original_module
 
 
@@ -1306,13 +1311,15 @@ class TestDynamicOutput:
             await cap.active_output_type(symlink_denied)
         assert not pwned.exists()
 
-    async def test_defer_loading_enforces_workspace_on_tool_call_and_prepare_output_tools(self, tmp_path: Path) -> None:
+    async def test_defer_loading_enforces_workspace_on_tool_call(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         deferred = DynamicOutput[object](directory=store_dir)
         deferred.defer_loading = True
+        seen_steps: list[int] = []
 
         def load_and_author(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             step = sum(isinstance(m, ModelResponse) for m in messages)
+            seen_steps.append(step)
             if step == 0:
                 return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'dynamic_output'})])
             return ModelResponse(
@@ -1325,10 +1332,38 @@ class TestDynamicOutput:
         )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go')
+        # Step 0 ran (before_run did not fire) and step 1 ran (prepare_output_tools had no placeholder),
+        # so before_tool_execute refused author_output_schema before anything was written to disk.
+        assert seen_steps == [0, 1]
+        assert not store_dir.exists()
+
+    async def test_defer_loading_enforces_workspace_on_prepare_output_tools(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        deferred = DynamicOutput[object](directory=store_dir)
+        deferred.defer_loading = True
+        seen_steps: list[int] = []
+
+        def load_only(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            seen_steps.append(step)
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'dynamic_output'})])
+
+        agent = Agent(
+            FunctionModel(load_only),
+            capabilities=[LocalWorkspace(tmp_path, authority='none'), deferred],
+            output_type=[str, DynamicOutput.placeholder_output_type()],
+        )
+        with pytest.raises(UserError, match="has `'none'` authority"):
+            await agent.run('go')
+        # Step 0 loaded the deferred capability (before_run did not fire), and prepare_output_tools
+        # refused before step 1 reached the model without any DynamicOutput tool ever being called.
+        assert seen_steps == [0]
 
     async def test_missing_optional_dependencies_fail_fast_in_before_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        store_dir = tmp_path / 'models'
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
         real_find_spec = importlib.util.find_spec
 
         def hide_codegen(name: str, package: str | None = None) -> object:
@@ -1337,9 +1372,13 @@ class TestDynamicOutput:
             return real_find_spec(name, package)
 
         monkeypatch.setattr(importlib.util, 'find_spec', hide_codegen)
+        # Loading an already-generated model through active_output_type needs no extra dependencies.
+        loaded = await DynamicOutput[None](directory=store_dir).active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert loaded is not None and loaded.__name__ == 'Grading'
+
         agent = Agent(
             TestModel(),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=tmp_path / 'models')],
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
         )
         with pytest.raises(ImportError, match=r'pydantic-ai-harness\[dynamic-output\]'):
             await agent.run('go')

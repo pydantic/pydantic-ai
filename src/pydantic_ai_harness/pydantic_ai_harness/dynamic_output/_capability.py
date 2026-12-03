@@ -253,7 +253,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
 
     @property
     def store(self) -> OutputModelStore:
-        """The disk-backed store. Its `active_output_type()` imports modules without checking workspace authority."""
+        """The disk-backed store for authoring, listing, deactivating, and inspecting manifest records."""
         return OutputModelStore(Path(self.directory))
 
     async def active_output_type(self, workspace: WorkspaceBackend) -> type[BaseModel] | None:

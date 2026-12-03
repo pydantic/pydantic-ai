@@ -40,7 +40,7 @@ Install the `dynamic-output` extra (`datamodel-code-generator` and `jsonschema`)
 pip/uv-add "pydantic-ai-harness[dynamic-output]"
 ```
 
-Loading already-generated models through `OutputModelStore.active_output_type()` needs no extra dependencies beyond Pydantic.
+Loading already-generated models through `await dynamic_output.active_output_type(workspace)` needs no extra dependencies beyond Pydantic.
 
 ## The problem
 
@@ -130,7 +130,7 @@ Under [durable execution](../durable_execution/overview.md), each authoring, lis
 
 With `defer_loading=True`, the same checks run before each authoring tool call, in `prepare_output_tools`, and in `wrap_output_validate`.
 
-`await dynamic_output.active_output_type(workspace)` enforces the same directory and module-file workspace checks before importing anything. `dynamic_output.store.active_output_type()` has no workspace to check and imports directly; call it only on a directory you trust.
+`await dynamic_output.active_output_type(workspace)` enforces the same directory and module-file workspace checks before importing anything; `OutputModelStore` does not expose an unchecked model-loading method.
 
 Code generation embeds model-controlled JSON Schema strings into Python source that is then executed in-process. To narrow that surface:
 

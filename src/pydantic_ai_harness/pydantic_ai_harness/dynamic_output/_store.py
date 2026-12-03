@@ -391,16 +391,3 @@ class OutputModelStore:
         """Return the currently active manifest entry, or `None` when none is active."""
         active = [record for record in _load_manifest(self.directory).models if record.status == 'active']
         return active[-1] if active else None
-
-    def active_output_type(self) -> type[BaseModel] | None:
-        """Load and return the currently active `type[BaseModel]`, or `None` if none is active.
-
-        Picks up hand-edits on disk automatically via the `(path, mtime_ns, size)` cache.
-        When loading fails, records `last_error` in `manifest.json` and raises `OutputModelError`;
-        when a previously broken file is fixed and loads again, clears `last_error`.
-
-        Runs the module code in this process without checking workspace authority; use
-        `DynamicOutput.active_output_type(workspace)` when checking a workspace trust boundary.
-        """
-        record = self.active_record()
-        return load_record(self, record) if record is not None else None

@@ -641,7 +641,7 @@ remain intact. Re-authoring under the same name creates `v2`, `v3`, ... without 
 `(resolved_path, mtime_ns, size)` cache. Trust boundary matches `CapabilityCreation`: runs, authoring tools,
 `prepare_output_tools`, `wrap_output_validate`, and `await dynamic_output.active_output_type(workspace)`
 require a writable `LocalWorkspace` giving `directory` and each selected `.py` module (and its symlink target)
-`'operator'` authority (`store.active_output_type()` checks no workspace and needs no extra deps;
+`'operator'` authority (loading via `active_output_type(workspace)` needs no extra deps;
 `path_authority` does not restrict `FileSystem`/`Shell` tools). `guidance=''` omits the built-in guidance.
 Not spec-serializable.
 

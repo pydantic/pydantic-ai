@@ -7620,7 +7620,7 @@ requires-dist = [
     { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.3,<0.4" },
     { name = "boxlite", marker = "(python_full_version < '3.15' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'boxlite') or (python_full_version < '3.15' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite') or (python_full_version < '3.15' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite')", specifier = ">=0.10.7,<0.11" },
     { name = "browser-use", marker = "python_full_version >= '3.11' and extra == 'browser-use'", specifier = ">=0.13.6,<0.14" },
-    { name = "datamodel-code-generator", marker = "extra == 'dynamic-output'", specifier = ">=0.103.0,<1" },
+    { name = "datamodel-code-generator", marker = "extra == 'dynamic-output'", specifier = ">=0.103.0,<0.104" },
     { name = "daytona", marker = "extra == 'daytona'", specifier = ">=0.226.1,<1" },
     { name = "durabletask", marker = "extra == 'azure-durable-task'", specifier = ">=1.13.0,<2" },
     { name = "durabletask-azuremanaged", marker = "extra == 'azure-durable-task'", specifier = ">=1.13.0,<2" },
