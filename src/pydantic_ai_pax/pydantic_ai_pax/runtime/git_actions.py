@@ -147,10 +147,11 @@ def _git_environment() -> dict[str, str]:
     return environment
 
 
-async def _git_executable(workspace: Path) -> str:
+async def _git_executable(workspace: Path, *, timeout: float = GIT_TIMEOUT) -> str:
     """Resolve Git and report unavailable workspaces or missing installations."""
     try:
-        return await to_thread.run_sync(native_executable, 'git')
+        with anyio.fail_after(timeout):
+            return await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)
     except TimeoutError:
         raise GitError('git executable lookup timed out.') from None
     except OSError as exc:
@@ -167,7 +168,7 @@ async def _git(
     """`git ARGS` in `workspace`, its output; `GitError` with what it printed when it fails."""
     ran = await _run(
         workspace,
-        await _git_executable(workspace),
+        await _git_executable(workspace, timeout=timeout),
         '--literal-pathspecs',
         *args,
         timeout=timeout,

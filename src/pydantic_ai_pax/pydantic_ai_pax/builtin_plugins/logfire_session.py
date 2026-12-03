@@ -206,7 +206,12 @@ async def git_email(*, cwd: Path) -> str | None:
     with move_on_after(2):
         try:
             result = await run_process(
-                [await to_thread.run_sync(native_executable, 'git'), 'config', '--get', 'user.email'],
+                [
+                    await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True),
+                    'config',
+                    '--get',
+                    'user.email',
+                ],
                 cwd=cwd,
                 check=False,
             )

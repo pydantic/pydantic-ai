@@ -2,7 +2,6 @@
 
 import subprocess
 import sys
-from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -13,7 +12,7 @@ from anyio.from_thread import start_blocking_portal
 from pydantic_ai_pax.builtin_plugins.web import files
 from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles, best, list_paths
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
-from pydantic_ai_pax.runtime.processes import native_executable
+from tests.pax.conftest import NativeCli
 
 from .test_web_sessions import Fleet
 
@@ -129,9 +128,11 @@ async def test_a_listing_is_reused_until_it_goes_stale(tmp_path: Path, monkeypat
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py', '@second.py']
 
 
-async def test_git_listing_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_git_listing_uses_resolved_executable(
+    native_cli: Path, threaded_cli: NativeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workspace = native_cli.parent / 'workspace'
-    monkeypatch.setattr(files, 'native_executable', partial(native_executable, windows=True))
+    monkeypatch.setattr(files, 'native_executable', threaded_cli)
     run = AsyncMock(side_effect=FileNotFoundError)
     monkeypatch.setattr(files.anyio, 'open_process', run)
     assert await files._git_files(workspace) is None  # pyright: ignore[reportPrivateUsage]

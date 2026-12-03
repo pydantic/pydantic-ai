@@ -2,11 +2,12 @@
 
 import os
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
-from threading import Thread
+from threading import Thread, current_thread, main_thread
+from typing import Literal
 
 import keyring
 import pytest
@@ -16,10 +17,24 @@ from rich.style import Style
 from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
+from pydantic_ai_pax.runtime.processes import native_executable
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
 collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
+
+NativeCli = Callable[[Literal['git', 'gh']], str]
+
+
+@pytest.fixture
+def threaded_cli() -> NativeCli:
+    """Resolve real paths while requiring callers to leave the event loop's thread."""
+
+    def resolve(program: Literal['git', 'gh']) -> str:
+        assert current_thread() is not main_thread()
+        return native_executable(program, windows=True)
+
+    return resolve
 
 
 @pytest.fixture

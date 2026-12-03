@@ -2,15 +2,16 @@
 
 import subprocess
 from collections.abc import Awaitable, Callable
-from functools import partial
+from contextlib import AbstractContextManager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import anyio
 import pytest
 
 from pydantic_ai_pax.runtime import git_actions
 from pydantic_ai_pax.runtime.git_actions import GitError
-from pydantic_ai_pax.runtime.processes import native_executable
+from tests.pax.conftest import NativeCli
 
 GitRunner = Callable[[Path, str], Awaitable[str | None]]
 
@@ -23,10 +24,10 @@ GitRunner = Callable[[Path, str], Awaitable[str | None]]
     ],
 )
 async def test_git_actions_use_resolved_executable(
-    native_cli: Path, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner, prefix: list[str]
+    native_cli: Path, threaded_cli: NativeCli, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner, prefix: list[str]
 ) -> None:
     workspace = native_cli.parent / 'workspace'
-    monkeypatch.setattr(git_actions, 'native_executable', partial(native_executable, windows=True))
+    monkeypatch.setattr(git_actions, 'native_executable', threaded_cli)
     run = AsyncMock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b'', stderr=b''))
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
     assert await run_git(workspace, 'status') == ''
@@ -68,6 +69,26 @@ async def test_git_resolution_timeout_is_a_git_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner
 ) -> None:
     monkeypatch.setattr(git_actions, 'native_executable', Mock(side_effect=TimeoutError))
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    with pytest.raises(GitError, match='git executable lookup timed out'):
+        await run_git(tmp_path, 'status')
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize('run_git', [git_actions._git, git_actions._try_git])  # pyright: ignore[reportPrivateUsage]
+async def test_git_resolution_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner) -> None:
+    fail_after = anyio.fail_after
+
+    def expire_lookup(delay: float) -> AbstractContextManager[anyio.CancelScope]:
+        return fail_after(0)
+
+    async def stalled_lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> None:
+        assert abandon_on_cancel
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(git_actions.anyio, 'fail_after', expire_lookup)
+    monkeypatch.setattr(git_actions.to_thread, 'run_sync', stalled_lookup)
     run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
     with pytest.raises(GitError, match='git executable lookup timed out'):

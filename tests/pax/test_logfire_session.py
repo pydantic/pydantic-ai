@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 from collections.abc import Sequence
-from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -34,11 +33,11 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.session import Session, current_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
+from tests.pax.conftest import NativeCli
 from tests.pax.test_forks import Model
 from tests.pax.test_logfire import Recorder, close, load_logfire, make_host, operation, recorder as recorder
 
@@ -502,7 +501,7 @@ async def test_git_email_is_the_repositorys_own(tmp_path: Path, monkeypatch: pyt
     assert await logfire_session.git_email(cwd=tmp_path) is None
 
 
-@pytest.mark.parametrize('unavailable', ['missing', 'timeout'])
+@pytest.mark.parametrize('unavailable', ['missing', 'timeout', 'lookup-timeout'])
 async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailable: str) -> None:
     timeout_scope = anyio.CancelScope()
 
@@ -513,19 +512,32 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
         await anyio.sleep_forever()
 
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
-    if unavailable == 'timeout':
+    if unavailable == 'lookup-timeout':
+
+        async def lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> None:
+            assert abandon_on_cancel
+            timeout_scope.cancel()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr(logfire_session.to_thread, 'run_sync', lookup)
+        monkeypatch.setattr(
+            logfire_session, 'run_process', AsyncMock(side_effect=AssertionError('Process must not start.'))
+        )
+    if unavailable != 'missing':
 
         def process_timeout(delay: float) -> anyio.CancelScope:
             return timeout_scope
 
         monkeypatch.setattr(logfire_session, 'move_on_after', process_timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
-    assert timeout_scope.cancel_called is (unavailable == 'timeout')
+    assert timeout_scope.cancel_called is (unavailable != 'missing')
 
 
-async def test_git_email_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_git_email_uses_resolved_executable(
+    native_cli: Path, threaded_cli: NativeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workspace = native_cli.parent / 'workspace'
-    monkeypatch.setattr(logfire_session, 'native_executable', partial(native_executable, windows=True))
+    monkeypatch.setattr(logfire_session, 'native_executable', threaded_cli)
     run = AsyncMock(
         return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b'ada@example.com', stderr=b'')
     )
