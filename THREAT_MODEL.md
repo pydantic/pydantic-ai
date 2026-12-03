@@ -197,7 +197,7 @@ Canonical guidance: [MCP capability](docs/capabilities/mcp.md), [MCP clients](do
 
 ### Persistent state and tenant identity
 
-The application must bind conversations, response identifiers, memory namespaces, deferred results, Code Mode REPL state, and workspace reattachment to the authorized user. An identifier supplied by a client is not proof of ownership. A run's `user_id` is set only by the application: the UI adapters ignore one a client sends, and it is never read from message history.
+The application must bind conversations, response identifiers, memory namespaces, deferred results, Code Mode REPL state, and workspace reattachment to the authorized user. An identifier supplied by a client is not proof of ownership.
 
 Anthropic message threads (`anthropic_previous_message_id`) continue from the response ID in the message history. With `history_digest_key` set, that response's `history_digest` is an HMAC covering its ID and thread fingerprint, so a client can't continue another conversation's thread, or its own under other instructions or tools. Without the key, a client can compute the digest itself, so the application must not enable threads for client-held history.
 
@@ -207,7 +207,7 @@ Treat storage backends and durable execution infrastructure according to the dep
 
 Loading history must not change what a part grants. A value stored as tool output or other plain data must load as plain data, not as a `FileUrl`, an `UploadedFile` or another type that makes the server or a provider fetch with its own access. A third party that controls a tool result can otherwise plant a file reference that a later run resolves.
 
-Canonical guidance: [message history](docs/message-history.md), [persistence](docs/persistence.md), [durable execution](docs/durable_execution/overview.md), [Render Workflows](docs/harness/render-workflows.md#execution-limits), [Hatchet](docs/durable_execution/hatchet.md#task-access-and-retention), [harness memory](docs/harness/memory.md), [conversation search scope](docs/harness/conversation-search.md#scope), [work log](docs/harness/work-log.md#one-log-per-conversation), [Code Mode REPL state](docs/harness/code-mode.md#keep-the-repl-across-runs), [step persistence](docs/harness/step-persistence.md), and [run user ID](docs/agent.md#run-user-id).
+Canonical guidance: [message history](docs/message-history.md), [persistence](docs/persistence.md), [durable execution](docs/durable_execution/overview.md), [Render Workflows](docs/harness/render-workflows.md#execution-limits), [Hatchet](docs/durable_execution/hatchet.md#task-access-and-retention), [harness memory](docs/harness/memory.md), [conversation search scope](docs/harness/conversation-search.md#scope), [work log](docs/harness/work-log.md#one-log-per-conversation), [Code Mode REPL state](docs/harness/code-mode.md#keep-the-repl-across-runs), and [step persistence](docs/harness/step-persistence.md).
 
 ### Telemetry and secrets
 
@@ -223,11 +223,9 @@ A setting that suppresses one content field does not establish that the same con
 
 Span attributes, both conversation IDs included, label telemetry; they don't prove who owns a conversation. Logfire copies the baggage of an incoming request onto each span by default. Pydantic AI removes only `pydantic_ai.root_conversation_id` from it, and only for the spans of an agent run, so an application that adds up cost or bills by span attributes for clients it doesn't trust should set `logfire.configure(distributed_tracing=False)` or drop the `baggage` header at its edge.
 
-Pydantic AI never sends a run's `user_id` to a model provider. An application that sends it through a provider's end-user setting, such as OpenAI's `openai_safety_identifier`, discloses it to that provider, and should send a keyed hash, as the [run user ID docs](docs/agent.md#run-user-id) recommend.
-
 Configuration also carries secrets. Request settings such as extra headers and bodies, native-tool credentials, and identifiers derived from a URL can hold credentials, because a URL can carry one in its user info, path or query. Keep them out of traces, frontend events, and durable activity names. A credential must reach only the service it was issued for. One that reaches another service, or an audience the application did not choose such as end users' browsers, breaks a boundary; one that reaches only the application's own traces or logs is a bug. A provider's `base_url` is part of that service: the provider sends its credentials there, OAuth subscription tokens included, and the Codex and ChatGPT providers inject theirs only over HTTPS and only to the `base_url` origin (host and port).
 
-Canonical guidance: [Logfire](docs/logfire.md), [instrumentation](docs/capabilities/instrumentation.md), [Pax telemetry](src/pydantic_ai_pax/docs/reference.md#telemetry-and-references), [Pax storage and authentication](src/pydantic_ai_pax/README.md), [tool output limits](docs/harness/tool-output-limits.md), [work log stores](docs/harness/work-log.md#stores), and [run user ID](docs/agent.md#run-user-id).
+Canonical guidance: [Logfire](docs/logfire.md), [instrumentation](docs/capabilities/instrumentation.md), [Pax telemetry](src/pydantic_ai_pax/docs/reference.md#telemetry-and-references), [Pax storage and authentication](src/pydantic_ai_pax/README.md), [tool output limits](docs/harness/tool-output-limits.md), and [work log stores](docs/harness/work-log.md#stores).
 
 ### Availability and resource lifetime
 
