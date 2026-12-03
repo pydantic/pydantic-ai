@@ -83,7 +83,7 @@ What this area owes them:
 
 ## Known failure classes
 
-1. **`save` guessing which messages are new.** The run cleans the history it was given (merging a stored output-tool result into the next prompt), and the store must work out what changed: #12822 (fixed by #13272), #13276 and #13547 (#13211, #14737), #14739 and #14740 (#14710). The three guessers are `_sent_as_cleaned`, `_split_merged_tail` and `_HistoryMerge`. #14932 (draft PR #14942) proposes recording what the run did instead.
+1. **`save` guessing which messages are new.** The run cleans the history it was given (merging a stored output-tool result into the next prompt), and the store must work out what changed: #12822 (fixed by #13272), #13276 and #13547 (#13211, #14737), #14739 and #14740 (#14710). The three guessers are `_sent_as_cleaned`, `_split_merged_tail` and `_HistoryMerge`. #14932 (draft PR #14942) proposed recording what the run did instead; per Aditya's 11-30 findings neither that redesign nor narrow fixes beat the current code, so the guessers stay for now.
 2. **A mid-run trim losing the run's messages from the store**: #12588 (#13211).
 3. **A result path that drops `revision` or the stored mark**, so the next save conflicts or re-stores: `run_stream` and a rebuilt `stream.result` (#14710 cases 4 and 5).
 4. **Races surfacing as raw errors** (foreign-key violation, deadlock, `SerializationError`, `LookupError`): the #10473 review, #15357, #16161.
@@ -101,6 +101,7 @@ What this area owes them:
 - `src/pydantic_ai_harness/integration_tests/postgres/test_live_conversation_contract.py`: the contract against a live Postgres; rscholz98 also runs a live suite on each push of a store PR.
 - `tests/harness/step_persistence/test_conversation_store_migration.py`: the sessions importer.
 - `tests/harness/conversation_search/test_conversation_search.py` and `tests/harness/memory/`: search and memory.
+- #14990 (open, Aditya) adds Hypothesis property tests for `save`, with 14 known bugs on main pinned as strict xfails. Until it merges, a fix in failure class 1 should say which of its findings it resolves.
 - `tests/test_model_request_message_persistence.py`, and the `conversation_store=` tests in `tests/test_ui.py`, `tests/test_vercel_ai.py` and `tests/test_ag_ui.py`.
 
 ## This check
