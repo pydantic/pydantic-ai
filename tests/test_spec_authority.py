@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import RunContext
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -205,3 +206,57 @@ async def test_an_override_spec_takes_a_spec_authority():
 
     assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'user')]
     assert 'Spec instructions.' not in (received.instructions[0] or '')
+
+
+@pytest.mark.parametrize('how', ['override', 'run'])
+async def test_a_spec_that_names_a_capability_has_it_capped_on_the_override_and_run_paths(
+    how: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setitem(CAPABILITY_TYPES, 'SpecNotes', SpecNotes)
+    model, received = model_and_received()
+    agent = Agent(model, instructions='Application instructions.')
+    spec: dict[str, Any] = {'capabilities': [{'SpecNotes': {'text': 'Capability note.'}}]}
+
+    if how == 'override':
+        with agent.override(spec=spec, spec_authority='none'):
+            result = await agent.run('Hi')
+    else:
+        result = await agent.run('Hi', spec=spec, spec_authority='none')
+
+    assert received.instructions == ['Application instructions.']
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Capability note.', 'none')]
+
+
+@dataclass
+class RootGuard(AbstractCapability[Any]):
+    """A capability the agent is configured with, that counts the model requests it sees."""
+
+    requests: int = 0
+
+    async def before_model_request(self, ctx: RunContext[Any], request_context: Any) -> Any:
+        self.requests += 1
+        return request_context
+
+
+async def test_an_instructions_only_override_spec_keeps_the_agents_own_capabilities():
+    model, received = model_and_received()
+    guard = RootGuard()
+    agent = Agent(model, instructions='Application instructions.', capabilities=[guard])
+
+    with agent.override(spec={'instructions': 'Spec instructions.'}, spec_authority='none'):
+        result = await agent.run('Hi')
+
+    assert guard.requests == 1
+    assert received.instructions == ['Application instructions.']
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'none')]
+
+
+async def test_an_instructions_only_run_spec_keeps_the_agents_own_capabilities():
+    model, received = model_and_received()
+    guard = RootGuard()
+    agent = Agent(model, instructions='Application instructions.', capabilities=[guard])
+
+    result = await agent.run('Hi', spec={'instructions': 'Spec instructions.'}, spec_authority='none')
+
+    assert guard.requests == 1
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'none')]

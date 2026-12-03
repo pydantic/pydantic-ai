@@ -607,6 +607,9 @@ class _ResolvedSpec:
     """Result of resolving an AgentSpec for use at run/override time."""
 
     capability: CombinedCapability[Any] | None
+    """The capabilities the spec names, if any."""
+    instructions_capability: AbstractCapability[Any] | None
+    """The spec's instructions below `'operator'` authority, framed at that authority."""
     instructions: list[_instructions.AgentInstruction[Any]]
     model: str | None
     model_settings: ModelSettings | None
@@ -684,6 +687,8 @@ def _spec_and_run_capabilities(
 ) -> list[AbstractCapability[AgentDepsT]]:
     """The capabilities a run adds to the agent's: its spec's, then its own, before they're bound to the agent."""
     extra_capabilities: list[AbstractCapability[AgentDepsT]] = []
+    if resolved is not None and resolved.instructions_capability is not None:
+        extra_capabilities.append(resolved.instructions_capability)
     if resolved is not None and resolved.capability is not None:
         extra_capabilities.append(resolved.capability)
     extra_capabilities.extend(wrap_capability_funcs(capabilities))
@@ -1509,7 +1514,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         merged_instructions.extend(_instructions.normalize_instructions(instructions))
 
-        all_capabilities: list[AgentCapability[Any]] = list(
+        all_capabilities: list[AgentCapability[Any]] = []
+        if spec_instructions_capability := _spec_instructions_capability(validated_spec, authority):
+            all_capabilities.append(spec_instructions_capability)
+        all_capabilities.extend(
             _capabilities_from_spec(
                 validated_spec, custom_capability_types, template_context, capability_namespace, authority
             )
@@ -2899,6 +2907,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return _ResolvedSpec(
             capability=combined,
+            instructions_capability=_spec_instructions_capability(validated_spec, authority),
             instructions=_instructions.normalize_instructions(validated_spec.instructions)
             if validated_spec.instructions and authority == 'operator'
             else [],
@@ -2911,6 +2920,30 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             output_retries=retry_overrides.get('output'),
             tool_retries=retry_overrides.get('tools'),
         )
+
+    def _spec_override_capability(
+        self, resolved: _ResolvedSpec
+    ) -> tuple[CombinedCapability[AgentDepsT] | None, frozenset[int]]:
+        """The root capability `override(spec=...)` installs, and the ids of the infrastructure it injected.
+
+        A spec that names capabilities replaces the agent's root capability. One that carries instructions only,
+        below `'operator'` authority, has nothing to replace it with: its instructions are added to the root's
+        capabilities, so the agent's tools, hooks and approval guards stay in force. Otherwise there is no override.
+        """
+        carrier = resolved.instructions_capability
+        if resolved.capability is not None:
+            override_caps = list(resolved.capability.capabilities)
+            if carrier is not None:
+                override_caps.insert(0, carrier)
+            _inject_auto_capabilities(override_caps)
+            _reject_second_of_a_kind(override_caps)
+            return CombinedCapability(override_caps).for_agent(self), frozenset()
+        if carrier is None:
+            return None, frozenset()
+        bound = carrier._keep_authority(carrier.for_agent(self))  # pyright: ignore[reportPrivateUsage]
+        previous = self._override_root_capability.get()
+        injected = previous.value[1] if previous is not None else frozenset()
+        return CombinedCapability([*self._effective_root_capability().capabilities, bound]), injected
 
     @contextmanager
     def override(
@@ -2985,11 +3018,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         injected: frozenset[int] = frozenset()
         if _utils.is_set(capabilities):
             override_capability, injected = self._bind_override_capabilities(capabilities)
-        elif resolved is not None and resolved.capability is not None:
-            override_caps = list(resolved.capability.capabilities)
-            _inject_auto_capabilities(override_caps)
-            _reject_second_of_a_kind(override_caps)
-            override_capability = CombinedCapability(override_caps).for_agent(self)
+        elif resolved is not None:
+            override_capability, injected = self._spec_override_capability(resolved)
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
@@ -6350,8 +6380,7 @@ def _capabilities_from_spec(
     """Instantiate capabilities from an AgentSpec using the capability registry.
 
     Shared by `Agent.from_spec()` and `Agent._resolve_spec()`. Below `'operator'` authority, every capability is
-    capped at `authority`, and the spec's instructions come first as a capability of their own at that authority:
-    framed data, never the application's voice.
+    capped at `authority`. The spec's own instructions are not among them: see `_spec_instructions_capability`.
     """
     from pydantic_ai.agent import spec as _agent_spec
 
@@ -6381,13 +6410,22 @@ def _capabilities_from_spec(
             capabilities.append(capability)
         if authority != 'operator':
             capabilities = [capability.with_authority(authority) for capability in capabilities]
-            if spec_instructions := _instructions.normalize_instructions(spec.instructions):
-                capabilities.insert(
-                    0, Capability(id='agent_spec', instructions=spec_instructions).with_authority(authority)
-                )
         return capabilities
     finally:
         _agent_spec.capability_spec_context.reset(token)
+
+
+def _spec_instructions_capability(spec: AgentSpec, authority: _messages.Authority) -> AbstractCapability[Any] | None:
+    """The capability that carries a spec's instructions below `'operator'` authority, or None.
+
+    Framed data at `authority`, never the application's voice. It is kept apart from the capabilities the spec
+    names, so that a spec with instructions only doesn't count as one that names capabilities.
+    """
+    if authority == 'operator':
+        return None
+    if spec_instructions := _instructions.normalize_instructions(spec.instructions):
+        return Capability(id='agent_spec', instructions=spec_instructions).with_authority(authority)
+    return None
 
 
 @dataclasses.dataclass(init=False)
