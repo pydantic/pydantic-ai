@@ -466,6 +466,23 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ('files', 'listed'),
+    [
+        (('AGENTS.md', 'AGENTS.override.md'), 'AGENTS.override.md'),
+        (('.claude/CLAUDE.md',), '.claude/CLAUDE.md'),
+    ],
+)
+def test_repository_files_lists_the_instruction_file_that_loads(
+    repository: Path, files: tuple[str, ...], listed: str
+) -> None:
+    """The trust question names the file `repo_context` loads from a folder, not another one beside it."""
+    for name in files:
+        (repository / name).parent.mkdir(parents=True, exist_ok=True)
+        (repository / name).write_text('x')
+    assert repository_files(repository).trusted == (listed,)
+
+
 def test_without_a_home_folder_every_folder_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def no_home() -> Path:
         raise RuntimeError('Could not determine home directory.')

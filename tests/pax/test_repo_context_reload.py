@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
+from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -36,7 +37,9 @@ async def _reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator
     yield 'done'
 
 
-async def _shell(tmp_path: Path, *, trusted: bool = True) -> tuple[SessionRuntime[None, str], Path]:
+async def _shell(
+    tmp_path: Path, *, trusted: bool = True, global_file_paths: list[JsonValue] | None = None
+) -> tuple[SessionRuntime[None, str], Path]:
     """A shell on `repo/pkg`, a folder of the repository `repo`; each has its own AGENTS.md."""
     repo = tmp_path / 'repo'
     workspace = repo / 'pkg'
@@ -46,6 +49,8 @@ async def _shell(tmp_path: Path, *, trusted: bool = True) -> tuple[SessionRuntim
     (workspace / 'AGENTS.md').write_text('Rule one.\n')
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', None)
+    if global_file_paths is not None:
+        store.set('repo_context.global_file_paths', global_file_paths)
     # A trusted folder's instruction files go in the instructions; an untrusted one's own is only named, and an
     # ancestor's is sent as the repository's data.
     store.set_workspace_trust(trust_scope(workspace).key, trusted=trusted)
@@ -161,3 +166,77 @@ def test_global_files_authority_skips_ancestors(tmp_path: Path) -> None:
     assert global_files_authority([], working_dir=repo) is None
     assert global_files_authority([str(home), str(repo)], working_dir=repo) is None
     assert global_files_authority([str(home), str(claude)], working_dir=repo) == {str(claude): 'operator'}
+
+
+async def _sent_after_first_turn(shell: SessionRuntime[None, str]) -> str:
+    await _turn(shell, 'first')
+    sent = sent_instructions(shell.session.messages)
+    assert sent is not None
+    return sent
+
+
+async def test_agents_override_beats_agents_md_in_a_directory(tmp_path: Path) -> None:
+    shell, workspace = await _shell(tmp_path)
+    (workspace / 'AGENTS.override.md').write_text('Override rule.\n')
+    sent = await _sent_after_first_turn(shell)
+    assert 'Override rule.' in sent
+    assert 'Rule one.' not in sent, 'one file per directory, as in Codex'
+
+
+async def test_dot_claude_claude_md_loads_when_the_directory_has_no_other_file(tmp_path: Path) -> None:
+    shell, workspace = await _shell(tmp_path)
+    (workspace / 'AGENTS.md').unlink()
+    (workspace / '.claude').mkdir()
+    (workspace / '.claude' / 'CLAUDE.md').write_text('Dot claude rule.\n')
+    assert 'Dot claude rule.' in await _sent_after_first_turn(shell)
+
+
+async def test_codex_home_relocates_the_global_codex_file_and_its_override_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / 'codex-home'
+    codex_home.mkdir()
+    (codex_home / 'AGENTS.md').write_text('Codex home rule.\n')
+    (Path.home() / '.codex').mkdir(parents=True)
+    (Path.home() / '.codex' / 'AGENTS.md').write_text('Default codex rule.\n')
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'one'))[0])
+    assert 'Codex home rule.' in sent
+    assert 'Default codex rule.' not in sent
+
+    (codex_home / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'two'))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Codex home rule.' not in sent
+
+
+async def test_unset_codex_home_reads_the_override_in_the_default_folder(tmp_path: Path) -> None:
+    codex = Path.home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Plain codex rule.\n')
+    (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    sent = await _sent_after_first_turn((await _shell(tmp_path))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Plain codex rule.' not in sent
+
+
+async def test_saved_codex_path_gets_the_override_only_where_codex_reads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved list is used as written, except that the Codex global file gets the override beside it."""
+    codex = Path.home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Saved codex rule.\n')
+    (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    saved: list[JsonValue] = ['~/.codex/AGENTS.md']
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'one', global_file_paths=saved))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Saved codex rule.' not in sent
+
+    # With `CODEX_HOME` elsewhere, the saved `~/.codex/AGENTS.md` isn't the Codex global file, so it's read as written.
+    codex_home = tmp_path / 'codex-home'
+    codex_home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'two', global_file_paths=saved))[0])
+    assert 'Saved codex rule.' in sent
+    assert 'Codex override rule.' not in sent

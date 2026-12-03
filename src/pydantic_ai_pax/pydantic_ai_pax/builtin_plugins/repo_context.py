@@ -15,7 +15,11 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
-from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES
+from pydantic_ai_pax.config import (
+    INSTRUCTION_FILENAMES,
+    codex_global_instruction_file,
+    default_global_instruction_files,
+)
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -27,7 +31,7 @@ GLOBAL_FILES_FEATURE = 'repo-context-global-files'
 
 
 class RepoContextSettings(BaseModel):
-    """The JSON a `repo_context` declaration may carry. Filenames stay `RepoContext`'s own defaults."""
+    """The JSON a `repo_context` declaration may carry. Filenames are `INSTRUCTION_FILENAMES`."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     walk_up: bool = Field(
@@ -55,7 +59,7 @@ class RepoContextSettings(BaseModel):
         default=True,
         description=(
             'Also load user-global instruction files from `repo_context.global_file_paths` '
-            '(`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md` by default) before repository '
+            '(`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `$CODEX_HOME/AGENTS.md`, or `~/.codex/AGENTS.md`, by default) before repository '
             'instructions.'
         ),
     )
@@ -120,12 +124,21 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             self._reloaded_in = None
 
     def global_file_paths(self) -> tuple[str, ...]:
-        """Configured user-global instruction paths when `global_files` is on, or empty when off."""
+        """Configured user-global instruction paths when `global_files` is on, or empty when off.
+
+        Codex's file is preceded by the `AGENTS.override.md` beside it, which Codex reads instead when it exists.
+        """
         if not self.settings.global_files:
             return ()
+        paths: Sequence[str] = default_global_instruction_files()
         with suppress(KeyError):
-            return tuple(_PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True))
-        return DEFAULT_GLOBAL_INSTRUCTION_FILES
+            paths = _PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True)
+        codex = codex_global_instruction_file()
+        return tuple(
+            dict.fromkeys(
+                entry for path in paths for entry in ((_codex_override(codex), path) if path == codex else (path,))
+            )
+        )
 
     async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
         # Read once per run: settings edits apply to the next run, not its cached instructions.
@@ -141,12 +154,18 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         settings = self.settings
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
         home = Path.home()
-        extra_sources = tuple(_global_source(path, home) for path in self.global_file_paths())
+        paths = self.global_file_paths()
+        override = _codex_override(codex_global_instruction_file())
+        if override in paths and await anyio.Path(Path(override).expanduser()).is_file():
+            # Codex reads one file per directory, the override when it exists.
+            paths = tuple(path for path in paths if path != codex_global_instruction_file())
+        extra_sources = tuple(_global_source(path, home) for path in paths)
         return RepoContext[DepsT](
             home_dir=home_dir,
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
+            filenames=INSTRUCTION_FILENAMES,
             extra_sources=extra_sources,
             expose_inventory_tool=settings.inventory_tool,
             nested_traversal=settings.nested_traversal,
@@ -167,6 +186,10 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             key=lambda root: len(root.parts),
             default=None,
         )
+
+
+def _codex_override(codex_file: str) -> str:
+    return str(Path(codex_file).with_name('AGENTS.override.md'))
 
 
 def _global_source(raw: str, home: Path) -> ContextSource:
