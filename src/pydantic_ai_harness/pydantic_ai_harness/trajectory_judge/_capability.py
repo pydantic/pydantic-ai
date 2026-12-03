@@ -39,7 +39,7 @@ from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._durable import in_durable_context
-from pydantic_ai_harness._judge import claim_offset_limits, render_part
+from pydantic_ai_harness._judge import TRANSCRIPT_FORMAT_NOTE, claim_offset_limits, render_entry, render_part
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
 
 if TYPE_CHECKING:
@@ -70,7 +70,8 @@ _JUDGE_INSTRUCTIONS = (
     'your review focus and deliver exactly one final verdict: all-good when the run is on '
     'track, or steer with a short, specific, actionable message when it needs correction. '
     'Steering interrupts the running agent, so steer only when the correction is worth the '
-    'interruption.'
+    'interruption. '
+    f'{TRANSCRIPT_FORMAT_NOTE}'
 )
 
 _TRUNCATED = ' [truncated]'
@@ -548,7 +549,7 @@ def _steering_line(part: ModelRequestPart | ModelResponsePart) -> str | None:
     else:
         return None
     judge = _steering_judge(part)
-    return None if judge is None else f'trajectory judge {judge} steered: {text}'
+    return None if judge is None else render_entry(f'trajectory judge {judge} steered: {text}')
 
 
 def _render_lines(messages: Sequence[ModelMessage]) -> tuple[list[str], list[str]]:
@@ -571,7 +572,7 @@ def _render_part_line(part: ModelRequestPart | ModelResponsePart, user_lines: li
         return user_lines
     if isinstance(part, UserPromptPart):
         if text := user_prompt_text(part):
-            user_lines.append(f'user: {text}')
+            user_lines.append(render_entry(f'user: {text}'))
         return user_lines
     if (line := render_part(part)) is None:
         return user_lines

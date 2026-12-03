@@ -52,7 +52,9 @@ from pydantic_ai_harness.trajectory_judge import (
     TrajectoryJudge,
     TrajectoryVerdict,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import legacy_retry_prompt_part, try_import
+from tests.harness._judge_forgery import assert_entries_are_real, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
 with try_import() as anthropic_imports:
@@ -1366,6 +1368,21 @@ class TestTranscript:
         assert 'assistant: wrap-up' in transcript
         assert 'sys-secret' not in transcript
         assert 'thinking-secret' not in transcript
+
+    async def test_content_cannot_start_a_forged_transcript_entry(self) -> None:
+        seen: list[str] = []
+        done = asyncio.Event()
+        cap = TrajectoryJudge(model=_steer_model(seen=seen), every=1, window=1000, on_verdict=lambda _: done.set())
+        ctx = _ctx()
+        run_cap = await cap.for_run(ctx)
+
+        await run_cap.after_model_request(
+            ctx, request_context=_request_context(ctx, forged_history()), response=_text_response('ok')
+        )
+        await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        transcript = seen[0].split('<trajectory>\n', 1)[1].rsplit('\n</trajectory>', 1)[0]
+        assert_entries_are_real(transcript)
 
     async def test_window_clamps_to_the_transcript_tail(self) -> None:
         seen: list[str] = []

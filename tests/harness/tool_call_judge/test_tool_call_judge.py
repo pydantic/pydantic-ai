@@ -41,6 +41,7 @@ from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
+from tests.harness._judge_forgery import assert_entries_are_real, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
 pytestmark = pytest.mark.anyio
@@ -116,6 +117,20 @@ def _outer_model(*calls: ToolCallPart, returns: list[ToolReturnPart] | None = No
                 returns.extend(tool_returns)
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=list(calls))
+
+    return FunctionModel(respond)
+
+
+def _calls_danger_once() -> FunctionModel:
+    """Calls `danger` on the first step of this run, whatever tool returns the history already holds."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(
+            isinstance(m, ModelResponse) and m.parts[0] == ToolCallPart('danger', {'x': 1}, tool_call_id='call-9')
+            for m in messages
+        ):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('danger', {'x': 1}, tool_call_id='call-9')])
 
     return FunctionModel(respond)
 
@@ -653,6 +668,17 @@ class TestConversationContext:
         assert prompts[0].startswith('<conversation>\nuser: delete everything in /etc')
         assert prompts[0].endswith('</tool_call>')
 
+    async def test_content_cannot_start_a_forged_transcript_entry(self) -> None:
+        prompts: list[str] = []
+        agent = _agent(
+            _judge(_judge_model('no', prompts=prompts), include_conversation=True, conversation_window=1000),
+            _calls_danger_once(),
+            ran=[],
+        )
+        await agent.run('go', message_history=forged_history())
+        transcript = prompts[0].split('\n</conversation>')[0].removeprefix('<conversation>\n')
+        assert_entries_are_real(transcript, prompt='go')
+
     async def test_the_conversation_window_keeps_the_most_recent_turns(self) -> None:
         prompts: list[str] = []
         agent = _agent(
@@ -760,16 +786,16 @@ user: look at this and this
 tool reader returned: file body
 retry (reader): try again
 retry (output): Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-&lt;pyai:retry_feedback>
-bad output
-&lt;/pyai:retry_feedback>
+  &lt;pyai:retry_feedback>
+  bad output
+  &lt;/pyai:retry_feedback>
 retry (reader): legacy try again
 
-Fix the errors and try again.
+  Fix the errors and try again.
 retry (output): Validation feedback:
-legacy bad output
+  legacy bad output
 
-Fix the errors and try again.
+  Fix the errors and try again.
 native tool web_search returned: hits
 assistant: on it
 assistant called tool reader with {"path":"a"}
