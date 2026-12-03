@@ -49,7 +49,6 @@ from pydantic_ai.toolsets import (
     AbstractToolset,
     ApprovalRequiredToolset,
     CombinedToolset,
-    ExternalToolset,
     FunctionToolset,
     WrapperToolset,
 )
@@ -219,9 +218,6 @@ State persists between snippets and is saved with the session:
 _MountMode = Literal['read-write', 'read-only']
 """How much of the working directory the run's `FileSystem` lets the sandbox mount."""
 
-_ResolvedMount: TypeAlias = _MountMode | Literal['unresolved'] | None
-"""`_MountMode | None` once `_MountWorkspace.for_run` has run, or `'unresolved'` before it."""
-
 _RunPermissions: TypeAlias = Permissions[AgentDepsT] | Sequence[Permissions[AgentDepsT]] | None
 """The run's `Permissions`, one or several; `speculative_capabilities` passes every one it binds."""
 
@@ -290,11 +286,12 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     or `DynamicCapability`, which may only resolve to a file system at run time. A `ToolGuardrail`,
     `ToolCallJudge` or `Hooks` is a restriction `pathlib` would bypass too (`_guarded`): one that may
     check `read_file` leaves nothing mounted, and one that may check a tool that writes, `run_code`
-    included, keeps the mount read-only. `Permissions` mode/rules (`_permitted`) and
-    `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow the mount in `_MountWorkspace.for_run`;
-    an `.approval_required()` wrapper returned from inside a toolset function (`@agent.toolset` or
-    `Toolset(func)`) isn't detected, so the mount follows the other rules. `leaves` is `None` when
-    the agent does not expose its capabilities, which may guard tools too: nothing is mounted.
+    included, keeps the mount read-only. `Permissions` mode/rules (`_permitted`) narrow the mount
+    in `_MountWorkspace.for_run`, and `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow
+    it in `WorkspaceCodeMode.get_wrapper_toolset`; an `.approval_required()` wrapper on or inside
+    a `DynamicToolset` (`@agent.toolset` or `Toolset(func)`) isn't inspected, so the mount follows
+    the other rules. `leaves` is `None` when the agent does not expose its capabilities, which may
+    guard tools too: nothing is mounted.
     """
     if leaves is None:
         return None
@@ -319,7 +316,7 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
 _READ_TOOLS = frozenset({'read_file'})
 """File read tool whose guard or approval wrapper leaves nothing mounted."""
 
-_WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'shell', 'run_code'})
+_WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'create_directory', 'shell', 'run_code'})
 """Tools whose guard a writable mount would bypass; eager `pathlib` writes run before `run_code`'s."""
 
 
@@ -368,7 +365,7 @@ def _toolset_requires_approval(
     *,
     under_approval: bool = False,
 ) -> bool:
-    """Whether `toolset` wraps any tool in `names` (or an unenumerable toolset) in `ApprovalRequiredToolset`."""
+    """Whether `toolset` wraps a `FunctionToolset` containing any tool in `names` in `ApprovalRequiredToolset`."""
     match toolset:
         case ApprovalRequiredToolset():
             return _toolset_requires_approval(toolset.wrapped, names, under_approval=True)
@@ -380,17 +377,16 @@ def _toolset_requires_approval(
             return _toolset_requires_approval(toolset.wrapped, names, under_approval=under_approval)
         case FunctionToolset():
             return under_approval and not names.isdisjoint(toolset.tools)
-        case ExternalToolset():
-            return under_approval and any(tool_def.name in names for tool_def in toolset.tool_defs)
         case _:
-            return under_approval
+            return False
 
 
 def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT]) -> _MountMode | None:
     """`mode`, narrowed when `toolset` wraps `read_file` or a writing tool in `ApprovalRequiredToolset`.
 
-    An `.approval_required()` wrapper returned from inside a `DynamicToolset` factory (such as
-    `@agent.toolset` or `Toolset(func)`) isn't inspected here, so the mount follows the other rules.
+    Opaque toolsets such as `MCPToolset` or `DynamicToolset` (`@agent.toolset`, `Toolset(func)`)
+    aren't inspected: `FileSystem`'s own tools are always a `FunctionToolset`, so an approval wrapper
+    around an unrelated MCP server keeps the workspace mounted.
     """
     if mode is None or _toolset_requires_approval(toolset, _READ_TOOLS):
         return None
@@ -433,8 +429,6 @@ def _permitted(
 class _MountWorkspace(WrapperToolset[AgentDepsT]):
     """Give `CodeMode`'s toolset this run's `_workspace_mount`, once the run's workspace is known."""
 
-    owner: 'WorkspaceCodeMode[AgentDepsT]'
-    """The per-run `WorkspaceCodeMode` that built this wrapper, so `SpeculativeExecution` reads the resolved mount."""
     mode: _MountMode | None = None
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`: `read-only` mode and ask/deny rules limit the mount for the run."""
@@ -442,12 +436,8 @@ class _MountWorkspace(WrapperToolset[AgentDepsT]):
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         code_mode = self.wrapped
         assert isinstance(code_mode, CodeModeToolset)
-        run_code_mode = await code_mode.for_run(ctx)
-        assert isinstance(run_code_mode, CodeModeToolset)
-        resolved = _toolset_mode(_permitted(self.mode, self.permissions, ctx), run_code_mode.wrapped)
-        self.owner.resolved_mount = resolved
-        mount = await _workspace_mount(ctx.workspace, resolved)
-        return replace(run_code_mode, mount=mount)
+        mount = await _workspace_mount(ctx.workspace, _permitted(self.mode, self.permissions, ctx))
+        return await replace(code_mode, mount=mount).for_run(ctx)
 
 
 @dataclass
@@ -461,11 +451,9 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
     mount_mode: _MountMode | None = None
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`, one or several; `read-only` mode and ask/deny rules restrict the mount for that run."""
-    resolved_mount: _ResolvedMount = field(default='unresolved', init=False, repr=False, compare=False)
-    """The run's resolved mount mode, set by `_MountWorkspace.for_run` before instructions are evaluated."""
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> 'WorkspaceCodeMode[AgentDepsT]':
-        """Return a fresh per-run instance so concurrent runs do not share `resolved_mount`."""
+        """Return a fresh per-run instance so concurrent runs do not share `mount_mode`."""
         clone = await super().for_run(ctx)
         assert isinstance(clone, WorkspaceCodeMode)
         if clone is self:
@@ -475,21 +463,10 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """`CodeMode`'s toolset, mounted per run by `_MountWorkspace`."""
+        self.mount_mode = _toolset_mode(self.mount_mode, toolset)
         code_mode = super().get_wrapper_toolset(toolset)
         assert code_mode is not None
-        return _MountWorkspace(code_mode, owner=self, mode=self.mount_mode, permissions=self.permissions)
-
-
-def _resolved_run_mount(
-    ctx: RunContext[AgentDepsT],
-    fallback: _MountMode | None,
-    permissions: _RunPermissions[AgentDepsT],
-) -> _MountMode | None:
-    """The mount mode `_MountWorkspace.for_run` resolved for this run, or `_permitted` when run standalone."""
-    for capability in ctx.capabilities.values():
-        if isinstance(capability, WorkspaceCodeMode) and capability.resolved_mount != 'unresolved':
-            return capability.resolved_mount
-    return _permitted(fallback, permissions, ctx)
+        return _MountWorkspace(code_mode, mode=self.mount_mode, permissions=self.permissions)
 
 
 def _sandboxed(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
@@ -536,7 +513,8 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
         """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime."""
 
         def describe(ctx: RunContext[AgentDepsT]) -> str:
-            effective = _resolved_run_mount(ctx, self.mount, self.permissions)
+            code_mode = next((cap for cap in ctx.capabilities.values() if isinstance(cap, WorkspaceCodeMode)), None)
+            effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
             mount = effective if effective is None or _is_local(ctx.workspace) else 'remote'
             return guidance(mount, speculate=self.speculate, keeps_state=keeps_state)

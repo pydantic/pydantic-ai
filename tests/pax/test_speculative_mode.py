@@ -852,6 +852,8 @@ class TestWorkspaceMount:
             (PermissionRule[None]('ask', tools=['write_file']), 'read-only'),
             (PermissionRule[None]('deny', tools=['edit_file']), 'read-only'),
             (PermissionRule[None]('ask', tools=['edit_file'], args={'path': '*.py'}), 'read-only'),
+            (PermissionRule[None]('deny', tools=['create_directory']), 'read-only'),
+            (PermissionRule[None]('ask', tools=['create_directory']), 'read-only'),
             (PermissionRule[None]('deny', tools='write_file'), None),
             (PermissionRule[None]('deny', tools=['run_code']), 'read-only'),
             (PermissionRule[None]('deny', tools=['shell']), 'read-only'),
@@ -871,6 +873,8 @@ class TestWorkspaceMount:
             'ask_write',
             'deny_edit',
             'ask_edit_path',
+            'deny_create_directory',
+            'ask_create_directory',
             'deny_write_str',
             'deny_run_code',
             'deny_shell',
@@ -919,6 +923,12 @@ class TestWorkspaceMount:
                 True,
             ),
             (
+                PermissionRule[object]('deny', tools=['create_directory']),
+                'original PermissionError',
+                'mounted read-only',
+                True,
+            ),
+            (
                 PermissionRule[object]('deny', tools=['read_file']),
                 'FileNotFoundError FileNotFoundError',
                 'No host directory is mounted',
@@ -926,7 +936,7 @@ class TestWorkspaceMount:
             ),
             (PermissionRule[object]('deny', command='rm -rf'), 'original', 'mounted read-write', False),
         ],
-        ids=['deny_write', 'ask_write', 'deny_read', 'deny_command'],
+        ids=['deny_write', 'ask_write', 'deny_create_directory', 'deny_read', 'deny_command'],
     )
     async def test_permission_rules_are_honoured_by_pathlib(
         self, tmp_path: Path, rule: PermissionRule[object], seen: str, phrase: str, kept: bool
@@ -988,18 +998,6 @@ class TestWorkspaceMount:
         assert all('No host directory is mounted' in (text or '') for text in instructions)
         assert content == 'original'
 
-    async def test_approval_required_on_dynamic_toolset_leaves_nothing_mounted(self, tmp_path: Path) -> None:
-        """`.approval_required()` over an unenumerable `DynamicToolset` fails closed and leaves nothing mounted."""
-        dynamic = DynamicToolset[object](
-            lambda ctx: FunctionToolset[object]([Tool(noop, name='publish')])
-        ).approval_required()
-        file_system = FileSystem[object](read_only_patterns=[])
-        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, *sandbox], toolsets=[dynamic])
-        assert returned == ['FileNotFoundError FileNotFoundError']
-        assert all('No host directory is mounted' in (text or '') for text in instructions)
-        assert content == 'original'
-
     async def test_approval_required_on_shell_mounts_read_only(self, tmp_path: Path) -> None:
         """`.approval_required()` on a write-only toolset (`Shell`) keeps reads mounted and blocks writes."""
         file_system = FileSystem[object](read_only_patterns=[])
@@ -1010,22 +1008,27 @@ class TestWorkspaceMount:
         assert all('mounted read-only' in (text or '') for text in instructions)
         assert content == 'original'
 
-    async def test_approval_required_on_unrelated_toolset_keeps_read_write_mount(self, tmp_path: Path) -> None:
-        """`.approval_required()` on unrelated/external toolsets or inside a `DynamicToolset` factory keeps read-write."""
+    async def test_approval_required_on_unrelated_and_opaque_toolsets_keeps_read_write_mount(
+        self, tmp_path: Path
+    ) -> None:
+        """`.approval_required()` on unrelated, opaque (e.g. MCP/external), or dynamic toolsets keeps read-write."""
         unrelated = FunctionToolset[object]([Tool(noop, name='publish')]).approval_required()
-        external = ExternalToolset[object](
+        # Opaque non-`FunctionToolset` leaves (e.g. `MCPToolset` / `ExternalToolset`) cannot hold `FileSystem`'s tools.
+        opaque = ExternalToolset[object](
             [ToolDefinition(name='ext_op', return_schema={'type': 'string'})]
         ).approval_required()
-        # An `.approval_required()` wrapper returned inside a toolset function (`@agent.toolset` / `Toolset(func)`)
-        # isn't inspected at mount time, so the mount follows the other rules (uses `edit_file` to avoid duplicating
-        # `FileSystem`'s `write_file`).
-        dynamic = DynamicToolset[object](
+        # Both a wrapped `DynamicToolset` (such as a hosted integration's `per_run_connection` toolset) and an
+        # `.approval_required()` wrapper returned from inside a toolset function keep the mount per other rules.
+        wrapped_dynamic = DynamicToolset[object](
+            lambda ctx: FunctionToolset[object]([Tool(noop, name='remote_op')])
+        ).approval_required()
+        inner_dynamic = DynamicToolset[object](
             lambda ctx: FunctionToolset[object]([Tool(noop, name='edit_file')]).approval_required()
         )
         file_system = FileSystem[object](read_only_patterns=[], tools=['read_file', 'write_file'])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
         returned, instructions, content = await run_pathlib_probe(
-            tmp_path, [file_system, *sandbox], toolsets=[unrelated, external, dynamic]
+            tmp_path, [file_system, *sandbox], toolsets=[unrelated, opaque, wrapped_dynamic, inner_dynamic]
         )
         assert returned == ['original']
         assert all('mounted read-write' in (text or '') for text in instructions)

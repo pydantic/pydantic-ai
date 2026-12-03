@@ -2405,24 +2405,24 @@ not the filesystem the file tools act on there.
 - **Read-only:** `read_file` registered but `write_file` missing, `read_only`,
   `read_only_patterns` set, a `ToolGuardrail`, `ToolCallJudge`, or `Permissions`
   ask/deny rule (without a `command` filter) that checks or hides `write_file`,
-  `edit_file`, `shell`, or `run_code`, or an `.approval_required()` wrapper
-  gating one of those writing tools without `read_file`. Any bound `Permissions`
-  in `read-only` mode (the session's, the agent's own, or a plugin's) also
-  mounts it read-only for that run.
+  `edit_file`, `create_directory`, `shell`, or `run_code`, or an
+  `.approval_required()` wrapper gating one of those writing tools without
+  `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
+  the agent's own, or a plugin's) also mounts it read-only for that run.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
   `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
   `command` filter) that may check or hide `read_file`, an `.approval_required()`
-  wrapper around a toolset containing `read_file` or a dynamic/unenumerable
-  toolset, no `FileSystem`, more than one, a supplied agent that does not
-  expose its capabilities, or a plugin that adds a capability function or
-  `DynamicCapability` (which could supply one at run time). So does any
-  `Hooks`, such as a `before_tool` hooks table, and a `ToolCallJudge` or
-  non-command `Permissions` ask/deny rule over every tool or chosen by metadata
-  or a function: which tools they check can't be read before the run. An
-  `after_tool` table only reports, so it keeps the mount, and an
-  `.approval_required()` wrapper returned from inside a toolset function (such
-  as `@agent.toolset` or `Toolset(func)`) isn't detected, so the mount follows
-  the other rules. File access then goes through the file tools only.
+  wrapper around a toolset containing `read_file`, no `FileSystem`, more than
+  one, a supplied agent that does not expose its capabilities, or a plugin that
+  adds a capability function or `DynamicCapability` (which could supply one at
+  run time). So does any `Hooks`, such as a `before_tool` hooks table, and a
+  `ToolCallJudge` or non-command `Permissions` ask/deny rule over every tool or
+  chosen by metadata or a function: which tools they check can't be read before
+  the run. An `after_tool` table only reports, so it keeps the mount, and an
+  `.approval_required()` wrapper on or inside a dynamic toolset (such as
+  `@agent.toolset` or `Toolset(func)`) or an opaque toolset (such as an MCP
+  server) isn't inspected, so the mount follows the other rules. File access
+  then goes through the file tools only.
 
 While the model writes:
 
