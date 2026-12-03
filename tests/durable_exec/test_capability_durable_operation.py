@@ -3614,6 +3614,7 @@ def _wrapper_tool_agent(*capabilities: AbstractCapability[None]) -> Agent[None, 
     return Agent(
         FunctionModel(_call_every_tool),
         name='wrapper_leaves',
+        deps_type=type(None),
         toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
         capabilities=list(capabilities),
     )
@@ -3784,6 +3785,7 @@ async def test_prefect_wrapper_toolset_leaf_runs_in_a_task(prefect_test_server: 
     agent = Agent(
         FunctionModel(_call_every_tool),
         name='prefect_wrapper_leaves',
+        deps_type=type(None),
         toolsets=[FunctionToolset([Tool(where, name='agent_tool')], id='agent-tools')],
         capabilities=[AddsPrefectTool(), PrefectDurability()],
     )
