@@ -224,7 +224,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Hooks` | Decorator-based lifecycle hook registration | No |
 | `RaiseContentFilterError` | Raises `ContentFilterError` for model responses with `finish_reason='content_filter'` | Yes |
 | `WebSearch` | Web search — native only by default; `local='duckduckgo'`, `local=True` or a tool adds a local fallback for other models | Yes |
-| `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models | Yes |
+| `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
 | `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
 | `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |

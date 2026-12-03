@@ -165,6 +165,7 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
     _DBOS_DEFAULT_BACKOFF_RATE,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_INTERVAL_SECONDS,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_MAX_ATTEMPTS,  # pyright: ignore[reportPrivateUsage]
+    _should_retry,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 
@@ -5854,7 +5855,8 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
         name='event_handler_config',
         capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
     )
-    assert ('event_handler_config__event_stream_handler', config) in registered_steps
+    # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable error.
+    assert ('event_handler_config__event_stream_handler', {**config, 'should_retry': _should_retry}) in registered_steps
 
 
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:
