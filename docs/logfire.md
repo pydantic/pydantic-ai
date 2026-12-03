@@ -358,13 +358,22 @@ Version 6 is opt-in: it changes the role of messages you already receive, so pas
 
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 
+Instructions are recorded under `gen_ai.system_instructions` as one text part per instruction, in the order the model sees them, when `include_content` is enabled. Join the parts' `content` with `\n\n` for the full instructions. `pydantic_ai.instructions` lists the same instructions, by index, with the identity of each: its `source` (`kind` of `agent`, `toolset`, `capability` or `run`, plus the `id` of a toolset or capability), its `name` and whether it is `dynamic`. A part nothing addresses has a `null` source. It holds ids rather than text, so it is recorded whether or not `include_content` is enabled; the id of an MCP server derived from its URL is replaced with `[REDACTED]`, as in `model_request_parameters`. Agent run spans record the same two attributes as the model request spans.
+
+```json
+[
+  {"source": {"kind": "capability", "id": "planning"}, "name": "plan", "dynamic": true},
+  {"source": {"kind": "agent"}, "name": null, "dynamic": false}
+]
+```
+
 An agent run span records the run's conversation under `pydantic_ai.all_messages`, and `pydantic_ai.new_message_index` marks where the run's own messages start in it: for a run that completes, `all_messages[new_message_index:]` is its [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] in the same format. The index counts `pydantic_ai.all_messages` entries, not [`ModelMessage`][pydantic_ai.messages.ModelMessage]s: a request becomes one entry per role, so a system prompt and a user prompt are two. The attribute is left out when the index would be 0. A run that fails records the last request it sent as `pydantic_ai.all_messages`, or the history it was given if it failed before its first request, and the index marks where the run's own messages start in it. For a run that fails, the index can miss where the run's own messages start when a [history processor](message-history.md#processing-message-history) both changes how many messages come before the run's own and drops or replaces some of the run's messages.
 
 #### Version 2 (deprecated)
 
 Uses the newer OpenTelemetry GenAI spec and stores messages in the following attributes:
 
-- `gen_ai.system_instructions` for instructions passed to the agent
+- `gen_ai.system_instructions` for instructions passed to the agent, one text part per instruction
 - `gen_ai.input.messages` and `gen_ai.output.messages` on model request spans
 - `pydantic_ai.all_messages` on agent run spans
 

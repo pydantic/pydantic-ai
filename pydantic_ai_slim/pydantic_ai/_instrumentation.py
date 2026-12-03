@@ -1308,6 +1308,30 @@ def capture_current_context() -> Callable[[], AbstractContextManager[None]]:
     return attach_captured_context
 
 
+def get_instruction_parts(
+    messages: Sequence[ModelMessage],
+    model_request_parameters: ModelRequestParameters | None = None,
+    *,
+    url_ids: set[str] | None = None,
+    toolset_ids: set[str] | None = None,
+) -> list[InstructionPart]:
+    """Get the instruction parts for the current request, with MCP-URL-derived source ids redacted.
+
+    The parts `get_instructions` joins, kept apart so telemetry can record each one with its source.
+    `url_ids` and `toolset_ids` are the MCP identities derived from URLs, as `_redact_mcp_instruction_parts` takes them.
+    """
+    from pydantic_ai.messages import InstructionPart
+    from pydantic_ai.models import _instruction_parts_of  # pyright: ignore[reportPrivateUsage]
+
+    if model_request_parameters:
+        parts = _instruction_parts_of(messages, model_request_parameters) or []
+    elif (source := get_instructions_source(messages)) is not None and source.instructions is not None:
+        parts = [InstructionPart(content=source.instructions)]
+    else:
+        parts = []
+    return _redact_mcp_instruction_parts(parts, url_ids or set(), toolset_ids or set()) or []
+
+
 def get_instructions(
     messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None = None
 ) -> str | None:
