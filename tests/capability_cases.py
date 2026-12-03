@@ -765,7 +765,7 @@ _SKILLS_ID = (
     'its `__init__` takes no `id`, since two `Skills` combine into one; its `list_skills` and `load_skill` toolset '
     "has an id of its own, so a durable engine names their activities apart from `read_skill_file`'s"
 )
-_TOOLSET_WITHOUT_ID = f'its toolset has no id, so a durable engine refuses it: {_ISSUES}9233'
+_NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
 _NO_DURABLE_TOOLSET_ID = (
@@ -802,7 +802,7 @@ UNSET_ID = Contract(
         'Planning': Exempt(f'{_UNSET_ID_KEEPS_TOOLSET_ID}; it hardcodes the toolset id (#10904)'),
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
+        'BrowserUse': Exempt(_NO_DEFAULT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
@@ -820,8 +820,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
-        'BrowserUse': Exempt(_TOOLSET_WITHOUT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
@@ -921,19 +919,18 @@ DBOS runs a function tool in workflow code, so a request the tool makes outside 
 workspace call is made again on every recovery.
 """
 
-ID_LESS_TOOLSETS = ('BrowserUse', 'PydanticAIDocs')
-"""The cases whose toolset has no id, which Temporal and Prefect refuse."""
-
 DURABLE_TEMPORAL = Contract(
     'durable_temporal',
     applies=lambda _, case: case.calls is not None,
     exempt={
-        **dict.fromkeys(ID_LESS_TOOLSETS, Exempt(_TOOLSET_WITHOUT_ID)),
-        'CompactOnRequest': Exempt(
+        'BrowserUse': Exempt(
+            'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
+        ),
+        'PydanticAIDocs': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
-        'Planning': Exempt(
-            f'its tools emit plan events, which Temporal cannot deliver from an activity yet: {_ISSUES}7971'
+        'CompactOnRequest': Exempt(
+            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
     },
 )

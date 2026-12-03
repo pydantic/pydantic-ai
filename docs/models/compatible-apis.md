@@ -27,6 +27,8 @@ pip/uv-add "pydantic-ai-slim[openai]"
 
 ## Alibaba Cloud Model Studio (DashScope)
 
+To choose between Alibaba's Qwen models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=qwen).
+
 To use Qwen models via [Alibaba Cloud Model Studio (DashScope)](https://www.alibabacloud.com/en/product/modelstudio), you can set the `ALIBABA_API_KEY` (or `DASHSCOPE_API_KEY`) environment variable and use [`AlibabaProvider`][pydantic_ai.providers.alibaba.AlibabaProvider] by name:
 
 ```python
