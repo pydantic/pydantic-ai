@@ -27,7 +27,7 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
 
 ### Usage with Starlette/FastAPI
 
-Besides the request, [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] takes the agent, the same optional arguments as [`Agent.run_stream_events()`](../agent.md#running-agents), an optional `on_complete` callback for successful runs, and an optional `on_cancel` callback that receives [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] for [first-party cancelled](../agent.md#cancelling-a-run) runs (a client disconnect is an external cancellation and does not trigger it, unless you [detach the run from the request](#handling-a-client-disconnect)). Both callbacks can optionally yield additional protocol-specific events.
+Besides the request, [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] takes the agent, the same optional arguments as [`Agent.run_stream_events()`](../agent.md#running-agents), an optional `on_complete` callback for successful runs, and an optional `on_cancel` callback that receives [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] for [first-party cancelled](../agent.md#cancelling-a-run) runs (a client disconnect is an external cancellation and does not trigger it). Both callbacks can optionally yield additional protocol-specific events.
 
 `on_complete` and `on_cancel` run once the agent run has ended and the response is already streaming, so an exception either one raises, such as a failure to save the conversation, doesn't reach your request handler. It goes to the event stream's [`on_error()`][pydantic_ai.ui.UIEventStream.on_error] like any other error during streaming, which sends the client the protocol's error event; for `on_cancel`, that error event takes the place of the cancellation one. It's also recorded, as its exception type only, on the OpenTelemetry span that's current when it's raised, which is your HTTP request's span if your server is instrumented. To log the exception or raise it yourself, override `on_error` in a subclass of the adapter's event stream, and return that subclass from your adapter's [`build_event_stream()`][pydantic_ai.ui.UIAdapter.build_event_stream].
 
@@ -172,11 +172,11 @@ async def chat(request: Request) -> Response:
     return adapter.streaming_response(relay(events, cancellation_token))
 ```
 
-1. The queue is unbounded, so the run never waits for the client: after a disconnect it keeps going until `on_cancel` has run. The events it still emits then, including any that `on_cancel` yields, are never read.
+1. The queue is unbounded, so the run never waits for the client. After a disconnect, the events it still emits, including any that `on_cancel` yields, are never read.
 2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again.
-3. This runs however the response ends. After a run that completed, cancelling the token does nothing; after a disconnect, it cancels the run, and `on_cancel` receives [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] with the messages up to that point.
+3. This runs however the response ends: cancelling the token does nothing after a run that completed, and cancels the run after a disconnect.
 
-`on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it. To store the two differently, record which one fired the token.
+`on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it.
 
 ### Running the agent elsewhere
 
