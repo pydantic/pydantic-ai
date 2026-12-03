@@ -355,19 +355,20 @@ async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagat
             record_summary=True,
         )
         assert side_grounded.output == 'prefect-ok'
-        assert side_grounded.note is not None
+        assert len(side_grounded.new_messages()) == 1
         assert side_grounded.conversation.conversation_id == turn1.conversation.conversation_id
 
-        side_standalone = await agent.run_ephemeral('Standalone check', record_summary='Host note')
+        side_standalone = await agent.run_ephemeral('Standalone check', record_summary=lambda _: 'Host note')
         assert side_standalone.output == 'standalone-ok'
-        assert side_standalone.note is not None
-        assert side_standalone.note.timestamp is not None
+        assert len(side_standalone.new_messages()) == 1
+        standalone_note = side_standalone.new_messages()[0]
+        assert standalone_note.timestamp is not None
         attempts.append(
             (
                 side_standalone.run_id,
                 side_standalone.side_conversation_id,
                 side_standalone.conversation.conversation_id,
-                side_standalone.note.timestamp.isoformat(),
+                standalone_note.timestamp.isoformat(),
             )
         )
         if len(attempts) == 1:

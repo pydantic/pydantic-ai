@@ -847,19 +847,26 @@ def _select_post_for_run_workspace(
 class _DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
     """Keeps function tool definitions declared for `tool_choice='none'` while refusing execution."""
 
+    normalize_for_dispatch: bool = True
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await super().get_tools(ctx)
-        # Normalize `'external'` / `'unapproved'` tools to `'function'` (with at least one retry so `ExternalToolset`'s
-        # `max_retries=0` lets the model recover) so `_collect_deferred_calls` cannot dispatch them before `call_tool()`.
+        if not self.normalize_for_dispatch:
+            return tools
+        # Rebind `toolset=self` so wrapper capabilities inspecting `tool.toolset` (such as
+        # `CodeModeToolset.from_run_context` for eager/speculative streaming) stay inactive, and
+        # normalize `'external'`/`'unapproved'` tools to `'function'` (with `max_retries >= 1`) so
+        # `_collect_deferred_calls` cannot dispatch them before `call_tool()` refuses execution.
         return {
-            name: (
-                dataclasses.replace(
-                    tool,
-                    tool_def=dataclasses.replace(tool.tool_def, kind='function'),
-                    max_retries=max(tool.max_retries, 1),
-                )
-                if tool.tool_def.kind != 'function'
-                else tool
+            name: dataclasses.replace(
+                tool,
+                toolset=self,
+                tool_def=(
+                    dataclasses.replace(tool.tool_def, kind='function')
+                    if tool.tool_def.kind != 'function'
+                    else tool.tool_def
+                ),
+                max_retries=max(tool.max_retries, 1) if tool.tool_def.kind != 'function' else tool.max_retries,
             )
             for name, tool in tools.items()
         }
@@ -4438,10 +4445,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         toolset: AbstractToolset[AgentDepsT] = CombinedToolset(toolsets)
 
-        if ephemeral_tools not in (None, 'none', 'all'):
+        if ephemeral_tools == 'none':
+            # Block execution inside wrapper capabilities too (without altering `tool_def.kind`, so
+            # wrapper placement like `CodeMode` stays identical to the parent conversation).
+            toolset = _DisabledFunctionToolset(toolset, normalize_for_dispatch=False)
+        elif ephemeral_tools not in (None, 'all'):
             # Applied before `PreparedToolset` and `get_wrapper_toolset` so wrapper capabilities
             # (such as `CodeMode` and `ToolSearch`) only ever see and expose the selected tools.
-            assert ephemeral_tools is not None and ephemeral_tools != 'none'
+            assert ephemeral_tools is not None
             toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, ephemeral_tools))
 
         if run_capability is not None:

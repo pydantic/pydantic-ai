@@ -31,7 +31,6 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
-    OperatorSource,
     PartDeltaEvent,
     RunCancelled,
     RunContext,
@@ -151,7 +150,6 @@ async def test_ephemeral_turn_grounds_on_conversation_without_mutating_durable_h
     assert ModelMessagesTypeAdapter.validate_json(side.all_messages_json()) == prior_messages
     assert side.new_messages() == []
     assert side.new_messages_json() == b'[]'
-    assert side.note is None
     assert side.conversation == conv
     assert side.conversation.conversation_id == 'conv-main'
     assert side.conversation.revision == prior_revision
@@ -272,19 +270,20 @@ async def test_record_summary_writes_single_host_note_and_saves_to_conversation_
 
     # Opt-in `record_summary=True` formats the prompt and answer as a `ModelSource` note.
     side = await agent.run_ephemeral('What is extra="forbid"?', conversation=conv, record_summary=True)
-    assert side.note is not None
-    assert len(side.note.parts) == 1
-    part = side.note.parts[0]
+    assert len(side.new_messages()) == 1
+    note = side.new_messages()[0]
+    assert isinstance(note, ModelRequest)
+    assert len(note.parts) == 1
+    part = note.parts[0]
     assert isinstance(part, EphemeralTurnSummaryPart)
     assert isinstance(part.source, ModelSource)
     assert 'What is extra="forbid"?' in part.content
     assert 'ans:What is extra="forbid"?' in part.content
-    assert side.note.conversation_id == 'conv-note'
-    assert side.note.run_id == side.run_id
+    assert note.conversation_id == 'conv-note'
+    assert note.run_id == side.run_id
 
     assert len(side.all_messages()) == len(conv.messages) + 1
-    assert side.all_messages()[-1] == side.note
-    assert side.new_messages() == [side.note]
+    assert side.all_messages()[-1] == note
     assert side.conversation.usage == conv.usage
     assert side.conversation.conversation_id == 'conv-note'
     assert side.conversation.revision == conv.revision
@@ -298,7 +297,7 @@ async def test_record_summary_writes_single_host_note_and_saves_to_conversation_
     # Saving to ConversationStore appends ONLY the single host note entry.
     saved_entries = await store.save(side.conversation)
     assert len(saved_entries) == 1
-    assert saved_entries[0].message == side.note
+    assert saved_entries[0].message == note
 
     # Next turn continues cleanly over the stored conversation with the host note.
     loaded = await store.load('conv-note')
@@ -308,15 +307,15 @@ async def test_record_summary_writes_single_host_note_and_saves_to_conversation_
     assert turn2.output.startswith('ans:Continue')
 
 
-async def test_record_summary_custom_string_callable_and_structured_output():
-    """`record_summary` accepts a literal string, a formatter callable, and `True` with structured `output_type`."""
+async def test_record_summary_callable_and_structured_output():
+    """`record_summary` accepts a formatter callable and `True` with structured `output_type`."""
     agent = Agent(TestModel(custom_output_args={'allowed': True, 'reason': 'safe'}))
 
     # `record_summary=True` with structured output_type
     res_structured = await agent.run_ephemeral('Is this safe?', output_type=Answer, record_summary=True)
     assert res_structured.output == Answer(allowed=True, reason='safe')
-    assert res_structured.note is not None
-    part = res_structured.note.parts[0]
+    assert len(res_structured.new_messages()) == 1
+    part = res_structured.new_messages()[0].parts[0]
     assert isinstance(part, EphemeralTurnSummaryPart)
     assert isinstance(part.source, ModelSource)
     assert '"allowed":true' in part.content
@@ -327,23 +326,11 @@ async def test_record_summary_custom_string_callable_and_structured_output():
         output_type=Answer,
         record_summary=lambda out: f'Decision: {out.allowed} ({out.reason})',
     )
-    assert res_callable.note is not None
-    part2 = res_callable.note.parts[0]
+    assert len(res_callable.new_messages()) == 1
+    part2 = res_callable.new_messages()[0].parts[0]
     assert isinstance(part2, EphemeralTurnSummaryPart)
     assert isinstance(part2.source, ModelSource)
     assert part2.content == 'Decision: True (safe)'
-
-    # `record_summary` literal string -> OperatorSource
-    res_str = await agent.run_ephemeral(
-        'Quick check',
-        model=TestModel(custom_output_text='ok'),
-        record_summary='Host verified schema.',
-    )
-    assert res_str.note is not None
-    part3 = res_str.note.parts[0]
-    assert isinstance(part3, EphemeralTurnSummaryPart)
-    assert isinstance(part3.source, OperatorSource)
-    assert part3.content == 'Host verified schema.'
 
     # Sequence[UserContent] prompt with `record_summary=True`
     res_seq = await agent.run_ephemeral(
@@ -351,8 +338,8 @@ async def test_record_summary_custom_string_callable_and_structured_output():
         model=TestModel(custom_output_text='seq-ok'),
         record_summary=True,
     )
-    assert res_seq.note is not None
-    part4 = res_seq.note.parts[0]
+    assert len(res_seq.new_messages()) == 1
+    part4 = res_seq.new_messages()[0].parts[0]
     assert isinstance(part4, EphemeralTurnSummaryPart)
     assert 'Part A' in part4.content and 'Part B' in part4.content
 
@@ -362,8 +349,9 @@ async def test_record_summary_custom_string_callable_and_structured_output():
         model=TestModel(custom_output_text='binary-answer'),
         record_summary=True,
     )
-    assert res_bin.note is not None
-    part5 = res_bin.note.parts[0]
+    assert len(res_bin.new_messages()) == 1
+    bin_note = res_bin.new_messages()[0]
+    part5 = bin_note.parts[0]
     assert isinstance(part5, EphemeralTurnSummaryPart)
     assert part5.content == 'binary-answer'
 
@@ -374,7 +362,7 @@ async def test_record_summary_custom_string_callable_and_structured_output():
     assert res_bin.new_messages_json()
     assert res_bin.all_messages_json()
     assert res_bin.ephemeral_messages_json()
-    assert res_bin.conversation.messages == [res_bin.note]
+    assert res_bin.conversation.messages == [bin_note]
 
     # Empty string returned by `record_summary` callable raises UserError.
     with pytest.raises(UserError, match='`record_summary` must not be empty'):
@@ -398,7 +386,7 @@ async def test_ephemeral_conversation_boundary_variants():
     raw = ConversationTypeAdapter.dump_json(loaded)
     deserialized = ConversationTypeAdapter.validate_json(raw)
     assert deserialized.new_message_index == len(turn1.all_messages())
-    side_ser = await agent.run_ephemeral('Side', conversation=deserialized, record_summary='Note.')
+    side_ser = await agent.run_ephemeral('Side', conversation=deserialized, record_summary=lambda _: 'Note.')
     assert side_ser.conversation.new_message_index == deserialized.new_message_index
     assert len(side_ser.conversation.messages) == len(deserialized.messages) + 1
     await store.save(side_ser.conversation)
@@ -414,9 +402,9 @@ async def test_ephemeral_conversation_boundary_variants():
     assert side_manual.conversation.messages == manual.messages
 
     # 3. Raw message_history with a conversation_id preserves it on result.conversation and note
-    side_raw = await agent.run_ephemeral('Side', message_history=turn1.all_messages(), record_summary='Note.')
-    assert side_raw.note is not None
-    assert side_raw.note.conversation_id == turn1.conversation.conversation_id
+    side_raw = await agent.run_ephemeral('Side', message_history=turn1.all_messages(), record_summary=lambda _: 'Note.')
+    assert len(side_raw.new_messages()) == 1
+    assert side_raw.new_messages()[0].conversation_id == turn1.conversation.conversation_id
     assert side_raw.conversation.conversation_id == turn1.conversation.conversation_id
 
     # 4. Hand-built message_history with NO conversation_id mints a fresh durable ID distinct from side's ID.
@@ -428,13 +416,13 @@ async def test_ephemeral_conversation_boundary_variants():
         'Side',
         message_history=history_without_cid,
         side_conversation_id='side-1',
-        record_summary='Host note.',
+        record_summary=lambda _: 'Host note.',
     )
     assert side_no_cid.side_conversation_id == 'side-1'
-    assert side_no_cid.note is not None
+    assert len(side_no_cid.new_messages()) == 1
     assert side_no_cid.conversation.conversation_id != side_no_cid.side_conversation_id
     assert side_no_cid.conversation.conversation_id != side_no_cid.run_id
-    assert side_no_cid.note.conversation_id == side_no_cid.conversation.conversation_id
+    assert side_no_cid.new_messages()[0].conversation_id == side_no_cid.conversation.conversation_id
 
 
 async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
@@ -697,9 +685,6 @@ async def test_ephemeral_validation_and_error_cases():
         ['base_tool'],
         ['extra_lookup'],
     ]
-
-    with pytest.raises(UserError, match='`record_summary` must not be empty'):
-        await agent.run_ephemeral('q', record_summary='   ')
 
     class BypassWrapper(WrapperAgent[None, str]):
         async def run(self, *args: Any, **kwargs: Any) -> AgentRunResult[Any]:

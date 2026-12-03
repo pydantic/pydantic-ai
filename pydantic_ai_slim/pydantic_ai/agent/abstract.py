@@ -1096,7 +1096,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         conversation: Conversation | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | str | Callable[[OutputDataT], str] = False,
+        record_summary: bool | Callable[[OutputDataT], str] = False,
         side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
@@ -1126,7 +1126,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         conversation: Conversation | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | str | Callable[[RunOutputDataT], str] = False,
+        record_summary: bool | Callable[[RunOutputDataT], str] = False,
         side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
@@ -1155,7 +1155,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         conversation: Conversation | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | str | Callable[[Any], str] = False,
+        record_summary: bool | Callable[[Any], str] = False,
         side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
@@ -1199,9 +1199,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 such as `CodeMode` and `ToolSearch`; applies only to the side turn's own tools, not to nested agents
                 invoked by a selected delegation tool).
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
-                (`DataCapabilityPart`, data voice / `'none'` authority) host note to `result.all_messages()`,
-                `result.new_messages()`, and `result.conversation`: `True` records the prompt and answer, a `str`
-                records that exact note (`OperatorSource`), or a callable formats `result.output` (`ModelSource`).
+                (`DataCapabilityPart`, data voice / `'none'` authority, `ModelSource`) host note to
+                `result.all_messages()`, `result.new_messages()`, and `result.conversation`: `True` records the
+                prompt and answer, or a callable formats `result.output`.
             side_conversation_id: Optional explicit conversation ID for the side turn itself (exposed as
                 `result.side_conversation_id`); defaults to a fresh ID (`'new'`) so capabilities keyed by
                 `conversation_id` stay isolated from the parent conversation.
@@ -1233,7 +1233,6 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             side_conversation_id=side_conversation_id,
             tools=tools,
             toolsets=toolsets,
-            record_summary=record_summary,
         )
 
         if infer_name and self.name is None:
@@ -1274,7 +1273,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             prepared.grounding_conversation_id, run_id=run_result.run_id
         )
         note = build_ephemeral_note(
-            record_summary,
+            record_summary=record_summary,
             user_prompt=user_prompt,
             output=run_result.output,
             run_id=run_result.run_id,
@@ -1299,7 +1298,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         conversation: Conversation | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | str | Callable[[OutputDataT], str] = False,
+        record_summary: bool | Callable[[OutputDataT], str] = False,
         side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
@@ -1329,7 +1328,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         conversation: Conversation | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | str | Callable[[RunOutputDataT], str] = False,
+        record_summary: bool | Callable[[RunOutputDataT], str] = False,
         side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
@@ -1358,7 +1357,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         conversation: Conversation | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | str | Callable[[Any], str] = False,
+        record_summary: bool | Callable[[Any], str] = False,
         side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,

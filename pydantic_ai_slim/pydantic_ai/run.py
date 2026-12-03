@@ -1541,7 +1541,11 @@ class EphemeralRunResult(Generic[OutputDataT]):
         return _messages.ModelMessagesTypeAdapter.dump_json(self.all_messages())
 
     def new_messages(self) -> list[_messages.ModelMessage]:
-        """Return durable messages added by this call: empty unless `record_summary` recorded a single host note."""
+        """Return durable messages added by this call: empty unless `record_summary` recorded a single host note.
+
+        When recorded, the note is stamped with the durable `conversation_id` and this side turn's `run_id`
+        (which is not a durable run).
+        """
         return [self._note] if self._note is not None else []
 
     def new_messages_json(self) -> bytes:
@@ -1555,14 +1559,6 @@ class EphemeralRunResult(Generic[OutputDataT]):
     def ephemeral_messages_json(self) -> bytes:
         """Return [`ephemeral_messages`][pydantic_ai.agent.EphemeralRunResult.ephemeral_messages] as JSON bytes."""
         return _messages.ModelMessagesTypeAdapter.dump_json(self.ephemeral_messages())
-
-    @property
-    def note(self) -> _messages.ModelRequest | None:
-        """The single host note recorded into durable history when `record_summary` was enabled, else `None`.
-
-        Stamped with the durable `conversation_id` and this side turn's `run_id` (which is not a durable run).
-        """
-        return self._note
 
     @property
     def conversation(self) -> Conversation:

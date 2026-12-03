@@ -7007,7 +7007,7 @@ async def test_ephemeral_record_summary_with_summarizing_compaction():
     side_noted = await agent.run_ephemeral(
         'Noted side question',
         conversation=turn1.conversation,
-        record_summary='Schema forbids unknown fields.',
+        record_summary=lambda _: 'Schema forbids unknown fields.',
     )
     assert isinstance(side_noted.all_messages()[-1], ModelRequest)
     assert isinstance(side_noted.all_messages()[-1].parts[0], EphemeralTurnSummaryPart)

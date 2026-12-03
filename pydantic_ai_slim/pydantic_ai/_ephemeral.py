@@ -109,7 +109,6 @@ def prepare_ephemeral_inputs(
     side_conversation_id: str | None,
     tools: EphemeralTools[Any],
     toolsets: Sequence[AbstractToolset[Any]] | None,
-    record_summary: bool | str | Callable[[Any], str],
 ) -> PreparedEphemeralInputs:
     """Validate `run_ephemeral()` arguments and prepare the isolated grounding history."""
     if conversation is not None:
@@ -120,8 +119,6 @@ def prepare_ephemeral_inputs(
         raise UserError(
             "Cannot pass `toolsets` when `tools='none'`. Pass `tools='all'` or a tool selector to expose tools."
         )
-    if isinstance(record_summary, str) and not record_summary.strip():
-        raise UserError('`record_summary` must not be empty.')
 
     prior_messages = list(conversation.messages) if conversation is not None else list(message_history or ())
     grounding_history = deepcopy(prior_messages) if prior_messages else None
@@ -157,7 +154,7 @@ def _prompt_text(user_prompt: str | Sequence[_messages.UserContent]) -> str | No
 
 
 def build_ephemeral_note(
-    record_summary: bool | str | Callable[[Any], str],
+    record_summary: bool | Callable[[Any], str],
     *,
     user_prompt: str | Sequence[_messages.UserContent],
     output: Any,
@@ -167,27 +164,26 @@ def build_ephemeral_note(
 ) -> _messages.ModelRequest | None:
     """Build the single opt-in `EphemeralTurnSummaryPart` host note, or `None` when disabled.
 
-    `EphemeralTurnSummaryPart` is a `DataCapabilityPart` (data voice, `'none'` authority): literal host strings are
-    attributed to `OperatorSource()`, while `True` and formatter callables embed model-produced `output` so their
-    provenance stays `ModelSource('ephemeral side turn')`.
+    `EphemeralTurnSummaryPart` is a `DataCapabilityPart` (data voice, `'none'` authority) attributed to
+    `ModelSource('ephemeral side turn')` because both `True` and formatter callables derive from model output.
     """
     if record_summary is False:
         return None
-    if isinstance(record_summary, str):
-        content = record_summary
-        source: _messages.CapabilityPartSource = _messages.OperatorSource()
-    elif callable(record_summary):
+    if callable(record_summary):
         content = record_summary(output)
         if not content.strip():
             raise UserError('`record_summary` must not be empty.')
-        source = _messages.ModelSource('ephemeral side turn')
     else:
         answer = output if isinstance(output, str) else to_json(output, fallback=str).decode()
         prompt_text = _prompt_text(user_prompt)
         content = f'Question: {prompt_text}\nAnswer: {answer}' if prompt_text else answer
-        source = _messages.ModelSource('ephemeral side turn')
     return _messages.ModelRequest(
-        parts=[_messages.EphemeralTurnSummaryPart(content=content, source=source)],
+        parts=[
+            _messages.EphemeralTurnSummaryPart(
+                content=content,
+                source=_messages.ModelSource('ephemeral side turn'),
+            )
+        ],
         timestamp=timestamp,
         run_id=run_id,
         conversation_id=conversation_id,
