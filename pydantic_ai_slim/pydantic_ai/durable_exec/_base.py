@@ -247,9 +247,10 @@ def _added_leaves(branch: AbstractCapability[AgentDepsT]) -> list[AbstractToolse
 def _same_wrapper_leaf(run_leaf: AbstractToolset[Any], registered: AbstractToolset[Any]) -> bool:
     """Whether a leaf a wrapper added for a run is equivalent to the one registered at construction.
 
-    A `FunctionToolset` is when it was rebuilt with the same functions and the same settings: every attribute of the
-    toolset and every field of each of its tools compares equal, callables by identity. Attributes are compared
-    unless excluded, so one added later counts by default. Any other toolset is only when it is the registered one.
+    A `FunctionToolset` is when it was rebuilt with the same functions (or methods of the same object) and the same
+    settings: every attribute of the toolset and every field of each of its tools compares equal, and so does what
+    each tool's function schema sends the model and how it calls the function. Attributes are compared unless
+    excluded, so one added later counts by default. Any other toolset is only when it is the registered one.
     """
     if run_leaf is registered:
         return True
@@ -258,7 +259,7 @@ def _same_wrapper_leaf(run_leaf: AbstractToolset[Any], registered: AbstractTools
     registered_function_toolset = cast(FunctionToolset[Any], registered)
     run_tools, registered_tools = run_leaf.tools, registered_function_toolset.tools
     return (
-        _same_attributes(vars(run_leaf), vars(registered_function_toolset), _COMPARED_SEPARATELY)
+        _same_attributes(vars(run_leaf), vars(registered_function_toolset), exclude=_COMPARED_SEPARATELY)
         and run_tools.keys() == registered_tools.keys()
         and all(_same_tool(tool, registered_tools[name]) for name, tool in run_tools.items())
     )
@@ -267,35 +268,44 @@ def _same_wrapper_leaf(run_leaf: AbstractToolset[Any], registered: AbstractTools
 _COMPARED_SEPARATELY = frozenset({'tools'})
 """`FunctionToolset` attributes `_same_wrapper_leaf` compares itself, tool by tool."""
 
-_DERIVED_TOOL_FIELDS = frozenset({'function_schema'})
-"""`Tool` fields derived from other fields, so equal whenever those are."""
+_SCHEMA_COMPARED_SEPARATELY = frozenset({'function_schema'})
+"""`Tool` fields `_same_tool` compares by `_COMPARED_FUNCTION_SCHEMA_FIELDS`, as the schema's validator is new each build."""
+
+_COMPARED_FUNCTION_SCHEMA_FIELDS = (
+    'name',
+    'description',
+    'json_schema',
+    'definitions',
+    'return_schema',
+    'takes_ctx',
+    'is_async',
+    'single_arg_name',
+    'single_field_name',
+    'positional_fields',
+    'var_positional_field',
+)
+"""The plain-data `FunctionSchema` fields that set what the model is sent and how the function is called."""
 
 
 def _same_tool(tool: Tool[Any], registered: Tool[Any]) -> bool:
-    return type(tool) is type(registered) and _same_attributes(
-        {field.name: getattr(tool, field.name) for field in fields(tool)},
-        {field.name: getattr(registered, field.name) for field in fields(registered)},
-        _DERIVED_TOOL_FIELDS,
+    return (
+        type(tool) is type(registered)
+        and _same_attributes(_field_values(tool), _field_values(registered), exclude=_SCHEMA_COMPARED_SEPARATELY)
+        and all(
+            getattr(tool.function_schema, name) == getattr(registered.function_schema, name)
+            for name in _COMPARED_FUNCTION_SCHEMA_FIELDS
+        )
     )
 
 
-def _same_attributes(values: dict[str, Any], registered: dict[str, Any], exclude: frozenset[str]) -> bool:
+def _field_values(tool: Tool[Any]) -> dict[str, Any]:
+    return {field.name: getattr(tool, field.name) for field in fields(tool)}
+
+
+def _same_attributes(values: dict[str, Any], registered: dict[str, Any], *, exclude: frozenset[str]) -> bool:
+    """Whether the values compare equal: a function only to itself, a method to one of the same object and function."""
     names = values.keys() - exclude
-    return names == registered.keys() - exclude and all(_same_value(values[name], registered[name]) for name in names)
-
-
-def _same_value(value: object, registered: object) -> bool:
-    """Equal values, with callables, which `==` may not compare by what they do, compared by identity."""
-    if callable(value) or callable(registered):
-        return value is registered
-    if isinstance(value, (list, tuple)) and isinstance(registered, (list, tuple)):
-        values, registered_values = cast(Sequence[object], value), cast(Sequence[object], registered)
-        return (
-            type(values) is type(registered_values)
-            and len(values) == len(registered_values)
-            and all(map(_same_value, values, registered_values))
-        )
-    return value == registered
+    return names == registered.keys() - exclude and all(values[name] == registered[name] for name in names)
 
 
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
@@ -1281,8 +1291,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 f'{self.durable_unit_noun} a tool call is dispatched to inside the {self.durable_container_noun}, so '
                 "this run would have called the construction-time toolset's tools instead. Under durable execution, "
                 'a toolset a wrapper adds under an `id` must not change per run: rebuild a `FunctionToolset` with the '
-                'same functions and the same settings each time, or return a toolset the capability holds. Or give it '
-                'no `id`.'
+                'same functions (or methods of the same object) and the same settings each time, or return a toolset '
+                'the capability holds. Or give it no `id`.'
             )
         return registered
 

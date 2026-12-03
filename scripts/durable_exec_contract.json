@@ -254,9 +254,11 @@
         "durable_exec"
       ],
       "kinds": [
-        "annotation_only"
+        "annotation_only",
+        "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
@@ -7708,7 +7710,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::<module>"
@@ -7722,7 +7724,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.defer_loading": {
@@ -7733,7 +7735,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.description": {
@@ -7744,7 +7746,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.docstring_format": {
@@ -7755,7 +7757,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.durable": {
@@ -7766,7 +7768,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.function": {
@@ -7777,7 +7779,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.function_schema": {
@@ -7788,6 +7790,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_validating_function_schema"
       ]
@@ -7800,7 +7803,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.max_retries": {
@@ -7811,7 +7814,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.metadata": {
@@ -7822,7 +7825,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.name": {
@@ -7833,7 +7836,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.prepare": {
@@ -7844,7 +7847,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.require_parameter_descriptions": {
@@ -7855,7 +7858,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.requires_approval": {
@@ -7866,7 +7869,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.sequential": {
@@ -7877,7 +7880,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.strict": {
@@ -7888,7 +7891,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.takes_ctx": {
@@ -7899,7 +7902,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.timeout": {
@@ -7910,7 +7913,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.tool_kind": {
@@ -7921,7 +7924,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "Tool.ui_visibility": {
@@ -7932,7 +7935,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_same_tool"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_field_values"
       ]
     },
     "ToolDefinition": {

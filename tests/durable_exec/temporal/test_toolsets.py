@@ -3019,8 +3019,8 @@ async def test_wrapper_toolset_leaf_rebuilt_per_run_fails_the_workflow(client: C
             "added when the agent was constructed. The `id` identifies which registered toolset's activity a tool "
             'call is dispatched to inside the workflow, so this run would have called the construction-time '
             "toolset's tools instead. Under durable execution, a toolset a wrapper adds under an `id` must not change "
-            'per run: rebuild a `FunctionToolset` with the same functions and the same settings each time, or return '
-            'a toolset the capability holds. Or give it no `id`.',
+            'per run: rebuild a `FunctionToolset` with the same functions (or methods of the same object) and the '
+            'same settings each time, or return a toolset the capability holds. Or give it no `id`.',
         ):
             await client.execute_workflow(
                 RebuiltWrapperToolWorkflow.run,

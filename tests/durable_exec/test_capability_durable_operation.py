@@ -3803,8 +3803,8 @@ def _rebuilt_wrapper_leaf_message(unit: str, container: str) -> str:
         f"when the agent was constructed. The `id` identifies which registered toolset's {unit} a tool call is "
         f"dispatched to inside the {container}, so this run would have called the construction-time toolset's tools "
         'instead. Under durable execution, a toolset a wrapper adds under an `id` must not change per run: rebuild a '
-        '`FunctionToolset` with the same functions and the same settings each time, or return a toolset the '
-        'capability holds. Or give it no `id`.'
+        '`FunctionToolset` with the same functions (or methods of the same object) and the same settings each time, '
+        'or return a toolset the capability holds. Or give it no `id`.'
     )
 
 
@@ -3947,6 +3947,76 @@ async def test_wrapper_toolset_leaf_rebuilt_with_the_same_functions_and_settings
 async def test_wrapper_toolset_leaf_rebuilt_with_different_settings_is_refused(per_run_change: str) -> None:
     """A setting the run changes, like turning on approval for a tenant, would be lost in the swap."""
     agent = _wrapper_tool_agent(AddsConfiguredTool(per_run_change), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+class AddsBoundMethodTool(AbstractCapability[None]):
+    """Adds its own method as a tool, a new bound-method object each call."""
+
+    def __init__(self, with_prepare: bool = False) -> None:
+        self.with_prepare = with_prepare
+
+    def where(self) -> str:
+        return _where_tool_ran()
+
+    async def prepare_where(self, ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+        return tool_def
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        tool = Tool(self.where, name='wrapper_tool', prepare=self.prepare_where if self.with_prepare else None)
+        return CombinedToolset([toolset, FunctionToolset([tool], id='wrapper-tool')])
+
+
+class AddsBoundMethodToolOfANewInstance(AddsBoundMethodTool):
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        return AddsBoundMethodToolOfANewInstance(self.with_prepare)
+
+
+@pytest.mark.parametrize('with_prepare', [False, True])
+async def test_wrapper_toolset_leaf_of_methods_of_the_same_object_runs_in_a_durable_unit(with_prepare: bool) -> None:
+    """Methods of the same capability instance are rebuilt as new method objects that compare equal."""
+    agent = _wrapper_tool_agent(AddsBoundMethodTool(with_prepare), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+async def test_wrapper_toolset_leaf_of_methods_of_a_per_run_instance_is_refused() -> None:
+    """Methods of the instance `for_run` returns would be swapped for those of the construction-time instance."""
+    agent = _wrapper_tool_agent(AddsBoundMethodToolOfANewInstance(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+def _schema_tool(**kwargs: Any) -> str:
+    return 'schema'  # pragma: no cover
+
+
+class AddsSchemaTool(AbstractCapability[None]):
+    """Adds a tool with a JSON schema it supplies, a different one for each run after construction."""
+
+    def __init__(self) -> None:
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        parameter = 'query' if self.wrapper_calls == 1 else 'tenant_query'
+        json_schema = {'type': 'object', 'properties': {parameter: {'type': 'string'}}}
+        tool = Tool.from_schema(_schema_tool, name='wrapper_tool', description=None, json_schema=json_schema)
+        return CombinedToolset([toolset, FunctionToolset([tool], id='wrapper-tool')])
+
+
+async def test_wrapper_toolset_leaf_rebuilt_with_a_different_json_schema_is_refused() -> None:
+    """The model would be sent the construction-time parameter schema."""
+    agent = _wrapper_tool_agent(AddsSchemaTool(), WrapperLeafRecordingDurability())
 
     with pytest.raises(UserError) as exc_info:
         await agent.run('go')
