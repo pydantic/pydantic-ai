@@ -77,10 +77,12 @@ async def run(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(model))
     monkeypatch.setattr(headless, 'STOCK_PLUGINS', tuple(plugins))
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')  # `tmp_path` is untrusted, so `read-only` holds unless you chose a mode.
     return await headless.run_headless(
         text='Is the job done?',
         settings=Settings(model=None, code_mode=code_mode),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         project=ProjectSettings(),
     )
 
