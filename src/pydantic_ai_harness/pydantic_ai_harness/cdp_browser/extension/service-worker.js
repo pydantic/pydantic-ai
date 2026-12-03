@@ -5,8 +5,9 @@
 // `python -m pydantic_ai_harness.cdp_browser install-extension` does.
 // The relay accepts CDP WebSocket connections from clients (agents) and forwards each client's messages here as
 // `{type: 'cdp', client, message}`. Commands sent to a session go to its tab through `chrome.debugger`. Extensions
-// can't use most `Target.*` commands, so the ones clients send to the browser are emulated with `chrome.tabs`: a
-// tab's target id is `tab-<tabId>` and its session id `session-<tabId>`.
+// can't use most `Target.*` commands, so the ones clients send to the browser are emulated with `chrome.tabs`. A
+// tab's target id is the one Chrome gives its page, which is also its main frame's id: clients compare the two to
+// tell a top-level navigation from a frame's. Its session id is `session-<tabId>`.
 //
 // A client that turns on `Target.setAutoAttach` on a tab's session gets the tab's frames and workers as sessions of
 // their own, with the ids Chrome gives them. A client that turns it on for the browser is attached to each tab that
@@ -34,13 +35,29 @@ const attaching = new Map();
 // session id of a frame or worker Chrome attached to: the tabId it belongs to
 const children = new Map();
 
-const targetId = (tabId) => `tab-${tabId}`;
+// tabId: the target id last seen for it, for when the tab has gone and Chrome no longer lists it
+const targetIds = new Map();
+
 const sessionId = (tabId) => `session-${tabId}`;
-const tabOf = (id, prefix) => {
-  const match = typeof id === 'string' && id.startsWith(prefix) ? Number(id.slice(prefix.length)) : NaN;
-  if (!Number.isInteger(match)) throw new Error(`no such ${prefix === 'tab-' ? 'target' : 'session'}: ${id}`);
+const tabOfSession = (id) => {
+  const match = typeof id === 'string' && id.startsWith('session-') ? Number(id.slice('session-'.length)) : NaN;
+  if (!Number.isInteger(match)) throw new Error(`no such session: ${id}`);
   return match;
 };
+
+// Chrome's id for the tab's page target.
+async function targetIdOf(tabId) {
+  const target = (await chrome.debugger.getTargets()).find((t) => t.tabId === tabId);
+  if (!target) throw new Error(`no such tab: ${tabId}`);
+  targetIds.set(tabId, target.id);
+  return target.id;
+}
+
+async function tabOfTarget(id) {
+  const target = (await chrome.debugger.getTargets()).find((t) => t.id === id);
+  if (target?.tabId === undefined) throw new Error(`no such target: ${id}`);
+  return target.tabId;
+}
 
 function connect() {
   clearTimeout(retryTimer);
@@ -117,41 +134,41 @@ async function onCommand(client, {id, method, params = {}, sessionId: session}) 
 
 async function sessionCommand(client, session, method, params) {
   const child = children.get(session);
-  const tabId = child ?? tabOf(session, 'session-');
+  const tabId = child ?? tabOfSession(session);
   if (!attached.get(tabId)?.has(client)) throw new Error(`no such session: ${session}`);
   if (child !== undefined) return chrome.debugger.sendCommand({tabId, sessionId: session}, method, params);
-  if (method === 'Target.getTargetInfo') return {targetInfo: targetInfo(await chrome.tabs.get(tabId))};
+  if (method === 'Target.getTargetInfo') return {targetInfo: await targetInfo(await chrome.tabs.get(tabId))};
   return chrome.debugger.sendCommand({tabId}, method, params);
 }
 
 async function browserCommand(client, method, params) {
   switch (method) {
     case 'Target.getTargets':
-      return {targetInfos: (await chrome.tabs.query({})).filter(debuggable).map(targetInfo)};
+      return {targetInfos: await Promise.all((await chrome.tabs.query({})).filter(debuggable).map(targetInfo))};
     case 'Target.getTargetInfo':
-      return {targetInfo: targetInfo(await chrome.tabs.get(tabOf(params.targetId, 'tab-')))};
+      return {targetInfo: await targetInfo(await chrome.tabs.get(await tabOfTarget(params.targetId)))};
     case 'Target.setDiscoverTargets':
       clients.get(client).discover = Boolean(params.discover);
       return {};
     case 'Target.createTarget': {
       const tab = await chrome.tabs.create({url: params.url || 'about:blank', active: !params.background});
-      return {targetId: targetId(tab.id)};
+      return {targetId: await targetIdOf(tab.id)};
     }
     case 'Target.setAutoAttach':
       clients.get(client).autoAttach = Boolean(params.autoAttach);
       return {};
     case 'Target.attachToTarget':
-      return {sessionId: await attach(client, tabOf(params.targetId, 'tab-'))};
+      return {sessionId: await attach(client, await tabOfTarget(params.targetId))};
     case 'Target.detachFromTarget':
-      await release(client, tabOf(params.sessionId, 'session-'));
+      await release(client, tabOfSession(params.sessionId));
       return {};
     case 'Target.activateTarget': {
-      const tab = await chrome.tabs.update(tabOf(params.targetId, 'tab-'), {active: true});
+      const tab = await chrome.tabs.update(await tabOfTarget(params.targetId), {active: true});
       await chrome.windows.update(tab.windowId, {focused: true});
       return {};
     }
     case 'Target.closeTarget':
-      await chrome.tabs.remove(tabOf(params.targetId, 'tab-'));
+      await chrome.tabs.remove(await tabOfTarget(params.targetId));
       return {success: true};
     case 'Browser.getVersion':
       return {
@@ -179,14 +196,15 @@ async function attach(client, tabId) {
     }
     await attaching.get(tabId);
   }
-  attached.get(tabId).add(client);
   if (!clients.has(client)) {
-    // the client disconnected while the debugger was attaching, so nothing else would let go of the tab
-    await release(client, tabId);
+    // The client disconnected while the debugger was attaching. Once the other clients waiting for it have had
+    // their turn, let go of a tab that none of them holds.
+    setTimeout(() => releaseUnheld(tabId));
     throw new Error('the client disconnected');
   }
+  attached.get(tabId).add(client);
   clients.get(client).tabs.add(tabId);
-  const info = targetInfo(await chrome.tabs.get(tabId));
+  const info = await targetInfo(await chrome.tabs.get(tabId));
   const params = {sessionId: sessionId(tabId), targetInfo: info, waitingForDebugger: false};
   send(client, {method: 'Target.attachedToTarget', params});
   return sessionId(tabId);
@@ -199,8 +217,11 @@ function forgetChildren(tabId) {
 // Detaches the client from a tab, and the debugger once no client is attached to it.
 async function release(client, tabId) {
   clients.get(client)?.tabs.delete(tabId);
-  const holders = attached.get(tabId);
-  if (!holders?.delete(client) || holders.size) return;
+  if (attached.get(tabId)?.delete(client)) await releaseUnheld(tabId);
+}
+
+async function releaseUnheld(tabId) {
+  if (attached.get(tabId)?.size !== 0) return;
   attached.delete(tabId);
   forgetChildren(tabId);
   try {
@@ -221,16 +242,27 @@ function closeClient(client) {
 // chrome:// pages, other extensions' pages and the Web Store can't be debugged
 const debuggable = (tab) => !/^(chrome|chrome-extension|edge|devtools):/.test(tab.url || tab.pendingUrl || '');
 
-function targetInfo(tab) {
+async function targetInfo(tab) {
+  const opener = tab.openerTabId === undefined ? undefined : await targetIdOf(tab.openerTabId).catch(() => undefined);
   return {
-    targetId: targetId(tab.id),
+    targetId: await targetIdOf(tab.id),
     type: 'page',
     title: tab.title ?? '',
     url: tab.url || tab.pendingUrl || '',
     attached: attached.has(tab.id),
     canAccessOpener: false,
-    ...(tab.openerTabId !== undefined && {openerId: targetId(tab.openerTabId)}),
+    ...(opener !== undefined && {openerId: opener}),
   };
+}
+
+// Tells the clients that asked to discover targets about a tab, unless it has gone.
+async function tellDiscovering(method, tab) {
+  if (![...clients.values()].some((state) => state.discover)) return;
+  try {
+    toDiscovering(method, {targetInfo: await targetInfo(tab)});
+  } catch {
+    // the tab closed before Chrome could name its target
+  }
 }
 
 function toDiscovering(method, params) {
@@ -253,7 +285,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   if (!holders) return;
   attached.delete(source.tabId);
   forgetChildren(source.tabId);
-  const params = {sessionId: sessionId(source.tabId), targetId: targetId(source.tabId), reason};
+  const params = {sessionId: sessionId(source.tabId), targetId: targetIds.get(source.tabId), reason};
   for (const client of holders) {
     clients.get(client)?.tabs.delete(source.tabId);
     send(client, {method: 'Target.detachedFromTarget', params});
@@ -268,7 +300,7 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {
-  toDiscovering('Target.targetCreated', {targetInfo: targetInfo(tab)});
+  await tellDiscovering('Target.targetCreated', tab);
   // a tab opened by an attached tab goes to the clients attached to that one, if they auto-attach
   for (const client of [...(attached.get(tab.openerTabId) ?? [])]) {
     if (!clients.get(client)?.autoAttach) continue;
@@ -280,9 +312,13 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   }
 });
 chrome.tabs.onUpdated.addListener((_, change, tab) => {
-  if ('url' in change || 'title' in change) toDiscovering('Target.targetInfoChanged', {targetInfo: targetInfo(tab)});
+  if ('url' in change || 'title' in change) tellDiscovering('Target.targetInfoChanged', tab);
 });
-chrome.tabs.onRemoved.addListener((tabId) => toDiscovering('Target.targetDestroyed', {targetId: targetId(tabId)}));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const targetId = targetIds.get(tabId);
+  targetIds.delete(tabId);
+  if (targetId !== undefined) toDiscovering('Target.targetDestroyed', {targetId});
+});
 
 // An open native port keeps this worker running. The alarm restarts the connection if Chrome stopped the worker
 // anyway, e.g. while the relay wasn't installed and the retry timer was lost with the worker.

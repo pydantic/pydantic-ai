@@ -223,12 +223,12 @@ class WebSocket:
         size = 0
         while True:
             final, opcode, payload = await self._read_frame(MAX_FROM_CHROME - size)
-            size += len(payload)
             if opcode == 0x8:
                 await self.close(1000)
             elif opcode == 0x9:
                 await self._send_frame(0xA, payload)
             elif opcode in (0x0, 0x1, 0x2):
+                size += len(payload)
                 parts.append(payload)
                 if final:
                     return b''.join(parts)

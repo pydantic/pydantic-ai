@@ -97,6 +97,9 @@ Then click the extension's toolbar button to check that it is connected.
         assert cli(['install-extension', '--browser-dir', str(profile), '--python', '/a $HOME/python']) == 0
         assert not (state_dir / 'extension' / 'stale.js').exists()
         assert "exec '/a $HOME/python' -S" in wrapper.read_text()
+        # The browser starts the wrapper from another directory, so a relative path is made absolute.
+        assert cli(['install-extension', '--browser-dir', str(profile), '--python', 'bin/python']) == 0
+        assert f'exec {shlex.quote(str(Path("bin/python").absolute()))} -S' in wrapper.read_text()
 
         assert cli(['uninstall-extension', '--browser-dir', str(profile)]) == 0
         assert not (profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').exists()
@@ -253,6 +256,13 @@ async def raw_client(relay: Relay, request: str | None = None) -> tuple[SocketSt
     return stream, await stream.receive()
 
 
+async def receive_exactly(stream: SocketStream, size: int) -> bytes:
+    data = b''
+    while len(data) < size:
+        data += await stream.receive(size - len(data))
+    return data
+
+
 class TestRelay:
     async def test_relays_commands_and_answers(self, relay: Relay, monkeypatch: pytest.MonkeyPatch):
         async with connect(relay.url) as client:
@@ -290,7 +300,6 @@ class TestRelay:
             )
             await client.send(json.dumps(['z' * 100]))
             assert json.loads(await client.recv())['id'] is None
-            monkeypatch.undo()
         assert await relay.receive() == {'type': 'close', 'client': 1}
         log = (relay.state_dir / 'cdp-relay.log').read_text()
         assert f'started by {EXTENSION_ORIGIN}' in log and 'extension 0.2.0 connected' in log
@@ -319,13 +328,16 @@ class TestRelay:
         assert await relay.receive() == {'type': 'cdp', 'client': 1, 'message': {'id': 7}}
         await stream.send(frame(0x9, b'hi'))
         assert await stream.receive() == b'\x8a\x02hi'
+        # Pings do not count toward the size of a message.
+        monkeypatch.setattr(relay_module, 'MAX_FROM_CHROME', 10)
+        await stream.send(frame(0x9, b'123456') * 2)
+        assert await receive_exactly(stream, 16) == b'\x8a\x06123456' * 2
         # A client must mask what it sends: the relay closes with a protocol error.
         await stream.send(frame(0x1, b'{}', masked=False))
         assert await stream.receive() == b'\x88\x02' + struct.pack('!H', 1002)
         await stream.aclose()
         assert await relay.receive() == {'type': 'close', 'client': 1}
 
-        monkeypatch.setattr(relay_module, 'MAX_FROM_CHROME', 10)
         async with connect(relay.url) as client:
             assert await relay.receive() == {'type': 'open', 'client': 2}
             await client.send('{"id": 123456789}')

@@ -19,6 +19,9 @@ extension or the relay.
   <https://developer.chrome.com/docs/extensions/reference/api/debugger>.
 - `Target.setAutoAttach` on a tab's `chrome.debugger` session attaches to the tab's frames and workers, not to tabs
   it opens.
+- `chrome.debugger.getTargets` names a tab's page target by the id that is also its main frame's id in `Fetch`
+  events, which is how the egress guard tells a top-level navigation from a frame's.
+- A tab or popup window a page opens has the opening tab as its `openerTabId`.
 """
 
 from __future__ import annotations
@@ -140,7 +143,10 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tup
 
     Returns the directory to load the extension from, and the browsers the relay was registered with.
     """
-    python = python or find_python()
+    if sys.platform == 'win32' and browser_dirs:  # pragma: no cover
+        raise ExtensionError('--browser-dir is not available on Windows, where browsers read the registry.')
+    # The browser starts the wrapper from another directory, with a minimal `PATH`.
+    python = str(Path(shutil.which(python) or python).absolute()) if python else find_python()
     directory = state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copy(RELAY_SOURCE, directory / 'cdp_relay.py')
@@ -164,7 +170,7 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tup
     }
     manifest_path = directory / f'{HOST}.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
-    if sys.platform == 'win32' and not browser_dirs:  # pragma: no cover
+    if sys.platform == 'win32':  # pragma: no cover
         return extension, register_windows(manifest_path)
     targets = {str(d): d for d in browser_dirs} if browser_dirs else found_browsers()
     for data_dir in targets.values():

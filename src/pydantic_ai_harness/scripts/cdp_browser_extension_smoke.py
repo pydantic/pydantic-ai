@@ -14,7 +14,8 @@ registered with the browsers on the machine, and checks through scripted agent r
 - a navigation and a `Runtime.evaluate` on a real page, and a screenshot,
 - the request guard in targets of their own: a cross-site iframe and a dedicated worker fail to reach a host the
   policy refuses, and reach it when nothing refuses it,
-- a tab the page opens is under the guard once the extension has attached to it,
+- a tab or popup window the page opens is under the guard once the extension has attached to it,
+- a page script cannot navigate the tab to a host outside `allowed_domains`,
 - what the guard does not reach through the extension is printed rather than asserted: a shared worker, and the
   first request of a tab the page opens, which the extension attaches to only once it exists,
 - the run's tab is closed at the end.
@@ -153,6 +154,22 @@ async def _check(state: Path) -> None:
         await _run_tools(CDPBrowser[object](extension=True, policy=policy), [_navigate(plain_url), _evaluate(opened)])
         assert not secret_hits, 'a tab the page opened reached the refused host after the extension attached to it'
         print('later requests of a tab the page opens blocked ok')
+
+        secret_hits.clear()
+        allowlist = EgressPolicy(allowed_domains=['page.localhost'], block_private_addresses=False)
+        leave = f"location.href = '{secret_url}'; new Promise(r => setTimeout(r, 1500)).then(() => 'left')"
+        allowed_url = f'http://page.localhost:{page_port}/plain'
+        await _run_tools(
+            CDPBrowser[object](extension=True, policy=allowlist), [_navigate(allowed_url), _evaluate(leave)]
+        )
+        assert not secret_hits, 'a script navigated the tab to a host outside the allowlist'
+        print('top-level navigation by a page script to a host outside the allowlist blocked ok')
+
+        secret_hits.clear()
+        window = "window.open('/late', '', 'popup,width=300,height=300'); new Promise(r => setTimeout(r, 2500)).then(() => 1)"
+        await _run_tools(CDPBrowser[object](extension=True, policy=policy), [_navigate(plain_url), _evaluate(window)])
+        assert not secret_hits, 'a popup window the page opened reached the refused host after it was attached'
+        print('later requests of a popup window the page opens blocked ok')
 
         open_results = await _run_tools(
             CDPBrowser[object](extension=True, block_private_addresses=False), [_navigate(page_url), _evaluate(wait)]
