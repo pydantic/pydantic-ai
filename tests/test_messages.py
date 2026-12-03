@@ -1622,6 +1622,19 @@ def test_binary_content_identifier_by_field_name(cls: type[BinaryContent], media
     assert replace(cls(data=b'abc', media_type=media_type), data=b'xyz').identifier == snapshot('66b274')
 
 
+@pytest.mark.parametrize(
+    ('cls', 'media_type'),
+    [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
+)
+def test_binary_content_identifier_loaded_from_json(cls: type[BinaryContent], media_type: str):
+    """A dumped identifier equal to the content hash is computed again after `replace(data=...)`; a custom one is kept."""
+    adapter = TypeAdapter(cls)
+    computed = adapter.validate_json(adapter.dump_json(cls(data=b'abc', media_type=media_type)))
+    assert replace(computed, data=b'xyz').identifier == snapshot('66b274')
+    custom = adapter.validate_json(adapter.dump_json(cls(data=b'abc', media_type=media_type, identifier='custom')))
+    assert replace(custom, data=b'xyz').identifier == 'custom'
+
+
 def test_binary_content_narrow_type_keeps_computed_identifier():
     """Narrowing to `BinaryImage` must not store the content hash as an identifier of its own."""
     narrowed = BinaryContent.from_data_uri('data:image/png;base64,YWJj')
