@@ -1200,8 +1200,11 @@ def test_spec_provider_names() -> None:
         resolved.add(provider_class)
 
     all_classes: set[type[Provider[Any]]] = set()
+    # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
+    # aren't imported, as their SDKs take seconds to import.
+    non_chat_modules = {'elevenlabs', 'sentence_transformers', 'voyageai'}
     for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
-        if module_info.name.startswith('_'):
+        if module_info.name.startswith('_') or module_info.name in non_chat_modules:
             continue
         try:
             module = importlib.import_module(f'pydantic_ai.providers.{module_info.name}')
@@ -1214,18 +1217,10 @@ def test_spec_provider_names() -> None:
         all_classes.update(
             cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
         )
-    # Left out on purpose: a provider a spec can't configure, a deprecated one, and the embedding and voice providers.
+    # Left out on purpose: a provider a spec can't configure and a deprecated one.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out <= {
-        'ElevenLabsProvider',
-        'GitHubProvider',
-        'OpenAIChatGPTProvider',
-        'OpenAIDecisionsProvider',
-        'SentenceTransformersProvider',
-        'VoyageAIProvider',
-    }
-    assert {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'} <= left_out
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
