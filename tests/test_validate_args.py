@@ -1,4 +1,9 @@
-"""`validate_args=True` on tools built from a raw JSON schema: `MCPToolset`, `ExternalToolset` and `Tool.from_schema`."""
+"""`validate_args=True` on tools built from a raw JSON schema: `MCPToolset`, `ExternalToolset` and `Tool.from_schema`.
+
+These are unit tests rather than recorded ones: what they check is the argument check that runs before any tool or
+server call, and a recorded exchange can't make a model send arguments that break the tool's schema on demand, so a
+`FunctionModel` sends them.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +19,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import DynamicToolset, ExternalToolset
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset
 from pydantic_ai.usage import RunUsage
 
 from .conftest import try_import
@@ -244,6 +249,25 @@ def test_mcp_capability_forwards_validate_args():
 
 
 @pytestmark_mcp
+@pytest.mark.parametrize(
+    'location',
+    [
+        pytest.param({'url': 'https://example.com/mcp'}, id='url'),
+        pytest.param({'url': 'https://example.com/mcp', 'local': True}, id='local-true'),
+        pytest.param({'local': 'https://example.com/mcp'}, id='local-url'),
+    ],
+)
+def test_mcp_capability_forwards_validate_args_to_the_toolset_it_builds(location: dict[str, Any]):
+    """The toolset `MCP` builds from a URL gets `validate_args` too. Building it opens no session."""
+    toolsets: list[AbstractToolset[Any]] = []
+    toolset = MCP(validate_args=True, **location).get_toolset()
+    assert toolset is not None
+    toolset.apply(toolsets.append)
+
+    assert [(type(t), getattr(t, 'validate_args', None)) for t in toolsets] == [(MCPToolset, True)]
+
+
+@pytestmark_mcp
 def test_mcp_validate_args_applies_inside_a_dynamic_toolset():
     calls: list[dict[str, Any]] = []
     toolset = MCPToolset(trusting_server(calls), validate_args=True)
@@ -320,7 +344,7 @@ def test_mcp_validate_args_warns_and_falls_back_for_an_invalid_schema():
 
 
 @pytestmark_mcp
-def test_mcp_validate_args_warns_once_for_a_remote_reference_and_keeps_checking():
+def test_mcp_validate_args_warns_once_for_an_unresolvable_reference_and_keeps_checking():
     calls: list[dict[str, Any]] = []
     schema = {
         'type': 'object',
