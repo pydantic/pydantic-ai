@@ -36,7 +36,9 @@ async def _reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator
     yield 'done'
 
 
-async def _shell(tmp_path: Path, *, trusted: bool = True) -> tuple[SessionRuntime[None, str], Path]:
+async def _shell(
+    tmp_path: Path, *, trusted: bool = True, global_file_paths: list[str] | None = None
+) -> tuple[SessionRuntime[None, str], Path]:
     """A shell on `repo/pkg`, a folder of the repository `repo`; each has its own AGENTS.md."""
     repo = tmp_path / 'repo'
     workspace = repo / 'pkg'
@@ -46,6 +48,8 @@ async def _shell(tmp_path: Path, *, trusted: bool = True) -> tuple[SessionRuntim
     (workspace / 'AGENTS.md').write_text('Rule one.\n')
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', None)
+    if global_file_paths is not None:
+        store.set('repo_context.global_file_paths', global_file_paths)
     # A trusted folder's instruction files go in the instructions; an untrusted one's own is only named, and an
     # ancestor's is sent as the repository's data.
     store.set_workspace_trust(trust_scope(workspace).key, trusted=trusted)
@@ -213,3 +217,25 @@ async def test_unset_codex_home_reads_the_override_in_the_default_folder(tmp_pat
     sent = await _sent_after_first_turn((await _shell(tmp_path))[0])
     assert 'Codex override rule.' in sent
     assert 'Plain codex rule.' not in sent
+
+
+async def test_saved_codex_path_gets_the_override_only_where_codex_reads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved list is used as written, except that the Codex global file gets the override beside it."""
+    codex = Path.home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Saved codex rule.\n')
+    (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    saved = ['~/.codex/AGENTS.md']
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'one', global_file_paths=saved))[0])
+    assert 'Codex override rule.' in sent
+    assert 'Saved codex rule.' not in sent
+
+    # With `CODEX_HOME` elsewhere, the saved `~/.codex/AGENTS.md` isn't the Codex global file, so it's read as written.
+    codex_home = tmp_path / 'codex-home'
+    codex_home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+    sent = await _sent_after_first_turn((await _shell(tmp_path / 'two', global_file_paths=saved))[0])
+    assert 'Saved codex rule.' in sent
+    assert 'Codex override rule.' not in sent

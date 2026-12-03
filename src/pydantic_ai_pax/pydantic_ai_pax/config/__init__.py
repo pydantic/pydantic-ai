@@ -56,6 +56,13 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
+"""Per directory, the first that exists: what Codex and Claude Code read, so a moved session sees the same rules.
+
+Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory
+(https://learn.chatgpt.com/docs/agent-configuration/agents-md). Claude Code reads `./CLAUDE.md` or
+`./.claude/CLAUDE.md` (https://code.claude.com/docs/en/memory).
+"""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',

@@ -15,20 +15,16 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
-from pydantic_ai_pax.config import codex_global_instruction_file, default_global_instruction_files
+from pydantic_ai_pax.config import (
+    INSTRUCTION_FILENAMES,
+    codex_global_instruction_file,
+    default_global_instruction_files,
+)
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 _PATHS = TypeAdapter(list[str])
-
-INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
-"""Per directory, the first that exists: what Codex and Claude Code read, so a moved session sees the same rules.
-
-Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory
-(https://learn.chatgpt.com/docs/agent-configuration/agents-md). Claude Code reads `./CLAUDE.md` or
-`./.claude/CLAUDE.md` (https://code.claude.com/docs/en/memory).
-"""
 
 GLOBAL_FILES_FEATURE = 'repo-context-global-files'
 """Builds without it would reject a saved `global_files`, so they drop the setting instead."""
