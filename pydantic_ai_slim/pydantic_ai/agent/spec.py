@@ -326,7 +326,7 @@ CapabilityArgumentCheck: TypeAlias = 'type[BaseModel] | Callable[[dict[str, Any]
 """What a `CapabilityPolicy` checks a capability's spec arguments with: see `CapabilityPolicy.config`."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class CapabilityPolicy:
     """Which capabilities an agent spec may load, and with which arguments, for the code loading it.
 
@@ -371,37 +371,41 @@ class CapabilityPolicy:
         """
         return cls(allow=['pydantic_ai.capabilities:*'], config={'MCP': _PublicMCPArguments})
 
-    def _admit(self, name: str, target: str) -> None:
-        if self.allow is not None and not any(_target_pattern(pattern).fullmatch(target) for pattern in self.allow):
-            raise UserError(
-                f'Capability {name!r} resolves to `{target}`, which the capability policy does not allow.'
-                f' Allowed: {list(self.allow)}.'
-            )
 
-    def _checked_arguments(self, name: str, cls: type[AbstractCapability[Any]], spec: CapabilitySpec) -> CapabilitySpec:
-        check = self.config.get(name)
-        if check is None:
-            return spec
-        from pydantic_ai.capabilities.abstract import AbstractCapability
+def _admit(policy: CapabilityPolicy, name: str, target: str) -> None:
+    if policy.allow is not None and not any(_target_pattern(pattern).fullmatch(target) for pattern in policy.allow):
+        raise UserError(
+            f'Capability {name!r} resolves to `{target}`, which the capability policy does not allow.'
+            f' Allowed: {list(policy.allow)}.'
+        )
 
-        # The default `from_spec` takes `*args, **kwargs` and passes them to the class, so its parameters are the class's.
-        uses_default = next(c for c in cls.__mro__ if 'from_spec' in c.__dict__) is AbstractCapability
-        if _has_template((spec.args, spec.kwargs)):
-            raise UserError(
-                f'Capability {name!r} has a `{{{{ ... }}}}` template in its arguments, which the capability'
-                ' policy checks: a template renders per run, after the check, so it is not allowed here.'
-            )
-        try:
-            # Arguments the capability doesn't take are refused here, like ones the check refuses.
-            bound = inspect.signature(cls if uses_default else cls.from_spec).bind_partial(*spec.args, **spec.kwargs)
-            arguments = dict(bound.arguments)
-            if isinstance(check, type):
-                checked = check.model_validate(arguments).model_dump(mode='json', exclude_unset=True)
-            else:
-                checked = check(arguments)
-        except (ValueError, TypeError) as e:
-            raise UserError(f'The capability policy does not allow the arguments of capability {name!r}: {e}') from e
-        return CapabilitySpec.model_construct(name=spec.name, arguments=checked)
+
+def _checked_arguments(
+    policy: CapabilityPolicy, name: str, cls: type[AbstractCapability[Any]], spec: CapabilitySpec
+) -> CapabilitySpec:
+    check = policy.config.get(name)
+    if check is None:
+        return spec
+    from pydantic_ai.capabilities.abstract import AbstractCapability
+
+    # The default `from_spec` takes `*args, **kwargs` and passes them to the class, so its parameters are the class's.
+    uses_default = next(c for c in cls.__mro__ if 'from_spec' in c.__dict__) is AbstractCapability
+    if _has_template((spec.args, spec.kwargs)):
+        raise UserError(
+            f'Capability {name!r} has a `{{{{ ... }}}}` template in its arguments, which the capability'
+            ' policy checks: a template renders per run, after the check, so it is not allowed here.'
+        )
+    try:
+        # Arguments the capability doesn't take are refused here, like ones the check refuses.
+        bound = inspect.signature(cls if uses_default else cls.from_spec).bind_partial(*spec.args, **spec.kwargs)
+        arguments = dict(bound.arguments)
+        if isinstance(check, type) and issubclass(check, BaseModel):
+            checked = check.model_validate(arguments).model_dump(mode='json', exclude_unset=True)
+        else:
+            checked = check(arguments)
+    except (ValueError, TypeError) as e:
+        raise UserError(f'The capability policy does not allow the arguments of capability {name!r}: {e}') from e
+    return CapabilitySpec.model_construct(name=spec.name, arguments=checked)
 
 
 @functools.cache
@@ -708,8 +712,8 @@ class CapabilitySpecContext:
         from pydantic_ai._spec import load_from_registry
 
         if self.policy is not None and spec.name in self.registry:
-            self.policy._admit(spec.name, self.registry.target(spec.name))
-            spec = self.policy._checked_arguments(spec.name, self.registry[spec.name], spec)
+            _admit(self.policy, spec.name, self.registry.target(spec.name))
+            spec = _checked_arguments(self.policy, spec.name, self.registry[spec.name], spec)
         return load_from_registry(
             self.registry,
             spec,
