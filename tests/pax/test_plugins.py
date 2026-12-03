@@ -151,6 +151,16 @@ def test_settings_validate_against_plugin_model() -> None:
         host().settings(Options)
 
 
+def test_current_settings_reads_fresh_saved_settings() -> None:
+    plugin = Greeter.from_host(host(greeting='hi'))
+    assert plugin.settings == Options(greeting='hi', loud=False)
+    assert plugin.current_settings() == Options(greeting='hi', loud=False)
+    plugin.host.save_settings(Options(greeting='hey', loud=True))
+    assert plugin.settings == Options(greeting='hi', loud=False)
+    assert plugin.current_settings() == Options(greeting='hey', loud=True)
+    assert Bare.from_host(host()).current_settings() == NoSettings()
+
+
 def test_a_plugin_that_overrides_nothing_contributes_nothing() -> None:
     loaded = load_plugin(Bare, host())
     assert loaded.capabilities == ()

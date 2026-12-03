@@ -21,7 +21,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Thread
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 import logfire
 from anyio import CancelScope, to_thread
@@ -179,16 +179,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        """Tag the identity settings so older builds sharing the database can ignore them."""
-        requires = {
-            'user_tag': ['logfire-user-tag'],
-            'account': ['logfire-user-tag'],
-            'httpx': ['logfire-httpx'],
-            'variables_key': ['logfire-variables-key'],
-        }
-        return cls(host, host.settings(LogfireSettings, requires=requires))
+    # Tag the identity settings so older builds sharing the database can ignore them.
+    requires = {
+        'user_tag': ['logfire-user-tag'],
+        'account': ['logfire-user-tag'],
+        'httpx': ['logfire-httpx'],
+        'variables_key': ['logfire-variables-key'],
+    }
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (self._session_tracing, self.instrumentation)
