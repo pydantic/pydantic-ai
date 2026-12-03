@@ -5,9 +5,11 @@ import os
 import subprocess
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import count
 from pathlib import Path
 from typing import Literal
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -26,6 +28,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, EditFileCallPart, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web import changes as changes_module
 from pydantic_ai_pax.builtin_plugins.web.changes import Changes, ChangeScope, session_changes
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.session import STEERING
 
 from .test_web_sessions import MakeFleet, make_fleet as make_fleet
@@ -485,3 +488,24 @@ def test_changes_route_counts_a_running_turns_writes(make_fleet: MakeFleet, tmp_
             assert [(file['path'], file['status']) for file in files] == [('a.py', 'A')]
     finally:
         fleet.portal.call(release.set)
+
+
+async def test_git_command_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(changes_module, 'native_executable', partial(native_executable, windows=True))
+    run = AsyncMock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b'', stderr=b''))
+    monkeypatch.setattr(changes_module, 'run_process', run)
+    assert await changes_module._run_git(workspace, 'status') == b''  # pyright: ignore[reportPrivateUsage]
+    assert run.call_args.args[0] == [
+        str(native_cli / 'git.exe'),
+        '--no-optional-locks',
+        '-c',
+        'core.quotepath=off',
+        'status',
+    ]
+
+
+async def test_git_scope_without_resolved_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(changes_module, 'native_executable', Mock(side_effect=FileNotFoundError))
+    result = await changes_module._git_changes(tmp_path, scope='uncommitted', diffs=False)  # pyright: ignore[reportPrivateUsage]
+    assert result.note == 'Git is not installed.'

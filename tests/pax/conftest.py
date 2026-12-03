@@ -217,3 +217,20 @@ def vault(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
 def run_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> CliRunner:
     """Run `pax` in this process; see `CliRunner`."""
     return CliRunner(monkeypatch=monkeypatch, capsys=capsys)
+
+
+@pytest.fixture
+def native_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Inert native CLI filenames outside the working directory, never launched by the boundary tests.
+
+    The real resolver's filesystem reads also make async boundary tests enforce off-thread lookup.
+    """
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    installed = tmp_path / 'installed tools'
+    installed.mkdir()
+    for program in ('git', 'gh'):
+        (installed / f'{program}.exe').touch()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('PATH', str(installed))
+    return installed

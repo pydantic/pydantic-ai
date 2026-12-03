@@ -5,11 +5,15 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_pax.runtime import worktrees
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.worktrees import Worktree, open_worktree
 from tests.pax.cli_runner import CliResult, CliRunner
 
@@ -355,3 +359,12 @@ def test_git_made_worktree_is_reopened_and_excluded(repository: Path, monkeypatc
     head = git(repository, 'rev-parse', 'HEAD')
     assert open_worktree(name='loose') == Worktree(path=path, branch='detached HEAD', head=head, created=False)
     assert '.worktrees' not in git(repository, 'status', '--porcelain')
+
+
+def test_git_command_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(worktrees, 'native_executable', partial(native_executable, windows=True))
+    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='', stderr=''))
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert worktrees._git('-C', str(workspace), 'status') == ''  # pyright: ignore[reportPrivateUsage]
+    assert run.call_args.args[0] == [str(native_cli / 'git.exe'), '-C', str(workspace), 'status']

@@ -2,7 +2,9 @@
 
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -11,6 +13,7 @@ from anyio.from_thread import start_blocking_portal
 from pydantic_ai_pax.builtin_plugins.web import files
 from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles, best, list_paths
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
+from pydantic_ai_pax.runtime.processes import native_executable
 
 from .test_web_sessions import Fleet
 
@@ -124,3 +127,26 @@ async def test_a_listing_is_reused_until_it_goes_stale(tmp_path: Path, monkeypat
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py']
     monkeypatch.setattr(files, 'FRESH_FOR', -1)
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py', '@second.py']
+
+
+async def test_git_listing_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(files, 'native_executable', partial(native_executable, windows=True))
+    run = AsyncMock(side_effect=FileNotFoundError)
+    monkeypatch.setattr(files.anyio, 'open_process', run)
+    assert await files._git_files(workspace) is None  # pyright: ignore[reportPrivateUsage]
+    assert run.call_args.args[0] == [
+        str(native_cli / 'git.exe'),
+        '-C',
+        str(workspace),
+        'ls-files',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '-z',
+    ]
+
+
+async def test_listing_without_resolved_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(files, 'native_executable', Mock(side_effect=FileNotFoundError))
+    assert await files._git_files(tmp_path) is None  # pyright: ignore[reportPrivateUsage]

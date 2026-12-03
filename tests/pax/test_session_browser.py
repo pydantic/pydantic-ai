@@ -3,24 +3,29 @@
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from io import StringIO
 from itertools import chain, count, repeat
 from pathlib import Path, PurePath
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID, uuid4, uuid5
 
 import pytest
 from termflow.ansi.utils import visible_length
 from termflow.tui.keys import Key
 
+import pydantic_ai_pax.runtime.project_identity as identity_module
 import pydantic_ai_pax.ui.menus.session_browser as module
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, GitCheckout
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.project_identity import (
     MISSING,
     ProjectIdentity,
     git_checkout,
     placements,
     project_identity,
+    worktree_roots,
 )
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser, date_label, plain
 
@@ -740,3 +745,40 @@ def test_sources_filter_and_idle_worktrees_fold(tmp_path: Path) -> None:
         (key, widget.identity(str(feature)).root),
         (key, module.OLDER),
     ]
+
+
+def test_identity_uses_resolved_git(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    executable = str(native_cli / 'git.exe')
+    monkeypatch.setattr(identity_module, 'native_executable', partial(native_executable, windows=True))
+    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=str(workspace), stderr=''))
+    monkeypatch.setattr(subprocess, 'run', run)
+    project_identity(str(workspace))
+    assert [call.args[0] for call in run.call_args_list] == [
+        [executable, '-C', str(workspace), 'rev-parse', '--path-format=absolute', '--show-toplevel'],
+        [executable, '-C', str(workspace), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+        [executable, '-C', str(workspace), 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+    ]
+
+
+def test_worktree_listing_uses_resolved_git(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(identity_module, 'native_executable', partial(native_executable, windows=True))
+    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='', stderr=''))
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert worktree_roots(ProjectIdentity(key='repository', name='repo', root=str(workspace))) == []
+    assert run.call_args.args[0] == [
+        str(native_cli / 'git.exe'),
+        '-C',
+        str(workspace),
+        'worktree',
+        'list',
+        '--porcelain',
+        '-z',
+    ]
+
+
+def test_identity_without_resolved_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(identity_module, 'native_executable', Mock(side_effect=FileNotFoundError))
+    assert project_identity(str(tmp_path)) == ProjectIdentity(key=str(tmp_path), name=tmp_path.name, root=str(tmp_path))
+    assert worktree_roots(ProjectIdentity(key='repository', name='repo', root=str(tmp_path))) == []

@@ -103,8 +103,6 @@ async def _run(
     the output reaches Git again unchanged; otherwise they are replaced, for text a person or model reads.
     """
     try:
-        if args[0] == 'git':
-            args = (await to_thread.run_sync(native_executable, 'git'), *args[1:])
         with anyio.fail_after(timeout):
             result = await anyio.run_process(
                 list(args),
@@ -149,13 +147,25 @@ def _git_environment() -> dict[str, str]:
     return environment
 
 
+async def _git_executable(workspace: Path) -> str:
+    """Resolve Git and report unavailable workspaces or missing installations."""
+    try:
+        return await to_thread.run_sync(native_executable, 'git')
+    except OSError as exc:
+        if not await to_thread.run_sync(workspace.is_dir):
+            raise LookupError(f'{workspace} no longer exists.') from None
+        if isinstance(exc, FileNotFoundError):
+            raise GitError('git is not installed.') from None
+        raise
+
+
 async def _git(
     workspace: Path, *args: str, timeout: float = GIT_TIMEOUT, input: bytes | None = None, exact: bool = False
 ) -> str:
     """`git ARGS` in `workspace`, its output; `GitError` with what it printed when it fails."""
     ran = await _run(
         workspace,
-        'git',
+        await _git_executable(workspace),
         '--literal-pathspecs',
         *args,
         timeout=timeout,
@@ -170,7 +180,7 @@ async def _git(
 
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
-    ran = await _run(workspace, 'git', *args, env=_git_environment())
+    ran = await _run(workspace, await _git_executable(workspace), *args, env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 

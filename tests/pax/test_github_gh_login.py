@@ -5,6 +5,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -16,7 +17,7 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
-from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax import DEFAULT_PLUGINS, gh_cli
 from pydantic_ai_pax.builtin_plugins.github import SETUP
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -314,3 +315,21 @@ async def test_a_stalled_check_after_sign_in_is_reported(
         'gh auth token did not answer within 0.5 seconds.',
     ]
     assert shell.login() == 'key'
+
+
+@pytest.mark.parametrize('installed', [False, True])
+def test_windows_gh_command_uses_native_resolution(
+    native_cli: Path, monkeypatch: pytest.MonkeyPatch, installed: bool
+) -> None:
+    executable = native_cli / 'gh.exe'
+    if not installed:
+        executable.unlink()
+    assert gh_command(windows=True) == ([str(executable)] if installed else None)
+
+
+@pytest.mark.parametrize('found', [None, '/installed tools/gh'])
+def test_posix_gh_command_preserves_which(found: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    which = Mock(return_value=found)
+    monkeypatch.setattr(gh_cli.shutil, 'which', which)
+    assert gh_command(windows=False) == (None if found is None else [found])
+    which.assert_called_once_with('gh')

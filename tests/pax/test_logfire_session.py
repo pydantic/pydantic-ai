@@ -6,7 +6,9 @@ import json
 import os
 import subprocess
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -32,6 +34,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnEnd, TurnStart
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.session import Session, current_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui import telemetry
@@ -518,3 +521,19 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
         monkeypatch.setattr(logfire_session, 'move_on_after', process_timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
     assert timeout_scope.cancel_called is (unavailable == 'timeout')
+
+
+async def test_git_email_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(logfire_session, 'native_executable', partial(native_executable, windows=True))
+    run = AsyncMock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b'ada@example.com', stderr=b'')
+    )
+    monkeypatch.setattr(logfire_session, 'run_process', run)
+    assert await logfire_session.git_email(cwd=workspace) == 'ada@example.com'
+    assert run.call_args.args[0] == [str(native_cli / 'git.exe'), 'config', '--get', 'user.email']
+
+
+async def test_git_email_without_resolved_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(logfire_session, 'native_executable', Mock(side_effect=FileNotFoundError))
+    assert await logfire_session.git_email(cwd=tmp_path) is None

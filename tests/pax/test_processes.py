@@ -1,11 +1,16 @@
-"""Platform-specific process-tree cleanup; real Git descendants are tested in test_plugin_git."""
+"""Native executable selection and platform-specific process-tree cleanup."""
 
 import asyncio
+import os
 import signal
 import subprocess
+from pathlib import Path
+from typing import Literal
+from unittest.mock import Mock
 
 import pytest
 
+from pydantic_ai_pax.runtime import processes
 from pydantic_ai_pax.runtime.processes import kill_process_tree
 
 
@@ -78,3 +83,65 @@ async def test_windows_process_tree(
     monkeypatch.setattr('pydantic_ai_pax.runtime.processes.asyncio.create_subprocess_exec', taskkill)
     await kill_process_tree(StubTransport(process) if as_transport else process)
     assert process.killed is (outcome != 'success')
+
+
+@pytest.mark.parametrize('program', ['git', 'gh'])
+def test_windows_native_executable_uses_absolute_path_directories(
+    program: Literal['git', 'gh'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    trusted = tmp_path / 'installed tools'
+    trusted.mkdir()
+    later = tmp_path / 'later'
+    later.mkdir()
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    not_directory = tmp_path / 'file'
+    not_directory.touch()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv(
+        'PATH',
+        os.pathsep.join(
+            ('', '.', str(workspace), 'relative', str(not_directory), str(empty), str(trusted), str(later))
+        ),
+    )
+    # These are path-selection fixtures only, never executable files.
+    candidates = {workspace / f'{program}.exe', trusted / f'{program}.exe', later / f'{program}.exe'}
+
+    def is_candidate(path: Path) -> bool:
+        return path in candidates
+
+    monkeypatch.setattr(Path, 'is_file', is_candidate)
+    assert processes.native_executable(program, windows=True) == str(trusted / f'{program}.exe')
+
+
+@pytest.mark.parametrize('program', ['git', 'gh'])
+def test_windows_native_executable_requires_an_allowed_path(
+    program: Literal['git', 'gh'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(tmp_path), 'relative')))
+    with pytest.raises(FileNotFoundError, match=f'{program}.exe was not found'):
+        processes.native_executable(program, windows=True)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='directory symlinks require privileges on Windows')
+def test_windows_native_executable_excludes_directory_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    alias = tmp_path / 'alias'
+    alias.symlink_to(workspace, target_is_directory=True)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('PATH', str(alias))
+    # Model a native executable without creating or running one.
+    is_file = Mock(return_value=True)
+    monkeypatch.setattr(Path, 'is_file', is_file)
+    with pytest.raises(FileNotFoundError):
+        processes.native_executable('git', windows=True)
+    is_file.assert_not_called()
+
+
+@pytest.mark.parametrize('program', ['git', 'gh'])
+def test_posix_native_executable_preserves_path_lookup(program: Literal['git', 'gh']) -> None:
+    assert processes.native_executable(program, windows=False) == program

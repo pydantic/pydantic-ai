@@ -20,11 +20,13 @@ import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -84,6 +86,8 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.e2b import E2BProvider
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     SandboxBackend,
     Snapshot,
+    _git as seed_git,  # pyright: ignore[reportPrivateUsage]
+    _present,  # pyright: ignore[reportPrivateUsage]
     clone_script,
     github_clone_url,
     seed,
@@ -103,6 +107,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
 )
 from pydantic_ai_pax.runtime.imported_history import imported_kind
+from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
@@ -2999,3 +3004,35 @@ async def test_provider_reopen_desktop_wiring(
     # Only these can't add a desktop to a running sandbox, so `/computer-use on` asks for a new one.
     assert prov.desktop_at_create is (prov.name in {'e2b', 'modal', 'local boxlite'}), prov.name
     await prov.close(backend)
+
+
+def test_seed_git_command_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(
+        sys.modules['pydantic_ai_pax.builtin_plugins.sandbox.seed'],
+        'native_executable',
+        partial(native_executable, windows=True),
+    )
+    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='', stderr=''))
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert seed_git(workspace, 'status') == ''
+    assert run.call_args.args[0] == [str(native_cli / 'git.exe'), '-C', str(workspace), 'status']
+
+
+def test_seed_object_check_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = native_cli.parent / 'workspace'
+    monkeypatch.setattr(
+        sys.modules['pydantic_ai_pax.builtin_plugins.sandbox.seed'],
+        'native_executable',
+        partial(native_executable, windows=True),
+    )
+    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='abc commit\n', stderr=''))
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert _present(workspace, ['abc']) == ['abc']
+    assert run.call_args.args[0] == [
+        str(native_cli / 'git.exe'),
+        '-C',
+        str(workspace),
+        'cat-file',
+        '--batch-check=%(objectname) %(objecttype)',
+    ]
