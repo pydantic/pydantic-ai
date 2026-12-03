@@ -23,7 +23,7 @@ from pydantic_ai._capability_loads import (
 )
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
-from pydantic_ai._utils import is_str_dict, is_str_mapping
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import (
@@ -49,10 +49,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
+from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
-from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
@@ -102,6 +103,7 @@ from pydantic_ai_harness.compaction._summary import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
     from pydantic_ai.realtime import RealtimeModelSettings
@@ -701,9 +703,11 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     These merge over defaults carried by `model`, allowing the summary call to use a
     policy that differs from the running agent without mutating the model. When `model` is
-    `None`, they also merge over the settings of the request being compacted (excluding
-    run-only settings such as `max_tokens`, `stop_sequences`, server-side conversation IDs,
-    and tools), so that a setting like `openai_store=False` applies to the summary call too.
+    `None`, they also merge over allowlisted data-handling, safety, metadata, residency, and
+    transport settings from the request being compacted (such as `openai_store=False`,
+    `xai_store_messages`, `anthropic_inference_geo`, `extra_headers`, and timeouts), scoped
+    to the originating model. Output-shaping, reasoning, tool, and server-side conversation
+    settings are not inherited.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -1174,74 +1178,73 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         return await write_summary(self, messages, ctx, previous_summary=previous_summary)
 
 
-# Run settings that bind a request to the outer conversation, shape its reply length or format,
-# or configure tools. None of them belong on a standalone text summary call.
-_NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+# Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
+# attribution/metadata, residency/routing, and transport settings. Output-shaping, reasoning,
+# tool, and server-side conversation settings stay scoped to the outer run.
+_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
-        # Output length/format limits belong to the run's reply, not the summary.
-        'max_tokens',
-        'stop_sequences',
-        'openai_prediction',
-        'google_interactions_response_format',
-        'google_interactions_generation_config',
-        # Server-side conversation state and caches belong to the outer run.
-        'openai_conversation_id',
-        'openai_previous_response_id',
-        'xai_previous_response_id',
-        'anthropic_previous_message_id',
-        'anthropic_container',
-        'anthropic_task_budget',
-        'anthropic_context_management',
-        'openai_context_management',
-        'google_cached_content',
-        'bedrock_prompt_variables',
-        # The summary agent has no outer tools (`tool_choice` is handled separately below).
-        'parallel_tool_calls',
-        'openai_native_tools',
-        'google_interactions_native_tools',
+        # Storage opt-outs and provider data-handling policy.
+        'openai_store',
+        'xai_store_messages',
+        'openrouter_provider',
+        # User/safety identifiers, moderation, and audit metadata/labels.
+        'openai_user',
+        'openai_safety_identifier',
+        'openai_moderation',
+        'xai_user',
+        'anthropic_metadata',
+        'google_labels',
+        'bedrock_request_metadata',
+        # Data residency, safety settings, guardrails, and regional routing.
+        'anthropic_inference_geo',
+        'bedrock_guardrail_config',
+        'bedrock_inference_profile',
+        'google_safety_settings',
+        'google_model_armor_config',
+        'google_interactions_safety_settings',
+        # Transport and resilience.
+        'extra_headers',
+        'timeout',
+        'request_timeout',
+        'first_event_timeout',
+        'max_retries',
     }
 )
-
-# Provider-level tool keys stripped from a copied `extra_body` before inheriting it on a summary request.
-_NON_INHERITED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
-    {
-        'tools',
-        'tool_choice',
-        'tool_config',
-        'parallel_tool_calls',
-        'functions',
-        'function_call',
-    }
-)
-
-
-def _is_tools_off_choice(tool_choice: object) -> bool:
-    return tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools)
 
 
 def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
-    """Copy the run's settings for a summary written with the run's model, dropping run-only settings."""
+    """Copy allowlisted data-handling and transport settings from the run for a `model=None` summary."""
     if not ctx_settings:
         return None
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
-    inherited: dict[str, object] = {
-        k: v for k, v in raw.items() if k not in _NON_INHERITED_SUMMARY_SETTINGS and k != 'tool_choice'
-    }
-    # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
-    # Normalize any tools-off choice to `'none'` (static `[]` is rejected by `Agent._prepare_run`), so native tools
-    # configured on `model.settings` stay off too.
-    if _is_tools_off_choice(raw.get('tool_choice')):
-        inherited['tool_choice'] = 'none'
-    # Strip raw provider-level tool configuration from a copied `extra_body` while keeping data-handling fields.
-    if is_str_mapping(extra_body := inherited.get('extra_body')):
-        filtered_extra_body = {k: v for k, v in extra_body.items() if k not in _NON_INHERITED_EXTRA_BODY_KEYS}
-        if filtered_extra_body:
-            inherited['extra_body'] = filtered_extra_body
-        else:
-            inherited.pop('extra_body', None)
-    # Every key comes from `ctx_settings` (a `ModelSettings` mapping), with only valid `tool_choice`/`extra_body` updates.
+    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
+    # Every key comes from `ctx_settings` (a `ModelSettings` mapping).
     return cast('ModelSettings', inherited) or None
+
+
+def _resolve_summary_model_settings(
+    model: Model[Any] | str,
+    inherited_settings: ModelSettings | None,
+    summarizer_settings: ModelSettings | None,
+) -> AgentModelSettings[None] | None:
+    """Build `model_settings` for the summary agent, scoping inherited run settings to *model*."""
+    if inherited_settings is None or isinstance(model, str):
+        return summarizer_settings
+    origin = unwrap_model(model)
+    merged_for_origin = merge_model_settings(inherited_settings, summarizer_settings)
+    assert merged_for_origin is not None
+    fallback_settings = summarizer_settings or ModelSettings()
+
+    def _for_model(summary_ctx: RunContext[None]) -> ModelSettings:
+        # Scope inherited settings to the originating model so a summary fallback capability
+        # (such as `ModelFallback`) does not send the primary model's settings or headers to a fallback model.
+        # The summary agent always runs on a request-response `Model`, never a realtime model.
+        if unwrap_model(cast('Model[Any]', summary_ctx.model)) is origin:
+            return merged_for_origin
+        return fallback_settings
+
+    return _for_model
 
 
 async def write_summary(
@@ -1283,11 +1286,12 @@ async def write_summary(
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
     inherited_settings = _inherit_run_model_settings(ctx.model_settings) if summarizer.model is None else None
-    model_settings = merge_model_settings(inherited_settings, summarizer.model_settings)
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
+    summary_model = cast('Model[Any] | str', model)
+    model_settings = _resolve_summary_model_settings(summary_model, inherited_settings, summarizer.model_settings)
     agent: Agent[None, str] = Agent(
-        cast('Model[Any] | str', model),
+        summary_model,
         name='summarizing_compaction',
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),

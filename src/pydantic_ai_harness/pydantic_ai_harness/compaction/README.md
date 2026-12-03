@@ -560,10 +560,11 @@ compacted to `target_tokens` (or `target_fraction`), by default half the trigger
    and with one it is summarized while it fits `summary_input_tokens` and kept verbatim otherwise.
 
 The `summarizer` is a `SummarizingCompaction` used for its model, prompts and settings; its trigger
-and `keep_*` fields are ignored, so it needs no trigger. With its
-`incremental=True` (the default) the earlier summary is updated; with `incremental=False` it is
-re-summarized with the steps. `receipts=True` adds a [receipt](#compaction-receipts) when steps were
-summarized or dropped.
+and `keep_*` fields are ignored, so it needs no trigger. When the `summarizer` has `model=None`, its
+summary call inherits the same allowlisted data-handling and transport settings from the request
+being compacted as `SummarizingCompaction`. With its `incremental=True` (the default) the earlier
+summary is updated; with `incremental=False` it is re-summarized with the steps. `receipts=True`
+adds a [receipt](#compaction-receipts) when steps were summarized or dropped.
 
 Up to `judge_concurrency` (default 8) judge requests run at once. Judgements are remembered on the
 instance by task and step content, so a later compaction with the same task judges only new steps.
@@ -898,13 +899,21 @@ summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackComp
 `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the
 parent run's limits.
 
-With `model=None`, the summary request inherits the model settings of the request being
-compacted, such as `openai_store=False`, excluding run-only settings such as `max_tokens`,
-`stop_sequences`, server-side conversation IDs, and tools (while keeping a tools-off
-`tool_choice`). A summarizer with its own `model` doesn't, since those settings are meant for the
-run's model. `model_settings` merges over the inherited settings and the summary model's defaults
-without mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to
-the summary agent; the outer agent's capabilities do not run on the summary call.
+With `model=None`, the summary request inherits allowlisted data-handling, safety, metadata,
+residency, and transport settings from the request being compacted (storage opt-outs such as
+`openai_store`, `xai_store_messages`, and `openrouter_provider`; identifiers and metadata such as
+`openai_user`, `openai_safety_identifier`, `openai_moderation`, `xai_user`, `anthropic_metadata`,
+`google_labels`, and `bedrock_request_metadata`; residency, routing, and guardrails such as
+`anthropic_inference_geo`, `bedrock_guardrail_config`, `bedrock_inference_profile`,
+`google_safety_settings`, `google_model_armor_config`, and `google_interactions_safety_settings`;
+and transport settings `extra_headers`, `timeout`, `request_timeout`, `first_event_timeout`, and
+`max_retries`), scoped to the originating model so a summary fallback capability such as
+`ModelFallback` does not receive them. Output-shaping, reasoning, tool, `extra_body`, and
+server-side conversation settings are not inherited. A summarizer with its own `model` inherits
+nothing, since those settings are meant for the run's model. `model_settings` merges over the
+inherited settings and the summary model's defaults without mutating the model or the dictionary.
+`summarization_capabilities` attaches capabilities to the summary agent; the outer agent's
+capabilities do not run on the summary call.
 
 The summary request is non-streaming unless `event_stream_handler` is set. Pass a handler to watch
 the summary being written, or `drain_summary_events` to stream without handling events, for a
