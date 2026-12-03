@@ -6,6 +6,7 @@ from functools import partial
 from types import TracebackType
 from typing import overload
 
+import anyio
 from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
@@ -190,9 +191,11 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
     ) -> bool | None:
         if self._entered_count == 0:
             return
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._client_factory is not None:
-                # Close the client this provider built, but never one that was passed in.
-                await self._client.close()
-                self._client_closed = True
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the client.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._client_factory is not None:
+                    # Close the client this provider built, but never one that was passed in.
+                    await self._client.close()
+                    self._client_closed = True

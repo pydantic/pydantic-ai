@@ -33,7 +33,7 @@ DeepSeekModelName = Literal[
 
 
 class DeepSeekModelProfile(OpenAIModelProfile, total=False):
-    """Profile for models used with [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel].
+    """Profile for models used with [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel].
 
     ALL FIELDS MUST BE `deepseek_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
     """
@@ -41,7 +41,8 @@ class DeepSeekModelProfile(OpenAIModelProfile, total=False):
     deepseek_supports_web_tools: bool
     """Whether the model runs DeepSeek's server-side `deepseek_web_search` and `deepseek_read_url` tools. Default: `False`.
 
-    When set, [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] sends
+    When set, [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] and
+    [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] send
     [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] and [`WebFetchTool`][pydantic_ai.native_tools.WebFetchTool]
     as these tools. See [DeepSeek's web tools guide](https://api-docs.deepseek.com/guides/web_tools/).
     """
