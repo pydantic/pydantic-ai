@@ -384,7 +384,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Extract deferred tool results from Vercel AI messages with approval responses.
 
         A `toolCallId` with more than one `approval-responded` part is accepted when every part maps to
-        the same approval.
+        the same approval. An `approval-responded` part whose message also holds an output part for the
+        same `toolCallId` is skipped, since that call is already answered.
 
         Raises `UserError` for a `toolCallId` whose `approval-responded` parts map to different
         approvals, since no single answer can be taken from them. It is resolved inside the run stream
