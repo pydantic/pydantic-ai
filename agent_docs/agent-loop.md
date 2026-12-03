@@ -66,7 +66,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 ### Cancellation, teardown and history
 
 - Cancellation always cancels, and never discards completed work: completed sibling tool returns are recorded in an `interrupted` request before the error propagates, under every strategy. (#6460, #10049, #14324)
-- External cancellation stays `CancelledError`; first-party `cancel()` raises `RunCancelled` with a frozen copy of the messages, classified once at the outer edge of `_PreparedAgentRun.open()`. `wrap_run` / `on_run_error` may observe a cancel but never recover it. (Douwe 2026-07-24, #9394, #9605, #9709) The bookkeeping is in [Cancellation Internals](pydantic-ai-slim.md#cancellation-internals).
+- External cancellation stays `CancelledError`; first-party `cancel()` raises `RunCancelled` with a frozen copy of the messages, classified once at the outer edge of the run: `_PreparedAgentRun.open()` for an agent run, `_RealtimeRunEdge.translate_cancellation()` for a realtime session. `wrap_run` / `on_run_error` may observe a cancel but never recover it. (#9394, #9605, #9709) The bookkeeping is in [Cancellation Internals](pydantic-ai-slim.md#cancellation-internals).
 - Tool results that finish in the same wakeup are emitted in call order, so durable replays match. (#12675)
 - A failed or cancelled run releases `deps` by reference count. (#11255, #15813; remaining paths in #12256)
 - The loop never mutates the caller's `message_history`; when a capability rewrites history mid-run, `result.conversation` still holds everything the run appended. (#9627, #13211)
@@ -116,7 +116,7 @@ A reviewer of a PR that touches the area verifies:
 
 - New public run surface: a run method, a `run()` / `iter()` keyword argument, a field on `AgentRun`, `AgentRunResult`, `StreamedRunResult` or `RunContext`, a new exception class, or a new `end_strategy`.
 - A change to a default: `end_strategy`, retry counts, `UsageLimits`, output mode resolution.
-- How the run-wide output budget and output-tool failures combine (#16167): don't build on the current interaction until it's decided.
+- How the run-wide output budget and output-tool failures combine (#16167): don't build on how they interact today.
 - A new way to end a run (another pause type) or a new kind of retry.
 - Any change to what counts as a request or to how usage is attributed.
 - A new run-boundary engine (a durable runtime, a realtime session) that drives the graph itself.
