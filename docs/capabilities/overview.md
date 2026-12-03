@@ -155,10 +155,11 @@ What the agent knows and remembers, loaded when relevant instead of carried in e
 | [Memory](https://pydantic.dev/docs/ai/harness/memory/) | Harness | A persistent, namespaced notebook: bounded prompt injection, on-demand search; in-memory/file/Postgres stores |
 | [Pixeltable](https://pydantic.dev/docs/ai/harness/pixeltable/) | Harness | Query and search allowed Pixeltable tables; persist the memory notebook in Pixeltable |
 | [Conversation Search](https://pydantic.dev/docs/ai/harness/conversation-search/) | Harness | BM25 search over stored history, including turns compaction dropped |
+| [Work Log](https://pydantic.dev/docs/ai/harness/work-log/) | Harness | Every tool call with its full result, including calls inside Code Mode, in a log the model searches and reads back |
 | [Skills](https://pydantic.dev/docs/ai/harness/skills/) | Harness | Load [Agent Skill](on-demand.md) (`SKILL.md`) instructions on demand |
 | [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/) | Harness | Start runs oriented: `AGENTS.md`/`CLAUDE.md` + repository structure |
 | [Pydantic AI Docs](https://pydantic.dev/docs/ai/harness/pydantic-ai-docs/) | Harness | On-demand Pydantic AI documentation lookup |
-| [Current Time](https://pydantic.dev/docs/ai/harness/current-time/) | Harness | Today's date, or the current hour, in a time zone you pick, without breaking the prompt cache |
+| [Announce Current Time](https://pydantic.dev/docs/ai/harness/announce-current-time/) | Harness | Today's date, or the current hour, in a time zone you pick, without breaking the prompt cache |
 
 ### Control & safety {#control-safety}
 
@@ -196,7 +197,7 @@ Outside the loop: how runs persist, survive failures, and get observed and confi
 
 | Capability | Package | What it does |
 |---|---|---|
-| [Durable execution](../durable_execution/overview.md) | Core | Runs that survive restarts and failures on [Temporal](../durable_execution/temporal.md), [DBOS](../durable_execution/dbos.md), or [Prefect](../durable_execution/prefect.md), with [Restate](../durable_execution/restate.md) and [Airflow](../durable_execution/airflow.md) integrations |
+| [Durable execution](../durable_execution/overview.md) | Core | Runs that survive restarts and failures on [Temporal](../durable_execution/temporal.md), [DBOS](../durable_execution/dbos.md), or [Prefect](../durable_execution/prefect.md), with [Restate](../durable_execution/restate.md), [Hatchet](../durable_execution/hatchet.md) and [Airflow](../durable_execution/airflow.md) integrations |
 | [AWS Lambda durability](https://pydantic.dev/docs/ai/harness/aws-lambda/) | Harness | Checkpoint model requests and tool calls into AWS Lambda durable function steps |
 | [Absurd durability](https://pydantic.dev/docs/ai/harness/absurd/) | Harness | Checkpoint model requests, MCP calls, and tool calls into Absurd steps on PostgreSQL |
 | [pgtask durability](https://pydantic.dev/docs/ai/harness/pgtask/) | Harness | Checkpoint model requests, MCP calls, and tool calls into pgtask steps on PostgreSQL |
@@ -507,6 +508,22 @@ WebSearch(max_uses=5)
 
 # Only fetch example.com — enforced locally when native is unavailable or can't apply the filter
 WebFetch(allowed_domains=['example.com'], local=True)
+```
+
+### Restrictions and `native=` {#restrictions-and-native}
+
+Some capability fields restrict what the native tool may do: `allowed_domains`, `blocked_domains` and `max_uses` on `WebSearch` and `WebFetch`, `external_web_access=False` on `WebSearch`, `allowed_x_handles` and `excluded_x_handles` on `XSearch`, and `allowed_tools` on `MCP`. A native tool you pass as `native=` carries its own configuration, so a restriction you set on the capability has to be set to the same value on that tool. Otherwise the capability raises a [`UserError`][pydantic_ai.exceptions.UserError]: at construction for an instance, and when it's resolved for a callable. Two capabilities merged into one are checked the same way, and also raise when a later one that leaves `native=True` replaces an instance whose restriction the merged capability doesn't set to the same value. So does a `dataclasses.replace` copy whose restriction you change: pass `native=True` to `replace` to rebuild the native tool.
+
+```python {title="restrictions_and_native.py"}
+from pydantic_ai.capabilities import WebFetch
+from pydantic_ai.native_tools import WebFetchTool
+
+# The native tool applies the filter, or is left out on models that can't; the bundled fetch tool applies it too
+WebFetch(
+    native=WebFetchTool(allowed_domains=['example.com'], optional=True),
+    allowed_domains=['example.com'],
+    local=True,
+)
 ```
 
 ### Building your own

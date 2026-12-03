@@ -8,6 +8,8 @@ Use DeepSeek through its Chat Completions or Responses API. The `deepseek:` pref
 
 Use `deepseek-flash` for the current Flash model. DeepSeek also accepts the legacy `deepseek-v4-flash` name and [serves it with the current Flash model](https://api-docs.deepseek.com/quick_start/pricing/).
 
+To choose between DeepSeek's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=deepseek). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 Install Pydantic AI with the OpenAI SDK used by this integration:
@@ -116,7 +118,7 @@ DeepSeek [documents](https://api-docs.deepseek.com/guides/responses_api) which p
 
 - The API is stateless, so [`openai_conversation_id`](openai.md#using-durable-conversations), [background mode](openai.md#background-mode) and [message compaction](openai.md#message-compaction) are unavailable. Pass [message history](../message-history.md) back on each run instead.
 - Leave [`openai_previous_response_id`](openai.md#referencing-earlier-responses) unset. Setting it makes Pydantic AI drop the earlier turns it assumes the server already holds, and DeepSeek stores nothing, so the model silently loses the conversation instead of erroring.
-- [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] works with `deepseek-v4-pro` and is ignored with `deepseek-flash`. DeepSeek ignores the other [native tools](../native-tools.md) instead of reporting an error.
+- With `OpenAIResponsesModel`, [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] works with `deepseek-v4-pro` and is ignored with `deepseek-flash`. DeepSeek ignores the other [native tools](../native-tools.md) instead of reporting an error. For search and URL reading with `deepseek-flash`, use [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel], as [Native web tools](#native-web-tools) describes.
 - Image and document inputs are replaced with placeholder text rather than rejected.
 - Reasoning is configured with `openai_reasoning_effort` (or the unified [`thinking`](../capabilities/thinking.md) setting); `openai_reasoning_summary` is accepted but produces no summary.
 - [`NativeOutput`][pydantic_ai.output.NativeOutput] is available here but not on Chat Completions: DeepSeek honors a strict JSON Schema on the Responses API, while its Chat Completions endpoint rejects one with `This response_format type is unavailable now`.
@@ -124,3 +126,30 @@ DeepSeek [documents](https://api-docs.deepseek.com/guides/responses_api) which p
 The one difference Pydantic AI handles for you: DeepSeek merges each function call into its adjacent assistant message. Replaying a turn that interleaves calls with thinking or text would therefore create separate messages with unanswered calls, which DeepSeek rejects with `No tool output found for tool call ...`. Pydantic AI moves the calls after the other items when building the request. This reorders only the request; your [message history](../message-history.md) is unchanged.
 
 Reordering applies only when every function call has a result and the turn contains no provider-owned native tool or compaction items. DeepSeek rejects unresolved calls in any order, while provider-owned items are left unchanged. Set [`OpenAIModelProfile.openai_responses_supports_interleaved_function_calls`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_supports_interleaved_function_calls] on your own profile if you serve DeepSeek's Responses shape from another endpoint, or to turn the reordering off.
+
+## Native web tools
+
+DeepSeek runs two server-side [web tools](https://api-docs.deepseek.com/guides/web_tools/) on `deepseek-flash`. Use [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] over Chat Completions or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] over the Responses API, where [`WebSearch()`][pydantic_ai.capabilities.WebSearch] declares `deepseek_web_search` and [`WebFetch()`][pydantic_ai.capabilities.WebFetch] declares `deepseek_read_url`. With other models they behave like [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] and [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel]. The `deepseek:` prefix keeps selecting `OpenAIChatModel`, which doesn't send these tools.
+
+The model chooses when to search or read a link. URL reading only considers [links in the last user message](https://api-docs.deepseek.com/guides/web_tools/#read-links). With thinking enabled, web search runs as [deep thinking search](https://api-docs.deepseek.com/guides/web_tools/#search-while-thinking), opening and searching pages over several steps, and a request that also declares URL reading doesn't read links separately.
+
+The tools take no domain filters or use limits, so a [restricting parameter](../native-tools.md#restricting-parameters) makes the tool unsupported. Keep the complete message history: DeepSeek signs each page it reads, and sending the signature back restores the page in later turns, including turns with the web tools off. Use either of the two classes for those turns too; a conversation can switch from one to the other. The streams of the [UI adapters](../ui/overview.md) don't carry the signature to the client, so there [keep the history on the server](../ui/overview.md#keeping-the-history-on-the-server).
+
+DeepSeek rejects any response format but text alongside these tools, so use plain text or [`ToolOutput`][pydantic_ai.output.ToolOutput] output, and leave `openai_top_logprobs` unset. When the agent also has function tools or uses `ToolOutput`, `WebSearch()` needs [thinking](#structured-output-and-thinking) on, which is the default: with thinking off, DeepSeek rejects the request with a 400 error. `WebFetch()` doesn't have this limit.
+
+DeepSeek [designed these tools for conversations](https://api-docs.deepseek.com/guides/web_tools/) rather than agents. Beside function tools, it can answer without searching or reading the link, with no error. For an agent with function tools, use local ones instead, such as `WebSearch(native=False, local='duckduckgo')` and `WebFetch(native=False, local=True)`.
+
+On Chat Completions, DeepSeek also rejects [strict tool definitions](../tools-advanced.md#strict-mode) and `openai_logprobs` alongside these tools. `DeepSeekChatModel` sends your tools without `strict`; leave `openai_logprobs` unset. A [`tool_choice`](../tools-advanced.md#tool-choice) that names one function tool is sent as `required` with only that tool declared, as DeepSeek rejects a named choice there too.
+
+[`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] holds DeepSeek's non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek [doesn't bill](https://api-docs.deepseek.com/quick_start/pricing/) these calls, so `web_searches` stays unset.
+
+```python {title="deepseek_web_fetch.py" test="skip" gateway_toggle="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import WebFetch
+from pydantic_ai.models.deepseek import DeepSeekChatModel
+
+model = DeepSeekChatModel('deepseek-flash')
+agent = Agent(model, capabilities=[WebFetch()])
+result = agent.run_sync('Read https://example.com and summarize the page.')
+print(result.output)
+```

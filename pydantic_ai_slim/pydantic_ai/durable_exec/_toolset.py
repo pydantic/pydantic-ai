@@ -28,7 +28,7 @@ from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperTo
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
-from pydantic_ai._enqueue import EnqueueGuard
+from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
@@ -40,7 +40,14 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
-from pydantic_ai.messages import InstructionPart, ToolReturn, ToolReturnContent, _RecordsContentFiles  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import (
+    _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
+    InstructionPart,
+    ToolReturn,
+    ToolReturnContent,
+    UserContent,
+    _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
@@ -375,15 +382,20 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
         await result
 
 
+@dataclass(kw_only=True)
+class _CarriesSideEffects:
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
+
+
 @dataclass
-class _ApprovalRequired:
+class _ApprovalRequired(_CarriesSideEffects):
     metadata: dict[str, Any] | None = None
     _: KW_ONLY
     kind: Literal['approval_required'] = 'approval_required'
 
 
 @dataclass
-class _CallDeferred:
+class _CallDeferred(_CarriesSideEffects):
     metadata: dict[str, Any] | None = None
     _: KW_ONLY
     # Left out of the payload unless it is a question, so plain deferrals journal as they did before it existed.
@@ -394,7 +406,7 @@ class _CallDeferred:
 
 
 @dataclass
-class _ModelRetry:
+class _ModelRetry(_CarriesSideEffects):
     message: str
     _: KW_ONLY
     kind: Literal['model_retry'] = 'model_retry'
@@ -410,7 +422,7 @@ class _ValidationErrorDetail:
 
 
 @dataclass
-class _ValidationError:
+class _ValidationError(_CarriesSideEffects):
     title: str
     _: KW_ONLY
     errors: list[_ValidationErrorDetail]
@@ -418,14 +430,14 @@ class _ValidationError:
 
 
 @dataclass
-class _ToolFailed:
+class _ToolFailed(_CarriesSideEffects):
     message: str
     _: KW_ONLY
     kind: Literal['tool_failed'] = 'tool_failed'
 
 
 @dataclass
-class _RunCancelled:
+class _RunCancelled(_CarriesSideEffects):
     # A sub-agent run awaited inside the tool cancelled itself; `_ToolCallProcessor._call_tool`
     # turns the re-raised exception into a failed tool return, as it does in-process.
     message: str
@@ -447,7 +459,7 @@ _ToolReturnResult = Annotated[
 
 
 @dataclass
-class _ToolReturn(_RecordsContentFiles):
+class _ToolReturn(_RecordsContentFiles, _CarriesSideEffects):
     """Legacy wire shape retained for decoding in-flight durable executions."""
 
     _content_field: ClassVar[str] = 'result'
@@ -458,7 +470,7 @@ class _ToolReturn(_RecordsContentFiles):
 
 
 @dataclass
-class _ToolContentResult(_RecordsContentFiles):
+class _ToolContentResult(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted only when a user dict's `kind` collides with `'tool-return'`. Workers predating this
     # variant cannot decode it, but those payloads already failed to round-trip there; ordinary
     # results deliberately retain the legacy `tool_return` shape for rolling upgrades.
@@ -469,6 +481,84 @@ class _ToolContentResult(_RecordsContentFiles):
     kind: Literal['tool_content_result'] = 'tool_content_result'
 
 
+@dataclass
+class _RawContentItem:
+    """A `ToolReturn.content` item that isn't `UserContent`, kept as the tool returned it."""
+
+    value: Any
+    _: KW_ONLY
+    kind: Literal['raw_content_item'] = 'raw_content_item'
+
+
+def _content_item_discriminator(value: Any) -> str:
+    if isinstance(value, _RawContentItem) or (is_str_dict(value) and value.get('kind') == 'raw_content_item'):
+        return 'raw'
+    return 'content'
+
+
+_ContentItem = Annotated[
+    Annotated[UserContent, Tag('content')] | Annotated[_RawContentItem, Tag('raw')],
+    Discriminator(_content_item_discriminator),
+]
+
+
+@dataclass
+class _ToolReturnWithRawContentResult(_RecordsContentFiles):
+    """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+
+    # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
+    # `content` or `metadata`.
+    _content_field: ClassVar[str] = 'return_value'
+
+    return_value: ToolReturnContent
+    _: KW_ONLY
+    content: list[_ContentItem]
+    metadata: Any = None
+    tools: list[str] | None = None
+
+
+@dataclass
+class _ToolReturnWithRawContent(_RecordsContentFiles):
+    # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
+    # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
+    # part into that part; this keeps such items as the tool returned them, so the run sees the same
+    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
+    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
+    # keeps its existing shape.
+    _content_field: ClassVar[str] = 'result'
+
+    result: _ToolReturnWithRawContentResult
+    _: KW_ONLY
+    kind: Literal['tool_return_with_raw_content'] = 'tool_return_with_raw_content'
+
+
+def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWithRawContent:
+    content = result.content
+    if (
+        isinstance(content, str)
+        or not isinstance(content, Sequence)
+        or all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+    ):
+        return _ToolReturn(result=result)
+    return _ToolReturnWithRawContent(
+        result=_ToolReturnWithRawContentResult(
+            return_value=result.return_value,
+            content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
+            metadata=result.metadata,
+            tools=result.tools,
+        )
+    )
+
+
+def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
+    return ToolReturn(
+        result.return_value,
+        content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
+        metadata=result.metadata,
+        tools=result.tools,
+    )
+
+
 CallToolResult = Annotated[
     _ApprovalRequired
     | _CallDeferred
@@ -476,6 +566,7 @@ CallToolResult = Annotated[
     | _ValidationError
     | _ToolReturn
     | _ToolContentResult
+    | _ToolReturnWithRawContent
     | _ToolFailed
     | _RunCancelled,
     Discriminator('kind'),
@@ -491,6 +582,8 @@ private. Payloads journaled by earlier versions stay loadable.
 async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     try:
         result = await coro
+        if isinstance(result, ToolReturn):
+            return _record_tool_return(cast(ToolReturn[Any], result))
         if is_str_dict(result) and result.get('kind') == 'tool-return':
             return _ToolContentResult(result=result)
         return _ToolReturn(result=result)
@@ -519,9 +612,56 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
         )
 
 
+async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+    """Run a tool call's durable unit body like `wrap_tool_call_result`, carrying what it enqueues and emits.
+
+    The container applies them with `apply_unit_side_effects` before it unwraps the result.
+    """
+    with recording_unit_side_effects() as effects:
+        result = await wrap_tool_call_result(coro)
+    return replace(result, side_effects=effects) if effects else result
+
+
+def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:
+    """What a tool call's recorded result carries, or `None` for a raw result an engine recorded before results were wrapped."""
+    return result.side_effects if isinstance(result, _CarriesSideEffects) else None
+
+
+async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects | None, *, run_here: set[str]) -> None:
+    """Queue the messages and emit the events a durable unit's recorded result carries, in container code.
+
+    Called with the result of every unit that records them, on the first run and on every replay alike, so
+    the run sees the same messages and events either way. Messages are queued first, then events, each in
+    the order the unit made them, before the unit's result is returned or raised: a tool that enqueues and
+    then raises `ModelRetry` still delivers its message, as it would outside durable execution. A message
+    goes through `ctx` as the unit's own call would have, so it's held to the calling capability's
+    authority. Parallel tool calls' units complete in an order a replay doesn't reproduce, so a tool call's
+    messages are queued in the order of the calls in the model response, not the order the units complete.
+
+    `run_here` holds the executions of unit bodies that ran in this process during the call (see
+    `unit_bodies_run_here`). Such a body delivered its events live, so they aren't emitted again. Otherwise an
+    event the unit already checked and attributed is published as it is, and one from a context rebuilt
+    outside the run is checked and attributed through `ctx` first.
+    """
+    if effects is None:
+        return
+    call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
+    for pending in effects.enqueued:
+        ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
+    if effects.execution_id in run_here:
+        return
+    for event in effects.emitted:
+        if effects.events_attributed:
+            await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
+        else:
+            await ctx.emit(event)
+
+
 def unwrap_tool_call_result(result: CallToolResult) -> Any:
     if isinstance(result, _ToolReturn | _ToolContentResult):
         return result.result
+    if isinstance(result, _ToolReturnWithRawContent):
+        return _tool_return_with_raw_content(result.result)
     if isinstance(result, _ApprovalRequired):
         raise ApprovalRequired(metadata=result.metadata)
     if isinstance(result, _CallDeferred):
@@ -597,6 +737,13 @@ def dump_json_function_args(
     A validated `Json` value is the parsed value, which the tool's schema rejects when
     `revalidate_function_args` validates it again. So each argument whose parameter takes a `Json`
     value is dumped by that parameter's schema in JSON mode, with those values as JSON strings again.
+
+    A `SecretStr`, `SecretBytes` or `Secret[T]` dumps in JSON mode as `'**********'`, which the tool
+    would get as the secret. So each argument whose parameter takes one is dumped by its schema in
+    JSON mode, with each secret replaced by its value: the secret is sent to the durable unit and
+    lands in the engine's history, as the model response that requested the call already does,
+    including a secret a hook added or a validator built, which that response doesn't hold.
+
     Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
     argument dumps as it did. Every other argument is returned as it is, so what the engine journals
     for it doesn't change.
@@ -692,7 +839,10 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
 
 
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
-    """Return a copy of `ctx` whose `enqueue()`, `request_compaction()` and `cancel()` raise, for user code in a durable unit.
+    """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
+
+    Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
+    `record_tool_call_result`), and raises otherwise.
 
     Every engine's durable units go through it: on the live context for the in-process engines
     (DBOS steps, Prefect tasks), and on the reconstructed context for Temporal activities and
@@ -722,6 +872,7 @@ def unwrap_recorded_tool_call_result(result: Any) -> Any:
         result,
         _ToolReturn
         | _ToolContentResult
+        | _ToolReturnWithRawContent
         | _ApprovalRequired
         | _CallDeferred
         | _ModelRetry

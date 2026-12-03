@@ -17,7 +17,7 @@ from .agent import (
     capture_run_conversation,
     capture_run_messages,
 )
-from .agent.spec import AgentSpec
+from .agent.spec import AgentSpec, CapabilityNamespace
 from .capabilities import AgentCapability, AgentInstructions, Capability, CapabilityFunc, SourcedInstruction
 from .concurrency import (
     AbstractConcurrencyLimiter,
@@ -40,6 +40,7 @@ from .exceptions import (
     CostCalculationFailedWarning,
     CostNotFoundWarning,
     DeprecatedModelWarning,
+    EnumDocstringsUnavailableWarning,
     FallbackExceptionGroup,
     IncompleteToolCall,
     MessageHistoryMutatedWarning,
@@ -48,6 +49,8 @@ from .exceptions import (
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeature,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelInvalidResponseError,
     ModelNotFoundError,
@@ -62,6 +65,7 @@ from .exceptions import (
     ModelTimeoutError,
     ModelUnavailableError,
     OutputTokenLimitExceeded,
+    PartialRubricWarning,
     PydanticAIDeprecationWarning,
     RequestTimeoutSetting,
     RetryModelRequest,
@@ -157,6 +161,7 @@ from .messages import (
     ModelResponseOrigin,
     ModelResponsePart,
     ModelResponsePartDelta,
+    ModelResponseRejectedEvent,
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaEvent,
@@ -245,7 +250,7 @@ from .profiles import (
     ModelProfile,
     ModelProfileSpec,
 )
-from .run import AgentRun, AgentRunResult, AgentRunResultEvent
+from .run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
 from .settings import ModelSettings, ToolChoice, ToolOrOutput
 from .template import TemplateStr
 from .tools import (
@@ -254,6 +259,7 @@ from .tools import (
     DeferredToolResults,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -288,6 +294,7 @@ __all__: tuple[str, ...] = (
     'AgentRetries',
     'CompactionOptions',
     'AgentSpec',
+    'CapabilityNamespace',
     'EndStrategy',
     'CallToolsNode',
     'ModelRequestNode',
@@ -341,6 +348,8 @@ __all__: tuple[str, ...] = (
     'ModelAuthenticationError',
     'ModelNotFoundError',
     'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
@@ -351,6 +360,8 @@ __all__: tuple[str, ...] = (
     'RunTimedOut',
     'MessageHistoryMutatedWarning',
     'DeprecatedModelWarning',
+    'PartialRubricWarning',
+    'EnumDocstringsUnavailableWarning',
     'PydanticAIDeprecationWarning',
     'RetryModelRequest',
     'SkipModelRequest',
@@ -442,6 +453,7 @@ __all__: tuple[str, ...] = (
     'ModelResponseOrigin',
     'ModelResponsePart',
     'ModelResponsePartDelta',
+    'ModelResponseRejectedEvent',
     'ModelResponseState',
     'ModelResponseStreamEvent',
     'ModelSettingsDeltaEvent',
@@ -493,6 +505,7 @@ __all__: tuple[str, ...] = (
     # tools
     'AgentNativeTool',
     'Tool',
+    'ToolAnnotations',
     'ToolDefinition',
     'RunContext',
     'DeferredToolRequests',
@@ -568,6 +581,7 @@ __all__: tuple[str, ...] = (
     'AgentRunEvents',
     'AgentRunResult',
     'AgentRunResultEvent',
+    'CompactionRunResult',
     'Conversation',
     'ConversationTypeAdapter',
 )

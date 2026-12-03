@@ -88,7 +88,7 @@ from pydantic_ai.realtime.codec import (
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
-from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+from .function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 from .realtime_connections import InferredConnection
 
 with try_import() as imports_successful:
@@ -184,6 +184,7 @@ _MOVES_CACHE_PREFIX = {
     'output_functions.py': (
         'the router hands its conversation, without its last response, to an agent with other instructions and tools'
     ),
+    'request_only_history.py': HOOK_REWRITES_REQUEST,
     'wrap_up_near_request_limit.py': (
         'a request-scoped prompt counts down the requests left, and the last request withdraws the function tools'
     ),
@@ -1203,6 +1204,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
         tool_name='final_result',
         args={'name': 'John Doe', 'age': 30},
     ),
+    'Did the build pass?': ToolCallPart(tool_name='final_result', args={'verdict': 'pass'}),
     'The kettle leaks everywhere. I just want my money back.': ToolCallPart(
         tool_name='final_result', args={'intent': 'refund', 'summary': 'Leaking kettle, customer wants a refund.'}
     ),
@@ -1518,6 +1520,21 @@ async def model_logic(  # noqa: C901
             return ModelResponse(
                 parts=[ToolCallPart(tool_name='final_result', args={'reason': '-', 'pass': True, 'score': 1.0})]
             )
+        elif m.content.startswith('<Output>') and info.output_tools:
+            # docs/evals/evaluators/llm-judge.md: a `StructuredJudge` prompt carries only the material to
+            # judge, and every question is a field of the output type it is asked to fill.
+            output_tool = info.output_tools[0]
+            answers: dict[str, Any] = {}
+            for name, prop in output_tool.parameters_json_schema['properties'].items():
+                if options := prop.get('enum'):
+                    answers[name] = options[0]
+                elif prop.get('type') == 'boolean':
+                    answers[name] = True
+                elif prop.get('type') == 'number':
+                    answers[name] = 0.5
+                else:  # pragma: no cover
+                    raise ValueError(f'No stock answer for a {prop!r} question')
+            return ModelResponse(parts=[ToolCallPart(tool_name=output_tool.name, args=answers)])
         elif m.content.startswith('Question '):
             # Handle concurrency example prompts like "Question 0", "Question 1", etc.
             return ModelResponse(parts=[TextPart(f'Answer to {m.content}')])

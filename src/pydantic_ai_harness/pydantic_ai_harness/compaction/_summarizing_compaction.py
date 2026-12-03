@@ -6,11 +6,15 @@ import copy
 import html
 import re
 import warnings
-from collections.abc import AsyncIterable, Callable, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import cache
 from string import Formatter
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypeGuard, cast
+
+from pydantic import ConfigDict, TypeAdapter, with_config
 
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
@@ -28,6 +32,7 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
+    ModelContextWindowExceededError,
     ModelRetry,
     UnexpectedModelBehavior,
     UserError,
@@ -50,13 +55,17 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
@@ -65,12 +74,14 @@ from pydantic_ai_harness.compaction._receipts import (
     is_receipt_message,
     is_receipt_part,
     make_receipt_part,
+    receipt_capability_id,
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
     compact_if_smaller,
     compact_with_span,
     context_for_request,
+    estimate_text_tokens,
     estimate_token_count,
     exceeds,
     find_safe_cutoff,
@@ -79,9 +90,11 @@ from pydantic_ai_harness.compaction._shared import (
     is_harness_data,
     is_realtime_model,
     record_compaction_reclaim,
+    record_span_attributes,
     require_trigger,
     resolve_token_trigger,
     split_legacy_memory,
+    tool_pair_boundaries,
     validate_token_trigger,
 )
 from pydantic_ai_harness.compaction._summary import (
@@ -92,8 +105,10 @@ from pydantic_ai_harness.compaction._summary import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
+    from pydantic_ai.realtime import RealtimeModelSettings
 
 _DEFAULT_SUMMARY_PROMPT = """\
 You are a context summarization assistant.  The conversation below will be replaced by \
@@ -263,23 +278,30 @@ def format_transcript(
     returns, and the deltas a load leaves) are left out: which capabilities are loaded is carried by those
     records, which a compaction records again after the summary, never by the summary.
     """
-    elements: list[str] = []
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            rendered = [
-                _request_part_element(part, skip_previous_summary, tool_return_max_chars) for part in message.parts
-            ]
-        else:
-            rendered = [_response_part_element(part) for part in message.parts]
-        elements.extend(element for element in rendered if element is not None)
-    return '\n'.join(elements)
+    return '\n'.join(
+        element
+        for message in messages
+        for element in _message_elements(message, skip_previous_summary, tool_return_max_chars)
+    )
+
+
+def _message_elements(
+    message: ModelMessage, skip_previous_summary: bool, tool_return_max_chars: int | None
+) -> list[str]:
+    """The transcript elements of *message*, one per part the transcript shows."""
+    if isinstance(message, ModelRequest):
+        rendered = [_request_part_element(part, skip_previous_summary, tool_return_max_chars) for part in message.parts]
+    else:
+        rendered = [_response_part_element(part) for part in message.parts]
+    return [element for element in rendered if element is not None]
 
 
 def _request_part_element(
     part: ModelRequestPart, skip_previous_summary: bool, tool_return_max_chars: int | None
 ) -> str | None:
     """The transcript element for a request part, or `None` for a part the transcript leaves out."""
-    if is_load_part(part):
+    # A receipt is replaced by the new compaction's own, so the summary never absorbs one.
+    if is_load_part(part) or is_receipt_part(part):
         return None
     match part:
         case UserPromptPart() if (origin := harness_data_origin(part)) is not None:
@@ -624,6 +646,21 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
     return fields == {'messages'}
 
 
+@positional_args_deprecated(
+    'model',
+    'max_messages',
+    'max_tokens',
+    'keep_messages',
+    'keep_tokens',
+    'summary_prompt',
+    'tokenizer',
+    'preserve_first_user_message',
+    'incremental',
+    'bridge_prefix',
+    'keep_user_messages',
+    'keep_user_messages_max_chars',
+    'receipts',
+)
 @dataclass
 class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Compact the conversation by summarizing older messages with a model call.
@@ -662,11 +699,17 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     `ModelRequestContext.model`; set this explicitly to pin the summarizer regardless.
     """
 
+    _: KW_ONLY
     model_settings: ModelSettings | None = field(default=None, kw_only=True)
     """Settings for the dedicated summary model call.
 
     These merge over defaults carried by `model`, allowing the summary call to use a
-    policy that differs from the running agent without mutating the model.
+    policy that differs from the running agent without mutating the model. When `model` is
+    `None`, they also merge over allowlisted data-handling settings from the request being
+    compacted (such as `openai_store=False` and `extra_headers`, plus explicit tools-off
+    `tool_choice` normalized to `'none'`), scoped to the originating model. Output-shaping,
+    timeout, retry, reasoning, enabled tool, and server-side conversation settings are not
+    inherited.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -798,9 +841,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Per-message character cap for `keep_user_messages`; oversized messages are truncated
     with an explicit marker (the shared truncation-marker convention)."""
 
-    tool_return_max_chars: int | None = field(default=500, kw_only=True)
-    """Per-return character cap when rendering tool results for the summarizer. `None` renders
-    them whole."""
+    tool_return_max_chars: int | None = field(default=None, kw_only=True)
+    """Per-return character cap when rendering tool results, retry feedback and harness data for the
+    summarizer. `None`, the default, renders them whole.
+
+    Facts that only a tool result carries reach the summary only if the summarizer sees them. Set a cap
+    to bound summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a
+    summarizer whose context window is unknown."""
 
     preserve_loaded_capabilities: bool = field(default=True, kw_only=True)
     """When `True`, a deferred capability loaded in the summarized messages stays loaded.
@@ -819,7 +866,6 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'summarizing_compaction'
 
     def __post_init__(self) -> None:
@@ -841,7 +887,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 '`summary_prompt` must contain a `{messages}` placeholder and no other replacement field; '
                 'write a literal brace as `{{` or `}}`. This will raise `ValueError` in a future release.',
                 HarnessDeprecationWarning,
-                stacklevel=3,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
 
     def with_focus(self, focus: str) -> SummarizingCompaction[AgentDepsT]:
@@ -895,7 +941,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             return messages
 
         previous_summary = extract_previous_summary(messages) if self.incremental else None
-        written = await self._summarize(to_summarize, ctx, previous_summary=previous_summary)
+        inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
+        written = await self._summarize(
+            to_summarize,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
+        )
+        record_summary_calls(written)
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
         summary, created_at = (written, None) if isinstance(written, str) else (written.text, written.created_at)
@@ -1057,7 +1110,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             handle=handle,
             has_summary=True,
         )
-        receipt_message = ModelRequest(parts=[make_receipt_part(text)])
+        receipt_message = ModelRequest(parts=[make_receipt_part(text, capability_id=receipt_capability_id(ctx, self))])
         anchor = deduped.index(summary_message)
         return [*deduped[: anchor + 1], receipt_message, *deduped[anchor + 1 :]]
 
@@ -1125,14 +1178,102 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         *,
         previous_summary: str | None = None,
+        inherited_settings: dict[str, object] | None = None,
     ) -> WrittenSummary | str:
         """Generate a summary for the given messages using the configured model.
 
         The return type keeps the `str` an earlier version recorded, so a durable run started before it replays.
+        `inherited_settings` is a plain dict so provider-specific keys survive operation validation (which would
+        drop subclass fields on `ModelSettings`) and defaults to `None` so older recorded histories still replay.
         """
-        return WrittenSummary(
-            await write_summary(self, messages, ctx, previous_summary=previous_summary), datetime.now(UTC)
+        return await write_summary(
+            self,
+            messages,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
         )
+
+
+@with_config(ConfigDict(arbitrary_types_allowed=True))
+class _InheritedSummarySettings(ModelSettings, total=False):
+    """`ModelSettings` extended with the allowlisted provider-specific keys for `model=None` summaries."""
+
+    # Storage opt-outs, retention limits, and provider data-handling policy.
+    openai_store: object
+    openai_prompt_cache_retention: object
+    xai_store_messages: object
+    openrouter_provider: object
+    # User/safety identifiers, moderation, and audit metadata/labels.
+    openai_user: object
+    openai_safety_identifier: object
+    openai_moderation: object
+    xai_user: object
+    anthropic_metadata: object
+    google_labels: object
+    bedrock_request_metadata: object
+    # Data residency, safety settings, guardrails, and regional routing.
+    anthropic_inference_geo: object
+    bedrock_guardrail_config: object
+    bedrock_inference_profile: object
+    google_safety_settings: object
+    google_model_armor_config: object
+    google_interactions_safety_settings: object
+
+
+# Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
+# attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
+# reasoning, tool, and server-side conversation settings stay scoped to the outer run.
+_INHERITED_SUMMARY_SETTINGS: frozenset[str] = (
+    _InheritedSummarySettings.__optional_keys__ - ModelSettings.__optional_keys__
+) | {'extra_headers'}
+
+
+@cache
+def _inherited_summary_settings_adapter() -> TypeAdapter[_InheritedSummarySettings]:
+    return TypeAdapter(_InheritedSummarySettings)
+
+
+def _unwrap_model(model: AbstractModel) -> AbstractModel:
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    return model
+
+
+def inherit_run_model_settings(
+    ctx_settings: ModelSettings | RealtimeModelSettings | None,
+) -> dict[str, object] | None:
+    """Copy allowlisted data-handling settings from the run for a `model=None` summary."""
+    if not ctx_settings:
+        return None
+    # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
+    raw: Mapping[str, object] = ctx_settings
+    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
+    # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
+    # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
+    tool_choice = raw.get('tool_choice')
+    if tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools):
+        inherited['tool_choice'] = 'none'
+    return inherited or None
+
+
+def _scope_summary_settings(
+    origin_model: AbstractModel,
+    inherited_settings: ModelSettings,
+    summarizer_settings: ModelSettings | None,
+) -> Callable[[RunContext[None]], ModelSettings]:
+    """Scope inherited run settings to *origin_model* so a summary fallback keeps its own model defaults."""
+    origin = _unwrap_model(origin_model)
+    merged_for_origin = merge_model_settings(inherited_settings, summarizer_settings)
+    assert merged_for_origin is not None
+    fallback_settings = summarizer_settings or ModelSettings()
+
+    def _for_model(summary_ctx: RunContext[None]) -> ModelSettings:
+        if _unwrap_model(summary_ctx.model) is origin:
+            return merged_for_origin
+        return fallback_settings
+
+    return _for_model
 
 
 async def write_summary(
@@ -1141,30 +1282,18 @@ async def write_summary(
     ctx: RunContext[AgentDepsT],
     *,
     previous_summary: str | None = None,
-) -> str:
+    inherited_settings: Mapping[str, object] | None = None,
+) -> WrittenSummary:
     """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
 
     `SummarizingCompaction._summarize` wraps this in its durable operation; another strategy that
     reuses a summarizer's settings calls it inside an operation of its own.
+
+    When the request doesn't fit the summarizer model's context window, *messages* are summarized in chunks,
+    oldest first, each next request updating the summary so far (see `_SummaryRequests`). The number of
+    requests comes back with the summary, for the caller to record with `record_summary_calls`.
     """
     from pydantic_ai import Agent
-
-    formatted = format_transcript(
-        messages,
-        skip_previous_summary=previous_summary is not None,
-        tool_return_max_chars=summarizer.tool_return_max_chars,
-    )
-    prompt = summarizer.summary_prompt.format(messages=formatted)
-    if any(
-        _is_transcript_data(part) for message in messages if isinstance(message, ModelRequest) for part in message.parts
-    ):
-        prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
-
-    if previous_summary is not None:
-        prompt = (
-            f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
-            f'<previous-summary>\n{_neutralize_transcript_tags(previous_summary)}\n</previous-summary>'
-        )
 
     model = summarizer.model if summarizer.model is not None else ctx.model
     # `ctx.model` is an `AbstractModel`; summarization needs a request-response model. A
@@ -1185,6 +1314,15 @@ async def write_summary(
             f'{ctx.model.model_name!r}, which cannot produce text. Set `model=` on SummarizingCompaction '
             'to a language model to summarize with.'
         )
+    # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
+    if summarizer.model is None and inherited_settings:
+        model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
+            ctx.model,
+            _inherited_summary_settings_adapter().validate_python(inherited_settings),
+            summarizer.model_settings,
+        )
+    else:
+        model_settings = summarizer.model_settings
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
     agent: Agent[None, str] = Agent(
@@ -1193,16 +1331,219 @@ async def write_summary(
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),
         instructions=summarizer.instructions,
-        model_settings=summarizer.model_settings,
+        model_settings=model_settings,
         capabilities=list(summarizer.summarization_capabilities),
         retries=summarizer.retries,
     )
-    with second_model_prompt():
-        result = await agent.run(
-            prompt,
-            conversation_id=ctx.conversation_id,
-            usage=ctx.usage,
-            usage_limits=reserved_usage_limits(ctx.usage_limits),
-            event_stream_handler=summarizer.event_stream_handler,
+    requests = _SummaryRequests(
+        summarizer,
+        _summary_input_budget(summarizer, model),
+        messages,
+        skip_previous_summary=previous_summary is not None,
+    )
+    # The most requests a summary is written in. A history that needs more raises, as a request over the window
+    # would: before any request when the estimate alone needs more, otherwise once the rest can't fit those left.
+    max_requests = 32
+    summary = previous_summary
+    start = 0
+    calls = 0
+    while True:
+        if requests.needs_more_requests_than(start, summary, max_requests - calls):
+            raise ModelContextWindowExceededError(
+                model_name=_model_name(model) or 'summarizer',
+                message=(
+                    f'The history to summarize needs more than {max_requests} summary requests to fit '
+                    "the summarizer model's context window. Summarize with a model with a larger window."
+                ),
+            )
+        prompt, start = requests.next(start, summary)
+        with second_model_prompt():
+            result = await agent.run(
+                prompt,
+                conversation_id=ctx.conversation_id,
+                usage=ctx.usage,
+                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                event_stream_handler=summarizer.event_stream_handler,
+            )
+        summary = result.output
+        calls += 1
+        if start == len(messages):
+            break
+    return WrittenSummary(summary, datetime.now(UTC), calls)
+
+
+def record_summary_calls(written: WrittenSummary | str) -> None:
+    """Record on the enclosing `compact_messages` span how many requests *written* took, when it took more than one.
+
+    Called outside the durable operation that wrote it, so a replay that returns the recorded summary records it too.
+    """
+    if isinstance(written, WrittenSummary) and written.summary_calls > 1:
+        record_span_attributes({'compaction.summary_calls': written.summary_calls})
+
+
+def _summary_input_budget(
+    summarizer: SummarizingCompaction[AgentDepsT], model: Model | AbstractModel | str
+) -> int | None:
+    """The tokens a summary request's prompt can take in the summarizer's context window, or `None` when it isn't known.
+
+    The window is the summarizer model's own (its profile's, else the pricing registry's). What's left for the
+    summary is the summarizer's `max_tokens` setting, else 8,192 tokens or a quarter of the window, whichever is
+    smaller. The instructions are sent with every request, so they're taken off too.
+    """
+    default_reserve = 8_192
+    window = resolve_context_window(model)
+    if window is None:
+        return None
+    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, summarizer.model_settings)
+    reserve = (settings or {}).get('max_tokens') or min(default_reserve, window // 4)
+    return window - reserve - estimate_text_tokens(summarizer.instructions, summarizer.tokenizer)
+
+
+@dataclass
+class _SummaryRequests(Generic[AgentDepsT]):
+    """Splits a summary of *messages* into requests that each fit the summarizer's context window.
+
+    The oldest messages that fit go first, and each next request updates the summary so far through the
+    incremental `<previous-summary>` path, until the rest fits in one request. Chunks end on message
+    boundaries that keep each tool call with its replies, so no message goes unsummarized.
+
+    Each message is rendered and estimated once, so a chunk is sized from running token totals and only its own
+    candidates are rendered, never the rest of the history.
+    """
+
+    _PROBE_SLACK: ClassVar[int] = 2
+    """How many times the budget a chunk can take by the per-message estimate and still be measured exactly.
+
+    The estimate adds up each message's tokens, which is close to the rendered prompt's count but not equal to it, so
+    a chunk is measured on its rendered prompt within this margin and taken not to fit beyond it. That bounds the text
+    each request renders to about twice the budget, however long the history.
+    """
+
+    summarizer: SummarizingCompaction[AgentDepsT]
+    budget: int | None
+    """The tokens a request's prompt can take; `None` sends everything in one request."""
+    messages: list[ModelMessage]
+    skip_previous_summary: bool
+    """Whether the transcript leaves out earlier summaries, as the caller's anchor already carries the newest one."""
+    _elements: list[str] = field(init=False, default_factory=list[str])
+    """The transcript elements of every message, in order."""
+    _offsets: list[int] = field(init=False, default_factory=lambda: [0])
+    """The index in `_elements` where each message's elements start, then their total."""
+    _tokens: list[int] = field(init=False, default_factory=lambda: [0])
+    """The estimated transcript tokens before each message, then their total."""
+    _data: list[int] = field(init=False, default_factory=lambda: [0])
+    """The number of messages holding `<harness_data>` before each message, then their total."""
+    _boundaries: list[int] = field(init=False, default_factory=list[int])
+    """The ends a chunk can have: `tool_pair_boundaries` of `messages`."""
+    _sent: list[int] = field(init=False, default_factory=lambda: [0])
+    """The tokens sent for the messages before each boundary, then their total: what `next` sends of each.
+
+    Between two boundaries is the smallest span a chunk can hold. A span over the budget is sent in a request of
+    its own with its tool output cut until it fits (see `_truncated`), so it counts as the budget, not its size.
+    """
+
+    def __post_init__(self) -> None:
+        for message in self.messages:
+            elements = _message_elements(message, self.skip_previous_summary, self.summarizer.tool_return_max_chars)
+            self._elements.extend(elements)
+            self._offsets.append(len(self._elements))
+            # Each element is followed by the newline joining it to the next.
+            text = ''.join(f'{element}\n' for element in elements)
+            self._tokens.append(self._tokens[-1] + estimate_text_tokens(text, self.summarizer.tokenizer))
+            has_data = isinstance(message, ModelRequest) and any(_is_transcript_data(part) for part in message.parts)
+            self._data.append(self._data[-1] + has_data)
+        self._boundaries = tool_pair_boundaries(self.messages)
+        if self.budget is not None:
+            for begin, end in zip([0, *self._boundaries], self._boundaries):
+                self._sent.append(self._sent[-1] + min(self._estimate(begin, end), self.budget))
+
+    def needs_more_requests_than(self, start: int, summary: str | None, available: int) -> bool:
+        """Whether summarizing the messages from *start*, updating *summary*, takes more than *available* requests.
+
+        A request holds at most `budget` tokens of transcript, so a rest whose sent tokens (`_sent`) are above
+        `available` times that needs more. A summary that goes out in one request whatever its size, without a known
+        window or when the fixed part alone doesn't fit, never does.
+        """
+        if self.budget is None or not self._fits(self._render(start, start, summary)):
+            return False
+        sent = self._sent[-1] - self._sent[bisect_right(self._boundaries, start)]
+        return available <= 0 or sent > available * self.budget
+
+    def next(self, start: int, summary: str | None) -> tuple[str, int]:
+        """The prompt of the next request, summarizing the messages from *start* and updating *summary*, and its end.
+
+        Everything goes in one request when it fits, when the window isn't known, or when the request's fixed
+        part (prompt template, instructions and *summary*) alone doesn't fit, for the provider to decide.
+        """
+        count = len(self.messages)
+        if self.budget is None or not self._fits(self._render(start, start, summary)):
+            return self._render(start, count, summary), count
+        limit = self.budget * self._PROBE_SLACK
+        if self._estimate(start, count) <= limit and self._fits(whole := self._render(start, count, summary)):
+            return whole, count
+        lo = bisect_right(self._boundaries, start)
+        hi = bisect_right(self._boundaries, limit, lo=lo, key=lambda end: self._estimate(start, end))
+        # A longer chunk never renders shorter, so the chunks that fit come first.
+        fitting = bisect_left(
+            self._boundaries,
+            True,
+            lo=lo,
+            hi=hi,
+            key=lambda end: not self._fits(self._render(start, end, summary)),
         )
-    return result.output
+        if fitting > lo:
+            end = self._boundaries[fitting - 1]
+            return self._render(start, end, summary), end
+        end = self._boundaries[lo]
+        return self._truncated(self.messages[start:end], summary), end
+
+    def _truncated(self, messages: list[ModelMessage], summary: str | None) -> str:
+        """The prompt for *messages*, too large for one request, with its tool output cut until it fits.
+
+        Only tool output and harness data are cut, so a request whose other content alone doesn't fit is sent
+        with them at one character, for the provider to decide.
+        """
+        longest = self.summarizer.tool_return_max_chars or len(self._prompt(messages, summary, None))
+        fitting = bisect_left(
+            range(1, longest + 1),
+            True,
+            key=lambda max_chars: not self._fits(self._prompt(messages, summary, max_chars)),
+        )
+        return self._prompt(messages, summary, max(fitting, 1))
+
+    def _estimate(self, start: int, end: int) -> int:
+        return self._tokens[end] - self._tokens[start]
+
+    def _fits(self, prompt: str) -> bool:
+        assert self.budget is not None
+        return estimate_text_tokens(prompt, self.summarizer.tokenizer) <= self.budget
+
+    def _render(self, start: int, end: int, summary: str | None) -> str:
+        """The summary request's prompt for the messages from *start* to *end*, from their rendered elements."""
+        formatted = '\n'.join(self._elements[self._offsets[start] : self._offsets[end]])
+        return self._wrap(formatted, self._data[end] > self._data[start], summary)
+
+    def _prompt(self, messages: list[ModelMessage], summary: str | None, tool_return_max_chars: int | None) -> str:
+        """The summary request's prompt for *messages*, rendered with *tool_return_max_chars*."""
+        formatted = format_transcript(
+            messages, skip_previous_summary=self.skip_previous_summary, tool_return_max_chars=tool_return_max_chars
+        )
+        has_data = any(
+            _is_transcript_data(part)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
+        return self._wrap(formatted, has_data, summary)
+
+    def _wrap(self, formatted: str, has_data: bool, summary: str | None) -> str:
+        """The summary request's prompt for the *formatted* transcript, updating *summary* when there is one."""
+        prompt = self.summarizer.summary_prompt.format(messages=formatted)
+        if has_data:
+            prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
+        if summary is not None:
+            prompt = (
+                f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
+                f'<previous-summary>\n{_neutralize_transcript_tags(summary)}\n</previous-summary>'
+            )
+        return prompt

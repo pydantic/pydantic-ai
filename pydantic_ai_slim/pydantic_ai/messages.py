@@ -79,7 +79,7 @@ from ._framing import (
     frame_tags,
     model_visible_name_error,
 )
-from ._instrumentation import redact_binary_content, serialize_any
+from ._instrumentation import serialize_any, tool_result_otel_value
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -192,7 +192,7 @@ ModelResponseState: TypeAlias = Literal['complete', 'incomplete', 'suspended', '
 
 - `'complete'`: the response has been fully received from the model.
 - `'incomplete'`: the response is still being streamed and may receive more parts, or its stream
-  ended before the provider's terminal event, which Anthropic, Google and OpenAI Responses models detect.
+  ended before the provider's terminal event, which Anthropic, Google, Mistral and OpenAI Responses models detect.
   Yielded by [`AgentStream.response`][pydantic_ai.result.AgentStream.response] and
   [`StreamedRunResult.stream_response`][pydantic_ai.result.StreamedRunResult.stream_response]
   while iteration is in flight.
@@ -306,6 +306,10 @@ class SystemPromptPart:
         return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
+"""What `_multi_modal_content_identifier` returns: six lowercase hex characters."""
 
 
 def _multi_modal_content_identifier(identifier: str | bytes) -> str:
@@ -498,7 +502,9 @@ class VideoUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        return _video_format_lookup[self.media_type]
+        if format := _video_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -545,7 +551,9 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        return _audio_format_lookup[self.media_type]
+        if format := _audio_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -591,7 +599,9 @@ class ImageUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        return _image_format_lookup[self.media_type]
+        if format := _image_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -791,6 +801,7 @@ class StructuredContent(TextContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryContent:
@@ -841,6 +852,17 @@ class BinaryContent:
         _identifier: str | None = None,
     ) -> None: ...  # pragma: no cover
 
+    def __post_init__(self) -> None:
+        # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
+        # computes the new hash instead of keeping the old one. Only an identifier shaped like that hash is checked.
+        identifier = self._identifier
+        if (
+            identifier
+            and _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE.fullmatch(identifier)
+            and identifier == _multi_modal_content_identifier(self.data)
+        ):
+            self._identifier = None
+
     @staticmethod
     def narrow_type(bc: BinaryContent) -> BinaryContent | BinaryImage:
         """Narrow the type of the `BinaryContent` to `BinaryImage` if it's an image."""
@@ -848,7 +870,7 @@ class BinaryContent:
             return BinaryImage(
                 data=bc.data,
                 media_type=bc.media_type,
-                identifier=bc.identifier,
+                identifier=bc._identifier,
                 vendor_metadata=bc.vendor_metadata,
             )
         else:
@@ -965,6 +987,7 @@ class BinaryContent:
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryImage(BinaryContent):
@@ -985,6 +1008,7 @@ class BinaryImage(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_image:
             raise ValueError('`BinaryImage` must have a media type that starts with "image/"')
 
@@ -994,6 +1018,7 @@ class BinaryImage(BinaryContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryAudio(BinaryContent):
@@ -1014,6 +1039,7 @@ class BinaryAudio(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_audio:
             raise ValueError('`BinaryAudio` must have a media type that starts with "audio/"')
 
@@ -1527,7 +1553,11 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     """
 
     metadata: Any = None
-    """Additional data accessible by the application but not sent to the LLM."""
+    """Additional data accessible by the application but not sent to the LLM.
+
+    It is copied to [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata], which says
+    what survives a JSON round trip.
+    """
 
     tools: list[str] | None = None
     """Names of deferred tools made available by this tool call.
@@ -1678,6 +1708,15 @@ def _convert_uploaded_file_to_otel_part(
     return file_part
 
 
+def multi_modal_otel_part(part: MultiModalContent, settings: InstrumentationSettings) -> _otel_messages.MessagePart:
+    """The OTel message part a media item is recorded as, wherever it appears: in a prompt or in a tool result."""
+    if isinstance(part, BinaryContent):
+        return _convert_binary_to_otel_part(part.media_type, lambda: part.base64, settings)
+    if isinstance(part, UploadedFile):
+        return _convert_uploaded_file_to_otel_part(part, settings)
+    return _convert_media_url_to_otel_part(part, settings)
+
+
 @dataclass(repr=False)
 class UserPromptPart:
     """A user prompt, generally written by the end user.
@@ -1728,12 +1767,8 @@ class UserPromptPart:
             if isinstance(part, str | TextContent):
                 content_str = part if isinstance(part, str) else part.content
                 parts.append(_otel_messages.text_part(content_str, include_content=settings.include_content))
-            elif isinstance(part, ImageUrl | AudioUrl | DocumentUrl | VideoUrl):
-                parts.append(_convert_media_url_to_otel_part(part, settings))
-            elif isinstance(part, BinaryContent):
-                parts.append(_convert_binary_to_otel_part(part.media_type, lambda p=part: p.base64, settings))
-            elif isinstance(part, UploadedFile):
-                parts.append(_convert_uploaded_file_to_otel_part(part, settings))
+            elif isinstance(part, ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent | UploadedFile):
+                parts.append(multi_modal_otel_part(part, settings))
             elif isinstance(part, CachePoint):
                 # CachePoint is a marker, not actual content - skip it for otel
                 pass
@@ -1941,8 +1976,11 @@ ToolPartKind: TypeAlias = str
 Set on [`BaseToolCallPart.tool_kind`][pydantic_ai.messages.BaseToolCallPart.tool_kind],
 [`BaseToolReturnPart.tool_kind`][pydantic_ai.messages.BaseToolReturnPart.tool_kind], and
 [`ToolDefinition.tool_kind`][pydantic_ai.tools.ToolDefinition.tool_kind]. A user-defined kind is
-`'{namespace}.{name}'`, as in `'inventory.lookup'`; core's `'tool-search'` and `'capability-load'` are the
-only kinds without a namespace. See [Typed tool parts](../tools-advanced.md#typed-tool-parts).
+`'{namespace}.{name}'`, as in `'inventory.lookup'`; core's `'tool-search'`, `'capability-load'` and `'output'` are
+the only kinds without a namespace. See [Typed tool parts](../tools-advanced.md#typed-tool-parts).
+
+`'output'` marks an output tool's call and return parts, whatever the tool is named; see
+[`is_output_tool_part`][pydantic_ai.output.is_output_tool_part].
 
 A part may carry a kind that isn't defined in the current process, for example when it was recorded
 by a process that imported the defining module. It then stays a base part that keeps its `tool_kind`,
@@ -2404,15 +2442,23 @@ def _make_typed_part_dataclass(cls: _ToolPartClass, kind: str) -> None:
     dataclass(repr=False)(cls)
 
 
+_OUTPUT_TOOL_PART_KIND: Final = 'output'
+"""The [`tool_kind`][pydantic_ai.messages.ToolPartKind] an output tool's call and return parts carry.
+
+It isn't a defined [`ToolKind`][pydantic_ai.messages.ToolKind]: output tools have no fixed shape, and their
+definitions don't declare a `tool_kind`. See [`is_output_tool_part`][pydantic_ai.output.is_output_tool_part].
+"""
+
+
 def parse_tool_kind(value: str) -> ToolPartKind | None:
-    """Return `value` if it's the id of a defined [`ToolKind`][pydantic_ai.messages.ToolKind], else `None`.
+    """Return `value` if it's the id of a defined [`ToolKind`][pydantic_ai.messages.ToolKind] or `'output'`, else `None`.
 
     UI adapters call this at the wire boundary to validate an untrusted client-supplied `tool_kind`
     string before setting it on a part, so an unknown value degrades to `None` rather than asserting a
-    bogus discriminator. A run uses it to refuse a tool with an undefined kind when it collects its
-    tools; a stored [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] with one still loads.
+    bogus discriminator. It's for kinds claimed on parts only: `'output'` marks output tool parts, but a
+    [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] can't declare it, since it isn't a defined `ToolKind`.
     """
-    return value if value in _TOOL_KINDS else None
+    return value if value in _TOOL_KINDS or value == _OUTPUT_TOOL_PART_KIND else None
 
 
 INTERRUPTED_TOOL_RETURN_CONTENT = 'The tool call was interrupted before a result was produced.'
@@ -2499,7 +2545,18 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     """
 
     metadata: Any = None
-    """Additional data accessible by the application but not sent to the LLM."""
+    """Additional data accessible by the application but not sent to the LLM.
+
+    A JSON round trip, such as [storing message history](../message-history.md#storing-and-loading-messages-to-json)
+    or a durable execution engine journaling a tool result, keeps its value but not its type: an object comes back
+    as a `dict`. The exceptions are the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks) and the
+    [AG-UI state and custom events, and from AG-UI 0.1.19 activity events](../ui/ag-ui.md#events), which those
+    adapters validate back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
+    validates as one of them is sent to the frontend as that chunk or event, even when the application stored it as
+    a plain `dict`. A chunk must match its fields exactly, while an AG-UI event, like AG-UI's own event classes, also
+    sends any extra keys. This covers `metadata` only, not provider data such as a native tool return's
+    `provider_details`.
+    """
 
     timestamp: datetime = field(default_factory=_now_utc)
     """The timestamp, when the tool returned."""
@@ -2559,21 +2616,33 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             return cast(MetadataT_co, self.metadata)
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    def _is_item_sequence(content: object) -> TypeGuard[list[ToolReturnContent] | tuple[ToolReturnContent, ...]]:
+        """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
+
+        A tuple without a file stays one value, rendered as a single JSON array: see
+        https://github.com/pydantic/pydantic-ai/issues/16039.
+        """
+        if isinstance(content, list):
+            return True
+        if not isinstance(content, tuple):
+            return False
+        items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
+        return any(is_multi_modal_content(item) for item in items)
+
     def _split_content(self) -> tuple[list[Any], list[MultiModalContent], bool]:
         """Split content into non-file and file parts.
 
         Returns:
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
-            whether the original content was a list.
+            whether the original content was a list, or a tuple that holds a file.
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif isinstance(self.content, list):
+        elif self._is_item_sequence(self.content):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
-            # ToolReturnContent uses a recursive TypeAliasType at runtime (for Pydantic validation)
-            # but a simpler union at type-check time, so pyright can't infer `p`'s type from the list.
-            for p in self.content:  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+            for p in self.content:
                 if is_multi_modal_content(p):
                     files.append(p)
                 else:
@@ -2635,8 +2704,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if isinstance(self.content, list):
-            items = self.content  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        if self._is_item_sequence(self.content):
+            items = list(self.content)
             was_list = True
         else:
             items = [self.content]
@@ -2751,7 +2820,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         if isinstance(content, str):
             try:
                 content = pydantic_core.from_json(content)
-            except ValueError:
+            except (ValueError, TypeError):  # `TypeError` on a str holding a lone surrogate
                 return None
         if isinstance(content, dict):
             return cast('dict[str, Any]', content)
@@ -2810,7 +2879,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         )
 
         if settings.include_content and self.content is not None:
-            part['result'] = serialize_any(redact_binary_content(self.content, settings))
+            part['result'] = serialize_any(tool_result_otel_value(self.content, settings))
 
         return [part]
 
@@ -4562,12 +4631,14 @@ class BaseToolCallPart(Generic[ArgsT_co]):
         This is just for convenience with models that require dicts as input.
 
         Args:
-            raise_if_invalid: If `True`, a `ValueError` or `AssertionError`
-                caused by malformed or non-object JSON in `args` will be re-raised.  When
+            raise_if_invalid: If `True`, malformed JSON in `args` raises a `ValueError` (as
+                does a str holding a lone surrogate, which isn't valid UTF-8) and non-object
+                JSON an `AssertionError`.  When
                 `False` (the default), such JSON is handled gracefully by
                 returning `{'INVALID_JSON': '<raw args>'}` so that the value
                 can still be sent to a model API (e.g. during a retry flow)
-                without crashing.
+                without crashing. A lone surrogate stays in `<raw args>`, though, so
+                that value still can't be encoded as UTF-8 to send.
         """
         if not self.args:
             return {}
@@ -4579,10 +4650,13 @@ class BaseToolCallPart(Generic[ArgsT_co]):
             if not isinstance(args, dict):
                 raise AssertionError('args should be a dict')
             return cast(dict[str, Any], args)
-        except (ValueError, AssertionError):
-            if raise_if_invalid:
-                raise
-            return {INVALID_JSON_KEY: self.args}
+        except (ValueError, AssertionError, TypeError) as e:
+            if not raise_if_invalid:
+                return {INVALID_JSON_KEY: self.args}
+            if isinstance(e, TypeError):
+                # `from_json` raises `TypeError` on a str holding a lone surrogate, which isn't valid UTF-8.
+                raise ValueError('`args` holds a lone surrogate, which is not valid UTF-8') from e
+            raise
 
     def args_as_json_str(self) -> str:
         """Return the arguments as a JSON string.
@@ -5885,7 +5959,9 @@ class ModelRequestAttempt:
     usage: RequestUsage | None = None
     """The usage the provider reported for the attempt, including its cost where it can be calculated.
 
-    `None` when the usage is unknown, as it is for an attempt that raised before returning a response.
+    Set for an attempt whose response was rejected, and for a streamed attempt that raised after the provider reported
+    usage, like the input tokens it reports on opening the stream. `None` when the usage is unknown, as it is for an
+    attempt that raised before the provider reported any.
     """
 
     kind: Literal['retry', 'fallback'] = 'fallback'
@@ -5954,6 +6030,40 @@ class ModelResponse:
 
     This is always a high-precision local datetime. Provider-specific timestamps
     (if available) are stored in `provider_details['timestamp']`.
+    """
+
+    request_timestamp: datetime | None = field(default=None, compare=False, repr=False)
+    """When the request that produced this response was sent: when the model was asked.
+
+    [`timestamp`][pydantic_ai.messages.ModelResponse.timestamp] is when the response was received. This is taken by
+    the model that answers the request, where [`duration`][pydantic_ai.messages.ModelResponse.duration] starts, also
+    for a streamed response, so a durable engine replaying the request keeps the recorded value. A response continued
+    over several requests keeps its first request's, unless a later one replaced it with a fresh response. `None` for a
+    response that wasn't produced by a model request, and in history recorded before responses carried it. Equality
+    and `repr()` leave it out, so read it from the response.
+    """
+
+    duration: timedelta | None = field(default=None, compare=False, repr=False)
+    """How long the model took to produce this response: from sending the request until the response was complete.
+
+    It includes preparing the request, like downloading a file URL that is sent inline rather than fetched by the
+    provider, so a large file can add time spent on the network rather than on the model.
+
+    For a streamed response, it's measured up to the last event the provider sent, so a consumer that is slow to finish
+    reading the stream doesn't add to it. Time a consumer, like a slow `event_stream_handler`, spends on an earlier
+    event does count, as the provider's stream isn't read while it waits. It covers only this response's own request:
+    the attempts that failed before it have their own [`duration`][pydantic_ai.messages.ModelRequestAttempt.duration] in
+    `failed_attempts`, so the total wait for the request is this plus theirs. A response continued over several
+    requests, like Anthropic's `pause_turn`, adds up their durations, without the waits between them. A polled
+    server-side job, like OpenAI background mode, has `None`: the job runs between the polls, which only time each round
+    trip.
+
+    It's measured by the model that answers the request, where the request is sent, so it leaves out time spent before
+    that, like waiting for a [`ConcurrencyLimitedModel`][pydantic_ai.models.concurrency.ConcurrencyLimitedModel]'s
+    limit, and a durable engine replaying the request keeps the recorded value. `None` for a response that wasn't
+    produced by a model request, like one a [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] returned, and
+    in history recorded before responses carried it, which a durable engine replays as `None` too. Equality and `repr()`
+    leave it out, as it differs between otherwise identical responses, so read it from the response.
     """
 
     kind: Literal['response'] = 'response'
@@ -6223,7 +6333,7 @@ class ModelResponse:
                     builtin=True,
                 )
                 if settings.include_content and part.content is not None:  # pragma: no branch
-                    return_part['result'] = serialize_any(redact_binary_content(part.content, settings))
+                    return_part['result'] = serialize_any(tool_result_otel_value(part.content, settings))
 
                 parts.append(return_part)
             elif isinstance(part, SpeechPart):
@@ -8623,6 +8733,59 @@ class OutputToolResultEvent(ToolResultEvent):
     """Event type identifier, used as a discriminator."""
 
 
+@dataclass(repr=False, kw_only=True)
+class ModelResponseRejectedEvent:
+    """An event indicating that a streamed model response was rejected, so it is not the run's answer.
+
+    It comes right after the rejected response's own events, and before any event of the response that
+    takes its place, so a consumer can set the rejected output apart from what follows. It fires on every
+    rejection of a response, including one that uses up the output retry budget:
+
+    - an output validator raised [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] for text, image or `None`
+      output, or the response had no usable output;
+    - an `after_model_request` hook or a `wrap_model_request` hook raised
+      [`ModelRetry`][pydantic_ai.exceptions.ModelRetry];
+    - a `wrap_model_request` hook replaced the response while it was being streamed, like a parallel
+      input guardrail raising [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest].
+
+    A response that was rejected but ended the run, like a skip after the whole response was streamed,
+    is not reported, since nothing takes its place. Nor is a retry that answers a tool call, including an
+    [output tool](../output.md#tool-output) whose output a validator rejected: its
+    [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] or
+    [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] already carries it.
+    """
+
+    response: ModelResponse
+    """The rejected response, as far as it was streamed."""
+
+    reason: RetryFeedbackPart | ModelRequestAttempt
+    """Why the response was rejected.
+
+    - A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] when the model is asked again with
+      feedback: it's the part the next request sends.
+    - A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] with `outcome='rejected'` when a
+      capability replaced the response with one of its own.
+    """
+
+    run_step: int
+    """The run step that produced the rejected response."""
+
+    attempt: int
+    """Which attempt at its run step produced the rejected response, starting at `1`.
+
+    Attempts are counted as for [`ModelResponseOrigin.attempt`][pydantic_ai.messages.ModelResponseOrigin.attempt], so
+    `run_step` and `attempt` are the `origin.run_step` and `origin.attempt` of the rejected response's own
+    model-stream events. A capability like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] that attempts
+    the model again makes another attempt, while the models of a
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] share one.
+    """
+
+    event_kind: Literal['model_response_rejected'] = 'model_response_rejected'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 # Deferred tool types live in `_deferred.py` to break the circular import
 # chain (tools → _function_schema → _run_context → messages).  Same late-import
 # pattern as `_tool_search` above.
@@ -8903,10 +9066,11 @@ HandleResponseEvent = Annotated[
     | OutputToolCallEvent
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
-    | DeferredToolResultsEvent,
+    | DeferredToolResultsEvent
+    | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]
-"""An event yielded when handling a model response, indicating tool calls and results."""
+"""An event yielded when handling a model response, indicating tool calls and results, or that it was rejected."""
 
 
 CompactionReason: TypeAlias = (
