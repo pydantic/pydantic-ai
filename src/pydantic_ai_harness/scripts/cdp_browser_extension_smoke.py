@@ -131,7 +131,7 @@ async def _check(state: Path) -> None:
     wait = 'new Promise(r => setTimeout(r, 2000)).then(() => JSON.stringify(window.results))'
     popup = f"window.open('{secret_url}'); new Promise(r => setTimeout(r, 1500)).then(() => 'opened')"
     screenshot: Call = ('browser_cdp', {'method': 'Page.captureScreenshot'})
-    async with secret_server, child_server, page_server:
+    try:
         policy = EgressPolicy(blocked_domains=['secret.localhost'], block_private_addresses=False)
         results = await _run_tools(
             CDPBrowser[object](extension=True, policy=policy), [_navigate(page_url), _evaluate(wait), screenshot]
@@ -159,6 +159,10 @@ async def _check(state: Path) -> None:
         )
         assert open_results[-1].count(_SECRET) == 3, f'control failed: {open_results}'
         print('control: the same iframe and workers reach the server when nothing refuses it')
+    finally:
+        # Not `wait_closed()`: it waits for connections the browser opened ahead of need and still holds.
+        for server in (secret_server, child_server, page_server):
+            server.close()
     print((state / 'browser-agent' / 'cdp-relay.log').read_text())
 
 
