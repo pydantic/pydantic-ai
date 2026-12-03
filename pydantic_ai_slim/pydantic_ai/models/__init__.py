@@ -916,8 +916,9 @@ class _Projection:
     """Whether any request has a frame or a lookalike note to explain, as the `lookalike_notes` pass found."""
     had_system_prompt: bool = False
     """Whether the history had a mid-conversation system prompt before answered request-scoped prompts were dropped."""
-    untranslated: list[ModelMessage] | None = None
-    """The history before the `local_tool_search` pass translated native tool-search exchanges, for the repair after."""
+    untranslated: list[ModelMessage] = field(default_factory=list[ModelMessage])
+    """The history before the `local_tool_search` pass translated native tool-search exchanges, for the repair after.
+    Empty until that pass runs, which leaves the repair nothing to answer."""
     stored: list[ModelMessage] = field(default_factory=list[ModelMessage])
     """The history as `prepare_messages` received it, before any pass, for the check that no text below `'operator'`
     reaches the model as a system message."""
@@ -2448,9 +2449,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _tool_search_repair_pass(self, projection: _Projection) -> _Projection:
         # After the `tool_result_order` pass, so the returns land where an agent run's repair after `prepare_messages`
         # puts them.
-        if projection.untranslated is None:
-            # Run on its own, without the `local_tool_search` pass before it, there's nothing it translated.
-            return projection
         return projection.with_messages(
             self._repair_dangling_translated_tool_search_calls(projection.messages, projection.untranslated)
         )
@@ -2505,7 +2503,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         _ProjectionPass('request_scoped_tail', _request_scoped_tail_pass, reads=frozenset({SystemPromptPart})),
         _ProjectionPass('system_voice', _system_voice_pass, consumes=frozenset({SystemPromptPart})),
         _ProjectionPass('tool_result_order', _tool_result_order_pass),
-        _ProjectionPass('tool_search_repair', _tool_search_repair_pass),
+        _ProjectionPass(
+            'tool_search_repair',
+            _tool_search_repair_pass,
+            # Through `untranslated`, the history before the `local_tool_search` pass consumed them.
+            reads=frozenset({NativeToolSearchCallPart}),
+        ),
         _ProjectionPass('rendered_tool_call_ids', _tool_call_ids_pass),
     )
     """The passes `Model.prepare_messages` runs, in order.
