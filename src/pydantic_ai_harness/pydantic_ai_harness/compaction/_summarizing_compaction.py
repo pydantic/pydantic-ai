@@ -702,12 +702,11 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     These merge over defaults carried by `model`, allowing the summary call to use a
     policy that differs from the running agent without mutating the model. When `model` is
-    `None`, they also merge over allowlisted data-handling, safety, metadata, residency, and
-    header settings from the request being compacted (such as `openai_store=False`,
-    `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
-    `extra_headers`), plus explicit tools-off `tool_choice` normalized to `'none'`, scoped
-    to the originating model. Output-shaping, timeout, retry, reasoning, enabled tool, and
-    server-side conversation settings are not inherited.
+    `None`, they also merge over allowlisted data-handling settings from the request being
+    compacted (such as `openai_store=False` and `extra_headers`, plus explicit tools-off
+    `tool_choice` normalized to `'none'`), scoped to the originating model. Output-shaping,
+    timeout, retry, reasoning, enabled tool, and server-side conversation settings are not
+    inherited.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -1209,10 +1208,6 @@ _INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
 )
 
 
-def _is_tools_off_choice(tool_choice: object) -> bool:
-    return tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools)
-
-
 def _unwrap_model(model: AbstractModel) -> AbstractModel:
     while isinstance(model, WrapperModel):
         model = model.wrapped
@@ -1228,7 +1223,8 @@ def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSetti
     inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
     # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
     # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
-    if _is_tools_off_choice(raw.get('tool_choice')):
+    tool_choice = raw.get('tool_choice')
+    if tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools):
         inherited['tool_choice'] = 'none'
     # Every key comes from `ctx_settings` (a `ModelSettings` mapping), with only a valid `'none'` `tool_choice` override.
     return cast('ModelSettings', inherited) or None

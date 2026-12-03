@@ -899,22 +899,27 @@ summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackComp
 `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the
 parent run's limits.
 
-With `model=None`, the summary request inherits allowlisted data-handling, safety, metadata,
-residency, and header settings from the request being compacted (storage opt-outs and retention
-limits such as `openai_store`, `openai_prompt_cache_retention`, `xai_store_messages`, and
-`openrouter_provider`; identifiers and metadata such as `openai_user`, `openai_safety_identifier`,
-`openai_moderation`, `xai_user`, `anthropic_metadata`, `google_labels`, and
-`bedrock_request_metadata`; residency, routing, and guardrails such as `anthropic_inference_geo`,
-`bedrock_guardrail_config`, `bedrock_inference_profile`, `google_safety_settings`,
-`google_model_armor_config`, and `google_interactions_safety_settings`; and `extra_headers`), plus
-explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`, normalized
-to `'none'`), scoped to the originating model so a summary fallback capability such as
-`ModelFallback` does not receive them. Output-shaping, timeout, retry, reasoning, enabled tool,
-`extra_body`, and server-side conversation settings are not inherited. A summarizer with its own
-`model` inherits nothing, since those settings are meant for the run's model. `model_settings`
-merges over the inherited settings and the summary model's defaults without mutating the model or
-the dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
-agent's capabilities do not run on the summary call.
+With `model=None`, the summary request inherits allowlisted data-handling settings from the request
+being compacted, scoped to the originating model so a summary fallback capability such as
+`ModelFallback` does not receive them:
+
+- **Storage and retention:** `openai_store`, `openai_prompt_cache_retention`, `xai_store_messages`,
+  `openrouter_provider`
+- **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
+  `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
+- **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
+  `bedrock_inference_profile`, `google_safety_settings`, `google_model_armor_config`,
+  `google_interactions_safety_settings`
+- **Request headers:** `extra_headers`
+
+Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
+preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and
+server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
+nothing.
+
+`model_settings` merges over the inherited settings and the summary model's defaults without
+mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
+summary agent; the outer agent's capabilities do not run on the summary call.
 
 The summary request is non-streaming unless `event_stream_handler` is set. Pass a handler to watch
 the summary being written, or `drain_summary_events` to stream without handling events, for a
