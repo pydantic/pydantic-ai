@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
+from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -37,7 +38,7 @@ async def _reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator
 
 
 async def _shell(
-    tmp_path: Path, *, trusted: bool = True, global_file_paths: list[str] | None = None
+    tmp_path: Path, *, trusted: bool = True, global_file_paths: list[JsonValue] | None = None
 ) -> tuple[SessionRuntime[None, str], Path]:
     """A shell on `repo/pkg`, a folder of the repository `repo`; each has its own AGENTS.md."""
     repo = tmp_path / 'repo'
