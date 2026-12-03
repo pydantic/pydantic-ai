@@ -70,6 +70,7 @@ from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, ToolCall, drain_events
@@ -211,6 +212,9 @@ class Calls:
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
+    model_profile: ModelProfile | None = None
+    """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
+    the image media types a model accepts."""
 
 
 @dataclass(frozen=True)

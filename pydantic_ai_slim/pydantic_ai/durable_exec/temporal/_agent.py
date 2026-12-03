@@ -62,6 +62,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_durable_unsupported_capabilities,
+    reject_durable_unsupported_run_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
@@ -1379,6 +1380,9 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 unsupported_kinds=frozenset({'function', 'mcp', 'dynamic'}),
                 engine='Temporal',
                 tool_config_key='temporal',
+            )
+            reject_durable_unsupported_run_capabilities(
+                self.wrapped, capabilities, wrapper='TemporalAgent', container_noun='Temporal workflow'
             )
 
             resolved_model = None
