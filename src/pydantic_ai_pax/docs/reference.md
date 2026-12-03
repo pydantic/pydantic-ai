@@ -36,7 +36,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.clai/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
-| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply on restart |
+| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
 | `/system_prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
@@ -100,7 +100,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | Setting | Default | What it does |
 |---|---|---|
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
-| `run.request_limit` | `10000` | Most model requests one prompt may make before the turn stops. |
+| `run.request_limit` | `10000` | Most model requests one prompt may make; with the `coder` plugin on, the main run uses its last allowed request for a final answer instead of raising (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
@@ -221,6 +221,33 @@ function that supplies none leaves the launch directory in use. Commands get
 Pax's environment minus LLM provider API keys. To keep the file tools inside the
 launch directory, set **Unrestricted filesystem** to `false` in
 `/plugins configure coder`. Shell commands are not restricted either way.
+
+### Verifying edits
+
+To have the agent check its work before it finishes, set **Require verification** to `true`
+in `/plugins configure coder` (`require_verification`, off by default). The `coder` plugin
+then adds harness [`RequireVerification`](../../../docs/harness/require-verification.md)
+with its defaults. An edit is a `write_file` or `edit_file` call to a file other than
+`*.md`, `*.mdx`, or `*.rst`, or a `shell` command that changes files, such as `sed -i`,
+`ruff format`, `git checkout`, or a `>` redirect. A check is a foreground `shell` command
+such as `pytest`, `uv run pyright`, `ruff check`, `npm test`, `cargo test`, or `make lint`,
+not piped or followed by another command, and it passes when it exits with `0`. Both count
+when the agent calls `shell` from code mode's `run_code` too.
+
+When the agent answers after an edit and no check passed since, Pax adds this to the
+conversation and the agent continues, with its tools:
+
+```text
+You edited code, but no verification has passed since your last edit. Run the relevant tests, lint, type checks, or build now, each as its own foreground command whose output is not piped or followed by another command, so its exit status shows whether it passed. If verification cannot run, explain the concrete blocker instead of claiming the work is verified.
+```
+
+This happens at most twice per turn, and not again when the agent answers it without
+calling a tool, such as to explain why it cannot verify. The turn then ends with the
+agent's last answer, so a turn whose checks keep failing still finishes. Each time costs at
+least one more model request. A turn without edits is unaffected, and nothing is added while
+the setting is off. The instruction is appended to the history like any message, so the
+prompt cache before it is kept. The setting is tagged `coder-require-verification`, so an
+older Pax build ignores a saved value.
 
 ### Folder trust
 
@@ -609,7 +636,7 @@ its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
 settings and applies for the current session; `/config set` writes your user
-settings and applies on restart. Either way the project value returns at the
+settings and applies at the next start or `/reload`. Either way the project value returns at the
 next start. In the `/set` menu a value the project
 sets carries a muted `project` mark after it, and the details panel names the
 origin. Pax prints the file it found when it starts.
@@ -1039,7 +1066,7 @@ and preserve conversation history; splash changes apply at next startup.
 
 Precedence is defaults, SQLite overrides, the project file, `CLAI_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
-active settings snapshot; legacy `/config` writes apply on restart; plugin
+active settings snapshot; legacy `/config` writes apply at the next start or `/reload`; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
 model-request budget.
 
@@ -2224,7 +2251,7 @@ All other choices come from Termflow's bundled registry, including
 no new palettes. `/theme NAME` and `/set display.theme NAME` apply the same
 validated preference immediately and save it for future sessions. Tab completes
 these names. The `/set` theme row also lets you reset immediately;
-`/config reset display.theme` removes the saved override for the next startup.
+`/config reset display.theme` removes the saved override for the next start or `/reload`.
 
 For a bundled palette, Markdown and newly opened menus use Termflow's
 `to_render_style()`, and shell roles use its colours. Where a role or code colour
@@ -2549,6 +2576,24 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
 model's server. `/set run.decision_model null` turns all three off.
 
+### Planning: a todo plan per conversation
+
+The built-in `planning` plugin is off by default: `/plugins enable planning` turns it on. It binds harness
+[`Planning`](../../../docs/harness/planning.md), which gives the model plan tools (`write_plan`, `read_plan`,
+`add_task`, `update_task_status`, `update_task_statuses`, and `remove_task`) and a short note in its instructions,
+so every request carries them; that is why it starts off. Each plan tool that changes the plan returns it, so the
+model sees its latest plan in the conversation.
+
+The plan belongs to the saved conversation. Pax keeps it in `plan.db`, beside `sessions.db`, so `/resume` and
+`--resume` bring it back; deleting a conversation while `planning` is enabled removes its plan, and reusing an
+explicit `--session-id` clears any stale plan left under that ID. `/new` starts with no plan, and so does
+a fork (`/fork`, `--fork-session`, or a busy conversation resumed as a copy); the model is told on its next request
+that it has no plan. A run under another conversation, such as a delegated task, keeps its plan in memory for that
+run only.
+
+After a plan tool changes the plan, Pax draws it under the tool's row: `✓` done, `◼` in progress (by the step's
+present-tense label when it has one), `◻` pending, `✗` cancelled, and `!` blocked. The web UI does not draw it yet.
+
 ### Compacting the conversation
 
 The built-in `compaction` plugin is on by default, with or without `coder`.
@@ -2698,7 +2743,8 @@ In code mode (`run.code_mode`, on by default) the model calls tools from inside 
 Pax compares the `run_code` calls themselves: running the same code again counts, but calling one
 tool the same way from code that differs each time does not.
 
-A note does not stop a model that ignores it; `run.request_limit` does. A tool polled on purpose
+A note does not stop a model that ignores it; `run.request_limit` does (ending the main run with a
+final answer when the `coder` plugin is on). A tool polled on purpose
 until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
 `/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
 your own declaration of the harness capability under the same id, with the settings from its
@@ -4478,7 +4524,12 @@ examples.
 After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 `importlib.reload` on loaded Pax modules and rebuilds the prompt loop, commands,
 and session with the updated code. The Python process, agent, dependencies passed
-to `chat`, conversation messages, selected model, and active settings are kept.
+to `chat`, conversation messages, and the settings the session runs with, `/set`
+changes included, are kept. A setting saved since the session applied it, with
+`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+session, applies as it would at a restart: a launch flag such as `--model`, or the
+project file, still wins. `/reload` keeps the project settings file it read at
+launch; a restart reads it again.
 The retained transcript is kept too, including when upgrading a running session
 from the older scrollback implementation to the live panel.
 Enabled plugins unload and load again so their handlers use the refreshed

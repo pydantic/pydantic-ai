@@ -23,8 +23,8 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   to Pax's settings (/spinner init writes a starter). /spinner picks one; the
   choice persists as display.spinner.
 - React to prompts or session lifecycle: override on_session_start,
-  on_session_end, on_turn_start, on_turn_end, on_conversation_changed, or
-  on_command_end. Follow delegated tasks with on_task_progress, which fires for every
+  on_session_end, on_turn_start, on_turn_end, on_conversation_changed,
+  on_conversation_deleted, or on_command_end. Follow delegated tasks with on_task_progress, which fires for every
   stream event of every task, text deltas included, so keep it cheap. It also gets
   the task's sub_agents events, such as TaskQuestionAskedEvent when a task asks its parent.
 - Drive the prompt from somewhere other than the keyboard, such as a remote UI:
@@ -317,14 +317,16 @@ for `config/` still provides the `pydantic_ai_pax.config` settings types.
 
 Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
-restarting Python. Conversation history, the agent and its dependencies, selected
-model, and active settings are kept. Enabled plugins unload and load again
-against the refreshed shell types; disabled and unapproved project plugins stay
-off. Plugin instances and their contributions are recreated, but installed module
-globals not overwritten by the new source can survive. Initialize mutable state
-in `__init__`. Failed imports or shell rebuilds restore previous module bindings
-and report the error; correct the source and retry. Import-time side effects
-cannot be undone.
+restarting Python. Conversation history, the agent and its dependencies, and the
+settings the session runs with, `/set` changes included, are kept. A setting saved
+since the session applied it, such as with `/config set`, applies as it would at a
+restart: a launch flag or the project file still wins. Enabled plugins unload and
+load again against the refreshed shell types; disabled and unapproved project
+plugins stay off. Plugin instances and their contributions are recreated, but
+installed module globals not overwritten by the new source can survive. Initialize
+mutable state in `__init__`. Failed imports or shell rebuilds restore previous
+module bindings and report the error; correct the source and retry. Import-time
+side effects cannot be undone.
 
 Reload ordering follows module-scope imports in the current source, including
 newly added dependencies between Pax modules and new local modules. Function-local
@@ -348,6 +350,7 @@ The Pax moments are async methods returning None:
 | on_turn_start | TurnStart(text) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 

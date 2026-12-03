@@ -900,7 +900,8 @@ A history is not quite everything a conversation carries. [`usage`][pydantic_ai.
 as unanswered calls without saying what answer each needs. Passed one argument at a time, a conversation
 reassembled by hand tends to lose them one at a time. Losing `usage` is the one that bites: pass `message_history`
 without it and every turn's [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget starts over from zero, so a cap
-set across the conversation is never reached.
+set across the conversation is never reached. To cap each turn of a carried conversation instead, see
+[Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation).
 
 [`AgentRunResult.conversation`][pydantic_ai.agent.AgentRunResult.conversation] bundles them as a
 [`Conversation`][pydantic_ai.conversation.Conversation], which serializes like any other Pydantic value, so the

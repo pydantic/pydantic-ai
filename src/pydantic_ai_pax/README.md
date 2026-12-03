@@ -165,7 +165,9 @@ remove it. Changes apply from your next prompt, with no restart.
 These are on from the start:
 
 - `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured delegate model menu), and Agent Skills. Separately enable a read-only `Review`
+  a configured delegate model menu), and Agent Skills. A turn that reaches `run.request_limit` in the
+  main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
+  child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
@@ -178,10 +180,10 @@ These are on from the start:
 - `notifications`: a desktop notification when a turn finishes
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
-Turn on more when you need them, such as `github`, `linear`, `notion`, `slack`,
-`google_workspace`, and `logfire_mcp`. `pax --minimal` starts with only `coder`,
-`ask_user`, and `persistence`, for one launch. At startup, Pax names each plugin it
-doesn't ship and the tools it adds.
+Turn on more when you need them, such as `planning` (a todo list the model keeps for the
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, and `logfire_mcp`.
+`pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
+startup, Pax names each plugin it doesn't ship and the tools it adds.
 
 To install a plugin, clone it from Git, name a plugin or a harness capability by its import
 path, or drop a file in `~/.config/pydantic-ai-pax/plugins/`:

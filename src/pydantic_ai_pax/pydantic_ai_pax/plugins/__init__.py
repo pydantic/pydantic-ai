@@ -54,6 +54,7 @@ _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
+ConversationDeletedReason = Literal['deleted', 'reused']
 
 
 class Conversation(Protocol):
@@ -168,7 +169,10 @@ class SessionCatalog(Protocol):
         ...
 
     async def delete(self, conversation_id: str) -> None:
-        """Delete a saved conversation; raises `ValueError` for the current one or one running elsewhere."""
+        """Delete a saved conversation; raises `ValueError` for the current one or one running elsewhere.
+
+        Plugins hear `on_conversation_deleted` once it is deleted.
+        """
         ...
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
@@ -683,6 +687,20 @@ class ConversationChanged:
     """`None` until the conversation's first prompt is saved."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class ConversationDeleted:
+    """A saved conversation was deleted, or a new conversation claimed an explicit unused ID.
+
+    `reason` is `'deleted'` after a delete in `/resume` (once the browser closes) or `host.sessions.delete`,
+    and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an explicit ID claims an unused ID
+    that may still hold stale plugin state from a conversation deleted outside Pax.
+    """
+
+    conversation_id: str
+    reason: ConversationDeletedReason = 'deleted'
+    """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
+
+
 @dataclass(kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
@@ -943,6 +961,7 @@ HostEvent = (
     | TurnStart
     | TurnEnd
     | ConversationChanged
+    | ConversationDeleted
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1461,6 +1480,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         """The shell switched conversations, or the current one got a new title."""
 
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1510,6 +1532,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnStart: 'on_turn_start',
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
+    ConversationDeleted: 'on_conversation_deleted',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',
