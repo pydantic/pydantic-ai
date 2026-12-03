@@ -137,6 +137,28 @@ class TestConvertFiles:
         (sent,) = _images(recorder.requests[1])
         assert sent.media_type == 'image/png'
 
+    async def test_bmp_in_tool_result_tuple_is_converted_beside_its_caption(self) -> None:
+        recorder = _Recorder(_profile('image/png'), call_tool='snapshot')
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+
+        @agent.tool_plain
+        def snapshot() -> tuple[str, BinaryContent]:
+            return 'a snapshot', BinaryContent(_image('BMP'), media_type='image/bmp')
+
+        await agent.run('Take a snapshot')
+
+        [tool_return] = [
+            part
+            for message in recorder.requests[1]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        caption, sent = tool_return.content_items()
+        assert caption == 'a snapshot'
+        assert isinstance(sent, BinaryContent)
+        assert sent.media_type == 'image/png'
+
     async def test_supported_image_is_passed_through_unchanged(self) -> None:
         recorder = _Recorder(_profile('image/png', 'image/jpeg'), call_tool='snapshot')
         png = BinaryContent(_image('PNG'), media_type='image/png')

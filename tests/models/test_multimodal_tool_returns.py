@@ -27,6 +27,7 @@ import pytest
 from _pytest.fixtures import SubRequest
 
 from pydantic_ai import Agent, BinaryContent, BinaryImage
+from pydantic_ai.capabilities import FileUnderstanding
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import (
     AudioUrl,
@@ -46,7 +47,9 @@ from pydantic_ai.messages import (
     VideoUrl,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from tests.cassette_utils import CassetteContext
@@ -55,8 +58,12 @@ from .._inline_snapshot import snapshot
 from ..conftest import iter_message_parts, try_import
 
 with try_import() as openai_available:
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageToolCall
+    from openai.types.chat.chat_completion_message_tool_call import Function
+
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
+    from tests.models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -1852,20 +1859,6 @@ async def test_tool_media_framing_reaches_the_provider(
     cassette_ctx.verify_contains(r'tool_name=\"get_photo\" tool_call_id=\"', '</pyai:tool_result>')
 
 
-with try_import() as tuple_tool_return_openai_available:
-    from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageToolCall
-    from openai.types.chat.chat_completion_message_tool_call import Function
-
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openai import OpenAIProvider
-    from pydantic_ai.usage import UsageLimits
-    from tests.models.mock_openai import (
-        MockOpenAI,
-        completion_message,
-        get_mock_chat_completion_kwargs,
-    )
-
-
 def _tuple_test_completion(text: str = 'Done.') -> ChatCompletion:
     return completion_message(ChatCompletionMessage(content=text, role='assistant'))
 
@@ -1886,6 +1879,28 @@ def _tuple_tool_call_completion() -> ChatCompletion:
     )
 
 
+_TUPLE_PHOTO = BinaryContent(data=b'\x89PNG\r\n\x1a\nfake-png-bytes', media_type='image/png', identifier='kiwi')
+
+
+async def _tuple_photo_tool_message(
+    profile: ModelProfile | None = None, capabilities: list[FileUnderstanding] | None = None
+) -> object:
+    """The tool message OpenAI Chat Completions is sent after a tool returns `(photo, caption)`."""
+    mock_client = MockOpenAI.create_mock([_tuple_tool_call_completion(), _tuple_test_completion()])
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client), profile=profile)
+    agent = Agent(model, capabilities=capabilities)
+
+    @agent.tool_plain
+    def get_photo_and_caption() -> tuple[BinaryContent, str]:
+        return _TUPLE_PHOTO, 'A kiwi fruit.'
+
+    await agent.run('Call get_photo_and_caption.')
+    request = get_mock_chat_completion_kwargs(mock_client)[1]
+    [tool_message] = [message for message in request['messages'] if message['role'] == 'tool']
+    return tool_message['content']
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_tuple_tool_return_sends_binary_content_as_file(allow_model_requests: None):
     """A tuple tool return follows the list multi-item path: BinaryContent is extracted to files and sent as a file."""
     binary_image = BinaryContent(data=b'\x89PNG\r\n\x1a\nfake-png-bytes', media_type='image/png')
@@ -1914,6 +1929,7 @@ async def test_tuple_tool_return_sends_binary_content_as_file(allow_model_reques
     assert image_parts == [binary_image.data_uri]
 
 
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_tuple_tool_return_history_roundtrip_preserves_file_behavior(allow_model_requests: None):
     """A tuple tool return is sent as a file both before and after history serialization and reload."""
     binary_image = BinaryContent(data=b'\x89PNG\r\n\x1a\nfake-png-bytes', media_type='image/png')
@@ -1963,3 +1979,47 @@ async def test_tuple_tool_return_history_roundtrip_preserves_file_behavior(allow
     assert file_message['content'][-1]['text'] == '</pyai:tool_result>'
     image_parts = [part['image_url']['url'] for part in file_message['content'] if part.get('type') == 'image_url']
     assert image_parts == [binary_image.data_uri]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in TOOL_MEDIA_WIRE_CASES])
+async def test_tuple_tool_return_media_renders_like_a_list(case: ToolMediaWireCase) -> None:
+    """A file in a tuple a tool returned reaches each provider exactly as the same file in a list does."""
+    call_messages = _two_photo_calls()[:2]
+    messages: list[ModelMessage] = [
+        *call_messages,
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='get_photo', content=('Here it is:', _PHOTO), tool_call_id=tool_call_id)
+                for tool_call_id in ('photo1', 'photo2')
+            ]
+        ),
+    ]
+
+    assert await case.mapper(messages) == case.expected
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_tuple_tool_return_file_the_model_cannot_read_is_noted(allow_model_requests: None):
+    """A file in a returned tuple that the model can't read is replaced with a note, and the caption stays."""
+    content = await _tuple_photo_tool_message(profile=ModelProfile(supports_image_input=False))
+
+    assert content == snapshot(
+        '["File kiwi (image/png, 22 bytes) was not sent: this model cannot read images.","A kiwi fruit."]'
+    )
+
+
+def _describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('A kiwi on a plate.')])
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_tuple_tool_return_file_is_described_for_a_model_that_cannot_read_it(allow_model_requests: None):
+    """`FileUnderstanding` describes a file in a returned tuple for a text-only model, and the caption stays."""
+    content = await _tuple_photo_tool_message(
+        profile=ModelProfile(supports_image_input=False),
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_describe))],
+    )
+
+    assert content == snapshot(
+        '["-----BEGIN FILE id=\\"kiwi\\" type=\\"text/plain\\"-----\\nA kiwi on a plate.\\n-----END FILE id=\\"kiwi\\"-----","A kiwi fruit."]'
+    )
