@@ -330,7 +330,7 @@ By default, model request spans use the standard `gen_ai.usage.input_tokens` and
 
 This avoids double-counting in observability backends that aggregate usage attributes across parent and child spans, since an agent run span reports the sum of its own model request spans' usage.
 
-The `gen_ai.usage.details.*` and `gen_ai.aggregated_usage.details.*` attributes break those input and output token counts down, for example into `cache_read_tokens`, `reasoning_tokens`, or a provider's per-modality counts. They're already included in the input and output totals, and some overlap each other, such as `cache_audio_read_tokens`, which is part of both `cache_read_tokens` and `input_audio_tokens`. Don't add them to the totals or to each other.
+The token counts under `gen_ai.usage.details.*` and `gen_ai.aggregated_usage.details.*`, such as `cache_read_tokens`, `reasoning_tokens`, or a provider's per-modality counts, break the input and output totals down and are already included in them. Some also overlap each other: `cache_audio_read_tokens` is part of both `cache_read_tokens` and `input_audio_tokens`. Don't add them to the totals or to each other. Providers can also report counts that aren't tokens there, such as `web_search_requests`.
 
 An agent run span reports what that run spent. A run that [delegates to another agent](multi-agent-applications.md#agent-delegation) does not include the delegate's tokens, whether or not the delegate is instrumented: if it is, its own run span reports them. So the agent run spans in a trace can be added up as they are — the total matches the sum of the `gen_ai.usage.*` attributes on the model request spans underneath them.
 
