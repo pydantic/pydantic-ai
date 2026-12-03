@@ -4,22 +4,36 @@ import type { NoticeEntry } from '../state'
 
 const number = (value: number) => value.toLocaleString()
 
-/** What `/usage` or `/cost` reported, as a card: the totals, and for `/usage` each turn, as its terminal table lists them. */
+/** What `/usage` or `/cost` reported, as a card: the totals, and for `/usage` each turn and auxiliary source. */
 export function UsageCard({ notice, usage }: { notice: NoticeEntry; usage: UsageReport }) {
   const command = notice.command ?? ''
   const perTurn = command.split(/\s+/)[0] === '/usage'
-  // The first line is the cost line the figures replace; the rest, such as background naming, stays as text.
+  // The first line is the cost line the figures replace; any extra lines stay as text.
   const notes = notice.text.split('\n').slice(1).filter(Boolean)
   const { total } = usage
-  const cached = usage.turns.some((turn) => turn.cache_read_tokens || turn.cache_write_tokens)
+  const auxiliary = usage.auxiliary ?? []
+  const empty = usage.turns.length === 0 && auxiliary.length === 0
+  const cached = Boolean(total.cache_read_tokens || total.cache_write_tokens)
+  const scope =
+    usage.turns.length > 0 && auxiliary.length > 0
+      ? 'retained + auxiliary'
+      : auxiliary.length > 0
+        ? 'auxiliary'
+        : 'retained history'
+  const auxiliarySummary = auxiliary
+    .map(
+      (entry) =>
+        `${entry.source} ${number(entry.usage.requests)} ${entry.usage.requests === 1 ? 'request' : 'requests'}, ${entry.usage.cost ?? 'unknown'}`,
+    )
+    .join('; ')
   return (
     <section className="usage-card" aria-label={perTurn ? 'Session usage' : 'Session cost'}>
       <header className="usage-card-header">
         <span className="usage-card-title">{perTurn ? 'Usage' : 'Cost'}</span>
-        <span className="usage-card-scope">retained history</span>
+        <span className="usage-card-scope">{scope}</span>
         {command && <code className="notice-command">{command}</code>}
       </header>
-      {usage.turns.length === 0 ? (
+      {empty ? (
         <p className="usage-card-empty">No usage yet.</p>
       ) : (
         <>
@@ -40,11 +54,14 @@ export function UsageCard({ notice, usage }: { notice: NoticeEntry; usage: Usage
             <div>
               <dt>Requests</dt>
               <dd>{number(total.requests)}</dd>
-              <span className="usage-split">
-                {usage.turns.length} {usage.turns.length === 1 ? 'turn' : 'turns'}
-              </span>
+              {usage.turns.length > 0 && (
+                <span className="usage-split">
+                  {usage.turns.length} {usage.turns.length === 1 ? 'turn' : 'turns'}
+                </span>
+              )}
             </div>
           </dl>
+          {auxiliarySummary && !perTurn && <p className="usage-note">Auxiliary: {auxiliarySummary}.</p>}
           {perTurn && (
             <div className="usage-table-wrap">
               <table className="usage-table">
@@ -62,6 +79,9 @@ export function UsageCard({ notice, usage }: { notice: NoticeEntry; usage: Usage
                 <tbody>
                   {usage.turns.map((turn, index) => (
                     <Row key={index} label={String(index + 1)} turn={turn} cached={cached} />
+                  ))}
+                  {auxiliary.map((entry) => (
+                    <Row key={`aux:${entry.source}`} label={entry.source} turn={entry.usage} cached={cached} />
                   ))}
                 </tbody>
                 <tfoot>

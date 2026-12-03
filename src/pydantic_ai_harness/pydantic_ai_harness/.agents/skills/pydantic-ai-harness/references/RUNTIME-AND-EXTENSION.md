@@ -33,6 +33,12 @@ the task, at most as many times per model request as the task has attempts left.
 task `Retry` applies. Set `model_settings={'max_retries': 0}` so the provider SDK doesn't also retry inside the
 durable unit.
 
+Every harness engine refuses a realtime session, and `answer_webrtc_offer()`, `create_client_secret()` and
+`hang_up()`, with a `UserError` in its handler, task, orchestration or workflow code: a live provider connection
+can't be replayed. Inside a step, activity or task that Pydantic AI runs, such as a tool call's, they run as
+usual (a retry re-runs the whole call); one you create yourself in that code is still refused. Outside that code
+the session runs but isn't durable; open it in the call-handling process and start durable work from its tools. See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution.
+
 ## ModelRouter
 
 `ModelRouter` asks a Pydantic AI model to choose from named `ModelChoice` entries, then uses the
@@ -224,7 +230,7 @@ store takes the same connection arguments as the matching step store and can sha
 | Store | Connection |
 | --- | --- |
 | `SqliteConversationStore` | `database=` path or `connection=` |
-| `PostgresConversationStore` | asyncpg-compatible `pool` |
+| `PostgresConversationStore` | asyncpg-compatible `pool`, or `connection=` |
 | `MongoConversationStore` | `client=` or `db_url=`, plus `database=`; needs `[mongodb]` |
 
 - They implement core's `pydantic_ai.conversation_store.ConversationStore`. Use them to keep a conversation between runs:
@@ -234,6 +240,10 @@ store takes the same connection arguments as the matching step store and can sha
   (it checks `Conversation.revision`, which `load` sets and a run carries through). Load it again, and run the
   turn again only if repeating its tool calls is safe.
   `save` advances that revision on the conversation it's given, so keep that object to save again.
+- With `connection=` (a caller-owned `sqlite3.Connection` or asyncpg-compatible connection), every call joins the
+  transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a
+  savepoint: a `ConversationConflict` leaves the transaction usable. Postgres holds a history's lock until that
+  transaction ends, so keep it short, and after a rollback load the conversation again before saving it.
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.
@@ -261,8 +271,8 @@ whose code is in core until v3, but support is per capability:
   `YouResearch`, `Researcher`, `PydanticAIDocs`, `LocalStack`, `Macroscope`, and `BrowserUse` (either
   `session_scope`): their toolsets carry
   no stable id, and passing `id=` to the capability does not reach the toolset.
-- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability (a live
-  browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
+- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability, and when a
+  deprecated wrapper agent such as `TemporalAgent` wraps the agent (a live browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
   workflow.
 - `CodeMode` runs but skips its `speculate=` early tool launches. `BackgroundTools`, guardrails,
   `SpendLimits`, `Memory`, `Planning`, `SubAgents`, the sandboxes, and the hosted integrations build
