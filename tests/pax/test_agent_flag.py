@@ -1,4 +1,4 @@
-"""`pax --agent MODULE:ATTR`: resolution, CLI wiring, and the session-only plugin switch-off."""
+"""`pax --agent`: resolution, deps guard, spec files, CLI wiring, and the session-only plugin switch-off."""
 
 import importlib
 import io
@@ -29,14 +29,37 @@ _MODULE = 'clai_agent_flag_fixture'
 def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An importable module in the launch directory, removed from `sys.modules` afterwards."""
     (tmp_path / f'{_MODULE}.py').write_text(
-        'from pydantic_ai import Agent\n'
+        'from dataclasses import dataclass\n'
+        'from typing import Any, Callable, Optional\n'
+        'from pydantic_ai import Agent, RunContext\n'
         'from pydantic_ai.models.test import TestModel\n'
         'agent = Agent(TestModel())\n'
         'modelless = Agent(None)\n'
         'number = 42\n'
         'nothing = None\n'
+        '@dataclass\n'
+        'class Deps:\n'
+        '    api_key: str\n'
+        'deps_agent = Agent(TestModel(), deps_type=Deps)\n'
+        '@deps_agent.tool\n'
+        'def read_key(ctx: RunContext[Deps]) -> str:\n'
+        "    return f'key is {ctx.deps.api_key}'\n"
+        'optional_deps_agent = Agent(TestModel(), deps_type=Deps | None)\n'
+        'none_deps_agent = Agent(TestModel(), deps_type=None)\n'
+        'object_deps_agent = Agent(TestModel(), deps_type=object)\n'
+        'any_deps_agent = Agent(TestModel(), deps_type=Any)\n'
+        'listed_deps_agent = Agent(TestModel(), deps_type=list[Deps])\n'
+        'callback_deps_agent = Agent(TestModel(), deps_type=Callable[[str], None])\n'
+        'either_deps_agent = Agent(TestModel(), deps_type=int | str)\n'
+        'typing_optional_deps_agent = Agent(TestModel(), deps_type=Optional[Deps])\n'
     )
     (tmp_path / 'clai_agent_flag_broken.py').write_text('import clai_agent_flag_missing_dependency\n')
+    (tmp_path / 'empty.yml').write_text('', encoding='utf-8')
+    (tmp_path / 'needs_deps.yml').write_text(
+        'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
+        '  required: [user_name]\n',
+        encoding='utf-8',
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, 'path', [path for path in sys.path if path != str(tmp_path)])
     for name in (_MODULE, 'clai_agent_flag_broken'):
@@ -45,11 +68,12 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_import_agent_resolves_instance_from_launch_directory(fixture_module: Path) -> None:
-    agent = import_agent(f'{_MODULE}:agent')
+    agent, spec_model = import_agent(f'{_MODULE}:agent')
     assert isinstance(agent, Agent)
+    assert spec_model is None
     assert sys.path[-1] == str(fixture_module)
     # A second resolution does not add the launch directory again.
-    assert import_agent(f'{_MODULE}:agent') is agent
+    assert import_agent(f'{_MODULE}:agent')[0] is agent
     assert sys.path.count(str(fixture_module)) == 1
 
 
@@ -64,7 +88,7 @@ def test_import_agent_leaves_sys_path_alone_for_an_importable_module(
     monkeypatch.setattr(sys, 'path', [str(installed), *sys.path])
     monkeypatch.delitem(sys.modules, 'clai_agent_flag_installed', raising=False)
 
-    assert isinstance(import_agent('clai_agent_flag_installed:agent'), Agent)
+    assert isinstance(import_agent('clai_agent_flag_installed:agent')[0], Agent)
     assert str(fixture_module) not in sys.path
 
 
@@ -120,6 +144,10 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
         (f'{_MODULE}:Agent', TypeError, "'Agent' is a class"),
         (f'{_MODULE}:number', TypeError, 'got int'),
         (f'{_MODULE}:nothing', TypeError, 'got NoneType'),
+        (f'{_MODULE}:deps_agent', TypeError, 'the agent needs deps of type Deps'),
+        (f'{_MODULE}:listed_deps_agent', TypeError, r'the agent needs deps of type list\[.*Deps\]'),
+        (f'{_MODULE}:callback_deps_agent', TypeError, r'the agent needs deps of type typing.Callable'),
+        (f'{_MODULE}:either_deps_agent', TypeError, r'the agent needs deps of type int \| str'),
         ('clai_agent_flag_broken:agent', ModuleNotFoundError, 'clai_agent_flag_missing_dependency'),
     ],
 )
@@ -130,7 +158,26 @@ def test_import_agent_errors(path: str, error: type[Exception], message: str) ->
 
 
 @pytest.mark.parametrize(
-    'args', [['--agent', 'no_colon'], ['-a', f'{_MODULE}:number'], ['--agent', f'{_MODULE}:agent', 'config']]
+    'attr',
+    ['none_deps_agent', 'optional_deps_agent', 'typing_optional_deps_agent', 'object_deps_agent', 'any_deps_agent'],
+)
+@pytest.mark.usefixtures('fixture_module')
+def test_import_agent_accepts_an_agent_whose_deps_may_be_none(attr: str) -> None:
+    agent, spec_model = import_agent(f'{_MODULE}:{attr}')
+    assert isinstance(agent, Agent)
+    assert spec_model is None
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--agent', 'no_colon'],
+        ['-a', f'{_MODULE}:number'],
+        ['-a', 'missing.yml'],
+        ['-a', 'empty.yml'],
+        ['-a', 'needs_deps.yml'],
+        ['--agent', f'{_MODULE}:agent', 'config'],
+    ],
 )
 @pytest.mark.usefixtures('fixture_module')
 def test_cli_rejects_bad_agent(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
@@ -269,3 +316,119 @@ async def test_headless_agent_loads_no_plugins(tmp_path: Path, capsys: pytest.Ca
         == 0
     )
     assert capsys.readouterr().out == 'custom answer\n'
+
+
+@pytest.mark.parametrize('prompt_args', [[], ['-p', 'hi']], ids=['terminal', 'prompt'])
+def test_cli_refuses_deps_agent_without_deps_before_any_request(
+    fixture_module: Path, run_cli: CliRunner, prompt_args: list[str]
+) -> None:
+    """A required `deps_type` fails at launch, not as an `AttributeError` on `None` at the first tool call."""
+    result = run_cli('--database', str(fixture_module / 'config.db'), '--agent', f'{_MODULE}:deps_agent', *prompt_args)
+    assert result.returncode == 2
+    assert (
+        f'--agent {_MODULE}:deps_agent: the agent needs deps of type Deps; '
+        'pass deps from Python with chat(agent, deps=...) instead'
+    ) in result.stderr
+    assert 'key is' not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ('name', 'text', 'extra_args'),
+    [
+        ('agent.yml', 'model: test\ninstructions: Answer briefly.\n', ()),
+        ('agent.yaml', 'model: test\n', ()),
+        ('agent.json', '{"model": "test"}', ()),
+        ('provider.yml', 'model: anthropic:claude-sonnet-4-6\n', ('-m', 'test')),
+        ('nomodel.yml', 'instructions: Answer briefly.\n', ('-m', 'test')),
+        (
+            'optional_deps.yml',
+            'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n',
+            (),
+        ),
+    ],
+)
+def test_cli_prompt_runs_an_agent_spec_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli: CliRunner,
+    name: str,
+    text: str,
+    extra_args: tuple[str, ...],
+) -> None:
+    """`--agent` takes a YAML or JSON agent spec, as `clai --agent` does, deferring provider model checks."""
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.delenv('CLAI_MODEL', raising=False)
+    (tmp_path / name).write_text(text, encoding='utf-8')
+    result = run_cli('--database', str(tmp_path / 'config.db'), '--agent', name, *extra_args, '-p', 'hi', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'success (no tool calls)\n'
+
+
+def test_cli_terminal_opens_provider_spec_without_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner
+) -> None:
+    """A spec naming a real provider model opens Pax without that provider's env key, so `-m`/`/keys`/`/login` apply."""
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.delenv('CLAI_MODEL', raising=False)
+    (tmp_path / 'provider.yml').write_text('model: anthropic:claude-sonnet-4-6\n', encoding='utf-8')
+    result = run_cli('--database', str(tmp_path / 'config.db'), '--agent', 'provider.yml', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A spec naming a real provider model loads without its API key and returns its model name for Pax's resolver."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    (tmp_path / 'provider.yml').write_text('model: anthropic:claude-sonnet-4-6\n', encoding='utf-8')
+    agent, spec_model = import_agent('provider.yml')
+    assert agent.model is None
+    assert spec_model == 'anthropic:claude-sonnet-4-6'
+
+
+@pytest.mark.parametrize(
+    ('name', 'text', 'error', 'message'),
+    [
+        ('missing.yml', None, FileNotFoundError, r'^--agent missing\.yml: no such agent spec file$'),
+        ('broken.yml', 'model: [test\n', ValueError, r'^--agent broken\.yml: not a valid agent spec: '),
+        (
+            'empty.yml',
+            '',
+            ValueError,
+            r'^--agent empty\.yml: not a valid agent spec: Agent spec must parse to an object',
+        ),
+        (
+            'array.json',
+            '[]',
+            ValueError,
+            r'^--agent array\.json: not a valid agent spec: Agent spec must parse to an object',
+        ),
+        (
+            'typed.json',
+            '{"model": 3}',
+            ValueError,
+            r'^--agent typed\.json: not a valid agent spec: 1 validation error for AgentSpec\nmodel',
+        ),
+        (
+            'unknown.yaml',
+            'model: test\ncapabilities:\n  - NoSuchCapability\n',
+            ValueError,
+            r"^--agent unknown\.yaml: not a valid agent spec: Capability 'NoSuchCapability'",
+        ),
+        (
+            'needs_deps.yml',
+            'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
+            '  required: [user_name]\n',
+            TypeError,
+            r'^--agent needs_deps\.yml: the agent needs deps \(user_name\); '
+            r'pass deps from Python with chat\(agent, deps=\.\.\.\) instead$',
+        ),
+    ],
+)
+def test_import_agent_reports_a_bad_spec_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, text: str | None, error: type[Exception], message: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if text is not None:
+        (tmp_path / name).write_text(text, encoding='utf-8')
+    with pytest.raises(error, match=message):
+        import_agent(name)

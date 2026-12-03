@@ -103,9 +103,10 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '-a',
         '--agent',
-        metavar='MODULE:ATTR',
+        metavar='MODULE:ATTR|FILE',
         help=(
-            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent; '
+            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with a YAML '
+            'or JSON agent spec file such as agent.yml; '
             "loads no plugins for this session (with --web, only web) and keeps the agent's model unless -m is given"
         ),
     )
@@ -212,7 +213,6 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
 
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
-    _resolve_paths(args)
     try:
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
@@ -225,6 +225,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     finally:
         if splash is not None:
             splash.stop()
+    _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     relaunched = os.environ.pop(_RELAUNCH_WORKTREE, None)  # Popped so tools and later launches never see it.
     served = _web_handoff(os.environ.pop(_RELAUNCH_WEB, None))  # Likewise, and the model never reads the token.
@@ -244,11 +245,11 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
-        agent = import_agent(args.agent) if args.agent is not None else None
+        agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
-        model = args.model or os.getenv('CLAI_MODEL')
+        model = args.model or os.getenv('CLAI_MODEL') or spec_model
         settings_for = _settings_for(
             store,
             model=model,
@@ -361,12 +362,17 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:
-    """Resolve `--database` and `--token-file` against the directory Pax was launched in."""
+    """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
         args.database = args.database.resolve()
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
+    if args.agent is not None:
+        from pydantic_ai_pax.cli.agent_import import is_spec_file
+
+        if is_spec_file(args.agent):
+            args.agent = str(Path(args.agent).resolve())
 
 
 def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> bool:

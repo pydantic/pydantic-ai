@@ -900,7 +900,8 @@ A history is not quite everything a conversation carries. [`usage`][pydantic_ai.
 as unanswered calls without saying what answer each needs. Passed one argument at a time, a conversation
 reassembled by hand tends to lose them one at a time. Losing `usage` is the one that bites: pass `message_history`
 without it and every turn's [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget starts over from zero, so a cap
-set across the conversation is never reached.
+set across the conversation is never reached. To cap each turn of a carried conversation instead, see
+[Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation).
 
 [`AgentRunResult.conversation`][pydantic_ai.agent.AgentRunResult.conversation] bundles them as a
 [`Conversation`][pydantic_ai.conversation.Conversation], which serializes like any other Pydantic value, so the
@@ -1349,10 +1350,12 @@ loop all deliver enqueued messages. A `wrap_model_request` hook that short-circu
 calling its handler skips `before_model_request`, so it also skips that request-time drain.
 
 !!! info "Limitations"
-    - Inside a [Temporal](durable_execution/temporal.md) workflow, tools run in
-      activities and don't share state with the workflow, so `ctx.enqueue` from a
-      tool doesn't currently propagate back to the run. Enqueue from the workflow
-      context (e.g. via `AgentRun.enqueue`) instead.
+    - Under [durable execution](durable_execution/overview.md), a tool call or a capability's
+      durable operation runs in a durable unit, such as a Temporal activity. What it enqueues is
+      recorded in the unit's result and queued when the unit completes, on every replay too. Other
+      durable units, such as an `event_stream_handler`'s, raise
+      [`UserError`][pydantic_ai.exceptions.UserError] instead; enqueue from the workflow context
+      (e.g. via `AgentRun.enqueue`) there.
     - Each end-of-run redirect opens a new model request. If something keeps
       enqueueing on every step (e.g. a tool that always enqueues, or a
       system-prompt callback that re-enqueues on each reinjection), the run will
@@ -1413,8 +1416,7 @@ Content a tool enqueued at `'asap'` and then demoted to `'when_idle'` is deliver
 session with [`RealtimeSession.dequeue`][pydantic_ai.realtime.RealtimeSession.dequeue] and
 [`RealtimeSession.set_enqueue_priority`][pydantic_ai.realtime.RealtimeSession.set_enqueue_priority]. Inside a
 [durable execution](durable_execution/overview.md) unit, both raise
-[`UserError`][pydantic_ai.exceptions.UserError], like `enqueue`, since the change would be lost on
-replay.
+[`UserError`][pydantic_ai.exceptions.UserError], since the change would be lost on replay.
 
 ## Processing Message History
 
