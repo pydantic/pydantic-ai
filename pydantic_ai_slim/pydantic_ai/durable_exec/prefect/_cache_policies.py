@@ -251,6 +251,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     elif isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
         # Left out while empty, so a load's key stays what it was before the field was added.
         excluded_fields |= {'unloaded'}
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'annotations'}
     return excluded_fields
 
 

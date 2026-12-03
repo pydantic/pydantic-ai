@@ -308,6 +308,10 @@ class SystemPromptPart:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+_MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
+"""What `_multi_modal_content_identifier` returns: six lowercase hex characters."""
+
+
 def _multi_modal_content_identifier(identifier: str | bytes) -> str:
     """Generate stable identifier for multi-modal content to help LLM in finding a specific file in tool call responses."""
     if isinstance(identifier, str):
@@ -797,6 +801,7 @@ class StructuredContent(TextContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryContent:
@@ -847,6 +852,17 @@ class BinaryContent:
         _identifier: str | None = None,
     ) -> None: ...  # pragma: no cover
 
+    def __post_init__(self) -> None:
+        # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
+        # computes the new hash instead of keeping the old one. Only an identifier shaped like that hash is checked.
+        identifier = self._identifier
+        if (
+            identifier
+            and _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE.fullmatch(identifier)
+            and identifier == _multi_modal_content_identifier(self.data)
+        ):
+            self._identifier = None
+
     @staticmethod
     def narrow_type(bc: BinaryContent) -> BinaryContent | BinaryImage:
         """Narrow the type of the `BinaryContent` to `BinaryImage` if it's an image."""
@@ -854,7 +870,7 @@ class BinaryContent:
             return BinaryImage(
                 data=bc.data,
                 media_type=bc.media_type,
-                identifier=bc.identifier,
+                identifier=bc._identifier,
                 vendor_metadata=bc.vendor_metadata,
             )
         else:
@@ -971,6 +987,7 @@ class BinaryContent:
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryImage(BinaryContent):
@@ -991,6 +1008,7 @@ class BinaryImage(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_image:
             raise ValueError('`BinaryImage` must have a media type that starts with "image/"')
 
@@ -1000,6 +1018,7 @@ class BinaryImage(BinaryContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryAudio(BinaryContent):
@@ -1020,6 +1039,7 @@ class BinaryAudio(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_audio:
             raise ValueError('`BinaryAudio` must have a media type that starts with "audio/"')
 
@@ -2529,10 +2549,12 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
 
     A JSON round trip, such as [storing message history](../message-history.md#storing-and-loading-messages-to-json)
     or a durable execution engine journaling a tool result, keeps its value but not its type: an object comes back
-    as a `dict`. The exception is the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks), which the Vercel AI
-    adapter validates back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
-    matches a chunk's fields exactly is sent to the frontend as that chunk, even when the application stored it as
-    a plain `dict`. This covers `metadata` only, not provider data such as a native tool return's
+    as a `dict`. The exceptions are the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks) and the
+    [AG-UI state and custom events, and from AG-UI 0.1.19 activity events](../ui/ag-ui.md#events), which those
+    adapters validate back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
+    validates as one of them is sent to the frontend as that chunk or event, even when the application stored it as
+    a plain `dict`. A chunk must match its fields exactly, while an AG-UI event, like AG-UI's own event classes, also
+    sends any extra keys. This covers `metadata` only, not provider data such as a native tool return's
     `provider_details`.
     """
 
@@ -2594,21 +2616,33 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             return cast(MetadataT_co, self.metadata)
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    def _is_item_sequence(content: object) -> TypeGuard[list[ToolReturnContent] | tuple[ToolReturnContent, ...]]:
+        """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
+
+        A tuple without a file stays one value, rendered as a single JSON array: see
+        https://github.com/pydantic/pydantic-ai/issues/16039.
+        """
+        if isinstance(content, list):
+            return True
+        if not isinstance(content, tuple):
+            return False
+        items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
+        return any(is_multi_modal_content(item) for item in items)
+
     def _split_content(self) -> tuple[list[Any], list[MultiModalContent], bool]:
         """Split content into non-file and file parts.
 
         Returns:
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
-            whether the original content was a list.
+            whether the original content was a list, or a tuple that holds a file.
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif isinstance(self.content, list):
+        elif self._is_item_sequence(self.content):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
-            # ToolReturnContent uses a recursive TypeAliasType at runtime (for Pydantic validation)
-            # but a simpler union at type-check time, so pyright can't infer `p`'s type from the list.
-            for p in self.content:  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+            for p in self.content:
                 if is_multi_modal_content(p):
                     files.append(p)
                 else:
@@ -2670,8 +2704,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if isinstance(self.content, list):
-            items = self.content  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        if self._is_item_sequence(self.content):
+            items = list(self.content)
             was_list = True
         else:
             items = [self.content]
