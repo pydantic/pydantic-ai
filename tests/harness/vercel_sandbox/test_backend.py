@@ -173,6 +173,13 @@ class TestRun:
         await VercelSandboxBackend().run(['true'], timeout=5)
         assert host.kill_afters[-1] == 5
 
+    @pytest.mark.parametrize('program', ['-c', '-l'])
+    async def test_a_program_named_like_an_option_is_looked_up_on_path(self, host: FakeVercel, program: str) -> None:
+        """The sandbox's `/bin/sh` is bash, whose `exec` would take the name as its own option and run nothing."""
+        result = await VercelSandboxBackend().run([program])
+        assert result.exit_code == 127
+        assert f'{program}: not found' in result.stderr
+
     async def test_env_is_layered_over_the_backend_env(self, host: FakeVercel) -> None:
         backend = VercelSandboxBackend(env={'A': 'backend', 'B': 'backend'})
         result = await backend.run(['sh', '-c', 'printf %s-%s "$A" "$B"'], env={'B': 'call'})

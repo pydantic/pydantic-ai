@@ -17,8 +17,8 @@ fails, as the SDK's handles do.
 from __future__ import annotations
 
 import asyncio
-import io
 import os
+import shutil
 import signal
 import subprocess
 from collections.abc import Callable, Sequence
@@ -36,6 +36,9 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 # Output a command writes after it exits is read for this long, then dropped.
 _DRAIN_GRACE = 0.05
 _EXIT_POLL = 0.01
+
+# Vercel's image is Amazon Linux 2023, whose `/bin/sh` is bash; resolved once, since a command's `env` can replace `PATH`.
+_BASH = shutil.which('bash') or '/bin/bash'
 
 
 def api_error(status_code: int, code: str = 'error') -> SandboxApiError:
@@ -101,16 +104,13 @@ class FakeSandbox:
         on_start: Callable[[FakeCommand], object] | None = None,
         kill_after: float | None = None,
     ) -> FakeCompleted:
-        for sink in (stdout, stderr):
-            if isinstance(sink, io.TextIOBase):
-                raise TypeError('stdout and stderr must be binary streams')
         owner = self.owner
         owner.check_call()
         owner.kill_afters.append(kill_after)
         if owner.run_error is not None:
             raise owner.run_error
         process = await asyncio.create_subprocess_exec(
-            command,
+            _BASH if command == '/bin/sh' else command,
             *args,
             cwd=owner.host_root,
             env={'PATH': os.environ['PATH'], **(env or {})},

@@ -55,6 +55,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._workspace_provider import (
+    EXEC_SCRIPT,
     absolute_path,
     check_env,
     check_timeout,
@@ -95,10 +96,13 @@ _POLL_INTERVAL = 0.5
 # The local backend's cap and preview: output is held in memory until the command ends.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _OUTPUT_PREVIEW_BYTES = 64 * 1024
-# Runs a command as `exec "$@"` in the directory `$1` (none when empty), with stdin at EOF. `exec` replaces
-# the shell, so a kill reaches the command itself, a program named like a builtin is looked up on `PATH`,
-# and a missing one exits 127. A missing directory exits 125 with only the marker `$2` on stderr.
-_WRAPPER = 'if [ -n "$1" ]; then cd -- "$1" 2>/dev/null || { printf %s "$2" >&2; exit 125; }; fi; shift 2; exec "$@" </dev/null'
+# Runs a command with `EXEC_SCRIPT` in the directory `$1` (none when empty), with stdin at EOF. `exec` replaces
+# the shell, so a kill reaches the command itself, a program named like a builtin or an option is looked up on
+# `PATH` (the sandbox's `/bin/sh` is bash, whose `exec` reads `-c` as its own option), and a missing one exits
+# 127. A missing directory exits 125 with only the marker `$2` on stderr.
+_WRAPPER = (
+    'if [ -n "$1" ]; then cd -- "$1" 2>/dev/null || { printf %s "$2" >&2; exit 125; }; fi; shift 2\n' + EXEC_SCRIPT
+)
 # A sandbox in these states never runs another command.
 _DEAD_STATUSES = frozenset({'failed', 'aborted'})
 _STOPPED_STATUSES = frozenset({'stopping', 'stopped', 'snapshotting'})

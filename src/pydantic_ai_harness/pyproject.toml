@@ -77,8 +77,6 @@ sprites = ["sprites-py>=0.7.0,<0.8"]
 # `replace_in` on `secrets.set`, which limits where boxd's proxy swaps a secret into a request
 # (https://github.com/pydantic/pydantic-ai/issues/14230).
 boxd = ["boxd>=0.3.3,<0.4"]
-# Vercel's sandbox SDK is on 0.x, where a minor release can change the API, so cap per minor. 0.10.0 is
-# the v2 API: sandboxes identified by name, with sessions and persistence.
 # 1.x streams command output as bytes and runs commands through `Sandbox.run_command`, which the backend uses;
 # 1.2.0 is the release it was checked against. Capped below 2, the SDK's next untested major.
 vercel = ["vercel-sandbox>=1.2.0,<2"]
