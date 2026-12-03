@@ -199,14 +199,30 @@
   function controls() {
     const found = []
     let looked = 0
-    for (const e of document.body.querySelectorAll('*')) {
-      if (found.length >= MAX_CONTROLS) break
+    const all = document.body.querySelectorAll('*')
+    // Which elements are inside a control, and which hold one, worked out once in linear time: asking `closest` and
+    // `querySelector` of each element instead walks its ancestors and subtree, quadratic in how deep a page nests.
+    const isControl = new WeakSet()
+    const inside = new WeakSet()
+    const holds = new WeakSet()
+    for (const e of all) {
+      const parent = e.parentElement
+      // document order visits a parent before its children
+      if (parent && (isControl.has(parent) || inside.has(parent))) inside.add(e)
       if (e.matches(SELECTOR)) {
+        isControl.add(e)
+        // mark ancestors until one is already marked: each element is marked once overall
+        for (let up = parent; up && !holds.has(up); up = up.parentElement) holds.add(up)
+      }
+    }
+    for (const e of all) {
+      if (found.length >= MAX_CONTROLS) break
+      if (isControl.has(e)) {
         if (role(e)) found.push(e)
         continue
       }
       // a `<label>` is clicked through the input it labels
-      if (++looked > MAX_LOOKED || e.tagName === 'LABEL' || e.closest(SELECTOR) || e.querySelector(SELECTOR)) continue
+      if (++looked > MAX_LOOKED || e.tagName === 'LABEL' || inside.has(e) || holds.has(e)) continue
       const made =
         e.hasAttribute('onclick') ||
         e.getAttribute('tabindex') === '0' ||

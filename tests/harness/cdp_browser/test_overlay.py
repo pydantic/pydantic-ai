@@ -17,8 +17,9 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.cdp_browser import CDPBrowser, _overlay as overlay_module
+from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _overlay as overlay_module
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.cdp_browser._driver_helpers import base_snapshot, choice_model, outer_agent_model
 from tests.harness.cdp_browser._fake_chrome import OVERLAY_BINDING, FakeChrome
 
 NAVIGATE: dict[str, object] = {'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}
@@ -108,6 +109,23 @@ class TestOverlay:
 
         monkeypatch.setattr(anyio, 'sleep', record)
         return recorded
+
+    async def test_a_drive_shows_each_interaction_for_the_shorter_driver_delay(
+        self, chrome: FakeChrome, pauses: list[float]
+    ) -> None:
+        chrome.overlay_at_answer = True
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Go'}])
+            if op == 'snapshot'
+            else {'x': 5.0, 'y': 5.0}
+            if op == 'locate'
+            else {}
+        )
+        cap = CDPBrowser(headless=False, overlay=True, driver=CDPDriver(choice_model(['click_1', 'done'])))
+        await Agent(outer_agent_model('Click Go'), capabilities=[cap]).run('go')
+        # Every click is shown for `DRIVER_OVERLAY_DELAY`, not the usual `OVERLAY_DELAY` of 0.4 s.
+        assert pauses
+        assert max(pauses) == pytest.approx(overlay_module.DRIVER_OVERLAY_DELAY)
 
     async def test_a_click_waits_while_the_page_shows_where_it_lands(
         self, chrome: FakeChrome, pauses: list[float]
