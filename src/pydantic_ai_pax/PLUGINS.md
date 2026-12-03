@@ -1485,6 +1485,18 @@ disable `coder` first. Turning `coder` off loads any of them you had enabled.
 to bind its own history compaction, `compaction` would be greyed out the same way,
 so two compaction chains never run together.
 
+The same applies when you bring your own agent (via `pax --agent ... -x` or a
+launcher calling `chat(agent, load_plugins=True)`): if the agent's own
+capabilities bind a harness history compaction strategy (`FallbackCompaction`,
+`SummarizingCompaction`, `SlidingWindowCompaction`, `TieredCompaction`,
+`RelevanceCompaction`, or `ResetCompaction`, directly or inside a wrapper or
+combined capability), Pax skips the `compaction` plugin at startup with a notice
+(printed once per process to the terminal, or to stderr with `-p`). `/plugins`
+shows `compaction` greyed out with `in the agent`, `/plugins list` says
+`included in the agent`, and `/plugins enable compaction` is refused.
+`ClearToolResults`, `ProcessHistory`, and `NativeCompaction` do not count, so
+`compaction` still loads alongside them.
+
 `compaction` directly registers harness `FallbackCompaction` with
 `max_fraction=threshold`, or `max_tokens=threshold_tokens` when that is set; harness owns the
 automatic trigger. `/compact` runs the same chain unconditionally, with the protected-token

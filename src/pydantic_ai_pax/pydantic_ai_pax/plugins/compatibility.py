@@ -1,19 +1,26 @@
 """The compatibility matrix: plugins another plugin already includes, so the two never run together."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    RelevanceCompaction,
+    ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
     TieredCompaction,
 )
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.plugins import DepsT
 
 Binds = type[object] | tuple[type[object], ...]
 """The capability class, or any of several, a plugin must bind to include another; an `isinstance` target."""
+
+AGENT_OWNER = 'the agent'
+"""Value of `PluginEntry.included_in` when the supplied agent's own capabilities already provide a plugin."""
 
 HISTORY_COMPACTION: tuple[type[object], ...] = (
     FallbackCompaction,
@@ -48,7 +55,35 @@ by factory, not id, so a user's own id for the same plugin, or a row saved from 
 catalog, matches too.
 """
 
+AGENT_INCLUDED: Mapping[str, Binds] = {
+    'pydantic_ai_pax.builtin_plugins.compaction': (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction),
+}
+"""Factory of a plugin a supplied agent already provides, to the capability classes the agent must bind."""
+
 
 def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | None:
     """The name of a loaded plugin that includes `factory`, given loaded plugin names to the factories each includes."""
     return next((name for name, included in includes.items() if factory in included), None)
+
+
+def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
+    """Whether any part of `capability` is a `kind`."""
+    if isinstance(capability, kind):
+        return True
+    # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
+    if isinstance(capability, WrapperCapability) and binds(capability.wrapped, kind):
+        return True
+    parts: list[AbstractCapability[DepsT]] = []
+    capability.apply(parts.append)
+    return any(part is not capability and binds(part, kind) for part in parts)
+
+
+def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:
+    """Plugin factories the supplied agent's own `capabilities` already provide, so loading them would double up."""
+    bound: list[AbstractCapability[DepsT]] = [cap for cap in capabilities if isinstance(cap, AbstractCapability)]
+    return frozenset(factory for factory, kind in AGENT_INCLUDED.items() if any(binds(cap, kind) for cap in bound))
+
+
+def agent_skip_notice(name: str) -> str:
+    """Notice printed when a requested plugin is skipped because the agent already provides it."""
+    return f'Skipped plugin {name}: the agent already provides it.'
