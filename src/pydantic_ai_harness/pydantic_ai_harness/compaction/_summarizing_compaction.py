@@ -938,7 +938,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             return messages
 
         previous_summary = extract_previous_summary(messages) if self.incremental else None
-        written = await self._summarize(to_summarize, ctx, previous_summary=previous_summary)
+        inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
+        written = await self._summarize(
+            to_summarize,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
+        )
         record_summary_calls(written)
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
@@ -1169,12 +1175,21 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         *,
         previous_summary: str | None = None,
+        inherited_settings: dict[str, Any] | None = None,
     ) -> WrittenSummary | str:
         """Generate a summary for the given messages using the configured model.
 
         The return type keeps the `str` an earlier version recorded, so a durable run started before it replays.
+        `inherited_settings` is a plain dict so provider-specific keys survive operation validation (which would
+        drop subclass fields on `ModelSettings`) and defaults to `None` so older recorded histories still replay.
         """
-        return await write_summary(self, messages, ctx, previous_summary=previous_summary)
+        return await write_summary(
+            self,
+            messages,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
+        )
 
 
 # Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
@@ -1214,20 +1229,21 @@ def _unwrap_model(model: AbstractModel) -> AbstractModel:
     return model
 
 
-def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
+def inherit_run_model_settings(
+    ctx_settings: ModelSettings | RealtimeModelSettings | None,
+) -> dict[str, Any] | None:
     """Copy allowlisted data-handling settings from the run for a `model=None` summary."""
     if not ctx_settings:
         return None
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
-    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
+    inherited: dict[str, Any] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
     # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
     # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
     tool_choice = raw.get('tool_choice')
     if tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools):
         inherited['tool_choice'] = 'none'
-    # Every key comes from `ctx_settings` (a `ModelSettings` mapping), with only a valid `'none'` `tool_choice` override.
-    return cast('ModelSettings', inherited) or None
+    return inherited or None
 
 
 def _scope_summary_settings(
@@ -1255,6 +1271,7 @@ async def write_summary(
     ctx: RunContext[AgentDepsT],
     *,
     previous_summary: str | None = None,
+    inherited_settings: Mapping[str, Any] | None = None,
 ) -> WrittenSummary:
     """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
 
@@ -1287,9 +1304,10 @@ async def write_summary(
             'to a language model to summarize with.'
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
-    if summarizer.model is None and (inherited := _inherit_run_model_settings(ctx.model_settings)):
+    if summarizer.model is None and inherited_settings:
+        # Every key was allowlisted by `inherit_run_model_settings` before crossing any durable boundary.
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
-            ctx.model, inherited, summarizer.model_settings
+            ctx.model, cast('ModelSettings', inherited_settings), summarizer.model_settings
         )
     else:
         model_settings = summarizer.model_settings

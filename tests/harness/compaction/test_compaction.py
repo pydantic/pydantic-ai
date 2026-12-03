@@ -131,7 +131,6 @@ from pydantic_ai_harness.compaction._shared import (
 )
 from pydantic_ai_harness.compaction._summarizing_compaction import (
     _DEFAULT_SUMMARY_PROMPT,  # pyright: ignore[reportPrivateUsage]
-    _INHERITED_SUMMARY_SETTINGS,  # pyright: ignore[reportPrivateUsage]
     _KEPT_USER_MESSAGE_METADATA,  # pyright: ignore[reportPrivateUsage]
     SUMMARY_PREFIX,
     _extract_system_prompts,  # pyright: ignore[reportPrivateUsage]
@@ -151,6 +150,7 @@ from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersiste
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from tests.conftest import legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._recording_durability import SerializedContextDurability
 from tests.harness.conftest import agent_run_names
 
 with try_import() as anthropic_imports:
@@ -1205,9 +1205,34 @@ async def _run_summary_settings(
     return observed_settings
 
 
+# Expected allowlist of data-handling settings inherited on `model=None` summaries.
+# Every key here is pinned behaviorally through `Agent(..., capabilities=[SummarizingCompaction(...)])` below.
+_EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+    {
+        'anthropic_inference_geo',
+        'anthropic_metadata',
+        'bedrock_guardrail_config',
+        'bedrock_inference_profile',
+        'bedrock_request_metadata',
+        'extra_headers',
+        'google_interactions_safety_settings',
+        'google_labels',
+        'google_model_armor_config',
+        'google_safety_settings',
+        'openai_moderation',
+        'openai_prompt_cache_retention',
+        'openai_safety_identifier',
+        'openai_store',
+        'openai_user',
+        'openrouter_provider',
+        'xai_store_messages',
+        'xai_user',
+    }
+)
+
 # Every core `ModelSettings` / provider `*ModelSettings` key deliberately NOT inherited on `model=None` summaries.
 # Adding a setting in core fails `test_every_core_model_setting_is_classified_for_summary_inheritance` until it is
-# classified either here or in `_INHERITED_SUMMARY_SETTINGS`.
+# classified either here or in `_EXPECTED_INHERITED_SUMMARY_SETTINGS`.
 _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
         'anthropic_betas',
@@ -1765,15 +1790,107 @@ class TestCompaction:
                             all_core_settings.add(stmt.target.id)
 
         assert set(ModelSettings.__annotations__) <= all_core_settings
-        assert _INHERITED_SUMMARY_SETTINGS.isdisjoint(_NOT_INHERITED_SUMMARY_SETTINGS)
-        assert 'tool_choice' not in _INHERITED_SUMMARY_SETTINGS
+        assert _EXPECTED_INHERITED_SUMMARY_SETTINGS.isdisjoint(_NOT_INHERITED_SUMMARY_SETTINGS)
+        assert 'tool_choice' not in _EXPECTED_INHERITED_SUMMARY_SETTINGS
         assert 'tool_choice' not in _NOT_INHERITED_SUMMARY_SETTINGS
 
-        classified = _INHERITED_SUMMARY_SETTINGS | _NOT_INHERITED_SUMMARY_SETTINGS | {'tool_choice'}
+        classified = _EXPECTED_INHERITED_SUMMARY_SETTINGS | _NOT_INHERITED_SUMMARY_SETTINGS | {'tool_choice'}
         unclassified = sorted(all_core_settings - classified)
         stale = sorted(classified - all_core_settings)
         assert unclassified == [], f'Classify new core ModelSettings keys for summary inheritance: {unclassified}'
         assert stale == [], f'Remove stale ModelSettings keys from summary classification: {stale}'
+
+    @pytest.mark.parametrize(
+        ('run_settings', 'expected_primary_summary', 'expected_primary_run'),
+        [
+            pytest.param(
+                None,
+                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                id='from-primary-model-settings',
+            ),
+            pytest.param(
+                ModelSettings(
+                    extra_headers={'X-Tenant': 'acme'},
+                    tool_choice=ToolOrOutput(function_tools=[]),
+                    temperature=1.0,
+                ),
+                ModelSettings(extra_headers={'X-Tenant': 'acme'}, tool_choice='none'),
+                ModelSettings(
+                    extra_headers={'X-Tenant': 'acme'},
+                    tool_choice=ToolOrOutput(function_tools=[]),
+                    temperature=1.0,
+                ),
+                id='from-run-settings',
+            ),
+        ],
+    )
+    async def test_durable_summary_inherits_run_model_settings_across_serialized_context(
+        self,
+        run_settings: ModelSettings | None,
+        expected_primary_summary: ModelSettings,
+        expected_primary_run: ModelSettings,
+    ):
+        """Inherited settings cross the durable boundary even when `DurableRunContext` omits `model_settings`."""
+        primary_observed: list[ModelSettings | None] = []
+        fallback_observed: list[ModelSettings | None] = []
+        primary_calls = 0
+
+        def primary_respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal primary_calls
+            primary_calls += 1
+            primary_observed.append(info.model_settings)
+            if primary_calls == 1:
+                raise ModelAPIError(model_name='primary', message='summary endpoint failed')
+            return ModelResponse(parts=[TextPart(content='Main reply.')])
+
+        def fallback_respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            fallback_observed.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Fallback summary.')])
+
+        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary'}))
+        fallback_model = FunctionModel(
+            fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback'})
+        )
+        agent = Agent(
+            primary_model,
+            name='durable_summary_settings',
+            capabilities=[
+                SummarizingCompaction(
+                    max_messages=2,
+                    keep_messages=1,
+                    summarization_capabilities=[ModelFallback(fallback_model)],
+                ),
+                SerializedContextDurability(),
+            ],
+        )
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert fallback_observed == [ModelSettings(extra_headers={'X-Api-Key': 'fallback'})]
+
+    @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+    async def test_durable_summary_preserves_provider_model_settings_across_boundary(self):
+        """Provider-specific allowlisted keys like `openai_store` survive durable operation serialization."""
+        model, observed_settings = _settings_recorder()
+        run_settings = OpenAIResponsesModelSettings(
+            openai_store=False,
+            openai_user='user-1',
+            openai_reasoning_effort='high',
+        )
+        agent = Agent(
+            model,
+            name='durable_openai_summary_settings',
+            capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1), SerializedContextDurability()],
+        )
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert observed_settings == [
+            OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1'),
+            run_settings,
+        ]
 
     async def test_summary_on_its_own_model_does_not_inherit_run_model_settings(self):
         """The run's settings are meant for the run's model, so a summarizer on another model doesn't get them."""

@@ -54,6 +54,7 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
 from ...conftest import try_import
+from .._recording_durability import SerializedContextDurability
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -269,7 +270,8 @@ class TestRelevanceCompaction:
         assert 'junk c' in prompts[0]
         assert 'KEEP a' not in prompts[0]
 
-    async def test_summarizer_on_run_model_inherits_allowlisted_run_settings(self) -> None:
+    @pytest.mark.parametrize('durable', [False, True], ids=['inline', 'durable'])
+    async def test_summarizer_on_run_model_inherits_allowlisted_run_settings(self, durable: bool) -> None:
         observed_settings: list[ModelSettings | None] = []
 
         def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -283,7 +285,12 @@ class TestRelevanceCompaction:
             target_tokens=1_500,
             keep_tokens=10,
         )
-        agent = Agent(FunctionModel(respond), capabilities=[compaction])
+        capabilities: list[AbstractCapability[None]] = [compaction]
+        if durable:
+            capabilities.append(SerializedContextDurability())
+        agent = Agent(
+            FunctionModel(respond), name='relevance_summary_settings', deps_type=type(None), capabilities=capabilities
+        )
         run_settings = ModelSettings(extra_headers={'x-tenant': 'acme'}, temperature=1.0)
 
         await agent.run(
@@ -357,7 +364,12 @@ class TestRelevanceCompaction:
 
         class _Recorded(RelevanceCompaction[None]):
             async def _summarize(
-                self, ctx: RunContext[None], messages: list[ModelMessage], previous_summary: str | None
+                self,
+                ctx: RunContext[None],
+                messages: list[ModelMessage],
+                previous_summary: str | None,
+                *,
+                inherited_settings: dict[str, Any] | None = None,
             ) -> str:
                 return 'recorded summary'
 

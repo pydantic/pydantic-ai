@@ -1,6 +1,7 @@
 """Pin the summary provenance used by Pax's conservative rewind boundary check."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -75,7 +76,12 @@ class _RecordedBeforeTheTimeWasKept(SummarizingCompaction[None]):
     """Stands in for a durable replay of a summary an earlier version recorded as a bare `str`."""
 
     async def _summarize(
-        self, messages: list[ModelMessage], ctx: RunContext[None], *, previous_summary: str | None = None
+        self,
+        messages: list[ModelMessage],
+        ctx: RunContext[None],
+        *,
+        previous_summary: str | None = None,
+        inherited_settings: dict[str, Any] | None = None,
     ) -> str:
         return 'recorded summary'
 
