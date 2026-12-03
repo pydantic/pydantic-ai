@@ -3289,16 +3289,15 @@ class _HandlerVerdict:
         return opened
 
 
-async def _read_left_attempts(
-    agent_stream: result.AgentStream[Any, Any], verdict: _HandlerVerdict, stream_error: BaseException | None
-) -> None:
+async def _read_left_attempts(agent_stream: result.AgentStream[Any, Any], verdict: _HandlerVerdict) -> None:
     """Read the attempts the request step makes after a rejection to the end, when the consumer left the stream before.
 
     Only the consuming task can prime and read another attempt's stream, so once the consumer left without an error,
-    the step's remaining attempts are read here, as they would be for a request that isn't streamed. A consumer that
-    stops the stream by raising stops the step's attempts with it.
+    the step's remaining attempts are read here, as they would be for a request that isn't streamed. Called only once
+    the consumer left without an error: one that stops the stream by raising stops the step's attempts with it. An
+    error these attempts raise reaches the consumer, after the stream's usual teardown.
     """
-    if stream_error is not None or not verdict.rejected or verdict.finished.is_set():
+    if not verdict.rejected or verdict.finished.is_set():
         return
     async for _ in agent_stream:
         pass
@@ -3802,11 +3801,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Normal path: handler was called, stream is ready
         try:
             yield agent_stream_holder[0]
+            await _read_left_attempts(agent_stream_holder[0], handler_verdict)
         except BaseException as exc:
             stream_error = exc
             raise
         finally:
-            await _read_left_attempts(agent_stream_holder[0], handler_verdict, stream_error)
             raw_stream = agent_stream_holder[0]._raw_stream_response  # pyright: ignore[reportPrivateUsage]
             if isinstance(raw_stream, _ContinuationStreamedResponse):
                 # Close a primed segment the consumer never iterated here, in the task that opened it.

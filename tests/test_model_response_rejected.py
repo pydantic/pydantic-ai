@@ -1007,6 +1007,31 @@ async def test_consumer_that_stops_the_stream_before_it_ends_gets_no_other_attem
     assert asked == []
 
 
+async def test_next_attempt_failing_after_the_consumer_left_reaches_the_consumer():
+    """An error the next attempt raises while the step reads it for a consumer that left reaches that consumer.
+
+    The step still tears its stream down, so nothing is left running.
+    """
+
+    async def fail_midway(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'The store'
+        raise RuntimeError('stream broke')
+
+    agent = Agent(
+        announcing_model(),
+        capabilities=[ReattemptAnnouncements(FunctionModel(stream_function=fail_midway, model_name='failing'))],
+    )
+
+    with no_leaked_tasks(), anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='stream broke'):
+        async with agent.iter('When does the store open?') as run:
+            async for node in run:  # pragma: no branch
+                if Agent.is_model_request_node(node):  # pragma: no branch
+                    async with node.stream(run.ctx) as stream:
+                        async for event in stream:  # pragma: no branch
+                            if isinstance(event, ModelResponseRejectedEvent):
+                                break
+
+
 async def test_consumer_raising_during_another_attempt_leaves_no_task_behind():
     """A consumer that raises after the rejection stops the step's next attempt, and counts the rejected one once."""
     agent = Agent(announcing_model(), capabilities=reattempting('ModelFallback'))
