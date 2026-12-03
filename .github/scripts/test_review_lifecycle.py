@@ -493,6 +493,8 @@ REVIEW_GATES_EVENTS = '.github/workflows/pr-review-gates-events.yml'
         ('workflow_run', 'pull_request', REVIEW_CHECKS, 'success', f'feature-{HEAD}', True),
         ('workflow_run', 'pull_request', REVIEW_CHECKS, 'skipped', 'run-456', True),
         ('workflow_run', 'merge_group', REVIEW_CHECKS, 'success', 'run-456', True),
+        ('workflow_run', 'merge_group', REVIEW_CHECKS, 'failure', 'run-456', True),
+        ('workflow_run', 'merge_group', REVIEW_CHECKS, 'cancelled', 'run-456', True),
         ('merge_group', '', '', '', 'run-456', False),
     ],
 )
@@ -517,8 +519,9 @@ def test_review_gate_wake_ups_collapse_per_head(
     assert prefix == 'pr-review-gates-'
     assert evaluate_expression(expression, values) == group
     assert evaluate_expression(concurrency['cancel-in-progress'], values) == cancels
-    # A wake-up that skips the evaluation must not share, and so cancel, the head's group.
-    evaluates = event == 'merge_group' or group != 'run-456'
+    # A wake-up that skips the evaluation must not share, and so cancel, the head's group. A merge
+    # group's wake-up always evaluates, in a group of its own.
+    evaluates = 'merge_group' in (event, run_event) or group != 'run-456'
     assert evaluate_expression(TypeAdapter(str).validate_python(jobs['review-target']['if']), values) == evaluates
 
 

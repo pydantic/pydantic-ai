@@ -308,6 +308,10 @@ class SystemPromptPart:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+_MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
+"""What `_multi_modal_content_identifier` returns: six lowercase hex characters."""
+
+
 def _multi_modal_content_identifier(identifier: str | bytes) -> str:
     """Generate stable identifier for multi-modal content to help LLM in finding a specific file in tool call responses."""
     if isinstance(identifier, str):
@@ -797,6 +801,7 @@ class StructuredContent(TextContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryContent:
@@ -847,6 +852,17 @@ class BinaryContent:
         _identifier: str | None = None,
     ) -> None: ...  # pragma: no cover
 
+    def __post_init__(self) -> None:
+        # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
+        # computes the new hash instead of keeping the old one. Only an identifier shaped like that hash is checked.
+        identifier = self._identifier
+        if (
+            identifier
+            and _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE.fullmatch(identifier)
+            and identifier == _multi_modal_content_identifier(self.data)
+        ):
+            self._identifier = None
+
     @staticmethod
     def narrow_type(bc: BinaryContent) -> BinaryContent | BinaryImage:
         """Narrow the type of the `BinaryContent` to `BinaryImage` if it's an image."""
@@ -854,7 +870,7 @@ class BinaryContent:
             return BinaryImage(
                 data=bc.data,
                 media_type=bc.media_type,
-                identifier=bc.identifier,
+                identifier=bc._identifier,
                 vendor_metadata=bc.vendor_metadata,
             )
         else:
@@ -971,6 +987,7 @@ class BinaryContent:
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryImage(BinaryContent):
@@ -991,6 +1008,7 @@ class BinaryImage(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_image:
             raise ValueError('`BinaryImage` must have a media type that starts with "image/"')
 
@@ -1000,6 +1018,7 @@ class BinaryImage(BinaryContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryAudio(BinaryContent):
@@ -1020,6 +1039,7 @@ class BinaryAudio(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_audio:
             raise ValueError('`BinaryAudio` must have a media type that starts with "audio/"')
 

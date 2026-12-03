@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.git_command import git_options
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
@@ -255,13 +256,14 @@ def offer_worktree_cleanup(
     if worktree is None or not sys.stdin.isatty():
         return
     root = str(worktree.path)
+    options = git_options()
     try:
-        clean = not _git('-C', root, 'status', '--porcelain')
-        unchanged = clean and _git('-C', root, 'rev-parse', 'HEAD') == worktree.head
+        clean = not _git(*options, '--no-optional-locks', '-C', root, 'status', '--porcelain')
+        unchanged = clean and _git(*options, '-C', root, 'rev-parse', 'HEAD') == worktree.head
         removable = (
             clean
             and worktree.remove_if_pushed
-            and not _git('-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes')
+            and not _git(*options, '-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes')
         )
     except (OSError, subprocess.CalledProcessError):
         return
