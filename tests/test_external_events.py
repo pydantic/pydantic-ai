@@ -117,7 +117,8 @@ def streamed(
                         name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id
                     )
                 }
-            elif isinstance(part, TextPart):
+            else:
+                assert isinstance(part, TextPart)
                 yield part.content
 
     return stream_function
