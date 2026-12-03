@@ -2364,6 +2364,7 @@ async def test_tool_metadata_activity_events_survive_json_round_trip() -> None:
                 'messageId': 'activity_1',
                 'activityType': 'progress',
                 'content': {'done': 0},
+                **activity_replace(),
             },
             {
                 'type': 'ACTIVITY_DELTA',
