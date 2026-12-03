@@ -1037,11 +1037,10 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
     def compactions(self) -> list[_messages.CompactionRecord]:
         """The compactions this run kept so far, in the order it kept them.
 
-        The message history only shows the compacted history:
-        [`new_messages()`][pydantic_ai.result.StreamedRunResult.new_messages] are this run's messages still in it. Each
-        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says what it replaced, so you can tell which
-        messages were summarized, for example to store the conversation's full log. A compaction made for an attempt
-        that then failed isn't included.
+        A compaction keeps the history: it inserts its part as a marker, and
+        [`new_messages()`][pydantic_ai.result.StreamedRunResult.new_messages] holds it when it went in among this run's messages. Each
+        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says where the marker is and which messages it
+        stands for. A compaction made for an attempt that then failed isn't included.
         """
         if self._run_result is not None:
             return self._run_result.compactions

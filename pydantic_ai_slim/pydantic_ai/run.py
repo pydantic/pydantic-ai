@@ -835,11 +835,10 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     def compactions(self) -> list[_messages.CompactionRecord]:
         """The compactions this run kept so far, in the order it kept them.
 
-        The message history only shows the compacted history:
-        [`new_messages()`][pydantic_ai.agent.AgentRun.new_messages] are this run's messages still in it. Each
-        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says what it replaced, so you can tell which
-        messages were summarized, for example to store the conversation's full log. A compaction made for an attempt
-        that then failed isn't included.
+        A compaction keeps the history: it inserts its part as a marker, and
+        [`new_messages()`][pydantic_ai.agent.AgentRun.new_messages] holds it when it went in among this run's messages. Each
+        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says where the marker is and which messages it
+        stands for. A compaction made for an attempt that then failed isn't included.
         """
         return self._graph_run.state.compactions
 
@@ -1340,11 +1339,10 @@ class AgentRunResult(Generic[OutputDataT]):
     def compactions(self) -> list[_messages.CompactionRecord]:
         """The compactions this run kept, in the order it kept them.
 
-        The message history only shows the compacted history:
-        [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] are this run's messages still in it. Each
-        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says what it replaced, so you can tell which
-        messages were summarized, for example to store the conversation's full log. A compaction made for an attempt
-        that then failed isn't included.
+        A compaction keeps the history: it inserts its part as a marker, and
+        [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] holds it when it went in among this run's messages. Each
+        [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says where the marker is and which messages it
+        stands for. A compaction made for an attempt that then failed isn't included.
         """
         return self._state.compactions
 
@@ -1447,7 +1445,12 @@ class CompactionRunResult:
         )
 
     def all_messages(self) -> list[_messages.ModelMessage]:
-        """The compacted message history, to continue the conversation with in place of the one that was compacted."""
+        """The compacted message history, to continue the conversation with in place of the one that was compacted.
+
+        It's the history it was given, with the compaction's [`CompactionPart`][pydantic_ai.messages.CompactionPart]
+        inserted as a marker where the messages it kept start: each model is sent the history from the latest marker
+        it can use.
+        """
         return self._state.message_history
 
     def all_messages_json(self) -> bytes:
@@ -1457,15 +1460,21 @@ class CompactionRunResult:
     def new_messages(self) -> list[_messages.ModelMessage]:
         """The messages of [`all_messages()`][pydantic_ai.agent.CompactionRunResult.all_messages] that weren't in the history it was given.
 
-        They're the messages the compaction wrote in place of the ones it summarized, which hold the summary, up to
-        its record's [`kept_from`][pydantic_ai.messages.CompactionRecord.kept_from], and a message a hook queued
-        during the run with [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], which ends the history.
-        Empty when nothing was compacted or queued.
+        They're the compaction's marker, the messages it inserted, from its record's
+        [`part_message_index`][pydantic_ai.messages.CompactionRecord.part_message_index] up to its
+        [`kept_from`][pydantic_ai.messages.CompactionRecord.kept_from], and a message a hook queued during the run with
+        [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], which ends the history. Empty when nothing was
+        compacted or queued.
         """
         messages = self.all_messages()
-        written = compactions[-1].kept_from if (compactions := self._state.compactions) else 0
+        if not (compactions := self._state.compactions):
+            return messages[self._new_message_index :]
+        record = compactions[-1]
         # The messages the run added come after the ones the compaction kept from the history it was given.
-        return [*messages[:written], *messages[max(written, self._new_message_index) :]]
+        return [
+            *messages[record.part_message_index : record.kept_from],
+            *messages[max(record.kept_from, self._new_message_index) :],
+        ]
 
     def new_messages_json(self) -> bytes:
         """Return new messages from [`new_messages`][pydantic_ai.agent.CompactionRunResult.new_messages] as JSON bytes."""
@@ -1475,8 +1484,8 @@ class CompactionRunResult:
     def compactions(self) -> list[_messages.CompactionRecord]:
         """The compaction the run kept, if any, as a list like [`AgentRunResult.compactions`][pydantic_ai.agent.AgentRunResult.compactions].
 
-        Its [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says what the compaction replaced, for
-        example to store the conversation's full log. Empty when no capability compacted the history.
+        Its [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says where the compaction's marker is and
+        which messages it stands for. Empty when no capability compacted the history.
         """
         return self._state.compactions
 

@@ -18081,11 +18081,46 @@ async def test_openai_responses_stateless_compaction_without_the_profile_flag(
     second = await agent.run('What is my favorite color?', message_history=first.all_messages())
 
     assert 'teal' in second.output.lower()
-    compacted = second.all_messages()[0]
+    [record] = second.compactions
+    compacted = second.all_messages()[record.part_message_index]
     assert isinstance(compacted, ModelResponse)
     [part] = compacted.parts
     assert isinstance(part, CompactionPart) and part.provider_name == 'openai'
-    assert [record.handler for record in second.compactions] == ['native']
+    assert record.handler == 'native'
+
+
+async def test_openai_responses_stateless_compaction_counts_the_messages_the_model_is_sent(allow_model_requests: None):
+    """`message_count_threshold` counts the messages from the latest compaction on, not the history it keeps.
+
+    Compaction keeps the messages it compacted, so counting the whole history would compact again on every request.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    answer = ResponseOutputMessage(
+        id='message-1',
+        content=[ResponseOutputText(text='Teal.', type='output_text', annotations=[])],
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    mock_client = MockOpenAIResponses.create_mock(response_message([answer]))
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model, capabilities=[OpenAICompaction(message_count_threshold=4)])
+    compaction = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'compacted'})
+    history: list[ModelMessage] = [
+        *_compaction_history(),
+        ModelRequest(parts=[UserPromptPart('My favorite color is teal.')]),
+        ModelResponse(parts=[compaction], provider_name='openai', provider_details={'compaction': True}),
+        ModelRequest(parts=[UserPromptPart('Noted?')]),
+        ModelResponse(parts=[TextPart('Noted.')], provider_name='openai'),
+    ]
+
+    result = await agent.run('What is my favorite color?', message_history=history)
+
+    # Seven messages with the new request, over the threshold, but the model is sent four: the compaction on.
+    assert result.compactions == []
+    [kwargs] = cast(MockOpenAIResponses, mock_client).response_kwargs
+    assert [item.get('type') for item in kwargs['input']] == ['compaction', None, None, None]
 
 
 async def test_openai_responses_stateful_compaction_leaves_requested_compaction_to_the_next_capability():

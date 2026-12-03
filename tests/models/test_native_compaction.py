@@ -7,11 +7,11 @@ question only the compacted history can answer. The `FunctionModel` tests in
 
 from __future__ import annotations as _annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from cassetter import Cassette
 
 from pydantic_ai import Agent, CompactionPart, ModelMessage, ModelRequest, ModelResponse, RunContext, ToolReturnPart
 from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
@@ -19,7 +19,6 @@ from pydantic_ai.models import Model
 from pydantic_ai.toolsets import FunctionToolset
 
 from .._inline_snapshot import snapshot
-from ..cassette_utils import request_json
 from ..conftest import RequestCapture, try_import
 
 with try_import() as openai_available:
@@ -55,27 +54,38 @@ class RequestOnce(AbstractCapability[Any]):
         ),
     ]
 )
-def compacting_model(request: pytest.FixtureRequest, openai_api_key: str, anthropic_api_key: str) -> Model:
+def compacting_model(
+    request: pytest.FixtureRequest, openai_api_key: str, anthropic_api_key: str, request_capture: RequestCapture
+) -> Model:
+    # Captured, so a test can read what was actually sent, not what was recorded.
     if request.param == 'openai':
-        return OpenAIResponsesModel('gpt-5.4-nano', provider=OpenAIProvider(api_key=openai_api_key))
-    return AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+        return OpenAIResponsesModel(
+            'gpt-5.4-nano', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+        )
+    return AnthropicModel(
+        'claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key, http_client=request_capture.client)
+    )
 
 
 def compaction_part(messages: list[ModelMessage]) -> CompactionPart:
-    """The provider's compaction part the compacted history starts with."""
-    first = messages[0]
-    assert isinstance(first, ModelResponse)
-    [part] = first.parts
+    """The provider's compaction part, a marker in the history, which keeps the messages it compacted ahead of it."""
+    [holder] = [
+        message
+        for message in messages
+        if isinstance(message, ModelResponse) and any(isinstance(part, CompactionPart) for part in message.parts)
+    ]
+    [part] = holder.parts
     assert isinstance(part, CompactionPart)
     return part
 
 
-def compacted_on_the_wire(vcr: Cassette, model: Model) -> dict[str, Any]:
+def compacted_on_the_wire(capture: RequestCapture, model: Model) -> dict[str, Any]:
     """Assert the recorded compaction request went out as the provider's compaction API, and return the follow-up's body.
 
-    The follow-up is the request sent after the compaction, which carries the provider's compaction item first.
+    The follow-up is the request sent after the compaction, which carries the provider's compaction item first: the
+    history keeps the messages it compacted, but the provider is only sent the window from its own compaction on.
     """
-    bodies = [(request.uri, request_json(request)) for request in vcr.requests]
+    bodies = list(zip(capture.paths, capture.bodies()))
     if model.system == 'openai':
         [compact] = [body for uri, body in bodies if uri.endswith('/responses/compact')]
         # `/responses/compact` answers with one `CompactedResponse`: the SDK's `responses.compact()` takes no `stream`.
@@ -100,10 +110,14 @@ def compacted_on_the_wire(vcr: Cassette, model: Model) -> dict[str, Any]:
             and body['messages'][0]['content'][0]['type'] == 'compaction'
         ]
     [follow_up] = follow_ups
+    # The history keeps the messages the compaction stands for, but the provider isn't sent them again.
+    assert 'My name is Bob' not in json.dumps(follow_up)
     return follow_up
 
 
-async def test_native_compaction_in_a_run(allow_model_requests: None, compacting_model: Model, vcr: Cassette):
+async def test_native_compaction_in_a_run(
+    allow_model_requests: None, compacting_model: Model, request_capture: RequestCapture
+):
     agent = Agent(compacting_model, instructions='Answer in one short sentence.', capabilities=[NativeCompaction()])
     first = await agent.run('My name is Bob and my favorite color is teal.')
 
@@ -116,14 +130,16 @@ async def test_native_compaction_in_a_run(allow_model_requests: None, compacting
     assert compaction_part(messages).provider_name == compacting_model.system
     [record] = second.compactions
     assert (record.handler, record.reason, record.messages_before, record.messages_after, record.kept_from) == snapshot(
-        ('native', 'threshold', 3, 2, 1)
+        ('native', 'threshold', 3, 4, 3)
     )
     assert record.summarized == first.all_messages()
-    assert len(messages) == 3
-    compacted_on_the_wire(vcr, compacting_model)
+    # The history keeps what was compacted, with the compaction as a marker before the request it was made for.
+    assert messages[:2] == first.all_messages()
+    assert len(messages) == 5
+    compacted_on_the_wire(request_capture, compacting_model)
 
 
-async def test_run_compact(allow_model_requests: None, compacting_model: Model, vcr: Cassette):
+async def test_run_compact(allow_model_requests: None, compacting_model: Model, request_capture: RequestCapture):
     """`compact=True` compacts the history before the run's first request, which is answered from it."""
     agent = Agent(compacting_model, instructions='Answer in one short sentence.', capabilities=[NativeCompaction()])
     first = await agent.run('My name is Bob and my favorite color is teal.')
@@ -138,20 +154,20 @@ async def test_run_compact(allow_model_requests: None, compacting_model: Model, 
         'manual',
         compacting_model.model_name,
         3,
-        1,
+        3,
     )
     assert record.summarized == first.all_messages()
     assert record.part == compaction_part(second.all_messages())
-    compacted_on_the_wire(vcr, compacting_model)
+    compacted_on_the_wire(request_capture, compacting_model)
 
 
 async def test_native_compaction_with_a_tool_requesting_it(
-    allow_model_requests: None, compacting_model: Model, vcr: Cassette
+    allow_model_requests: None, compacting_model: Model, request_capture: RequestCapture
 ):
     """A tool requests compaction mid-run: the provider accepts its compaction item followed by the kept tool turn.
 
-    The compacted history is the compaction response, then the response with the tool call and the request with its
-    result, which the follow-up request is answered from.
+    The compaction response goes in ahead of the response with the tool call and the request with its result, which
+    the follow-up request is answered from.
     """
     toolset = FunctionToolset[Any]()
 
@@ -175,10 +191,12 @@ async def test_native_compaction_with_a_tool_requesting_it(
 
     assert 'teal' in second.output.lower()
     [record] = second.compactions
-    assert (record.handler, record.reason, record.kept_from) == ('native', 'manual', 1)
+    assert (record.handler, record.reason, record.kept_from) == ('native', 'manual', 4)
     messages = second.all_messages()
     assert compaction_part(messages).provider_name == compacting_model.system
-    _, call_response, result_request, final_response = messages
+    assert messages[:2] == first.all_messages()
+    *_, holder, call_response, result_request, final_response = messages
+    assert holder is messages[record.part_message_index]
     assert isinstance(call_response, ModelResponse)
     assert [call.tool_name for call in call_response.tool_calls] == ['compact_conversation']
     assert isinstance(result_request, ModelRequest)
@@ -186,7 +204,7 @@ async def test_native_compaction_with_a_tool_requesting_it(
     assert tool_return.tool_call_id == call_response.tool_calls[0].tool_call_id
     assert isinstance(final_response, ModelResponse)
     # The provider accepted its compaction followed by the kept tool turn.
-    follow_up = compacted_on_the_wire(vcr, compacting_model)
+    follow_up = compacted_on_the_wire(request_capture, compacting_model)
     if compacting_model.system == 'openai':
         assert [item.get('type') for item in follow_up['input']] == [
             'compaction',

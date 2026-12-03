@@ -643,12 +643,17 @@ async def test_prefect_agent_compact_history_compacts_in_its_flow(blockbuster_en
             capabilities=[Summarize()],
         )
     )
+    given: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hello!')]),
+    ]
     with temporary_settings({PREFECT_FLOWS_DEFAULT_RETRIES: flow_retries}):
-        result = await agent.compact_history(
-            [ModelRequest(parts=[UserPromptPart('Hello')]), ModelResponse(parts=[TextPart('Hello!')])]
-        )
+        result = await agent.compact_history(given)
     assert calls == ['compact in prefect_compact_history Run'] * (flow_retries + 1)
-    assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='a summary')])]
+    # The summary goes in after the history it stands for, which it keeps.
+    [*kept, summary] = result.all_messages()
+    assert kept == given
+    assert isinstance(summary, ModelRequest) and summary.parts == [CompactionPart(content='a summary')]
 
 
 async def test_simple_agent_run_in_flow(allow_model_requests: None) -> None:

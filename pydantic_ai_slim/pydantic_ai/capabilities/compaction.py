@@ -79,16 +79,21 @@ class CompactionResult:
     """The history a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook compacted."""
 
     messages: list[ModelMessage]
-    """The history that replaces [`CompactionRequest.messages`][pydantic_ai.capabilities.CompactionRequest.messages].
+    """The compacted history: what [`CompactionRequest.messages`][pydantic_ai.capabilities.CompactionRequest.messages] is sent as from now on.
 
-    It has to contain `part` and end with the request being answered, and it can keep any other messages, like
-    the most recent turns or, for OpenAI, the user messages the provider kept next to its compaction item. When
-    `part` is in a `ModelRequest`, the standing system prompt the given history opens with, its leading
+    It has to contain `part` and end with the request being answered, and it can keep any other messages after
+    `part`, like the most recent turns or, for OpenAI, the user messages the provider kept next to its compaction
+    item. When `part` is in a `ModelRequest`, the standing system prompt the given history opens with, its leading
     `SystemPromptPart`s, has to stay first, ahead of `part`, so it's still sent as the system prompt.
+
+    The run's history isn't replaced with it: the messages from the one holding `part` up to
+    [`kept_from`][pydantic_ai.capabilities.CompactionResult.kept_from] go into the history as a marker, ahead of the
+    messages kept as they were, and the history keeps the messages they stand for. A message of the given history
+    ahead of `part` is in the history already, ahead of the marker, so it isn't sent after it.
     """
 
     part: CompactionPart
-    """The part in `messages` that marks where the compacted history starts.
+    """The part in `messages` that marks where the compacted history starts, for each model that can use it.
 
     A provider's compaction part goes in the [`ModelResponse`][pydantic_ai.messages.ModelResponse] it arrived
     in, and a summary you wrote in a [`ModelRequest`][pydantic_ai.messages.ModelRequest], without `provider_name`.

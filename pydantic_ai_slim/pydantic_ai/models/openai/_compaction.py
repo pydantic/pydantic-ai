@@ -16,7 +16,10 @@ from ...exceptions import UserError
 from ...messages import ModelMessage
 from ...settings import ModelSettings
 from ...tools import AgentDepsT
-from .. import ModelRequestContext
+from .. import (
+    ModelRequestContext,
+    _trim_messages_before_summary,  # pyright: ignore[reportPrivateUsage]
+)
 from .._unwrap import unwrap_model
 from ._responses_model import OpenAIResponsesModel
 
@@ -110,7 +113,8 @@ class OpenAICompaction(AbstractCapability[AgentDepsT]):
                 `compact_threshold` in the `context_management` API field. If
                 `None`, OpenAI picks a server-side default.
             message_count_threshold: Stateless-mode only. Compact when the
-                message count exceeds this threshold.
+                number of messages the model is sent, from its latest
+                compaction on, exceeds this threshold.
             trigger: Stateless-mode only. Custom callable that decides whether
                 to compact based on the current messages. Takes precedence
                 over `message_count_threshold`.
@@ -178,10 +182,17 @@ class OpenAICompaction(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        if not self._should_compact(request_context.messages):
+        unwrapped = unwrap_model(request_context.model)
+        messages = request_context.messages
+        if isinstance(unwrapped, OpenAIResponsesModel):
+            # Compaction keeps the history it compacted, so the threshold is checked against what the model is sent.
+            messages = unwrapped._trim_before_compaction(  # pyright: ignore[reportPrivateUsage]
+                _trim_messages_before_summary(list(messages))
+            )
+        if not self._should_compact(messages):
             return request_context
 
-        if not isinstance(unwrapped := unwrap_model(request_context.model), OpenAIResponsesModel):
+        if not isinstance(unwrapped, OpenAIResponsesModel):
             raise UserError(
                 f'OpenAICompaction requires OpenAIResponsesModel, got {type(unwrapped).__name__}. '
                 f'Use the provider-specific compaction capability for your model.'

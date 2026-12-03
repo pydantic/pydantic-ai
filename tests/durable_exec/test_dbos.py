@@ -8607,8 +8607,8 @@ async def test_dbos_run_compact_runs_the_compaction_as_a_step(dbos: DBOS) -> Non
             )
 
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        [summary] = messages[0].parts
-        assert isinstance(summary, CompactionPart)
+        # The compaction goes in as a marker, after the history it stands for.
+        [summary] = [part for message in messages for part in message.parts if isinstance(part, CompactionPart)]
         return ModelResponse(parts=[TextPart(f'answered from {summary.content}')])
 
     model = CompactingModel(

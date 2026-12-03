@@ -68,6 +68,8 @@ with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
+MARKER = {'__pydantic_ai__': {'compaction_marker': True}}
+"""The metadata core stamps a summary it inserted as a marker with."""
 
 
 def warns_without_a_hook(no_hook: bool) -> AbstractContextManager[object]:
@@ -228,8 +230,17 @@ async def test_focus_reaches_a_function_models_native_compaction():
 
     assert len(compacted) == 1 and compacted[0][1] is not None and 'the database' in compacted[0][1]
     assert [record.handler for record in result.compactions] == ['native']
-    assert shapes(result.all_messages()) == snapshot(['ModelResponse: CompactionPart'])
-    assert result.new_messages() == result.all_messages()
+    assert shapes(result.all_messages()) == snapshot(
+        [
+            'ModelRequest: UserPromptPart',
+            'ModelResponse: TextPart',
+            'ModelRequest: UserPromptPart',
+            'ModelResponse: TextPart',
+            'ModelResponse: CompactionPart',
+        ]
+    )
+    # The compaction is inserted after the history it stands for, which it keeps.
+    assert result.new_messages() == result.all_messages()[-1:]
 
 
 async def test_result_repr_says_whether_anything_was_compacted():
@@ -239,7 +250,7 @@ async def test_result_repr_says_whether_anything_was_compacted():
     result = await agent.compact_history(history())
     other = await agent.compact_history(history())
 
-    assert repr(result) == f"CompactionRunResult(run_id='{result.run_id}', messages=2, compactions=1)"
+    assert repr(result) == f"CompactionRunResult(run_id='{result.run_id}', messages=5, compactions=1)"
     assert result == result
     assert result != other
 
@@ -251,21 +262,25 @@ async def test_result_has_the_compacted_messages_records_and_usage():
     result = await agent.compact_history(given, focus='the database')
 
     assert isinstance(result, CompactionRunResult)
-    # The empty request the run compacted with isn't kept: no response answers it.
+    # The empty request the run compacted with isn't kept: no response answers it. The history the summary stands for
+    # is, with the summary as a marker before the message it kept.
     assert result.all_messages() == [
-        ModelRequest(parts=[CompactionPart(content='summary, about the database')]),
+        *given[:3],
+        ModelRequest(parts=[CompactionPart(content='summary, about the database')], metadata=MARKER),
         given[-1],
     ]
-    assert result.new_messages() == [ModelRequest(parts=[CompactionPart(content='summary, about the database')])]
+    assert result.new_messages() == [
+        ModelRequest(parts=[CompactionPart(content='summary, about the database')], metadata=MARKER)
+    ]
     [record] = result.compactions
     assert (record.handler, record.reason, record.messages_before, record.messages_after, record.kept_from) == (
         'summarize',
         'manual',
         4,
-        2,
-        1,
+        5,
+        4,
     )
-    assert (record.part_message_index, record.part_index) == (0, 0)
+    assert (record.part_message_index, record.part_index) == (3, 0)
     assert record.replaced == given
     assert record.summarized == given[:3]
     # The compaction is billed, but it isn't a request step.
@@ -349,10 +364,17 @@ async def test_a_history_ending_in_a_request_keeps_it():
     summarize = Summarize()
     result = await Agent(FunctionModel(not_sent), capabilities=[summarize]).compact_history(given)
     assert shapes(result.all_messages()) == snapshot(
-        ['ModelRequest: CompactionPart', 'ModelResponse: TextPart', 'ModelRequest: UserPromptPart']
+        [
+            'ModelRequest: UserPromptPart',
+            'ModelResponse: TextPart',
+            'ModelRequest: UserPromptPart',
+            'ModelRequest: CompactionPart',
+            'ModelResponse: TextPart',
+            'ModelRequest: UserPromptPart',
+        ]
     )
     assert result.compactions[0].messages_before == 5
-    assert result.new_messages() == result.all_messages()[:1]
+    assert result.new_messages() == [result.all_messages()[result.compactions[0].part_message_index]]
 
 
 @pytest.mark.parametrize(
@@ -415,9 +437,10 @@ async def test_a_run_started_by_a_handler_is_a_regular_run():
                 messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='agent'
             )
 
-    result = await Agent(FunctionModel(not_sent), capabilities=[SummarizeWithAgent()]).compact_history(history())
-    assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='a summary')])]
-    assert result.compactions[0].kept_from == 1
+    given = history()
+    result = await Agent(FunctionModel(not_sent), capabilities=[SummarizeWithAgent()]).compact_history(given)
+    assert result.all_messages() == [*given, ModelRequest(parts=[CompactionPart(content='a summary')], metadata=MARKER)]
+    assert result.compactions[0].kept_from == 5
 
 
 async def test_a_wrapper_agent_compacts_through_the_wrapped_agent():
@@ -491,12 +514,17 @@ async def test_a_changed_appending_system_prompt_isnt_added_to_the_history(compa
 
     if compacts:
         assert shapes(result.all_messages()) == snapshot(
-            ['ModelRequest: SystemPromptPart, CompactionPart', 'ModelResponse: TextPart']
+            [
+                'ModelRequest: SystemPromptPart, UserPromptPart',
+                'ModelRequest: CompactionPart',
+                'ModelResponse: TextPart',
+            ]
         )
-        assert result.all_messages()[1] is given[-1]
+        assert result.all_messages()[2] is given[-1]
         [record] = result.compactions
-        assert (record.messages_before, record.messages_after, record.kept_from) == (len(given), 2, 1)
-        assert (record.part_message_index, record.part_index) == (0, 1)
+        assert (record.messages_before, record.messages_after, record.kept_from) == (len(given), 3, 2)
+        # The summary goes in without the system prompt the history already opens with.
+        assert (record.part_message_index, record.part_index) == (1, 0)
         assert record.replaced == given
         # What the handler was given still ends with the request the run compacted with, which states the change.
         [request] = calls
@@ -504,7 +532,7 @@ async def test_a_changed_appending_system_prompt_isnt_added_to_the_history(compa
     else:
         assert result.all_messages() == given
         assert result.compactions == []
-    assert result.new_messages() == result.all_messages()[: 1 if compacts else 0]
+    assert result.new_messages() == result.all_messages()[1 : 2 if compacts else 1]
 
     await agent.run('And now?', message_history=result.all_messages())
     # The model is sent the appended statement, framed, at the start of the new request.
@@ -548,16 +576,23 @@ async def test_a_message_a_hook_enqueues_is_kept_and_the_added_request_isnt(comp
     assert [part.content for part in remembered.parts if isinstance(part, UserPromptPart)] == ['remember this']
     if compacts:
         assert shapes(result.all_messages()) == snapshot(
-            ['ModelRequest: CompactionPart', 'ModelRequest: UserPromptPart']
+            [
+                'ModelRequest: UserPromptPart',
+                'ModelResponse: TextPart',
+                'ModelRequest: UserPromptPart',
+                'ModelResponse: TextPart',
+                'ModelRequest: CompactionPart',
+                'ModelRequest: UserPromptPart',
+            ]
         )
         [record] = result.compactions
-        # The compaction replaced the given history and the enqueued request; the added request isn't counted.
-        assert (record.messages_before, record.messages_after, record.kept_from) == (len(given) + 1, 2, 1)
-        assert (record.part_message_index, record.part_index) == (0, 0)
+        # The compaction was made from the given history and the enqueued request; the added request isn't counted.
+        assert (record.messages_before, record.messages_after, record.kept_from) == (len(given) + 1, 6, 5)
+        assert (record.part_message_index, record.part_index) == (4, 0)
         assert record.replaced == [*given, remembered]
         assert record.summarized == given
         # The summary and the queued message, neither of which was in the given history.
-        assert result.new_messages() == result.all_messages()
+        assert result.new_messages() == result.all_messages()[4:]
     else:
         assert result.all_messages()[:-1] == given
         assert result.compactions == []
@@ -593,16 +628,18 @@ async def test_a_handler_that_doesnt_return_the_added_request_itself(result_shap
     [record] = result.compactions
     assert record.replaced == given
     assert record.messages_before == len(given)
+    summary = ModelRequest(parts=[CompactionPart(content='summary')], metadata=MARKER)
     if result_shape == 'copied-tail':
-        assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='summary')]), given[-1]]
+        assert result.all_messages() == [*given[:3], summary, given[-1]]
         # The kept response is the given one, not the handler's copy.
-        assert result.all_messages()[1] is given[-1]
-        assert (record.messages_after, record.kept_from) == (2, 1)
+        assert result.all_messages()[4] is given[-1]
+        assert (record.messages_after, record.kept_from) == (5, 4)
+        assert (record.part_message_index, record.part_index) == (3, 0)
     else:
-        assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='summary')])]
-        assert (record.messages_after, record.kept_from) == (1, 1)
-    assert (record.part_message_index, record.part_index) == (0, 0)
-    assert result.new_messages() == result.all_messages()[:1]
+        assert result.all_messages() == [*given, summary]
+        assert (record.messages_after, record.kept_from) == (5, 5)
+        assert (record.part_message_index, record.part_index) == (4, 0)
+    assert result.new_messages() == [summary]
 
 
 @pytest.mark.parametrize('position', ['ahead-of-the-kept-tail', 'ahead-of-the-summary'])
@@ -630,14 +667,23 @@ async def test_a_handler_that_writes_the_added_request_out_ahead_of_what_it_keep
     given = history()
     result = await Agent(FunctionModel(not_sent), capabilities=[Remember(), WriteOut()]).compact_history(given)
 
-    assert shapes(result.all_messages()) == snapshot(['ModelRequest: CompactionPart', 'ModelRequest: UserPromptPart'])
+    assert shapes(result.all_messages()) == snapshot(
+        [
+            'ModelRequest: UserPromptPart',
+            'ModelResponse: TextPart',
+            'ModelRequest: UserPromptPart',
+            'ModelResponse: TextPart',
+            'ModelRequest: CompactionPart',
+            'ModelRequest: UserPromptPart',
+        ]
+    )
     remembered = result.all_messages()[-1]
     [record] = result.compactions
-    assert (record.messages_before, record.messages_after, record.kept_from) == (len(given) + 1, 2, 1)
-    assert (record.part_message_index, record.part_index) == (0, 0)
+    assert (record.messages_before, record.messages_after, record.kept_from) == (len(given) + 1, 6, 5)
+    assert (record.part_message_index, record.part_index) == (4, 0)
     assert record.replaced == [*given, remembered]
     assert record.summarized == given
-    assert result.new_messages() == result.all_messages()
+    assert result.new_messages() == result.all_messages()[4:]
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -694,7 +740,15 @@ async def test_a_wrap_model_request_that_catches_exceptions_doesnt_continue_the_
     result = await agent.compact_history(history())
 
     assert caught == []
-    assert shapes(result.all_messages()) == snapshot(['ModelRequest: CompactionPart', 'ModelResponse: TextPart'])
+    assert shapes(result.all_messages()) == snapshot(
+        [
+            'ModelRequest: UserPromptPart',
+            'ModelResponse: TextPart',
+            'ModelRequest: UserPromptPart',
+            'ModelRequest: CompactionPart',
+            'ModelResponse: TextPart',
+        ]
+    )
     assert [record.handler for record in result.compactions] == ['summarize']
 
     answered = await agent.run('Which database?', message_history=result.all_messages())
@@ -848,7 +902,15 @@ async def test_a_step_that_ends_another_way_ends_the_run_with_the_history_as_giv
 
     if how == 'wrap_model_request swallows the end':
         # The compaction ran and was kept before the hook swallowed the end of the step, so the run ends compacted.
-        assert shapes(result.all_messages()) == snapshot(['ModelRequest: CompactionPart', 'ModelResponse: TextPart'])
+        assert shapes(result.all_messages()) == snapshot(
+            [
+                'ModelRequest: UserPromptPart',
+                'ModelResponse: TextPart',
+                'ModelRequest: UserPromptPart',
+                'ModelRequest: CompactionPart',
+                'ModelResponse: TextPart',
+            ]
+        )
         assert [record.handler for record in result.compactions] == ['summarize']
     else:
         assert result.all_messages() == given
@@ -940,7 +1002,9 @@ async def test_history_rewrites_by_hooks(compacts: bool):
         result = await agent.compact_history(given)
 
     if compacts:
-        assert shapes(result.all_messages()) == snapshot(['ModelRequest: CompactionPart', 'ModelResponse: TextPart'])
+        assert shapes(result.all_messages()) == snapshot(
+            ['ModelRequest: UserPromptPart', 'ModelRequest: CompactionPart', 'ModelResponse: TextPart']
+        )
         [record] = result.compactions
         # The processed history is what the compaction replaced: the request-only note isn't in it.
         assert record.replaced == given[2:]

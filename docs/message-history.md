@@ -837,7 +837,7 @@ The round-trip preserves the output, messages and new-message boundary, output t
 conversation IDs, metadata, trace context, and the run's [`compactions`][pydantic_ai.agent.AgentRunResult.compactions].
 A compaction record's [`replaced`][pydantic_ai.messages.CompactionRecord.replaced] history, and so its `summarized`
 messages, is held in memory only and isn't stored, also when the result is pickled (copying a record on its own keeps it); see
-[storing the full conversation](capabilities/compaction.md#storing-the-full-conversation). Run-local state used only
+[storing the full conversation](capabilities/compaction.md#compaction-keeps-the-history). Run-local state used only
 while the agent is executing is not stored.
 
 A [`StreamedRunResult`][pydantic_ai.result.StreamedRunResult] reads its values off the stream that is

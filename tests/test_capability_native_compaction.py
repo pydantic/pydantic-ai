@@ -25,6 +25,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponsePart,
     RunContext,
     SystemPromptPart,
     TextPart,
@@ -66,7 +67,7 @@ class CompactingModel(FunctionModel):
         supports: bool = True,
         instructions: CompactionInstructionsMode | None = 'replaces_prompt',
         fails: bool = False,
-        parts: list[TextPart] | None = None,
+        parts: list[ModelResponsePart] | None = None,
     ) -> None:
         super().__init__(
             self._respond,
@@ -140,7 +141,10 @@ def history() -> list[ModelMessage]:
 
 
 async def test_native_compaction_compacts_with_the_model_and_keeps_the_turn():
-    """The model compacts everything before the request being answered, which follows its compaction response."""
+    """The model compacts everything before the request being answered, and its compaction response goes in ahead of it.
+
+    The history keeps the messages it compacted: the response is a marker, from which the model's own provider sends.
+    """
     model = CompactingModel('primary')
     agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
     result = await agent.run('What is my name?', message_history=history())
@@ -148,6 +152,10 @@ async def test_native_compaction_compacts_with_the_model_and_keeps_the_turn():
     assert model.compacted == [(history(), None)]
     assert result.all_messages() == snapshot(
         [
+            ModelRequest(
+                parts=[UserPromptPart(content='My name is Bob.', timestamp=IsDatetime())], timestamp=IsDatetime()
+            ),
+            ModelResponse(parts=[TextPart(content='Hi Bob!')], timestamp=IsDatetime()),
             ModelResponse(
                 parts=[CompactionPart(content='summary by primary')],
                 usage=RequestUsage(input_tokens=1000, output_tokens=50),
@@ -163,7 +171,7 @@ async def test_native_compaction_compacts_with_the_model_and_keeps_the_turn():
             ),
             ModelResponse(
                 parts=[TextPart(content='answered by primary')],
-                usage=RequestUsage(input_tokens=54, output_tokens=3),
+                usage=RequestUsage(input_tokens=59, output_tokens=5),
                 model_name='primary',
                 model_id='function:primary',
                 timestamp=IsDatetime(),
@@ -177,10 +185,11 @@ async def test_native_compaction_compacts_with_the_model_and_keeps_the_turn():
         'native',
         'primary',
         3,
-        2,
-        1,
+        4,
+        3,
     )
-    assert result.usage.input_tokens == 1054
+    assert (record.part_message_index, record.part_index) == (2, 0)
+    assert record.summarized == history()
 
 
 async def test_native_compaction_keeps_the_standing_system_prompt():
@@ -192,22 +201,23 @@ async def test_native_compaction_keeps_the_standing_system_prompt():
     second = await agent.run('What is my name?', message_history=first.all_messages(), compact=True)
     third = await agent.run('And now?', message_history=second.all_messages(), compact=True)
 
-    for result in (second, third):
+    for result, marker in ((second, 2), (third, 5)):
         opening = result.all_messages()[0]
         assert isinstance(opening, ModelRequest)
-        [system_prompt] = opening.parts
+        system_prompt = opening.parts[0]
         assert isinstance(system_prompt, SystemPromptPart) and system_prompt.content == 'You are a pirate.'
         [record] = result.compactions
-        assert record.kept_from == 2
-        # The provider's compaction is the first part of the response after the standing system prompt.
-        assert (record.part_message_index, record.part_index) == (1, 0)
+        assert record.kept_from == marker + 1
+        # The provider's compaction goes in right before the request being answered, keeping what it compacted.
+        assert (record.part_message_index, record.part_index) == (marker, 0)
         holder = result.all_messages()[record.part_message_index]
         assert isinstance(holder, ModelResponse) and holder.parts[record.part_index] is record.part
-    # The request sent after each compaction still opens with the system prompt, ahead of the provider's compaction.
+    # The request sent after each compaction still opens with the system prompt, and the compaction is right before
+    # the request being answered.
     for sent in model.seen[1:]:
         opening = sent[0]
         assert isinstance(opening, ModelRequest) and isinstance(opening.parts[0], SystemPromptPart)
-        assert isinstance(sent[1], ModelResponse) and isinstance(sent[1].parts[0], CompactionPart)
+        assert isinstance(sent[-2], ModelResponse) and isinstance(sent[-2].parts[0], CompactionPart)
     # The second compaction was given the system prompt to keep again.
     compacted_second, _ = model.compacted[1]
     assert isinstance(compacted_second[0], ModelRequest) and isinstance(compacted_second[0].parts[0], SystemPromptPart)
@@ -241,15 +251,19 @@ async def test_native_compaction_keeps_a_tool_call_with_its_result():
     assert [part.content for part in compacted[2].parts if isinstance(part, UserPromptPart)] == ['Compact, please.']
     messages = result.all_messages()
     assert [type(message).__name__ for message in messages] == [
+        'ModelRequest',
+        'ModelResponse',
+        'ModelRequest',
         'ModelResponse',
         'ModelResponse',
         'ModelRequest',
         'ModelResponse',
     ]
-    assert isinstance(messages[0].parts[0], CompactionPart)
-    assert messages[1].parts == [ToolCallPart('compact_now', {}, tool_call_id='call')]
-    assert isinstance(messages[2].parts[0], ToolReturnPart)
-    assert result.compactions[0].kept_from == 1
+    assert messages[:2] == history()
+    assert isinstance(messages[3].parts[0], CompactionPart)
+    assert messages[4].parts == [ToolCallPart('compact_now', {}, tool_call_id='call')]
+    assert isinstance(messages[5].parts[0], ToolReturnPart)
+    assert result.compactions[0].kept_from == 4
 
 
 async def test_native_compaction_keeps_the_system_prompt_when_a_tool_compacts_the_first_turn():
@@ -285,8 +299,9 @@ async def test_native_compaction_keeps_the_system_prompt_when_a_tool_compacts_th
         'ModelRequest',
         'ModelResponse',
     ]
-    [system_prompt] = messages[0].parts
+    system_prompt, user_prompt = messages[0].parts
     assert isinstance(system_prompt, SystemPromptPart) and system_prompt.content == 'You are a pirate.'
+    assert isinstance(user_prompt, UserPromptPart) and user_prompt.content == 'Compact, please.'
     assert isinstance(messages[1].parts[0], CompactionPart)
     assert messages[2].parts == [ToolCallPart('compact_now', {}, tool_call_id='call')]
     assert result.compactions[0].kept_from == 2
@@ -438,15 +453,15 @@ async def test_run_compact_with_a_focus_reaches_the_handler():
 
     assert model.compacted == [(history(), 'the name')]
     [record] = result.compactions
-    assert (record.reason, record.handler, record.messages_before, record.kept_from) == ('manual', 'native', 3, 1)
+    assert (record.reason, record.handler, record.messages_before, record.kept_from) == ('manual', 'native', 3, 3)
     assert record.summarized == history()
     start, end = events.events
     assert isinstance(start, CompactionStartEvent) and isinstance(end, CompactionEndEvent)
     assert (start.reason, start.focus) == ('manual', 'the name')
-    # The first request was answered from the compacted history.
+    # The first request was sent with the compaction right before the request being answered.
     [first_request] = model.seen
-    assert isinstance(first_request[0], ModelResponse)
-    assert isinstance(first_request[0].parts[0], CompactionPart)
+    assert isinstance(first_request[2], ModelResponse)
+    assert isinstance(first_request[2].parts[0], CompactionPart)
     assert result.output == 'answered by primary'
 
 
@@ -597,8 +612,8 @@ async def test_agent_run_request_compaction_mid_run():
     [record] = agent_run.result.compactions
     assert (record.reason, record.handler) == ('threshold', 'native')
     second_request = model.seen[1]
-    assert isinstance(second_request[0].parts[0], CompactionPart)
-    assert second_request[1].parts == [ToolCallPart('look_up', {}, tool_call_id='call')]
+    assert isinstance(second_request[3].parts[0], CompactionPart)
+    assert second_request[4].parts == [ToolCallPart('look_up', {}, tool_call_id='call')]
 
     with pytest.raises(UserError, match='The run has ended'):
         agent_run.request_compaction()
@@ -620,3 +635,128 @@ async def test_run_stream_events_request_compaction():
     assert [focus for _, focus in model.compacted] == ['the name']
     assert events.result is not None
     assert len(events.result.compactions) == 1
+
+
+ENCRYPTED_ONLY = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'opaque'})
+
+
+def sent_text(messages: list[ModelMessage]) -> str:
+    """The text a model was sent, to tell which messages it got."""
+    return ' '.join(
+        str(part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, UserPromptPart | TextPart)
+    )
+
+
+async def test_a_model_that_cant_read_a_compaction_gets_the_history_it_stands_for():
+    """A provider's compaction with no readable summary is a marker: another provider's model gets the earlier history.
+
+    https://github.com/pydantic/pydantic-ai/issues/16143: the history keeps every message, so a model that can't send
+    the provider's part, here a `FunctionModel` after an OpenAI compaction, is answered from what it stands for, with
+    no note saying anything is missing.
+    """
+    compacting = CompactingModel('primary', parts=[ENCRYPTED_ONLY])
+    first = await Agent(compacting, capabilities=[RequestOnce(), NativeCompaction()]).run(
+        'What is 2+2?', message_history=history()
+    )
+
+    messages = first.all_messages()
+    assert messages[:2] == history()
+    [record] = first.compactions
+    holder = messages[record.part_message_index]
+    assert isinstance(holder, ModelResponse) and holder.parts == [ENCRYPTED_ONLY]
+    # The marker is new in this run, so a store that appends `new_messages()` gets it.
+    assert first.new_messages() == messages[record.part_message_index :]
+
+    other = CompactingModel('other', supports=False)
+    await Agent(other).run('What is my name?', message_history=messages)
+
+    [sent] = other.seen
+    assert sent_text(sent) == 'My name is Bob. Hi Bob! What is 2+2? answered by primary What is my name?'
+
+
+@dataclass
+class SummarizeAfterSystemPrompt(AbstractCapability[Any]):
+    """Summarizes everything before the request being answered into the request that opens with the system prompt."""
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='The user is Bob.')
+        first = request.messages[0]
+        system_prompt = [p for p in first.parts if isinstance(p, SystemPromptPart)]
+        return CompactionResult(
+            messages=[ModelRequest(parts=[*system_prompt, part]), request.messages[-1]],
+            part=part,
+            handler='summarize',
+            kept_from=1,
+        )
+
+
+async def test_a_summary_is_where_every_model_starts():
+    """A summary a capability wrote is a marker too, which every model can read, so each is sent the history from it."""
+    model = CompactingModel('primary', supports=False)
+    agent = Agent(model, system_prompt='Be brief.', capabilities=[SummarizeAfterSystemPrompt()])
+    first = await agent.run('My name is Bob.')
+    result = await agent.run('What is my name?', message_history=first.all_messages(), compact=True)
+
+    messages = result.all_messages()
+    [record] = result.compactions
+    # The history keeps what was summarized; the summary goes in ahead of the request it was made for, without the
+    # system prompt the history already opens with.
+    assert messages[:2] == first.all_messages()
+    assert (record.messages_before, record.messages_after, record.part_message_index, record.kept_from) == (3, 4, 2, 3)
+    assert record.summarized == first.all_messages()
+    summary = messages[record.part_message_index]
+    assert isinstance(summary, ModelRequest) and summary.parts == [record.part]
+    assert result.new_messages() == messages[record.part_message_index :]
+
+    other = CompactingModel('other', supports=False)
+    await Agent(other).run('And now?', message_history=messages)
+
+    for sent in (model.seen[1], other.seen[0]):
+        assert 'Bob.' not in sent_text(sent)
+        opening = sent[0]
+        assert isinstance(opening, ModelRequest)
+        system_prompt, summary_part, *_ = opening.parts
+        assert isinstance(system_prompt, SystemPromptPart) and system_prompt.content == 'Be brief.'
+        assert summary_part is record.part
+
+
+async def test_a_summary_written_in_place_of_the_history_is_sent_with_what_it_kept_ahead_of_it():
+    """A summary a strategy wrote by replacing the history itself isn't a marker: what it kept ahead of it is sent."""
+    model = CompactingModel('primary', supports=False)
+    # Like a strategy that compacts in its own hook and keeps the first user message ahead of its summary.
+    summarized: list[ModelMessage] = [
+        *history(),
+        ModelRequest(parts=[CompactionPart(content='Bob asked about the weather.')]),
+        ModelResponse(parts=[TextPart('It was sunny.')]),
+    ]
+    await Agent(model).run('What is my name?', message_history=summarized)
+
+    [sent] = model.seen
+    assert sent_text(sent) == 'My name is Bob. Hi Bob! It was sunny. What is my name?'
+
+
+async def test_a_model_that_cant_read_a_compaction_falls_back_to_the_summary_before_it():
+    """After a summary and then a provider's compaction, another provider's model is sent the history from the summary."""
+    summarized = await Agent(CompactingModel('primary', supports=False), capabilities=[Summarize()]).run(
+        'What is 2+2?', message_history=history(), compact=True
+    )
+    compacted = await Agent(CompactingModel('primary', parts=[ENCRYPTED_ONLY]), capabilities=[NativeCompaction()]).run(
+        'And 3+3?', message_history=summarized.all_messages(), compact=True
+    )
+    [summary] = summarized.compactions
+    [provider_compaction] = compacted.compactions
+    messages = compacted.all_messages()
+    # Every message is kept: the earlier history, the summary and the provider's compaction after it.
+    assert messages[:2] == summarized.all_messages()[:2]
+    assert summary.part in messages[2].parts
+    assert messages[provider_compaction.part_message_index].parts == [ENCRYPTED_ONLY]
+
+    other = CompactingModel('other', supports=False)
+    await Agent(other).run('What is my name?', message_history=messages)
+
+    [sent] = other.seen
+    assert sent_text(sent) == ('What is 2+2? answered by primary And 3+3? answered by primary What is my name?')
+    assert sent[0].parts[0] is summary.part
