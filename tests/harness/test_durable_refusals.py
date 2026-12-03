@@ -1,23 +1,16 @@
 """Every durable engine's durability capability is refused by `PlaywrightBrowser`, `CDPBrowser`, `Peers` and `IPythonCodeMode`.
 
-Each of the four holds an in-process resource a durable engine can neither record nor replay.
-The first three refuse when they are bound to an agent that has a durability capability, so a
-`UserError` surfaces at construction; none of that needs a browser, a peer or an engine server.
-`IPythonCodeMode` refuses when its run starts inside a durable context, so each engine is put in
-one: a real DBOS workflow, a real Prefect flow, the AWS Lambda and Azure Durable Task handlers
-driven in process, Render's `RecordingTaskContext`, and, for Absurd and pgtask, whose context needs a
-database, the context variable the engine reads, set the way its worker would. Temporal's needs a workflow
-running on a dev server, which no in-process test starts, so its refusal is not checked here. Each
-test is skipped, before its body runs, when its engine's SDK isn't installed.
+Each of the four holds an in-process resource a durable engine can neither record nor replay, so it refuses an agent
+with a durability capability when the agent is built, in a `UserError` naming the engine. None of that needs a
+browser, a peer, a kernel or an engine server. Each test is skipped, before its body runs, when its engine's SDK
+isn't installed.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from importlib.util import find_spec
-from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
@@ -53,10 +46,6 @@ def _needs_sdk(engine: str) -> pytest.MarkDecorator:
     """Skip the test before its body runs, so no import of the engine's SDK (or a helper using it) can fail it."""
     sdk = _SDKS[engine]
     return pytest.mark.skipif(find_spec(sdk) is None, reason=f'`{sdk}` not installed')
-
-
-# `IPythonCodeMode` needs the `ipython` extra, which some lanes install the harness without.
-_ipython_tests = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
 
 
 def _durability(engine: str) -> BaseDurabilityCapability[None]:
@@ -98,35 +87,45 @@ def _durability(engine: str) -> BaseDurabilityCapability[None]:
 
 ENGINES = [pytest.param(engine, marks=_needs_sdk(engine)) for engine in _SDKS]
 
-# Each bound capability, and the start of its `UserError` message (the rest names a per-capability reason).
-_BINDING_REFUSALS: dict[str, tuple[Callable[[], AbstractCapability[None]], str]] = {
-    'PlaywrightBrowser': (
-        lambda: PlaywrightBrowser(),
-        'PlaywrightBrowser does not support durable execution (e.g. Temporal',
-    ),
-    'CDPBrowser': (CDPBrowser, 'CDPBrowser does not support durable execution (e.g. Temporal'),
+_REFUSING: dict[str, Callable[[], AbstractCapability[None]]] = {
+    'PlaywrightBrowser': lambda: PlaywrightBrowser(),
+    'CDPBrowser': CDPBrowser,
+    'Peers': lambda: Peers[None](InMemoryPeerNetwork()),
+    'IPythonCodeMode': lambda: IPythonCodeMode[None](),
 }
+"""Each capability that refuses durable execution, built offline."""
 
-
-# `PlaywrightBrowser` needs the `playwright` extra, which some lanes install the harness without.
-_BOUND = [
+# `PlaywrightBrowser` and `IPythonCodeMode` need extras some lanes install the harness without.
+_CAPABILITIES = [
     pytest.param(
         name,
-        marks=pytest.mark.skipif(
-            name == 'PlaywrightBrowser' and not playwright_installed(), reason='playwright not installed'
-        ),
+        marks=[
+            pytest.mark.skipif(
+                name == 'PlaywrightBrowser' and not playwright_installed(), reason='playwright not installed'
+            ),
+            pytest.mark.skipif(
+                name == 'IPythonCodeMode' and not imports_successful(), reason='jupyter-client not installed'
+            ),
+        ],
     )
-    for name in _BINDING_REFUSALS
+    for name in _REFUSING
 ]
 
 
 @pytest.mark.parametrize('engine', ENGINES)
-@pytest.mark.parametrize('capability', _BOUND)
-def test_binding_to_a_durable_agent_is_refused(engine: str, capability: str) -> None:
+@pytest.mark.parametrize('capability', _CAPABILITIES)
+def test_a_durable_agent_is_refused_when_it_is_built(engine: str, capability: str) -> None:
     durability = _durability(engine)
-    build, message = _BINDING_REFUSALS[capability]
-    with pytest.raises(UserError, match=f'^{re.escape(message)}'):
-        Agent(TestModel(), name=f'{engine}_refusal', deps_type=type(None), capabilities=[build(), durability])
+    message = (
+        f'^`{capability}` does not support durable execution with {re.escape(durability.engine_spec.engine_name)}: '
+    )
+    with pytest.raises(UserError, match=message):
+        Agent(
+            TestModel(),
+            name=f'{engine}_refusal',
+            deps_type=type(None),
+            capabilities=[_REFUSING[capability](), durability],
+        )
 
 
 class _WatchedNetwork(InMemoryPeerNetwork):
@@ -147,7 +146,7 @@ class _WatchedNetwork(InMemoryPeerNetwork):
 def test_peers_is_refused_before_it_joins_its_network(engine: str) -> None:
     """`Peers` refuses a durable agent before it takes a handle on the network, so no peer sees it."""
     network = _WatchedNetwork()
-    with pytest.raises(UserError, match=r'^Peers does not support durable execution: inbox reads'):
+    with pytest.raises(UserError, match=r'^`Peers` does not support durable execution with '):
         Agent(
             TestModel(),
             name=f'{engine}_refusal',
@@ -155,113 +154,3 @@ def test_peers_is_refused_before_it_joins_its_network(engine: str) -> None:
             capabilities=[Peers[None](network), _durability(engine)],
         )
     assert network.joined == []
-
-
-_IPYTHON_REFUSAL = "`IPythonCodeMode` is not supported under durable execution: a kernel's state cannot be replayed."
-
-
-def _agent(engine: str) -> tuple[Agent[None, str], BaseDurabilityCapability[None], IPythonCodeMode[None]]:
-    durability = _durability(engine)
-    code_mode = IPythonCodeMode[None]()
-    agent = Agent(
-        TestModel(), name=f'{engine}_{uuid4().hex}', deps_type=type(None), capabilities=[code_mode, durability]
-    )
-    return agent, durability, code_mode
-
-
-async def _refusal(agent: Agent[None, str], durability: BaseDurabilityCapability[None]) -> str:
-    """The message the agent's own `IPythonCodeMode` refuses a run started in the engine's durable context with.
-
-    The refusal fires as the run starts, so the model is never asked for anything.
-    """
-    assert durability.in_durable_context
-    with pytest.raises(UserError) as excinfo:
-        await agent.run('go')
-    return str(excinfo.value)
-
-
-def _assert_refused(message: str) -> None:
-    assert re.fullmatch(re.escape(_IPYTHON_REFUSAL), message)
-
-
-@_ipython_tests
-@_needs_sdk('dbos')
-@pytest.mark.xdist_group(name='harness-dbos')
-async def test_ipython_code_mode_is_refused_in_a_dbos_workflow(tmp_path: Path) -> None:
-    from dbos import DBOS, DBOSConfig
-
-    agent, durability, _ = _agent('dbos')
-
-    @DBOS.workflow(name=f'refusal_{uuid4().hex}')
-    async def run() -> str:
-        return await _refusal(agent, durability)
-
-    DBOS(config=DBOSConfig(name='harness_refusal', system_database_url=f'sqlite:///{tmp_path / "db.sqlite"}'))
-    DBOS.launch()
-    try:
-        message = await run()
-    finally:
-        DBOS.destroy()
-    _assert_refused(message)
-
-
-@_ipython_tests
-@_needs_sdk('prefect')
-@pytest.mark.xdist_group(name='prefect')
-async def test_ipython_code_mode_is_refused_in_a_prefect_flow(prefect_test_server: None) -> None:
-    from prefect import flow
-
-    agent, durability, _ = _agent('prefect')
-
-    @flow
-    async def run() -> str:
-        return await _refusal(agent, durability)
-
-    _assert_refused(await run())
-
-
-# The Absurd and pgtask refusals need a real task on PostgreSQL, so they live with those suites'
-# fixtures: `tests/harness/absurd/test_absurd.py` and `tests/harness/pgtask/test_pgtask.py`.
-
-
-@_ipython_tests
-@_needs_sdk('render')
-async def test_ipython_code_mode_is_refused_in_a_render_task() -> None:
-    from pydantic_ai_harness.render import RenderWorkflows
-
-    from .render.conftest import RecordingTaskContext
-
-    agent, durability, _ = _agent('render')
-    assert isinstance(durability, RenderWorkflows)
-    with durability.activate(RecordingTaskContext()):
-        _assert_refused(await _refusal(agent, durability))
-
-
-@_ipython_tests
-@_needs_sdk('aws_lambda')
-def test_ipython_code_mode_is_refused_in_an_aws_lambda_handler() -> None:
-    from pydantic_ai_harness.aws_lambda import run_durable
-
-    from .aws_lambda.conftest import FakeDurableContext
-
-    agent, durability, _ = _agent('aws_lambda')
-    _assert_refused(run_durable(lambda: _refusal(agent, durability), context=FakeDurableContext()))
-
-
-@_ipython_tests
-@_needs_sdk('azure_durable_task')
-def test_ipython_code_mode_is_refused_in_an_azure_durable_task_orchestrator() -> None:
-    from durabletask import task
-
-    from pydantic_ai_harness.azure_durable_task import run_durable
-
-    from .azure_durable_task.worker import InMemoryWorker, completed
-
-    agent, durability, _ = _agent('azure_durable_task')
-
-    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, str]:
-        return (yield from run_durable(context, lambda: _refusal(agent, durability)))
-
-    worker = InMemoryWorker()
-    worker.add_orchestrator(orchestrator)
-    _assert_refused(str(completed(worker, worker.schedule(orchestrator))))
