@@ -962,8 +962,9 @@ class TestParallelExecutionMode:
     async def test_background_tools_are_refused_when_tools_run_concurrently(self, pgtask_db: PGTaskDatabase) -> None:
         # Suspending ends the run, which would cancel a background task and lose its result
         # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
         agent = Agent(
-            _tool_calling_model(ToolCallPart('research', {})),
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
             name='bg',
             capabilities=[PGTaskDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
         )
@@ -979,7 +980,9 @@ class TestParallelExecutionMode:
                 await agent.run('go')
             errors.append(error.value)
 
-        await run_in_task(pgtask_db, body)
+        task_id = await run_in_task(pgtask_db, body)
+        assert requests == {'calls': 0}
+        assert await checkpoints(pgtask_db, task_id) == {}
         assert [str(error) for error in errors] == snapshot(
             [
                 "`BackgroundTools` cannot run 'research' in the background under pgtask with tools running concurrently: "

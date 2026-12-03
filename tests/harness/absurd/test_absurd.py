@@ -853,8 +853,9 @@ class TestParallelExecutionMode:
     async def test_background_tools_are_refused_when_tools_run_concurrently(self, absurd: AsyncAbsurd) -> None:
         # Suspending ends the run, which would cancel a background task and lose its result
         # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
         agent = Agent(
-            _tool_calling_model(ToolCallPart('research', {})),
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
             name='bg',
             capabilities=[AbsurdDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
         )
@@ -863,9 +864,11 @@ class TestParallelExecutionMode:
         async def research() -> str:
             return 'findings'  # pragma: no cover
 
-        async with running_task_context(absurd):
+        async with running_task_context(absurd) as ctx:
             with pytest.raises(UserError) as error:
                 await agent.run('go')
+        assert requests == {'calls': 0}
+        assert await checkpoints(absurd, ctx.task_id) == {}
         assert str(error.value) == snapshot(
             "`BackgroundTools` cannot run 'research' in the background under Absurd with tools running concurrently: "
             'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
