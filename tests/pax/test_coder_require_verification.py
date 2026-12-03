@@ -8,19 +8,27 @@ import pytest
 from pydantic import JsonValue
 from rich.console import Console
 
+from pydantic_ai import Agent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.require_verification import (
     DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS,
     RequireVerification,
     VerificationRequiredPart,
 )
+from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.plugins import PluginHost, collect
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
+from pydantic_ai_pax.plugins.loader import PluginLoader
 
 Step = ToolCallPart | str
 """What the model does in one response: call a tool, or answer."""
@@ -87,8 +95,20 @@ def workspace(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def session(workspace: Path, steps: Sequence[Step], plugins: Sequence[AgentCapability[None]]) -> Session[None, str]:
-    return Session(create_stock_agent(scripted(steps)), deps=None, workspace=workspace, plugins=list(plugins))
+def session(
+    workspace: Path,
+    steps: Sequence[Step],
+    plugins: Sequence[AgentCapability[None]],
+    *,
+    usage_limits: UsageLimits | None = None,
+) -> Session[None, str]:
+    return Session(
+        create_stock_agent(scripted(steps)),
+        deps=None,
+        workspace=workspace,
+        plugins=list(plugins),
+        usage_limits=usage_limits,
+    )
 
 
 def test_off_by_default_binds_require_verification_only_when_enabled() -> None:
@@ -176,3 +196,65 @@ def test_the_menu_saves_the_setting() -> None:
     assert source.apply(row, 'true') == 'Saved Require verification.'
     assert saved == [{'require_verification': True}]
     assert source.current(row) == 'true'
+
+
+async def test_wrap_up_at_request_limit_ends_with_its_answer(workspace: Path) -> None:
+    """At `request_limit`, `WrapUpAtLimits` ends the turn with its answer instead of raising after a redirect."""
+    conversation = session(
+        workspace,
+        [WRITE, 'Out of requests before verifying.'],
+        coder_capabilities(require_verification=True),
+        usage_limits=UsageLimits(request_limit=2),
+    )
+    await conversation.prompt('set x')
+    assert (workspace / 'app.py').read_text() == 'x = 1\n'
+    assert wrapped_up_by(conversation.messages) == 'request_limit'
+    assert redirects(conversation.messages) == [[], []]
+    assert answer(conversation.messages) == 'Out of requests before verifying.'
+
+
+@pytest.mark.parametrize(
+    'factory',
+    [
+        'pydantic_ai_harness.require_verification:RequireVerification',
+        'pydantic_ai_harness:RequireVerification',
+    ],
+)
+async def test_separate_require_verification_plugin_is_included_while_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factory: str
+) -> None:
+    """A standalone `RequireVerification` plugin stays off while `coder` binds it, and returns when off."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    store.save_plugin(PluginSettings(id='verify', factory=factory))
+    coder = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder')
+    plugins: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        builtin=(coder.model_copy(update={'settings': {**coder.settings, 'skill_folders': []}}),),
+    )
+
+    def configure_verification(enabled: bool) -> None:
+        loaded = plugins.entries()[0].loaded
+        assert loaded is not None
+
+        async def save() -> str:
+            loaded.host.save_settings(CoderSettings(skill_folders=[], require_verification=enabled))
+            return 'saved'
+
+        monkeypatch.setattr(loaded.plugin, 'configure', save)
+
+    try:
+        await plugins.load_all()
+        assert [entry.state for entry in plugins.entries()] == ['enabled, loaded', 'enabled, loaded']
+
+        configure_verification(True)
+        await plugins.configure('coder')
+        assert plugins.entries()[1].state == 'included in coder'
+
+        configure_verification(False)
+        await plugins.configure('coder')
+        assert plugins.entries()[1].state == 'enabled, loaded'
+    finally:
+        await plugins.close('exit')
