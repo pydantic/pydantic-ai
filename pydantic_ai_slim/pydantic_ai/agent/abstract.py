@@ -1187,8 +1187,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             tools: Tool policy for this side turn: `'none'` (default; hides function, wrapper, deferred, and native
                 tools while keeping structured `output_type` working), `'all'` (keeps all tools and preserves the
                 prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
-                metadata `dict`, or predicate callable, which disables native/deferred tools and keeps only matching
-                function tools).
+                metadata `dict`, or predicate callable, which disables native/deferred tools and filters function tools
+                before wrapper capabilities such as `CodeMode` and `ToolSearch`).
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
                 (`DataCapabilityPart`, data voice / `'none'` authority) host note to `result.all_messages()`,
                 `result.new_messages()`, and `result.conversation`: `True` records the prompt and answer, a `str`

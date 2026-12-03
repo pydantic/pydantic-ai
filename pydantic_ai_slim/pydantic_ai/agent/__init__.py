@@ -4389,6 +4389,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         toolset: AbstractToolset[AgentDepsT] = CombinedToolset(toolsets)
 
+        if restricts_ephemeral_tools(ephemeral_tools):
+            # Applied before `PreparedToolset` and `get_wrapper_toolset` so wrapper capabilities
+            # (such as `CodeMode` and `ToolSearch`) only ever see and expose the selected tools.
+            assert ephemeral_tools is not None and ephemeral_tools != 'none'
+            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, ephemeral_tools))
+
         if run_capability is not None:
             # Dispatch the `prepare_tools` capability hook through a `PreparedToolset` wrapped
             # **inside** any other capability `get_wrapper_toolset` results (e.g. `ToolSearch`,
@@ -4407,12 +4413,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
             toolset = run_capability.get_wrapper_toolset(toolset) or toolset
-
-        if restricts_ephemeral_tools(ephemeral_tools):
-            # Applied outside `get_wrapper_toolset` so wrapper-provided tools (such as `run_code`)
-            # cannot bypass the ephemeral tool policy.
-            assert ephemeral_tools is not None and ephemeral_tools != 'none'
-            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, ephemeral_tools))
 
         return toolset
 

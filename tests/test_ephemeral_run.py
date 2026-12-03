@@ -38,6 +38,7 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolDefinition,
+    ToolReturnPart,
     UsageLimitExceeded,
     UsageLimits,
     UserError,
@@ -50,6 +51,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
     CompactionResult,
+    ToolSearch,
     WebSearch,
     WrapRunHandler,
 )
@@ -58,7 +60,7 @@ from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -478,8 +480,8 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_ephemeral_tools_selector_drops_native_and_wrapper_tools():
-    """A `ToolSelector` filters outside `get_wrapper_toolset` (blocking wrapper-added tools) and drops native tools."""
+async def test_ephemeral_tools_selector_restricts_wrapped_tools_and_drops_native():
+    """A `ToolSelector` filters before `get_wrapper_toolset` (restricting `ToolSearch`) and drops native tools."""
     seen_tools: list[tuple[list[str], list[str]]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -487,38 +489,43 @@ async def test_ephemeral_tools_selector_drops_native_and_wrapper_tools():
             ([t.name for t in info.function_tools], [t.kind for t in info.model_request_parameters.native_tools])
         )
         if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['item']}, tool_call_id='s1')])
+        if len(messages) == 3:
             return ModelResponse(parts=[ToolCallPart('read_item', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('done')])
 
-    @dataclass
-    class WrapperInjectCap(AbstractCapability[Any]):
-        """Simulates a wrapper toolset (like CodeMode) adding an extra tool outside inner toolsets."""
+    deferred_ts: FunctionToolset[Any] = FunctionToolset()
 
-        def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
-            extra: FunctionToolset[Any] = FunctionToolset()
+    @deferred_ts.tool_plain(defer_loading=True)
+    def read_item() -> str:
+        """Read an item."""
+        return 'read-ok'
 
-            @extra.tool_plain
-            def run_arbitrary_code() -> str:
-                return 'nope'  # pragma: no cover
-
-            return CombinedToolset([toolset, extra])
+    @deferred_ts.tool_plain(defer_loading=True)
+    def write_item() -> str:
+        """Write an item."""
+        return 'nope'  # pragma: no cover
 
     agent = Agent(
         FunctionModel(model_fn),
-        capabilities=[WebSearch(), WrapperInjectCap()],
+        toolsets=[deferred_ts],
+        capabilities=[WebSearch(), ToolSearch()],
     )
-
-    @agent.tool_plain
-    def read_item() -> str:
-        return 'read-ok'
-
-    @agent.tool_plain
-    def write_item() -> str:
-        return 'nope'  # pragma: no cover
 
     result = await agent.run_ephemeral('Inspect state', tools=['read_item'])
     assert result.output == 'done'
-    assert seen_tools[0] == (['read_item'], [])
+    assert seen_tools[0] == (['search_tools'], [])
+    assert seen_tools[1] == (['read_item', 'search_tools'], [])
+    search_returns = [
+        part.content
+        for msg in result.ephemeral_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'search_tools'
+    ]
+    assert len(search_returns) == 1
+    assert 'read_item' in str(search_returns[0])
+    assert 'write_item' not in str(search_returns[0])
 
 
 async def test_ephemeral_tools_all_and_selectors():

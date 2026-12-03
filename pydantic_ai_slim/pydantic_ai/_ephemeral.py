@@ -47,7 +47,8 @@ EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
   `output_type` still run.
 - `'all'`: all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
-  callable): disables native tools and deferred loaders, and keeps only matching function tools.
+  callable): disables native tools and deferred capability loaders, and filters function tools before wrapper
+  capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools.
 """
 
 
