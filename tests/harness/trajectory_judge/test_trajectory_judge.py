@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import re
 import secrets
 from dataclasses import dataclass, is_dataclass, replace
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import lookalike_note_announcement
@@ -1392,6 +1393,34 @@ class TestTranscript:
         ]
         assert 'sys-secret' not in raw
         assert 'thinking-secret' not in raw
+
+    async def test_serializes_pydantic_types_in_tool_call_args(self) -> None:
+        """Non-JSON-native tool-call args use `pydantic_core` JSON encoding rather than `str()`."""
+
+        class _Query(BaseModel):
+            day: datetime.date
+
+        seen: list[str] = []
+        done = asyncio.Event()
+        cap = TrajectoryJudge(model=_all_good_model_seeing(seen), every=1, on_verdict=lambda _: done.set())
+        ctx = _ctx()
+        run_cap = await cap.for_run(ctx)
+
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('check')]),
+            ModelResponse(parts=[ToolCallPart('search', {'query': _Query(day=datetime.date(2026, 1, 2))})]),
+        ]
+        await run_cap.after_model_request(
+            ctx, request_context=_request_context(ctx, messages), response=_text_response('done')
+        )
+        await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        _, entries = _transcript(seen[0])
+        assert entries == [
+            {'user': 'check'},
+            {'tool_call': {'name': 'search', 'args': {'query': {'day': '2026-01-02'}}}},
+            {'assistant': 'done'},
+        ]
 
     async def test_empty_transcript_renders_as_empty_json_array(self) -> None:
         seen: list[str] = []

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias
 
+import pydantic_core
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent
@@ -492,7 +492,7 @@ def _steering_judge(part: JudgeFeedbackPart | UserPromptPart) -> str | None:
 
 
 def _dump_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str)
+    return pydantic_core.to_json(value, fallback=str).decode()
 
 
 def _formatted_len(entries: Sequence[str]) -> int:
