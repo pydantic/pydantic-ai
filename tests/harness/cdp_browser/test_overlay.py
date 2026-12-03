@@ -88,6 +88,17 @@ class TestOverlay:
         await _run([CLICK], [CLICK])
         assert [m for _, m, _ in chrome.received].count('Input.dispatchMouseEvent') == 2
 
+    async def test_calls_still_in_flight_are_cancelled_when_the_run_ends(self, chrome: FakeChrome) -> None:
+        chrome.hanging_overlay_ops = {'show'}
+        await _run([SCREENSHOT])
+        # The run ended, and with it the browser, although the page never answered `show`.
+        assert 'show' in chrome.overlay_ops
+        assert chrome.process.returncode is not None
+
+    async def test_the_binding_is_added_once(self, chrome: FakeChrome) -> None:
+        await _run([CLICK], [EVALUATE], [CLICK])
+        assert [m for _, m, _ in chrome.received].count('Runtime.addBinding') == 1
+
     async def test_a_page_that_goes_away_mid_call_does_not_fail_the_command(self, chrome: FakeChrome) -> None:
         chrome.failing_overlay_ops = {'hide', 'show'}
         await _run([SCREENSHOT])

@@ -27,7 +27,8 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
-from pydantic_ai_harness.cdp_browser._driver import MAX_STEPS, MIN_STEPS, CDPDriver, PageDriver
+from pydantic_ai_harness.cdp_browser._driver import PageDriver
+from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
@@ -225,6 +226,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 tab = await self._open_tab(self._client)
                 if self.overlay:
                     tab = OverlaySession(tab)
+                    stack.push_async_callback(tab.aclose)
                     await tab.install()
                 self._tab = tab
             except BaseException:

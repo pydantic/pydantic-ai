@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, UsageLimits
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -261,6 +261,31 @@ class TestDriveBudget:
 
 
 class TestDriveModels:
+    async def test_an_unknown_model_name_fails_the_run(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        with pytest.raises(UserError, match='nonexistent'):
+            await _drive(CDPBrowser(driver='nonexistent:model'))
+
+    @pytest.mark.parametrize(
+        ('max_steps', 'max_page_chars', 'message'),
+        [
+            (0, 100, 'max_steps must be from 1 to 40, got 0'),
+            (41, 100, 'max_steps must be from 1 to 40, got 41'),
+            (15, -1, 'max_page_chars must be 0 or more, got -1'),
+        ],
+    )
+    def test_out_of_range_limits_are_refused(self, max_steps: int, max_page_chars: int, message: str) -> None:
+        with pytest.raises(UserError, match=message):
+            CDPDriver('test', max_steps=max_steps, max_page_chars=max_page_chars)
+
+    async def test_nested_runs_keep_every_usage_limit(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        limits = UsageLimits(request_limit=10, tool_calls_limit=1)
+        # The outer `drive` call uses the one tool call, so a nested run that kept the limit would refuse any tool;
+        # picking needs no tool call of its own, so the drive still finishes.
+        report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))), usage_limits=limits)
+        assert 'status: done' in report
+
     async def test_the_runs_own_model_writes_text_with_the_runs_settings(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         text_settings: list[object] = []
@@ -315,6 +340,23 @@ class TestDriveTelemetry:
         await agent.run('go')
         assert {'cdp_driver', 'cdp_driver_text'} <= set(agent_run_names(capfire))
         assert 'secret-shoes' not in json.dumps(capfire.exporter.exported_spans_as_dict())
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_a_dialog_is_answered_inside_the_drive_span(
+        self, chrome: FakeChrome, capfire: CaptureLogfire
+    ) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.mouse_dialog = 'confirm'
+        await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'done']))))
+        spans = capfire.exporter.exported_spans_as_dict()
+        by_id = {span['context']['span_id']: span for span in spans}
+        [dialog] = [s for s in spans if s['attributes'].get('agent_name') == 'cdp_driver_dialog']
+        ancestors: list[str] = []
+        parent = dialog['parent']
+        while parent is not None:
+            ancestors.append(by_id[parent['span_id']]['name'])
+            parent = by_id[parent['span_id']]['parent']
+        assert 'cdp_browser.drive' in ancestors
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_nested_runs_are_not_traced_when_the_run_is_not(

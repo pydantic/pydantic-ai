@@ -68,6 +68,25 @@
    * In one night's traces 10% of the driver's actions were on controls called only "combobox" or "button", and in
    * Retool's create-table dialog Jev cycled through the wrong unlabelled dropdowns.
    */
+  // Per table, built once per call: a page can hold thousands of unnamed cells, and rescanning the table for each one
+  // is quadratic in its size.
+  const tableIndex = new WeakMap()
+  function indexOf(table) {
+    let index = tableIndex.get(table)
+    if (!index) {
+      // rows numbered from the first row with data, as a person counts, so header rows don't shift the number
+      const rows = [...table.querySelectorAll('tr, [role="row"]')].filter((r) =>
+        r.querySelector('td, [role="gridcell"], [role="cell"]'),
+      )
+      index = {
+        headers: table.querySelectorAll('th, [role="columnheader"]'),
+        rowNumbers: new Map(rows.map((r, i) => [r, i + 1])),
+      }
+      tableIndex.set(table, index)
+    }
+    return index
+  }
+
   function unnamed(e) {
     const icon = e.querySelector('[aria-label], [title], svg title')
     const iconName = icon && (icon.getAttribute('aria-label') || icon.getAttribute('title') || icon.textContent)
@@ -75,16 +94,12 @@
     const testId = e.getAttribute('data-testid') || e.getAttribute('data-test') || e.getAttribute('data-cy')
     if (testId) return tidy(testId.replace(/[-_]+/g, ' '), 40)
     const cell = e.closest('td, [role="gridcell"], [role="cell"]')
-    if (cell) {
+    const table = cell?.closest('table, [role="grid"], [role="table"]')
+    if (table) {
       const row = cell.parentElement
-      const table = cell.closest('table, [role="grid"], [role="table"]')
-      const index = [...row.children].indexOf(cell)
-      const header = table?.querySelectorAll('th, [role="columnheader"]')[index]
-      // numbered from the first row with data, as a person counts, so header rows don't shift the number
-      const rows = [...(table?.querySelectorAll('tr, [role="row"]') || [])].filter((r) =>
-        r.querySelector('td, [role="gridcell"], [role="cell"]'),
-      )
-      if (header && tidy(header.innerText)) return `${tidy(header.innerText, 30)} (row ${rows.indexOf(row) + 1})`
+      const { headers, rowNumbers } = indexOf(table)
+      const header = headers[[...row.children].indexOf(cell)]
+      if (header && tidy(header.innerText)) return `${tidy(header.innerText, 30)} (row ${rowNumbers.get(row) ?? 0})`
     }
     // a label not tied to the field: the nearest text before it, among its or its parents' siblings
     let node = e

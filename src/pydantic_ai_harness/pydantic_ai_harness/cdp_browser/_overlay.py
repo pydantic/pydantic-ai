@@ -10,7 +10,7 @@ import asyncio
 import json
 import time
 from collections.abc import Coroutine, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, TypeVar
 
@@ -88,9 +88,22 @@ class OverlaySession(CDPSession):
             self._delay = usual
 
     async def install(self) -> None:
-        """Add the overlay to the open page and to every page opened after it."""
+        """Add the overlay to the open page and to every page opened after it.
+
+        The binding is added once: without an execution context, Chrome keeps it for every context, including the
+        ones later navigations create.
+        """
+        await super().send('Runtime.addBinding', {'name': BINDING})
         await super().send('Page.addScriptToEvaluateOnNewDocument', {'source': self._source})
         await super().send('Runtime.evaluate', {'expression': self._source})
+
+    async def aclose(self) -> None:
+        """Cancel the overlay calls still in flight and wait for them, before the connection they use closes."""
+        calls = list(self._calls)
+        for call in calls:
+            call.cancel()
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(*calls, return_exceptions=True)
 
     async def send(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
         params = params or {}
@@ -121,7 +134,6 @@ class OverlaySession(CDPSession):
             *(self._cursor or ()),
         )
         try:
-            self._start(self._bind())
             if real_input:
                 await self._call(*arm)
                 await self._announce(method, params)
@@ -216,10 +228,6 @@ class OverlaySession(CDPSession):
         self._calls.add(call)
         call.add_done_callback(self._calls.discard)
         return call
-
-    async def _bind(self) -> None:
-        with suppress(CDPError, OSError, *CLOSED_ERRORS):
-            await super().send('Runtime.addBinding', {'name': BINDING})
 
     async def _evaluate(self, op: str, *args: object) -> object:
         expression = f'window.__agentOverlay?.({json.dumps([op, *args])[1:-1]})'

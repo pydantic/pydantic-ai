@@ -16,7 +16,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness.cdp_browser._driver import CDPDriver, DriverModel
+from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver, DriverModel
 from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
 
 if TYPE_CHECKING:

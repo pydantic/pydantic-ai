@@ -135,7 +135,8 @@ is dismissed.
 
 `drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the page
 text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on; a
-browser or model error ends it with an `error` report instead of failing the run. Every model request counts toward
+browser or model error ends it with an `error` report instead of failing the run. A `UserError`, such as an
+unknown model name, fails the run. `max_steps` is from 1 to 40, on `CDPDriver` and on the tool call. Every model request counts toward
 the run's usage and request limit, and the drive stops as `stuck` when the limit leaves no room for another request
 plus the one the outer model needs to read the report.
 

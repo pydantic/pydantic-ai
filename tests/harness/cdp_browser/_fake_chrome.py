@@ -126,6 +126,8 @@ class FakeChrome:
     """What the overlay answers to `disarm`: where its cursor now is."""
     failing_overlay_ops: set[str] = field(default_factory=set[str])
     """Overlay ops answered with a protocol error, as when a navigation destroys the page mid-call."""
+    hanging_overlay_ops: set[str] = field(default_factory=set[str])
+    """Overlay ops never answered, as when the page's main thread is busy."""
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
     """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
@@ -333,6 +335,8 @@ class FakeChrome:
         """Answer a call into the page's overlay as `_overlay.js` does, reporting what it showed through its binding."""
         op = args[0]
         self.overlay_ops.append(str(op))
+        if op in self.hanging_overlay_ops:
+            return
         if op in self.failing_overlay_ops:
             await self.send_raw(
                 {'id': message['id'], 'error': {'code': -32000, 'message': 'Execution context destroyed'}}
