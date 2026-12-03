@@ -133,7 +133,7 @@ Without [durable execution](durable_execution/overview.md), a run in flight dies
 
 A step that was in flight when the process died runs again from its start, so make a tool with side effects safe to repeat, for example by passing an idempotency key to the API it calls. Model requests, tool calls and output validation each [retry on their own layer](retries.md) before a run fails with an exception such as [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior]; see [Model errors](agent.md#model-errors).
 
-The [service above](#end-to-end) uses DBOS because it runs in your process against Postgres or SQLite, with no server to operate; [Temporal](durable_execution/temporal.md) and [Restate](durable_execution/restate.md) run a server that your workers connect to, [Prefect](durable_execution/prefect.md) and [Airflow](durable_execution/airflow.md) fit when you already orchestrate with them, and [Absurd](harness/absurd.md) and [pgtask](harness/pgtask.md) (Harness) run on Postgres alone. [Durable Execution](durable_execution/overview.md) lists every engine and what each one wraps for you; an agent takes one engine at a time.
+The [service above](#end-to-end) uses DBOS because it runs in your process against Postgres or SQLite, with no server to operate; [Temporal](durable_execution/temporal.md), [Restate](durable_execution/restate.md) and [Hatchet](durable_execution/hatchet.md) run a server that your workers connect to, [Prefect](durable_execution/prefect.md) and [Airflow](durable_execution/airflow.md) fit when you already orchestrate with them, and [Absurd](harness/absurd.md) and [pgtask](harness/pgtask.md) (Harness) run on Postgres alone. [Durable Execution](durable_execution/overview.md) lists every engine and what each one wraps for you; an agent takes one engine at a time.
 
 ### What you get compared to a checkpointer {#checkpointer}
 
@@ -196,7 +196,7 @@ A conversation ID is a key, not a credential: check that the caller may access t
 
 ## How do I bound cost and runaway loops? {#cost}
 
-[`UsageLimits`][pydantic_ai.usage.UsageLimits] caps one run's agent-loop requests, successful tool calls, tokens and cost in USD, and raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] once a limit is hit. `request_limit` counts turns of the agent loop, not every attempt sent to a provider, and tokens and cost are checked after a response arrives, so the request that crosses a limit has already been paid for:
+[`UsageLimits`][pydantic_ai.usage.UsageLimits] caps a run's agent-loop requests, successful tool calls, tokens and cost in USD, and raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] once a limit is hit. A run given `conversation=` counts on from the conversation's usage, so its limits cover the whole conversation; to cap each turn instead, see [Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation). `request_limit` counts turns of the agent loop, not every attempt sent to a provider, and tokens and cost are checked after a response arrives, so the request that crosses a limit has already been paid for:
 
 ```python {title="production_limits.py"}
 from decimal import Decimal
