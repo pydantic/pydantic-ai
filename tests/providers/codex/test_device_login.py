@@ -136,13 +136,15 @@ async def test_start_against_openai() -> None:
 
 @pytest.mark.vcr
 async def test_pending_login_keeps_polling_until_cancelled(delays: list[float]) -> None:
-    """Record polling a code nobody approves: the service answers that it's still pending."""
+    """Record polling a code nobody approves: the service answers `403` with `deviceauth_authorization_pending`."""
     polls: list[int] = []
     polled_twice = anyio.Event()
 
     async def receive(response: httpx2.Response) -> None:
         if response.request.url.path.endswith('/deviceauth/token'):
             polls.append(response.status_code)
+            await response.aread()
+            assert response.json()['error']['code'] == 'deviceauth_authorization_pending'
             if len(polls) == 2:
                 polled_twice.set()
 
@@ -159,8 +161,7 @@ async def test_pending_login_keeps_polling_until_cancelled(delays: list[float]) 
                 await polled_twice.wait()
                 tg.cancel_scope.cancel()
 
-    assert polls[0] in (403, 404)
-    assert polls[1] == polls[0]
+    assert polls == [403, 403]
     assert set(delays) == {5}
 
 
