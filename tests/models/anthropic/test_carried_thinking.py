@@ -242,14 +242,15 @@ _LATE_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'model_settings'),
+    ('model_name', 'model_settings', 'expected_thinking'),
     [
-        pytest.param('claude-sonnet-5-5', None, id='sonnet-5-5'),
+        pytest.param('claude-sonnet-5-5', None, None, id='sonnet-5-5'),
         # With extended thinking on, an assistant turn's opening is constrained, and the last assistant turn here
         # opens with text.
         pytest.param(
             'claude-sonnet-4-6',
             {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}},
+            snapshot({'type': 'enabled', 'budget_tokens': 1024}),
             id='sonnet-4-6-thinking',
         ),
     ],
@@ -260,6 +261,7 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
     request_capture: RequestCapture,
     model_name: str,
     model_settings: AnthropicModelSettings | None,
+    expected_thinking: dict[str, object] | None,
 ):
     """Anthropic answers a request whose late `tool_search_tool_result` is an assistant turn ahead of the reasoning."""
     agent = Agent(
@@ -281,10 +283,7 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
     result = await agent.run('Thanks. Just say done.', message_history=_LATE_TOOL_SEARCH_RESULT_HISTORY)
 
     body = request_capture.body('/v1/messages')
-    if model_settings:
-        assert body['thinking'] == snapshot({'type': 'enabled', 'budget_tokens': 1024})
-    else:
-        assert 'thinking' not in body
+    assert body.get('thinking') == expected_thinking
     assert message_shape(body) == snapshot(
         [
             ('user', ['text']),
