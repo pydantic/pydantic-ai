@@ -1086,7 +1086,7 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
 These never feed D1's exemptions, which come from `ENGINE_SUPPORT` alone.
 """
 
-BROKEN_SIGNATURES: Mapping[int, str] = {14443: _WAIT_REFUSED, 7971: r"recovery lost \['event:unit'\]"}
+BROKEN_SIGNATURES: Mapping[int, str] = {14443: _WAIT_REFUSED}
 """How the bug behind each `broken` scenario cell's issue shows today, as a regex the observed outcome must match.
 
 `Support` only lets a `refused` cell name what the engine raises, so a broken cell's signature lives here: once the
