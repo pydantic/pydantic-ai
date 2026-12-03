@@ -5,11 +5,10 @@ description: "Keep large tool outputs from filling a Pydantic AI agent's context
 
 # Tool Output Limits
 
-`ToolOutputLimits` reduces a tool return that is large enough to dominate the context
-window. Tool returns persist in history as `ToolReturnPart`s, so an oversized one is re-sent
-on every later model request, paying its token cost for the rest of the run. This capability
-intercepts a return when it is produced, reduces it once, and lets the reduced form persist --
-the reduction is not recomputed per request.
+Keep large tool outputs from filling the context window. Tool returns stay in history, so an
+oversized one is re-sent on every later model request, paying its token cost for the rest of the
+run. `ToolOutputLimits` reduces a return once, when the tool produces it, and the reduced form is
+what stays in history.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_output_limits/)
 
@@ -18,12 +17,12 @@ the reduction is not recomputed per request.
 ```mermaid
 flowchart TB
     accTitle: Tool Output Limits: reduce large tool results once, when they arrive
-    accDescr: The model calls your tool, and in after_tool_execute the result goes to ToolOutputLimits, whose default band is Spill at 10,000 characters. It writes the full payload to the WorkspaceOverflowStore under .pydantic-ai-harness/tool-output/ and gives the model a marker, a handle and a preview. The model passes the handle to read_tool_result, which reads the store and returns a slice.
+    accDescr: The model calls your tool, and in after_tool_execute the result goes to ToolOutputLimits, whose default band is Spill at 10,000 characters. It writes the full payload to the WorkspaceOverflowStore under .pydantic-ai-harness/tool-output/ and gives the model a marker, a handle and a preview. The model passes the handle to read_tool_result or grep_tool_result, which read the store and return a slice or the matching lines.
     model(["model"])
     tool["your tool"]
     limits["ToolOutputLimits()<br/>default band: Spill at<br/>10,000 characters"]:::capability
     store[("WorkspaceOverflowStore<br/>.pydantic-ai-harness/<br/>tool-output/")]:::external
-    reader["read_tool_result"]:::capability
+    reader["read_tool_result<br/>grep_tool_result"]:::capability
     model -->|"tool call"| tool
     tool -->|"after_tool_execute"| limits
     limits -->|"full payload"| store
@@ -34,12 +33,6 @@ flowchart TB
     classDef external stroke:#0E9C86,stroke-width:2px
 ```
 
-## The problem
-
-A tool can return a payload large enough to dominate the context window: a big file read, a
-verbose log, a large JSON document. Because tool returns persist in history, an oversized one
-is re-sent on every later model request, paying its token cost for the rest of the run.
-
 ## The three modes
 
 | Mode | Cost | Lossy? | What the model gets |
@@ -48,19 +41,24 @@ is re-sent on every later model request, paying its token cost for the rest of t
 | `Spill` | zero-LLM | no | A handle + preview + shape sketch; full payload read back on demand |
 | `Summarize` | one LLM call | yes | A size-gated summary (inherits the run's model by default) |
 
-`Spill` is lossless: the full payload is persisted and the model reads slices of it through
-the registered `read_tool_result(handle, offset, limit, from_end, pattern)` tool.
-That tool is bounded: `offset >= 0`, `limit` clamped to a built-in line cap, the joined output
-capped, and `pattern` is a literal substring (not a regex), so a model-supplied value cannot
-hang the host with catastrophic backtracking.
+`Spill` is lossless: the full payload is stored, and the model reads slices of it with
+`read_tool_result(handle, offset, limit, from_end, pattern, unit)` and searches it with
+`grep_tool_result` ([Querying a spill](#querying-a-spill)). Their `pattern` is a literal
+substring, not a regex, and their limits are clamped, so a model-supplied value cannot hang the host.
+
+Every reduction says what it left out and how to get it back. A spill's marker names its handle
+and the tool to read it with. `Truncate` and `Summarize` keep no copy, so their markers tell the
+model to rerun the original tool: a `[truncated: ...]` marker ends with
+`; rerun the original tool for the full output`, and a summary opens with
+`[summary of N chars of output; rerun the original tool for the full output]`. A capped query says
+where to continue ([Querying a spill](#querying-a-spill)).
 
 ## Usage
 
 Construct an `Agent` with `ToolOutputLimits()` in its `capabilities`. With no arguments it
 uses the default band: spill returns of 10,000 characters or more, with a bounded truncation
 fallback if the store cannot accept the write. Spills go to the run's
-[workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), so attach one
-([Spill store](#spill-store) has other options):
+[workspace](../workspace.md), so attach one ([Spill store](#spill-store) has other options):
 
 ```python
 from pydantic_ai import Agent
@@ -70,12 +68,20 @@ from pydantic_ai_harness import ToolOutputLimits
 agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), ToolOutputLimits()])
 ```
 
-The capability registers a single `read_tool_result` tool so the model can page back into any
-spilled payload. Its own returns are exempt from reduction. With `FileSystem` on the agent,
-`read_file` takes its place for spills in the run's workspace, and its reads of spills are exempt
-too ([Reading spills with `FileSystem`](#reading-spills-with-filesystem)). Core's `load_capability`
-and `search_tools` returns are never reduced either: core reads them back from history to know which
-[on-demand capabilities](../capabilities/on-demand.md) are loaded and which tools are revealed.
+The capability registers `read_tool_result` and `grep_tool_result` for reading spills back. With
+`FileSystem` on the agent, its tools take their place for spills in the run's workspace
+([Reading spills with `FileSystem`](#reading-spills-with-filesystem)).
+
+These returns are never reduced:
+
+- `read_tool_result` and `grep_tool_result`, recognized by kind (`READ_TOOL_RESULT_KIND`,
+  `GREP_TOOL_RESULT_KIND`), not name, so a prefixed reader is exempt too.
+- `read_file` reads of a spill, a path under `.pydantic-ai-harness/tool-output/`. `read_file`
+  bounds its own output.
+- [`WorkLog`](work-log.md)'s `search_work_log` and `read_work_log`: each returns a bounded page of
+  a stored result, so reducing one would store the page a second time.
+- Core's `load_capability` and `search_tools`: core reads them back from history to know which
+  [on-demand capabilities](../capabilities/on-demand.md) are loaded and which tools are revealed.
 
 ## Bands: combine the modes
 
@@ -153,7 +159,7 @@ agent = Agent(
 
 `TruncationStrategy` has three members: `head` (keep the first characters, good for headers and
 schemas), `tail` (keep the last characters, good for build and test output where errors land
-last), and `head_tail` (keep both ends, elide the middle -- the default).
+last), and `head_tail` (keep both ends, elide the middle; the default).
 
 ### Prefer complete tail lines
 
@@ -183,8 +189,6 @@ selects the whole text, subject to the same cap. Negative `keep_tail_lines` valu
 
 This applies to the text after serialization and optional ANSI stripping, independently
 for `ToolReturn.return_value` and textual `content`. Binary fallbacks are unchanged.
-Tail-line selection adds no telemetry spans: it is a slicing choice within the existing
-tool-result reduction, rather than a separate operation.
 
 ## Layering with Shell
 
@@ -238,18 +242,18 @@ a native notice describes the stored result, not the shorter preview. A positive
 `Spill.preview_chars` value controls the preview's content budget; its header and omission
 marker add to that length.
 
-## Return-value and content handling
+## Return values, content, and files
 
 A `ToolReturn` carries a `return_value` and an optional `content` that core renders as a
 separate, model-visible part which also persists in history. This capability measures and
-reduces both with the same bands, and they spill to distinct handles.
+reduces both with the same bands, and they spill to distinct handles. Non-text `content` that
+overflows is left unreduced with a `warnings.warn`.
 
-A return value that holds files, such as the `[header, BinaryContent]` that `read_file` returns
-for an image or PDF, reaches the model with its files as they are. A lone data item beside them is
-measured as itself, and several as one JSON list. When a band
-applies, the reduced text replaces that data, ahead of the files. Text `content` is reduced the
-same way whatever the return value holds. Non-text `content` that overflows is left unreduced
-with a `warnings.warn`.
+A return value that holds files (`BinaryContent`, a file URL, or an `UploadedFile`, alone or in a
+list), such as the `[header, BinaryContent]` that `read_file` returns for an image or PDF, reaches
+the model with its files as they are. A lone data item beside them is measured as itself, and
+several as one JSON list. When a band applies, the reduced text replaces that data, ahead of the
+files.
 
 ### `ToolReturn.metadata` is preserved
 
@@ -266,17 +270,46 @@ from `metadata` on the resulting `ToolReturnPart` after `Agent.run`.
 
 Thresholds are measured in characters by default. Set `over_tokens=True` to measure in
 estimated tokens (the same [text estimate](compaction.md#triggers) as compaction); pass a
-`tokenizer` callable for accuracy. `Truncate.max_chars` is always characters -- truncation is a
-character operation regardless of the threshold unit. The cap includes the truncation marker
-and applies separately to each reduced text value. If the budget cannot fit both retained
-content and a complete marker, truncation keeps the selected slice without a marker. A
-non-positive cap returns an empty string. Set `strip_ansi=True` to strip ANSI escape sequences
-from text returns before measuring and reducing.
+`tokenizer` callable for accuracy. `Truncate.max_chars` is always characters, whatever the
+threshold unit. The cap includes the truncation marker and applies separately to each reduced
+text value. If the budget cannot fit both retained content and a complete marker, truncation
+keeps the selected slice without a marker. A non-positive cap returns an empty string. Set
+`strip_ansi=True` to strip ANSI escape sequences from text returns before measuring and reducing.
+
+## Querying a spill
+
+`grep_tool_result(handle, pattern, context=2, max_matches=20, offset=0)` finds the lines that
+contain a literal substring and returns them in `grep` format with 1-based line numbers: `12:`
+marks a match, `11-` a context line, and `--` separates groups. Context windows that overlap or
+touch merge into one group. `context` is clamped to 10 lines and `max_matches` to 200; when more
+matches remain, the header says how many and the `offset` to continue from. The model can then
+page around a match with `read_tool_result`.
+
+`read_tool_result(..., unit='bytes')` slices the raw stored bytes instead of lines, for output
+without useful line breaks such as minified JSON. `offset`, `limit` (default 200, clamped to
+50,000) and `from_end` then count bytes. The header reports the returned interval and the total
+length, such as `bytes 50000-100000 of 240311 (end exclusive)`. A multi-byte UTF-8 character cut
+at either edge of the slice, and any byte of a binary spill that is not UTF-8, renders as U+FFFD.
+`pattern` filters lines, so combining it with `unit='bytes'` asks the model to retry.
+
+Both tools cap their output at 50,000 characters:
+
+- They stop before the line that would cross the cap, and the header gives the `offset` of the
+  next line (a read) or the next match (a search).
+- A search drops leading context rather than its first match, so every page makes progress. Its
+  header gives the `read_tool_result` call for any context it left out.
+- A single line longer than the cap is cut, and the header gives the byte offset its rest starts
+  at, to read with `unit='bytes'`.
+- A read whose `offset` is past the end of a non-empty result gets a header with the
+  `read_tool_result` call for the nearest window.
+
+They emit no spans of their own: core's tool spans cover each call.
 
 ## Pageable structured spills
 
 A spilled structured return is stored as compact JSON: one long line. `read_tool_result`
-pages by line, so page 1 returns the whole payload and page 2 is empty. Setting `serializer`
+pages by line, so page 1 returns the whole payload and page 2 is empty. The model can slice such a
+payload with `unit='bytes'` ([Querying a spill](#querying-a-spill)), or setting `serializer`
 stores the value in a layout with real lines instead:
 
 ```python
@@ -288,7 +321,7 @@ ToolOutputLimits(serializer=json_lines)  # one record per line
 
 Use `json_lines` for tools that return lists of records: line N is record N, so page offsets
 and `pattern` matches line up with whole records. Anything that is not a list-like sequence
-falls back to `indented_json` -- including a list wrapped in a dict, so return the list
+falls back to `indented_json`, including a list wrapped in a dict, so return the list
 directly for per-record paging. Use `indented_json` for everything else.
 
 Any `(value) -> str` callable works too, but prefer the presets: they escape the Unicode
@@ -308,8 +341,7 @@ sends to the model. `json_lines` makes that switch per record.
 The default `WorkspaceOverflowStore` writes each spill as a file in the run's workspace, under
 `.pydantic-ai-harness/tool-output/` in the working directory, which is git-ignored. With a
 sandbox the files live in the sandbox. The handle is the file's absolute path, so a file tool
-such as `FileSystem`'s `read_file` can open it too, and replaces `read_tool_result` when it is
-on the agent ([Reading spills with `FileSystem`](#reading-spills-with-filesystem)).
+such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
 To keep spills in a different workspace than the run's, pass a backend:
@@ -329,31 +361,32 @@ Spilled files are kept for the life of the workspace; they are not pruned by thi
 ### Reading spills with `FileSystem`
 
 When spills are files in the run's workspace (the default `WorkspaceOverflowStore()`, without a
-`workspace=` of its own) and `FileSystem` is on the agent, `read_tool_result` steps aside for
-`FileSystem`'s `read_file`. The tool is marked with
+`workspace=` of its own) and `FileSystem` is on the agent, `read_tool_result` and `grep_tool_result`
+step aside for `FileSystem`'s tools, so its access rules govern every read of a spill. The tools are
+marked with
 [`unless_tool_kind`][pydantic_ai.tools.ToolDefinition.unless_tool_kind]
-set to `READ_FILE_KIND`, so it is left out of every run step that has a tool of that kind. The
+set to `READ_FILE_KIND`, so they are left out of every run step that has a tool of that kind. The
 spill marker then names that tool as it is called in the run, with the spill's path:
 
 ```text
 [Tool output too large (20,719 chars); stored to handle '/repo/.pydantic-ai-harness/tool-output/<run>/<call>.0'. Read it with read_file(path='/repo/.pydantic-ai-harness/tool-output/<run>/<call>.0').]
 ```
 
-A `read_file` call whose path is under `.pydantic-ai-harness/tool-output/` is exempt from
-reduction, as `read_tool_result` is, so reading a spill back does not spill it again; `read_file`
-bounds its own output. Other `read_file` calls are reduced as usual. `read_tool_result` is
-recognized by its kind, `READ_TOOL_RESULT_KIND`, not its name, so a prefixed reader is exempt too.
+Reading a spill back with `read_file` does not spill it again. Other `read_file` calls, and
+`search_files` and `grep` calls, are reduced as usual: they bound how many lines match, not how
+long a line is.
 
 `WorkspaceOverflowStore(workspace=...)`, `LocalFileOverflowStore` and other `OverflowStore`s keep spills where
 `FileSystem` cannot see them, so with those `read_tool_result` stays.
 
 Two gaps to know about:
 
-- `read_file` has no equivalent of `read_tool_result`'s `from_end`. Filtering by `pattern` maps to
-  `FileSystem`'s `search_files` (or `grep`).
+- `read_file` has no equivalent of `read_tool_result`'s `from_end` or `unit='bytes'`. Filtering by
+  `pattern` and `grep_tool_result` map to `FileSystem`'s `search_files` (or `grep`), given the
+  spill's path; a `FileSystem` registered without either leaves spills unsearchable.
 - The decision is made from the store, not from `FileSystem`'s access rules. A `FileSystem`
   whose `denied_patterns` cover `.pydantic-ai-harness/`, or whose `allowed_patterns` leave it
-  out, still replaces `read_tool_result` but cannot open the spills. Pass a store with a
+  out, still replaces the query tools but cannot open the spills. Pass a store with a
   `workspace=` of its own, or `LocalFileOverflowStore()`, to keep `read_tool_result` in that setup.
 
 A read-only workspace cannot take spills: the spill warns and falls back to its `then` action (a
@@ -402,8 +435,8 @@ class OverflowStore(Protocol):
 
 ## Usage accounting
 
-A built-in `Summarize` call is a real request to the model, so its full usage -- tokens and the
-request itself -- folds into the run's `ctx.usage`, exactly like `SummarizingCompaction`. Its nested
+A built-in `Summarize` call is a real request to the model, so its full usage (tokens and the
+request itself) folds into the run's `ctx.usage`, exactly like `SummarizingCompaction`. Its nested
 run receives the parent limits unchanged except that a finite request limit reserves one request for
 the pending parent request, and is filed under the parent run's `conversation_id`.
 
@@ -422,31 +455,22 @@ summarized is part of the journaled operation input, so on an engine that runs o
 worker, such as Temporal, it counts against the engine's payload limit, as the tool's own result
 already does. A write that succeeds just before a worker crash, before the engine records it, runs
 again on recovery, so a custom `OverflowStore` should treat a repeated `write` of the same key as an
-overwrite. And a custom `summarize` callable runs directly rather than as a durable operation --
-arbitrary callables cannot be reconstructed on the worker side -- so it may be called again on
+overwrite. And a custom `summarize` callable runs directly rather than as a durable operation,
+since arbitrary callables cannot be reconstructed on the worker side, so it may be called again on
 replay.
 
 ## Edge cases
 
 - Raw `bytes` returns spill verbatim and are never stringify-truncated; `Truncate` / `Summarize`
   on binary fall through to `then`.
-- A return value holding files (`BinaryContent`, a file URL, or an `UploadedFile`, alone or in a list) keeps every
-  file as it is; only the items beside them are measured and reduced.
-- Structured / nested returns spill (or summarize) by preference -- truncating JSON produces
+- Structured / nested returns spill (or summarize) by preference, since truncating JSON produces
   invalid JSON. `Spill` includes a one-line shape sketch of the top level.
 - `ModelRetry` and tool errors never reach this hook (they are raised, not returned), so the
   model always gets the full error it needs to recover.
-- A large `ToolReturn.content` is reduced with the same bands as `return_value`; non-text
-  content that overflows is left unreduced with a warning.
-- Multiple oversized returns in one step get distinct handles (keyed per `tool_call_id`);
-  retries get distinct handles too (keyed per `retry`), so a retried call never clobbers the
-  earlier attempt's spill. A `tool_call_id` is only unique within one response, so a provider
-  that numbers calls per response (`call_0`, then `call_0` again) reuses one later in the run:
-  the first call to spill keeps the plain handle, and a later call that would land on the same
-  one moves under the run step that produced it, so each call gets its own spill. The step comes
-  from the run context rather than the history, so a compaction rewriting `ctx.messages` between
-  the two responses cannot make them collide. Every other handle keeps the documented shape, so
-  code that builds or globs it, such as a cleanup job, still matches.
+- Every spill gets its own handle, including several oversized returns in one step and retries
+  of the same call, so a spill never overwrites an earlier one. A `tool_call_id` reused later in
+  the run spills under that run step's directory; every other handle keeps the documented shape,
+  so code that builds or globs it, such as a cleanup job, still matches.
 
 ## Relationship to other capabilities
 

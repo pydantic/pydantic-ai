@@ -14,6 +14,8 @@ from typing import Any, cast
 import httpx2
 import pytest
 
+from pydantic_ai._utils import is_str_dict
+from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.messages import (
     BaseToolCallPart,
     CompactionPart,
@@ -35,6 +37,7 @@ with try_import() as imports_successful:
     from openai.types import responses
 
     from pydantic_ai.models.bedrock_mantle import BedrockMantleResponsesModel
+    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.azure import AzureProvider
@@ -65,7 +68,11 @@ def _recorded_streams() -> dict[str, dict[str, Any]]:
 
 
 def _request_body(interaction: dict[str, Any]) -> dict[str, Any]:
-    return interaction['request'].get('parsed_body') or {}
+    request = interaction['request']
+    # Older cassettes keep the parsed body beside the raw one, newer ones keep it as the body's JSON content.
+    body: dict[str, Any] = request.get('body') or {}
+    content: object = request.get('parsed_body') or body.get('content')
+    return content if is_str_dict(content) else {}
 
 
 def _model(interaction: dict[str, Any], client: AsyncOpenAI) -> OpenAIResponsesModel:
@@ -78,7 +85,7 @@ def _model(interaction: dict[str, Any], client: AsyncOpenAI) -> OpenAIResponsesM
     if host.startswith('bedrock-mantle.'):
         return BedrockMantleResponsesModel(model_name, provider=BedrockMantleProvider(openai_client=client))
     if host == 'api.deepseek.com':
-        return OpenAIResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
+        return DeepSeekResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
     if host == 'api.meta.ai':
         return OpenAIResponsesModel(model_name, provider=MetaProvider(openai_client=client))
     if host.endswith('.openai.azure.com') or (host == 'gateway.pydantic.info' and url.path.startswith('/proxy/azure/')):
@@ -92,11 +99,13 @@ def _model_request_parameters(interaction: dict[str, Any]) -> ModelRequestParame
     # The streamed parts manager types a client-executed tool search call from the `search_tools` definition the
     # request was built from, where the complete response is typed from the output item itself.
     tools: list[dict[str, Any]] = _request_body(interaction).get('tools') or []
+    function_tools: list[ToolDefinition] = []
     if any(tool['type'] == 'tool_search' and tool.get('execution') == 'client' for tool in tools):
-        return ModelRequestParameters(
-            function_tools=[ToolDefinition(name=TOOL_SEARCH_FUNCTION_TOOL_NAME, tool_kind='tool-search')]
-        )
-    return ModelRequestParameters()
+        function_tools.append(ToolDefinition(name=TOOL_SEARCH_FUNCTION_TOOL_NAME, tool_kind='tool-search'))
+    if any(tool['type'] == 'computer' for tool in tools):
+        # OpenAI sends a `computer_call` only for a request that sent its computer tool in place of a `computer` tool.
+        function_tools.append(ToolDefinition(name='computer', tool_kind=COMPUTER_KIND.id))
+    return ModelRequestParameters(function_tools=function_tools)
 
 
 def _comparable(response: ModelResponse) -> dict[str, Any]:

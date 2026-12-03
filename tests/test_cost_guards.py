@@ -57,7 +57,7 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunPytest
     monkeypatch.delenv(COLLECT_BUDGET_ENV_VAR, raising=False)
     monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
     # An inner session that sets the collection budget would otherwise import the real shared dependencies.
-    monkeypatch.setattr(cost_guards, 'SHARED_DEPENDENCIES', ())
+    monkeypatch.setattr(cost_guards, 'SHARED_DEPENDENCIES', {})
     pytester.makeini(
         """
         [pytest]
@@ -86,7 +86,7 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunPytest
     ('argv', 'expected'),
     [
         ([sys.executable, '-c', 'pass'], True),
-        (['python3.13', '-m', 'pydantic_clai2'], True),
+        (['python3.13', '-m', 'pydantic_ai_pax'], True),
         (['/usr/bin/python3'], True),
         (['pytest', '--version'], True),
         (['sh', '-c', 'python -c pass'], True),
@@ -299,13 +299,13 @@ def test_guards_work_under_xdist(run: RunPytest, pytester: pytest.Pytester, monk
         [str(Path(__file__).parent.parent), *xdist.workermanage._sys_path],  # pyright: ignore[reportPrivateUsage]
     )
     # Workers load this conftest before collecting, so they preload a local module rather than paying for the real
-    # shared dependencies. It also runs in this process, where the `run` fixture's `monkeypatch` restores the tuple.
+    # shared dependencies. It also runs in this process, where the `run` fixture's `monkeypatch` restores them.
     pytester.makepyfile(shared_dependency='')
     pytester.makeconftest(
         """
         from tests import cost_guards
 
-        cost_guards.SHARED_DEPENDENCIES = ('shared_dependency',)
+        cost_guards.SHARED_DEPENDENCIES = {'shared_dependency': 'shared_dependency'}
         """
     )
     result = run(
@@ -449,17 +449,23 @@ def test_the_collection_budget_imports_shared_dependencies_before_collection(
     budget: str,
     preloaded: bool,
 ):
-    """So no module is charged for being the first to import one; a dependency that isn't installed is skipped."""
-    pytester.makepyfile(shared_dependency='')
+    """So no module is charged for being the first to import one; one whose requirement isn't installed is skipped."""
+    pytester.makepyfile(shared_dependency='', gated_dependency='')
     pytester.syspathinsert()
-    monkeypatch.setattr(cost_guards, 'SHARED_DEPENDENCIES', ('shared_dependency', 'not_an_installed_dependency'))
+    monkeypatch.setattr(
+        cost_guards,
+        'SHARED_DEPENDENCIES',
+        {'shared_dependency': 'shared_dependency', 'gated_dependency': 'not_an_installed_dependency'},
+    )
     monkeypatch.setenv(COLLECT_BUDGET_ENV_VAR, budget)
     result = run(
         f"""
         PRELOADED = 'shared_dependency' in sys.modules
+        GATED = 'gated_dependency' in sys.modules
 
         def test_preloaded():
             assert PRELOADED is {preloaded}
+            assert not GATED
         """
     )
     result.assert_outcomes(passed=1)

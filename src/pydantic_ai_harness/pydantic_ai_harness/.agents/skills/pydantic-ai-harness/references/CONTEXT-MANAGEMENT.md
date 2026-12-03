@@ -1,12 +1,18 @@
 # Context Management
 
 Capabilities that keep a long run inside the model's context window and its prompt cache healthy:
-the compaction family (edit history before each request), `ToolOutputLimits` (shrink or spill big
-tool returns when they are produced), `WarnOnCacheBusts` (observe cache collapses), and the media
-stores `StepPersistence` uses. None needs an extra, except `MongoMediaStore`, which needs
-`pydantic-ai-harness[mongodb]` (`PostgresMediaStore` takes your own `asyncpg` pool and needs no
-harness extra). All compaction strategies keep tool-call /
-tool-return pairs intact, and their edits persist into the run's message history.
+the compaction family (edit history before each request, including `ResetCompaction`, which clears it
+down to the task and points the model at a `WorkLog`), `ToolOutputLimits` (shrink or spill big
+tool returns when they are produced), `ToolBridge` (a fixed tool list in front of many tools),
+`WarnOnCacheBusts` (observe cache collapses), `LabelCrossModelHistory` (label turns another model
+wrote), `ConvertFiles` (convert images the serving model rejects into JPEG or PNG), and the media
+stores `StepPersistence` uses. None needs an extra, except `ConvertFiles`
+(`pydantic-ai-harness[convert-files]`) and `MongoMediaStore` (`pydantic-ai-harness[mongodb]`;
+`PostgresMediaStore` takes your own `asyncpg` pool and needs no harness extra). All compaction strategies keep tool-call / tool-return pairs intact, and
+their edits persist into the run's message history.
+Across runs, `result.conversation` holds the uncompacted history (so a `ConversationStore` keeps every
+message) and is compacted again on the next run, an extra summarizer call for LLM-backed strategies;
+`result.all_messages()` holds the compacted one, to carry with `message_history=` when that isn't wanted.
 
 ## Pick a capability
 
@@ -20,11 +26,15 @@ tool-return pairs intact, and their edits persist into the run's message history
 | Summarization can fail (API error) and the run must survive | `FallbackCompaction` |
 | The model knows when a phase of work ends and should compact then | `CompactOnRequest` |
 | A fresh tool result is junk the model should stop re-reading | `PruneToolResults` |
+| Long autonomous run: clear history in one step and let the model read earlier results back | `ResetCompaction` with a `WorkLog` (see KNOWLEDGE-AND-MEMORY.md) and `ToolOutputLimits` |
 | One runaway response or tool-call arg blows the cap | `ClampOversizedMessages` |
 | Model should wrap up rather than have history rewritten | `WarnNearLimits` |
 | UI needs a live "context: 73%" gauge | `ReportContextUsage` |
 | A single tool return is huge (file read, logs, JSON) | `ToolOutputLimits` |
 | Cache hit rate drops / costs jump with no error | `WarnOnCacheBusts` |
+| Many or changing tools (several MCP servers) bust the cached tool list | `ToolBridge` |
+| The model switched mid-conversation and treats the old model's answers as its own | `LabelCrossModelHistory` |
+| The model rejects images in prompts or tool results (HEIC, AVIF, BMP, TIFF) | `ConvertFiles` |
 | OpenAI Responses or Anthropic only, server-side compaction is fine | core `OpenAICompaction` / `AnthropicCompaction` |
 | Need exact details compaction dropped | `ConversationSearch` (see KNOWLEDGE-AND-MEMORY.md) |
 
@@ -122,12 +132,24 @@ that may drop or summarize the first user message.
 
 ### `ClearToolResults`
 
-`ClearToolResults(max_messages=None, max_tokens=None, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None)`:
-blanks old tool results, keeping the newest `keep_pairs`. `min_clear_tokens` skips clears too
-small to be worth a cache bust. Core `search_tools` / `load_capability` returns are never cleared.
-`max_messages` counts from the last cleared result, so clears come in batches about
-`(max_messages - 2 * keep_pairs) / 2` tool steps apart; at or below `2 * keep_pairs` it clears on
-every request.
+`ClearToolResults(max_messages=None, max_tokens=None, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, *, tools=None, keep_turns=None)`:
+blanks old tool results, keeping the newest `keep_pairs`. `keep_turns=N` replaces that count: it
+keeps the results of the last N completed user turns plus the current one, which is never cleared;
+`keep_turns=0` clears every earlier turn's. Only genuine user prompts start a turn, not pinned
+messages, receipts, other harness-added prompts, or a `ToolReturn`'s `content` sent with a tool
+result. `tools=[...]` clears only those tools' results, and `keep_pairs` then counts only their
+pairs (shared across the listed tools), so `tools=['retrieve'], keep_pairs=2` keeps the newest two
+`retrieve` results whatever else ran; `exclude_tools` never clears them, and their pairs still count
+toward `keep_pairs`. Setting `tools` with `exclude_tools`, or a non-default `keep_pairs` with
+`keep_turns`, raises `UserError`. `placeholder` can be a function of the `ToolReturnPart` (e.g.
+`lambda part: part.model_response_str().partition('\n')[0]` keeps the first line, so ids survive).
+It runs when a result is cleared (again on a later request when `min_clear_tokens` drops a clear
+that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
+whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
+`min_clear_tokens` skips clears too small to be worth a cache bust. Core `search_tools` /
+`load_capability` returns are never cleared. `max_messages` counts from the last cleared result, so
+clears come in batches about `(max_messages - 2 * keep_pairs) / 2` tool steps apart; at or below
+`2 * keep_pairs` it clears on every request.
 
 ### `DeduplicateFileReads`
 
@@ -143,11 +165,22 @@ answered.
 ### `SummarizingCompaction`
 
 `SummarizingCompaction(model=None, max_messages=None, max_tokens=None, keep_messages=20, keep_tokens=None, ...)`:
-one LLM call per compaction. `model=None` inherits the run's model; a non-text model (for
-example a decision model) needs `model=` set or the first compaction raises `UserError`.
+one LLM call per compaction.
+When the history doesn't fit the summarizer model's own `context_window`, less room for the summary (its
+`max_tokens` setting, else a quarter of the window up to 8,192 tokens), it's summarized in chunks, oldest
+first, each chunk updating the summary so far. Chunks never split a tool call from its returns, and no
+message is dropped: an oversized message has its tool output cut instead. The span records
+`compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
+`FallbackCompaction` falls back on.
+`model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
+and header settings from the request being compacted (such as `openai_store`,
+`openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
+`extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
+retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
+(for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `incremental=True` (update the previous summary rather than
-re-summarize), `keep_user_messages=False`, `tool_return_max_chars=500`, `summary_prompt` (must
+re-summarize), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
 contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
 and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
@@ -156,12 +189,19 @@ inside tool results aren't the user's, so include your own), `instructions`, `br
 On its own trigger, a summary whose compacted history is not estimated smaller than the original
 is discarded and the history left unchanged (a `compact_messages` span with
 `compaction.skipped='not_smaller'` records it); direct `compact()`/`compact_now()` calls return it
-anyway. Usage (tokens and the request) folds into the run's `ctx.usage`, so `UsageLimits` sees it. Keep
-the default `id='summarizing_compaction'` under durable execution.
+anyway. On its own trigger, `UnexpectedModelBehavior`, `ModelAPIError` and `FallbackExceptionGroup`
+leave the history unchanged and discard the attempt's receipts, with `compaction.skipped='summary_failed'`
+and `error.type` on the span. Explicit `compact()`/`compact_now()` calls still raise. Usage limits and
+programming errors propagate on both paths. A failed automatic summary is retried on the next request
+while the trigger stays exceeded. Usage (tokens and the request) folds into the run's `ctx.usage`,
+so `UsageLimits` sees it. Keep the default `id='summarizing_compaction'` under durable execution.
+Under Temporal, failed summary operations still propagate as `ActivityError` wrapping an
+`ApplicationError`: capability operations do not yet rebuild the model errors this recovery path
+catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai/issues/12291).
 
 ### `RelevanceCompaction`
 
-`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, id='relevance_compaction')`:
+`RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, judge_capabilities=(), id='relevance_compaction')`:
 `model`, the judge, is required: a decision model (`'system-one:<model>'`, `'typesafe:jev-latest'`) or any
 model with structured output, or a `FallbackModel` of both. Each older step (a response and the
 requests answering it) gets one judge request with two questions, `needed_verbatim` and
@@ -169,9 +209,11 @@ requests answering it) gets one judge request with two questions, `needed_verbat
 trigger), the rest are reduced by `still_matters` rank (summarized when `summarizer` is a
 `SummarizingCompaction`, whose trigger is ignored and can be omitted; otherwise tool
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
-are never dropped. All judge requests of one compaction count as one request; judgements are cached
-per instance by task and step. Judge errors propagate: wrap in `FallbackCompaction`. As a
-`TieredCompaction` tier, set `target_tokens` explicitly.
+are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
+capabilities do not run on judge requests; built once at construction, rebuilt by `with_focus`). All
+judge requests of one compaction count as one request; judgements are cached per instance by task and
+step. Judge errors propagate: wrap in `FallbackCompaction`. As a `TieredCompaction` tier, set
+`target_tokens` explicitly.
 
 ### `ClampOversizedMessages`
 
@@ -182,7 +224,7 @@ returns or user prompts.
 
 ### `FallbackCompaction`
 
-`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup), *, max_tokens=None, max_fraction=None, background_start=None)`:
+`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, max_tokens=None, max_fraction=None, background_start=None)`:
 tries the next strategy when one raises a `fallback_on` exception, re-raising the last one if all
 fail. When its trigger runs the chain, it also skips a `SummarizingCompaction` result that isn't
 smaller than the history, and leaves the history unchanged if nothing shrinks it. With no trigger,
@@ -256,6 +298,59 @@ refused in the tool return. Token triggers and `ReportContextUsage` anchor on th
 usage, which still counts the result until the next response. The span gets
 `compaction.model_requested`.
 
+### `ResetCompaction`
+
+`ResetCompaction(work_log, *, max_messages=None, max_tokens=None, max_fraction=None, context_window=None, fallback_context_window=DEFAULT_CONTEXT_WINDOW, keep_messages=2, keep_user_prompts=True, notice=default_reset_notice, restate=None, preserve_loaded_capabilities=True, tokenizer=None, id='reset_compaction')`:
+zero-LLM. Clears the history in one step down to the first user request, a notice (a
+`ResetNoticePart`, an instruction part in the application's voice, like a compaction receipt) that names the
+`WorkLog`'s handle and its search and read tools, pins, loaded-capability records, what the user
+wrote in each later turn (all in one request), and the newest `keep_messages` messages. The model reads earlier tool results
+back from the work log. Pass the `WorkLog` instance that is on the agent: `Agent(...)` raises
+`UserError` without one, and a run raises at its start when the registered `WorkLog` is a different
+one, or when it's registered without a trigger; as a strategy (a tier, a fallback entry,
+`CompactOnRequest`'s strategy, `compact_now`) it needs none. `notice=` takes a
+`ResetNotice -> str` callable (`number`, `work_log`, `search_tool`, `read_tool`, `replies_logged`,
+`cleared_messages`, `kept_first_request`, `kept_user_prompts`, `kept_messages`, `kept_tool_calls`,
+`work_log_incomplete`); `default_reset_notice` is the default. Before clearing, the reset checks the log
+for each cleared tool call (by run, call id and tool name, through `WorkLog`'s `count_unlogged` durable
+operation); a call the log never recorded, such as imported history or a `DeferredToolResults` external
+result, sets `work_log_incomplete`, and the default notice then says a call missing from the log may still
+have run. A call core skipped once a final result was processed also sets it, though it never ran, since
+nothing marks it as skipped yet (#13390). `ResetNoticePart.work_log_incomplete` carries it, so later resets
+keep it set.
+`restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
+`<current_state>` frame after the notice; a string is recorded as the callable's output
+(`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
+an exception it raises fails the request. The span gets `compaction.reset.number`.
+
+Gotchas: put it last in `TieredCompaction` and don't combine it with `SlidingWindowCompaction` or
+`SummarizingCompaction`, which drop or summarize the notice; `RelevanceCompaction` keeps it. If the
+kept history alone is over the trigger it resets after every response, so add `ToolOutputLimits` and
+set the trigger well above what `keep_messages` keeps and above a 50,000-character `read_work_log`
+page. A run continued from `result.conversation` resets again on its first request; continue from
+`result.all_messages()` to keep the reset history. The in-memory store shows no handle in the
+notice. It can't be loaded from an agent spec.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import ToolOutputLimits, WorkLog
+from pydantic_ai_harness.compaction import ResetCompaction
+from pydantic_ai_harness.work_log import WorkspaceWorkLogStore
+
+work_log = WorkLog(WorkspaceWorkLogStore())
+agent = Agent(
+    'test',
+    capabilities=[
+        LocalWorkspace('.'),
+        work_log,
+        ResetCompaction(work_log, max_fraction=0.6),
+        ToolOutputLimits(),
+    ],
+)
+```
+
 ## Observe instead of edit: WarnNearLimits and ReportContextUsage
 
 `WarnNearLimits(max_iterations=None, max_context_tokens=None, max_total_tokens=None, warn_on=None, warning_threshold=0.7, critical_remaining_iterations=3, *, max_context_fraction=None)`
@@ -314,8 +409,10 @@ capability to see post-compaction usage, before it to see what triggered compact
   Provider-native compaction still unloads them.
 - The same strategies keep tool search discoveries (a `search_tools` exchange, a native search result or a
   `ToolReturn.tools` reveal) by recording them again after the summary as a `ToolAvailabilityDeltaPart`.
-- `receipts=True` on `SlidingWindowCompaction` / `SummarizingCompaction` appends a note saying
-  history was compacted; with `StepPersistence` attached it includes the run handle.
+- `receipts=True` on `SlidingWindowCompaction` / `SummarizingCompaction` / `RelevanceCompaction` appends
+  a note saying history was compacted; with `StepPersistence` attached it includes the run handle. It's a
+  `CompactionReceiptPart` in the application's voice, not a user prompt, so it never starts a user turn;
+  find receipts by that type.
 - `await compact_now(strategy, history, model=..., focus=..., conversation_id=...)` (plus `deps=` for typed deps) runs a
   strategy between runs (for a `/compact` command). It applies no trigger of its own.
 
@@ -326,19 +423,27 @@ point onward.
 
 Reduces an oversized tool return once, when produced, so it is not re-sent at full size on every
 later request. Actions: `Truncate` (zero-LLM, lossy), `Spill` (lossless: stores the payload and
-returns a handle plus preview), `Summarize` (one LLM call), `Passthrough`. The spill preview reads
+returns a handle plus preview), `Summarize` (one LLM call), `Passthrough`. The lossy markers tell
+the model to rerun the tool: `[truncated: ...; rerun the original tool for the full output]`, and a
+summary opens with `[summary of N chars of output; rerun the original tool for the full output]`.
+The spill preview reads
 `[Tool output too large (N chars); stored to handle '<handle>'. Read it with read_tool_result(...)]`,
 then a `shape:` line for JSON and a head/tail excerpt; the model pages it with the registered
-`read_tool_result(handle, offset=0, limit=200, from_end=False, pattern=None)` (`pattern` is a literal
-substring; at most 1,000 lines / 50,000 chars per call). Default with no `bands`:
+`read_tool_result(handle, offset=0, limit=200, from_end=False, pattern=None, unit='lines')`
+(`pattern` is a literal substring; at most 1,000 lines / 50,000 chars per call; `unit='bytes'`
+slices raw bytes, at most 50,000, for output without line breaks) and searches it with
+`grep_tool_result(handle, pattern, context=2, max_matches=20, offset=0)`, which returns 1-based
+`N:` match and `N-` context lines (at most 200 matches and 10 context lines). Default with no
+`bands`:
 `Band(over=10_000, action=Spill(then=Truncate()))`, measured in characters.
 
-With `FileSystem` on the agent and the default `WorkspaceOverflowStore()` (no `workspace=` of its own),
-`read_tool_result` is left out (`unless_tool_kind=READ_FILE_KIND`) and the marker reads
-`... Read it with read_file(path='<handle>').]`, naming the tool as it is called in the run
-(`fs_read_file` under `FileSystem().prefix_tools('fs')`). `read_file` calls on paths under `.pydantic-ai-harness/tool-output/`
-are not reduced, so a spill read is never re-spilled. `read_file` has no `from_end`. Scripted tests
-should pick the reader by kind (`READ_FILE_KIND`, `READ_TOOL_RESULT_KIND`), not by name.
+With `FileSystem` on the agent and the default `WorkspaceOverflowStore()` (no `workspace=` of its
+own), `read_tool_result` and `grep_tool_result` are left out (`unless_tool_kind=READ_FILE_KIND`) and
+the marker reads `... Read it with read_file(path='<handle>').]`, naming the tool as it is called in
+the run (`fs_read_file` under `FileSystem().prefix_tools('fs')`). `read_file` calls on paths under
+`.pydantic-ai-harness/tool-output/` are not reduced, so a spill read is never re-spilled; searches of
+a spill are reduced as usual. `read_file` has no `from_end`. Scripted tests should pick the reader by
+kind (`READ_FILE_KIND`, `READ_TOOL_RESULT_KIND`, `GREP_TOOL_RESULT_KIND`), not by name.
 
 ```python
 from pydantic_ai import Agent
@@ -391,7 +496,7 @@ Stores:
 
 Gotchas: both `ToolReturn.return_value` and text `content` are reduced (a return value holding
 files keeps them; only the data beside them is reduced); `ModelRetry` and tool errors
-are never reduced, nor are core `load_capability` / `search_tools` returns. Keep
+are never reduced, nor are core `load_capability` / `search_tools` returns or `WorkLog`'s `search_work_log` / `read_work_log` returns. Keep
 `Shell(max_output_chars=...)` above your thresholds. `Summarize` usage counts toward the run. Under
 durable execution spill writes and built-in summaries are journaled, so a replay reuses the recorded
 handle or summary; the payload is part of the operation input, and a custom `OverflowStore` should
@@ -428,6 +533,83 @@ it only fires when the provider reports cache tokens; route to Logfire with
 `logging.captureWarnings(True)`. On a provider with no published retention window (`unknown`)
 it can't tell a moved prefix from an expired cache.
 
+## ToolBridge
+
+Replaces the agent's tools with three fixed tools, so the tool definitions stay cached however many
+tools sit behind them and however they change mid-run: `tool_search(queries)` returns matching names
+and descriptions, `tool_describe(name)` returns the description and `parameters_json_schema`, and
+`tool_call(name, args_json)` runs the tool with its arguments as a JSON object string. Bridged calls
+go through the normal tool path (validation, hooks, usage; approval only through a
+`HandleDeferredToolCalls` handler), and both `tool_call` and the
+bridged tool count as tool calls. A bridged tool's retries count under its own name (its `ctx.retry` and
+`max_retries`) and also spend a `tool_call` retry; a `sequential` bridged tool makes `tool_call` sequential.
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import ToolBridge
+
+agent = Agent('test', capabilities=[ToolBridge(['github_search', 'github_get_issue'])])
+```
+
+Options: `tools` (`'all'`, a list of names, a metadata dict such as `{'bridge': True}`, or a
+`(ctx, tool_def) -> bool` callable; the rest stay
+native), `search` (a `ToolSearchFunc`; `None` matches query words against names and descriptions), `max_results=10`, `max_retries=None` (the agent's tool retry budget).
+Gotchas: approval-required and external tools, tools with a `tool_kind` or `unless_tool_kind` (control
+tools, `read_file`, so kind-based capabilities still find them), code-execution tools (`run_code`,
+`run_command`) and `unless_native` fallbacks stay native, as do deferred tools a capability owns; other `defer_loading=True` tools are bridged, so `ToolSearch` has nothing left to reveal; a bridged tool that
+raises `ApprovalRequired`/`CallDeferred` needs a `HandleDeferredToolCalls` handler (it sees the real tool name),
+else the run raises `UserError`; the names `tool_search`, `tool_describe` and `tool_call` are reserved; each call costs an extra step and
+loses provider-side strict schema validation. Two merge into one (default `id='tool_bridge'`). It orders itself just inside `ToolSearch` and
+outside other wrappers (`SetToolMetadata`, `PrefixTools`); `CodeMode` wraps it. Recognize `tool_call` by its kind,
+`TOOL_CALL_KIND` (`tool_bridge.tool_call`, from `pydantic_ai_harness.tool_bridge`), not its name.
+
+## LabelCrossModelHistory
+
+States a fixed instruction (`notice=`, default `DEFAULT_CROSS_MODEL_NOTICE`) while the request's history has a
+`ModelResponse` whose `model_id` differs from the model the request goes to. It's an `on_change='append'`
+block named `notice`, so the notice and its later withdrawal are appended as `InstructionDeltaPart`s instead of
+rewriting the instructions, and it never names the other model.
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import LabelCrossModelHistory
+
+agent = Agent('test', capabilities=[LabelCrossModelHistory()])
+```
+
+Gotchas: responses without a `model_id` (old saved history) are not counted; a `FallbackModel`'s candidates
+all count as the current model, but history a `FallbackModel` wrote carries its composite `model_id`, so a
+candidate continuing it on its own is told; under `ModelFallback` the notice is decided again for each candidate
+tried.
+
+## ConvertFiles
+
+Converts each image in a user prompt or tool result whose media type the serving model's profile leaves out of
+`supported_image_media_types`: HEIC, HEIF and AVIF to JPEG, anything else to PNG, or to whichever of the two the
+profile lists (a profile listing neither leaves the image as it is). Runs in `prepare_model_request`, per attempt,
+so `ModelFallback` candidates are judged on their own profile; a `FallbackModel` is skipped, as is a profile with no
+`supported_image_media_types` or `supports_image_input=False`. The request carries the copy; history keeps the
+original. A corrupt file, a format outside the raster allowlist (HEIF, AVIF, BMP, TIFF, GIF, JPEG, PNG, WebP) or an image over `max_pixels` (default 25 million) is sent as it was. URLs, audio, video and resizing are out of scope. Needs the
+`convert-files` extra (Pillow and `pillow-heif`): `uv add "pydantic-ai-harness[convert-files]"`.
+
+```python {test="skip"}
+from pydantic_ai.capabilities import FileUnderstanding
+
+from pydantic_ai_harness import ConvertFiles
+
+capabilities = [
+    ConvertFiles(max_cached=128, max_cached_bytes=64 << 20, max_pixels=25_000_000),
+    FileUnderstanding(fallback_subagent_model='openai:gpt-6.1-sol'),
+]
+```
+
+`ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
+images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
+conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+
 ## Media externalization (not a capability)
 
 `pydantic_ai_harness.media` holds content-addressed stores (`FileMediaStore`, `SqliteMediaStore`,
@@ -447,7 +629,11 @@ Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabil
 ## See also
 
 - https://pydantic.dev/docs/ai/harness/compaction/
+- https://pydantic.dev/docs/ai/harness/work-log/
 - https://pydantic.dev/docs/ai/harness/tool-output-limits/
+- https://pydantic.dev/docs/ai/harness/tool-bridge/
 - https://pydantic.dev/docs/ai/harness/warn-on-cache-busts/
+- https://pydantic.dev/docs/ai/harness/label-cross-model-history/
+- https://pydantic.dev/docs/ai/harness/convert-files/
 - https://pydantic.dev/docs/ai/harness/media/
 - https://pydantic.dev/docs/ai/capabilities/compaction/

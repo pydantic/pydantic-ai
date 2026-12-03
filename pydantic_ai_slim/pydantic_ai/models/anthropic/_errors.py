@@ -16,6 +16,7 @@ from ...exceptions import (
     ModelOverloadedError,
     ModelQuotaExceededError,
     ModelRateLimitError,
+    ModelSchemaTooComplexError,
 )
 from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
@@ -153,6 +154,10 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
         # off a stream mid-way surfaces as the raw `httpx2` error.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
+    except _model_errors.aws_credential_retrieval_errors() as e:
+        # `AsyncAnthropicBedrock` and `AsyncAnthropicBedrockMantle` sign requests with botocore, which refreshes expired
+        # temporary credentials as it signs and raises a failed refresh as it is.
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
 
 
 def api_error(
@@ -188,7 +193,9 @@ def api_error(
         # only a `message` in the body, so it's classified the way `BedrockConverseModel` classifies the code.
         provider_error_code = amzn_error_type.split(':', 1)[0]
         category = _model_errors.bedrock_code_category(provider_error_code, reported_message)
-    hint = SCHEMA_TOO_COMPLEX_HINT if status_code == 400 and is_schema_too_complex_error(reported_message) else None
+    hint = None
+    if status_code == 400 and is_schema_too_complex_error(reported_message):
+        category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
     return ModelHTTPError.for_category(
         category or _model_errors.http_status_category(status_code, reported_message),
         status_code=status_code,

@@ -20,8 +20,10 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol, get_args
+from unittest.mock import Mock
 
 import anyio
+import anyio.lowlevel
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -30,13 +32,23 @@ from opentelemetry.trace import Tracer
 from playwright._impl._errors import TargetClosedError
 from playwright.async_api import Error as PlaywrightError, StorageState, TimeoutError as PlaywrightTimeoutError
 
+import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import BinaryContent, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -50,12 +62,19 @@ from pydantic_ai_harness.playwright import (
     BrowserEvent,
     BrowserUnavailableError,
     BrowserUnavailableWarning,
+    CdpContextMode,
     EgressPolicy,
     EgressRequest,
     PlaywrightBrowser,
     PlaywrightBrowserSession,
     PlaywrightBrowserToolset,
     RequestKind,
+)
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
 )
 
 _STORAGE_STATE: StorageState = {'cookies': [{'name': 'session', 'value': 'abc', 'domain': 'example.com', 'path': '/'}]}
@@ -174,6 +193,39 @@ class _HangingFrame(_FakeFrameContent):
         return ''  # pragma: no cover -- unreachable; the wait is cancelled
 
 
+class _NavigatingFrame(_FakeFrameContent):
+    """A frame that moves to another URL while its text is read or waited on."""
+
+    def __init__(self, *, url: str, moves_to: str) -> None:
+        super().__init__(url=url)
+        self._moves_to = moves_to
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.url = self._moves_to
+        return await super().inner_text(selector, timeout=timeout)
+
+    async def wait_for_selector(
+        self, selector: str, *, timeout: float | None = None, state: str | None = None
+    ) -> object:
+        self.url = self._moves_to
+        return await super().wait_for_selector(selector, timeout=timeout, state=state)
+
+
+class _WaitingFrame(_NavigatingFrame):
+    """A frame that moves to another URL during a wait, and whose wait then ends only by being cancelled."""
+
+    wait_ended = False
+
+    async def wait_for_selector(
+        self, selector: str, *, timeout: float | None = None, state: str | None = None
+    ) -> object:
+        await super().wait_for_selector(selector, timeout=timeout, state=state)
+        try:
+            await anyio.Event().wait()
+        finally:
+            self.wait_ended = True
+
+
 class _FakeConsoleMessage:
     def __init__(self, type: str, text: str) -> None:
         self.type = type
@@ -282,6 +334,7 @@ class _FakeBrowserContext:
         self.websocket_routes: list[str] = []
         self.websocket_handler: Callable[[_FakeWebSocketRoute], Awaitable[None]] | None = None
         self.init_scripts: list[str] = []
+        self.init_scripts_at_first_page: list[str] | None = None
 
     @property
     def pages(self) -> list[_FakePage]:
@@ -293,6 +346,7 @@ class _FakeBrowserContext:
 
     async def new_page(self) -> _FakePage:
         if not self.opened:
+            self.init_scripts_at_first_page = list(self.init_scripts)
             self.opened.append(self.page)
             return self.page
         page = _FakePage(url='about:blank', title='')
@@ -345,6 +399,7 @@ class _FakePage:
         go_forward_error: PlaywrightError | None = None,
         go_back_result: object | None = _HISTORY_RESPONSE,
         go_forward_result: object | None = _HISTORY_RESPONSE,
+        history_moves_to: str | None = None,
         wait_for_error: PlaywrightError | None = None,
         hover_error: PlaywrightError | None = None,
         press_error: PlaywrightError | None = None,
@@ -371,6 +426,7 @@ class _FakePage:
         self._screenshot_error = screenshot_error
         self._go_back_error = go_back_error
         self._go_forward_error = go_forward_error
+        self._history_moves_to = history_moves_to
         self._go_back_result = go_back_result
         self._go_forward_result = go_forward_result
         self._wait_for_error = wait_for_error
@@ -485,12 +541,16 @@ class _FakePage:
         self.timeouts['go_back'] = timeout
         if self._go_back_error is not None:
             raise self._go_back_error
+        if self._history_moves_to is not None:
+            self.url = self._history_moves_to
         return self._go_back_result
 
     async def go_forward(self, *, timeout: float | None = None) -> object | None:
         self.timeouts['go_forward'] = timeout
         if self._go_forward_error is not None:
             raise self._go_forward_error
+        if self._history_moves_to is not None:
+            self.url = self._history_moves_to
         return self._go_forward_result
 
     async def wait_for_selector(
@@ -551,6 +611,18 @@ class _FakePage:
         """Deliver a page event the way Playwright's receive loop would."""
         for handler in self.handlers.get(event, []):
             handler(payload)
+
+
+class _LateFramesPage(_FakePage):
+    """A page that gets its child frames when a call reads its text."""
+
+    def __init__(self, *frames: _FakeFrameContent) -> None:
+        super().__init__(body='Page text')
+        self._late_frames = frames
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.frames.extend(self._late_frames)
+        return await super().inner_text(selector, timeout=timeout)
 
 
 class _ControlledNavigationPage(_FakePage):
@@ -714,6 +786,7 @@ class _FakeChromium:
         self.connected: list[str] = []
         self.no_defaults: list[bool | None] = []
         self.launch_timeouts: list[int] = []
+        self.launch_args: list[list[str]] = []
         self.browser: _FakePlaywrightBrowser | None = None
         self.browsers: list[_FakePlaywrightBrowser] = []
 
@@ -722,11 +795,17 @@ class _FakeChromium:
         return self._executable_path
 
     async def launch(
-        self, *, headless: bool, chromium_sandbox: bool = False, timeout: int | None = None
+        self,
+        *,
+        headless: bool,
+        chromium_sandbox: bool = False,
+        timeout: int | None = None,
+        args: Sequence[str] | None = None,
     ) -> _FakePlaywrightBrowser:
         self.launched.append(headless)
         self.sandboxed.append(chromium_sandbox)
         self.launch_timeouts.append(timeout if timeout is not None else -1)
+        self.launch_args.append(list(args or ()))
         if self._launch_error is not None:
             raise self._launch_error
         self.browser = _FakePlaywrightBrowser(self._page, close_error=self._close_error)
@@ -1319,6 +1398,22 @@ class TestPlaywrightBrowserTools:
         result = await _toolset(_FakePage(go_back_result=None)).go_back()
         assert result == 'No previous page in browser history.'
 
+    async def test_go_back_after_a_same_document_traversal(self) -> None:
+        # Playwright returns `None` for a `pushState` or `#hash` entry too, but the page did move.
+        page = _FakePage(
+            url='https://example.com/#second',
+            body='first',
+            go_back_result=None,
+            history_moves_to='https://example.com/',
+        )
+        result = await _toolset(page).go_back()
+        assert result == 'Went back. URL: https://example.com/\n\nfirst'
+
+    async def test_go_forward_after_a_same_document_traversal(self) -> None:
+        page = _FakePage(body='second', go_forward_result=None, history_moves_to='https://example.com/#second')
+        result = await _toolset(page).go_forward()
+        assert result == 'Went forward. URL: https://example.com/#second\n\nsecond'
+
     async def test_go_forward(self) -> None:
         toolset = _toolset(_FakePage(url='https://example.com/next', body='next'))
         result = await toolset.go_forward()
@@ -1413,9 +1508,24 @@ _BLOCKED_ADDRESS_HOSTS = [
     'app.localhost',
     'localhost.',
     '169.254.169.254.',
+    'fec0::1',
+    '2606:4700:a9fe:a9fe::',
+    '2606:4700:4700:1111:a9:fea9:fe00:0',
+    '2606:4700:4700:1111::a9fe:a9fe',
+    '2606:4700::5efe:169.254.169.254',
+    '2606:4700::5efe:10.0.0.1',
+    '2606:4700::200:5efe:192.168.1.1',
 ]
 
-_PUBLIC_ADDRESS_HOSTS = ['example.com', '8.8.8.8', '2606:4700:4700::1111', 'localhost.example.com', 'my-localhost.dev']
+_PUBLIC_ADDRESS_HOSTS = [
+    'example.com',
+    '8.8.8.8',
+    '2606:4700:4700::1111',
+    'localhost.example.com',
+    'my-localhost.dev',
+    '2606:4700:4700:1111::808:808',
+    '::ffff:8.8.8.8',
+]
 
 
 class TestPrivateAddressBlocking:
@@ -1497,7 +1607,7 @@ class TestNameResolutionBlocking:
             looked_up.append(host)
             return (address,)
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', resolve)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', resolve)
         return looked_up
 
     async def test_navigate_refuses_a_name_that_resolves_private(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1652,7 +1762,7 @@ class TestNameResolutionBlocking:
         async def unresolvable(host: str) -> tuple[str, ...]:
             raise socket.gaierror('Name or service not known')
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', unresolvable)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', unresolvable)
         page = _FakePage()
         result = await _toolset(page).navigate('https://nope.invalid/')
         assert result == (
@@ -1667,7 +1777,7 @@ class TestNameResolutionBlocking:
         async def unencodable(host: str) -> tuple[str, ...]:
             raise UnicodeError('label empty or too long')
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', unencodable)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', unencodable)
         page = _FakePage()
         result = await _toolset(page).navigate('http://a..com/')
         assert result == (
@@ -1680,13 +1790,13 @@ class TestResolutionIsBounded:
     """The lookup runs before an operation's deadline exists, so it carries its own."""
 
     async def test_a_stalled_resolver_does_not_hold_the_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(toolset_module, '_RESOLUTION_TIMEOUT_SECONDS', 0.01)
+        monkeypatch.setattr(egress_module, 'RESOLUTION_TIMEOUT_SECONDS', 0.01)
 
         async def never_answers(host: str) -> tuple[str, ...]:
             await asyncio.Event().wait()
             raise AssertionError('unreachable')  # pragma: no cover
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', never_answers)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', never_answers)
         result = await _toolset(_FakePage()).navigate('https://example.com/')
         # Bounded, and refused rather than allowed: an attacker who controls the name
         # controls how long its lookup takes, so a stall must not be a way through.
@@ -1706,7 +1816,7 @@ class TestResolutionCaching:
         assert looked_up == ['example.com']
 
     async def test_a_full_cache_is_emptied_rather_than_grown(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(toolset_module, '_RESOLUTION_CACHE_MAX', 1)
+        monkeypatch.setattr(egress_module, 'RESOLUTION_CACHE_MAX', 1)
         looked_up = TestNameResolutionBlocking._pointing_at(monkeypatch, '93.184.216.34')  # pyright: ignore[reportPrivateUsage]
         toolset = _toolset(_FakePage())
         await toolset.navigate('https://one.example/')
@@ -2254,6 +2364,18 @@ class TestDurabilityRejection:
         with pytest.raises(UserError, match='does not support durable execution'):
             Agent(TestModel(), capabilities=[PlaywrightBrowser(), TemporalDurability()])
 
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(TestModel(), name='playwright_legacy', capabilities=[PlaywrightBrowser()])
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`PlaywrightBrowser` does not support durable execution, so the deprecated `{wrapper}` cannot wrap '
+                'an agent that uses it: a live Chromium browser cannot survive activity replay or worker restart'
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
+
 
 class TestChromiumAutoInstall:
     @pytest.mark.parametrize(
@@ -2304,6 +2426,23 @@ _BLOCKED_DOCUMENT_PLACEMENTS: dict[str, Callable[[_FakeBrowserContext, str], Non
 _EXTENSION_FRAME = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/inline/menu.html'
 _EXTENSION_FRAME_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop'
 """A frame an extension injects into the pages it runs on, and how the session names it."""
+
+_PAGE_TEXT_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None]], Awaitable[object]]] = {
+    'navigate': lambda tools: tools.navigate('https://example.com/'),
+    'click': lambda tools: tools.click('#go'),
+    'type_text': lambda tools: tools.type_text('#query', 'kiwi'),
+    'press_key': lambda tools: tools.press_key('Enter'),
+    'select_option': lambda tools: tools.select_option('#size', ['m']),
+    'hover': lambda tools: tools.hover('#menu'),
+    'get_text': lambda tools: tools.get_text(),
+    'scroll': lambda tools: tools.scroll('down'),
+    'scroll_at_point': lambda tools: tools.scroll('down', x=10, y=10),
+    'go_back': lambda tools: tools.go_back(),
+    'go_forward': lambda tools: tools.go_forward(),
+    'wait_for': lambda tools: tools.wait_for(selector='.ready'),
+    'tabs': lambda tools: tools.tabs('select', 0),
+}
+"""A call to each tool whose result carries the page's text, child frames included."""
 
 _POLICIES_FOR_BROWSER_PAGES = [
     pytest.param(EgressPolicy(allowed_domains=['example.com']), id='allowlist'),
@@ -2358,7 +2497,7 @@ class TestPlaywrightBrowserLifecycle:
         assert all(not existing.closed and not existing.handlers for existing in context.pages)
         # The check can wait on a loading frame while the inherited pages run, so the guards are already on.
         assert context.routes == ['**/*'] and context.websocket_routes == ['**/*']
-        assert len(context.init_scripts) == 1 and 'ServiceWorkerContainer.prototype.register' in context.init_scripts[0]
+        assert len(context.init_scripts) == 2 and 'ServiceWorkerContainer.prototype.register' in context.init_scripts[0]
 
     async def test_default_context_rechecks_inactive_tabs_and_recovers_once_fixed(self) -> None:
         page = _FakePage(url='about:blank', body='Allowed content')
@@ -2386,7 +2525,7 @@ class TestPlaywrightBrowserLifecycle:
                 await asyncio.Event().wait()
             return ('93.184.216.34',)
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', resolve)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', resolve)
 
         def inherit(context: _FakeBrowserContext) -> None:
             # A fresh page per connection: a retried attach reconnects and sees new frame objects.
@@ -2402,12 +2541,12 @@ class TestPlaywrightBrowserLifecycle:
             assert 'retry the call to check the rest' in await tools.tabs()
             assert looked_up == ['example.com', 'frame0.example.org']
             # As if the lookup cache had churned: only the session's own record of admitted documents remains.
-            toolset_module._resolution_cache.clear()  # pyright: ignore[reportPrivateUsage]
+            egress_module.resolution_cache.clear()
             looked_up.clear()
             stalled -= {'frame0.example.org', 'frame1.example.org'}
             assert 'retry the call to check the rest' in await tools.tabs()
             assert looked_up == ['frame0.example.org', 'frame1.example.org', 'frame2.example.org']
-            toolset_module._resolution_cache.clear()  # pyright: ignore[reportPrivateUsage]
+            egress_module.resolution_cache.clear()
             looked_up.clear()
             stalled.clear()
             assert await tools.tabs() == '0 (active): Crowded -- https://example.com/'
@@ -2422,7 +2561,7 @@ class TestPlaywrightBrowserLifecycle:
             looked_up.append(host)
             return ('93.184.216.34',)
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', resolve)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', resolve)
         page = _FakePage(url='https://example.com/', title='Embedding')
         frame = _FakeFrameContent(url='https://embed.example.org/')
         page.frames.append(frame)
@@ -2435,21 +2574,21 @@ class TestPlaywrightBrowserLifecycle:
             tools = _toolset(page, session=session)
             await tools.tabs()
             assert looked_up == ['example.com', 'embed.example.org']
-            toolset_module._resolution_cache.clear()  # pyright: ignore[reportPrivateUsage]
+            egress_module.resolution_cache.clear()
             looked_up.clear()
             await tools.tabs()
             assert looked_up == []
             frame.url = 'https://blocked.example/'
             assert 'blocked by the browser policy' in await tools.tabs()
         frame.url = 'https://embed.example.org/'
-        toolset_module._resolution_cache.clear()  # pyright: ignore[reportPrivateUsage]
+        egress_module.resolution_cache.clear()
         looked_up.clear()
         # A new use of the session checks everything again.
         async with session:
             tools = _toolset(page, session=session)
             await tools.tabs()
             assert looked_up == ['example.com', 'embed.example.org']
-        toolset_module._resolution_cache.clear()  # pyright: ignore[reportPrivateUsage]
+        egress_module.resolution_cache.clear()
         looked_up.clear()
         # So does another session on the same browser: the record belongs to one session, and each run
         # gets its own session (`test_for_run_isolates_state`).
@@ -2473,7 +2612,7 @@ class TestPlaywrightBrowserLifecycle:
             looked_up.append(host)
             return (addresses[host],)
 
-        monkeypatch.setattr(toolset_module, '_getaddrinfo', resolve)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', resolve)
 
         def inherit(context: _FakeBrowserContext) -> None:
             page = _FakePage(url='https://example.com/', title='Embedding')
@@ -2489,7 +2628,7 @@ class TestPlaywrightBrowserLifecycle:
             assert looked_up == ['example.com', 'embed.example.org']
             # The name now points inward, and the lookup cache has expired.
             addresses['embed.example.org'] = '127.0.0.1'
-            toolset_module._resolution_cache.clear()  # pyright: ignore[reportPrivateUsage]
+            egress_module.resolution_cache.clear()
             looked_up.clear()
             # The loaded document is not checked again, but every new request to its host is.
             assert await tools.tabs() == '0 (active): Embedding -- https://example.com/'
@@ -2641,7 +2780,7 @@ class TestPlaywrightBrowserLifecycle:
         assert len(context.pages) == max(tabs, 1)
         assert context.routes == ['**/*']
         assert context.websocket_routes == ['**/*']
-        assert len(context.init_scripts) == 1 and 'ServiceWorkerContainer.prototype.register' in context.init_scripts[0]
+        assert len(context.init_scripts) == 2 and 'ServiceWorkerContainer.prototype.register' in context.init_scripts[0]
         assert context.accept_downloads is None
         for existing in context.pages:
             assert existing.popup_events == ['popup']
@@ -2756,6 +2895,67 @@ class TestPlaywrightBrowserLifecycle:
             assert browser is not None
             assert session.pages == [browser.contexts[0].pages[1]]
         assert not page.closed and page.goto_calls == [] and not any(page.handlers.values())
+
+    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _PAGE_TEXT_CALLS.items()])
+    async def test_default_context_page_text_skips_frames_outside_the_web(
+        self, call: Callable[[PlaywrightBrowserToolset[None]], Awaitable[object]]
+    ) -> None:
+        page = _LateFramesPage(
+            _FakeFrameContent(url='https://embed.example.org/', text='Embedded text'),
+            _FakeFrameContent(url='about:srcdoc', text='Inline text'),
+            _FakeFrameContent(url=_EXTENSION_FRAME, text='Extension text'),
+        )
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = str(await call(_toolset(page, session=session)))
+        assert 'Page text\n\n[frame https://embed.example.org/]\nEmbedded text' in result
+        assert result.endswith('[frame about:srcdoc]\nInline text')
+
+    @pytest.mark.parametrize(
+        ('url', 'moves_to'),
+        [
+            pytest.param('', _EXTENSION_FRAME, id='loading_frame'),
+            pytest.param('about:blank', _EXTENSION_FRAME, id='blank_frame'),
+            pytest.param(_EXTENSION_FRAME, 'https://embed.example.org/', id='back_to_the_web'),
+        ],
+    )
+    async def test_default_context_page_text_skips_a_frame_that_moves_while_it_is_read(
+        self, url: str, moves_to: str
+    ) -> None:
+        page = _LateFramesPage(_NavigatingFrame(url=url, moves_to=moves_to))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            assert await _toolset(page, session=session).get_text() == 'Page text'
+
+    async def test_default_context_wait_for_skips_a_frame_outside_the_web(self) -> None:
+        page = _FakePage(wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
+        page.frames.append(_NavigatingFrame(url='about:blank', moves_to=_EXTENSION_FRAME))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu')
+        assert result.startswith('Error: wait_for timed out')
+
+    async def test_default_context_wait_for_matches_inside_a_frame_on_the_web(self) -> None:
+        page = _FakePage(wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
+        page.frames.append(_FakeFrameContent(url='https://embed.example.org/'))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu')
+        assert result.startswith("Found '.menu'.")
+
+    async def test_default_context_wait_for_gone_skips_a_frame_outside_the_web(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(toolset_module, '_WAIT_FRAME_CHECK_MS', 1)
+        page = _FakePage(body='Page text')
+        frame = _WaitingFrame(url='about:blank', moves_to=_EXTENSION_FRAME)
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                result = await _toolset(page, session=session).wait_for(selector='.menu', gone=True)
+        assert result == "Gone '.menu'.\n\nPage text"
+        assert frame.wait_ended
 
     async def test_default_context_lists_and_counts_only_the_tabs_it_adopts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3121,7 +3321,8 @@ class TestPlaywrightBrowserLifecycle:
         assert [c.storage_state for c in browser.contexts] == [_STORAGE_STATE]
         assert [c.service_workers for c in browser.contexts] == ['block']
         assert page.context.routes == ['**/*']
-        assert page.context.init_scripts == []  # the context's own `service_workers='block'` covers it
+        # The context's own `service_workers='block'` covers it, so the one script is the enforced-policy one.
+        assert len(page.context.init_scripts) == 1 and 'ServiceWorkerContainer' not in page.context.init_scripts[0]
 
     async def test_storage_state_defaults_to_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
@@ -3493,6 +3694,71 @@ class TestPlaywrightBrowserLifecycle:
         for text in kept:
             assert text in rendered
 
+    # Messages as Playwright 1.65 words a rejected WebSocket handshake: the URL without
+    # its query, the status, then the response body, once in the message and again in
+    # the call log. A server that repeats the credential it rejected puts it in the body.
+    @pytest.mark.parametrize(
+        ('endpoint', 'message', 'kept'),
+        [
+            pytest.param(
+                'ws://127.0.0.1:9222/devtools/browser?token=SUPERSECRET',
+                'BrowserType.connect_over_cdp: WebSocket error: ws://127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid token SUPERSECRET"}\n'
+                'Call log:\n'
+                '  - <ws connecting> ws://127.0.0.1:9222/devtools/browser\n'
+                '  - <ws unexpected response> ws://127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid token SUPERSECRET"}\n',
+                ('401 Unauthorized', '"error": "invalid token REDACTED"', 'ws://127.0.0.1:9222'),
+                id='query-value',
+            ),
+            pytest.param(
+                'ws://127.0.0.1:9222/devtools/browser?token=SUPER%20SECRET%2F1',
+                'BrowserType.connect_over_cdp: WebSocket error: ws://127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid token SUPER+SECRET%2F1"}\n'
+                'Call log:\n'
+                '  - <ws unexpected response> ws://127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid token SUPER SECRET/1"}\n',
+                ('"error": "invalid token REDACTED"',),
+                id='percent-encoded-query-value',
+            ),
+            pytest.param(
+                'ws://user:SUPERSECRET@127.0.0.1:9222/devtools/browser',
+                'BrowserType.connect_over_cdp: WebSocket error: '
+                'ws://user:SUPERSECRET@127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid password SUPERSECRET"}\n'
+                'Call log:\n'
+                '  - <ws connecting> ws://user:SUPERSECRET@127.0.0.1:9222/devtools/browser\n',
+                ('"error": "invalid password REDACTED"', 'ws://127.0.0.1:9222'),
+                id='userinfo-password',
+            ),
+            pytest.param(
+                'ws://127.0.0.1:9222/devtools/browser?browser=chromium&x-api-key=SUPERSECRET',
+                'BrowserType.connect_over_cdp: WebSocket error: ws://127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid x-api-key SUPERSECRET for chromium"}\n',
+                ('"error": "invalid x-api-key REDACTED for REDACTED"',),
+                id='any-parameter-name',
+            ),
+            pytest.param(
+                'ws://127.0.0.1:9222/devtools/browser?headless=true&profile=default&token=MYSECRET',
+                'BrowserType.connect_over_cdp: WebSocket error: ws://127.0.0.1:9222/devtools/browser 401 Unauthorized\n'
+                '{"error": "invalid token MYSECRET", "headless": true, "profile": "default"}\n',
+                ('"headless": true', '"profile": "default"', '"error": "invalid token REDACTED"'),
+                id='values-under-eight-characters-kept',
+            ),
+        ],
+    )
+    async def test_attach_failure_redacts_endpoint_credentials_the_server_repeats(
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, message: str, kept: tuple[str, ...]
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page, launch_error=PlaywrightError(message))
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(cdp_url=endpoint)])
+        result = await agent.run('screenshot the page')
+        rendered = str(result.all_messages())
+        assert 'SECRET' not in rendered
+        for text in kept:
+            assert text in rendered
+
     async def test_attach_failure_redacts_an_endpoint_without_a_scheme_or_port(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3663,6 +3929,29 @@ class TestEmbeddedFrames:
         )
         result = await _toolset(page).get_text()
         assert result == 'Checkout\n\n[frame https://idp.example.com/callback?code=REDACTED]\nSigning you in'
+
+    async def test_page_text_of_a_new_context_includes_every_frame(self) -> None:
+        # The session's own context holds nothing of a profile, so only the default one leaves frames out.
+        page = _FakePage(body='Versions')
+        page.frames.append(_FakeFrameContent(url='chrome://version/', text='Chromium 158'))
+        assert await _toolset(page).get_text() == 'Versions\n\n[frame chrome://version/]\nChromium 158'
+
+    @pytest.mark.parametrize('gone', [pytest.param(False, id='appear'), pytest.param(True, id='gone')])
+    async def test_wait_for_of_a_new_context_checks_no_frame_url(
+        self, gone: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Only the default context withholds a frame, so no other context's waits look at a frame's URL.
+        timeout = PlaywrightTimeoutError('Timeout 5000ms exceeded.')
+        page = _FakePage(wait_for_error=timeout)
+        frame = _FakeFrameContent(wait_for_error=timeout)
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession()
+        withholds_subframe = Mock(return_value=False)
+        monkeypatch.setattr(session, 'withholds_subframe', withholds_subframe)
+        result = await _toolset(page, session=session).wait_for(selector='.menu', gone=gone)
+        assert result.startswith('Error: wait_for timed out')
+        assert frame.wait_states == ['hidden' if gone else 'visible']
+        withholds_subframe.assert_not_called()
 
     async def test_blank_frame_is_left_out(self) -> None:
         page = _FakePage(body='Conference')
@@ -4158,6 +4447,87 @@ class TestWebSocketEgress:
         ]
 
 
+class TestEnforcedPolicyPageApis:
+    """An enforced policy limits the page APIs of every browser the session uses."""
+
+    @pytest.mark.parametrize(
+        ('cdp_url', 'cdp_context'),
+        [(None, 'new'), ('http://localhost:9222', 'new'), ('http://localhost:9222', 'default')],
+        ids=['launched', 'cdp-new-context', 'cdp-default-context'],
+    )
+    async def test_every_context_gets_the_script_under_an_enforced_policy(
+        self, monkeypatch: pytest.MonkeyPatch, cdp_url: str | None, cdp_context: CdpContextMode
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        if cdp_context == 'default':
+            _populate_default_context(monkeypatch, tabs=1)
+        agent = Agent(
+            TestModel(call_tools=['screenshot']),
+            capabilities=[PlaywrightBrowser(cdp_url=cdp_url, cdp_context=cdp_context)],
+        )
+        await agent.run('screenshot the page')
+        [script] = [script for script in page.context.init_scripts if 'WebTransport' in script]
+        for name in (
+            'RTCPeerConnection',
+            'webkitRTCPeerConnection',
+            'WebTransport',
+            'WebSocketStream',
+            'IdentityCredential',
+            'IdentityProvider',
+        ):
+            assert f'delete self.{name};' in script
+        assert 'container.prototype.get = function (options)' in script
+        assert 'copy.identity !== undefined' in script
+
+    @pytest.mark.parametrize('cdp_url', [None, 'http://localhost:9222'], ids=['launched', 'cdp-new-context'])
+    async def test_the_first_page_opens_with_the_script_in_place(
+        self, monkeypatch: pytest.MonkeyPatch, cdp_url: str | None
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(cdp_url=cdp_url)])
+        await agent.run('screenshot the page')
+        assert page.context.init_scripts_at_first_page == page.context.init_scripts
+
+    async def test_no_script_when_nothing_is_enforced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        agent = Agent(
+            TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(block_private_addresses=False)]
+        )
+        await agent.run('screenshot the page')
+        assert page.context.init_scripts == []
+
+    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['enforced', 'nothing-enforced'])
+    async def test_launch_switches_follow_the_policy(
+        self, monkeypatch: pytest.MonkeyPatch, block_private_addresses: bool
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(
+            TestModel(call_tools=['screenshot']),
+            capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
+        )
+        await agent.run('screenshot the page')
+        switches: list[str] = ['--disable-blink-features=FedCm,WebSocketStream'] if block_private_addresses else []
+        assert cm.driver.chromium.launch_args == [switches]
+
+    async def test_a_browser_installed_on_demand_gets_the_launch_switches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage(), executable_missing=True)
+
+        async def installed() -> None:
+            return None
+
+        monkeypatch.setattr(toolset_module, '_auto_install_chromium', installed)
+        agent = Agent(
+            TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(auto_install_chromium=True)]
+        )
+        await agent.run('screenshot the page')
+        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,WebSocketStream']]
+
+
 class TestMessageRedaction:
     async def test_a_console_message_loses_its_credentials(self) -> None:
         page = _FakePage()
@@ -4306,7 +4676,12 @@ class _HangingContextBrowser(_FakePlaywrightBrowser):
 
 class _HangingContextChromium(_FakeChromium):
     async def launch(
-        self, *, headless: bool, chromium_sandbox: bool = False, timeout: int | None = None
+        self,
+        *,
+        headless: bool,
+        chromium_sandbox: bool = False,
+        timeout: int | None = None,
+        args: Sequence[str] | None = None,
     ) -> _FakePlaywrightBrowser:
         return _HangingContextBrowser(self._page)
 
@@ -4846,6 +5221,30 @@ class TestDialogs:
                 '[warning] dialog confirm dismissed: Delete this?'
             ]
 
+    async def test_a_beforeunload_dialog_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage()
+        dialog = _FakeDialog(type='beforeunload', message='Leave this page?')
+        async with self._launched(monkeypatch, page) as session:
+            await self._open(session, page, dialog)
+            assert dialog.answer == 'accept'
+            assert [event.describe() for event in session.events] == [
+                '[warning] dialog beforeunload accepted: Leave this page?'
+            ]
+
+    @pytest.mark.parametrize('armed_accept', [True, False])
+    async def test_a_beforeunload_does_not_consume_an_armed_dialog(
+        self, monkeypatch: pytest.MonkeyPatch, armed_accept: bool
+    ) -> None:
+        page = _FakePage()
+        beforeunload = _FakeDialog(type='beforeunload', message='Leave this page?')
+        confirm = _FakeDialog()
+        async with self._launched(monkeypatch, page) as session:
+            await _toolset(page, session=session).handle_next_dialog(accept=armed_accept)
+            await self._open(session, page, beforeunload)
+            await self._open(session, page, confirm)
+        assert beforeunload.answer == 'accept'
+        assert confirm.answer == ('accept' if armed_accept else 'dismiss')
+
     async def test_an_armed_dialog_is_accepted_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
         first, second = _FakeDialog(), _FakeDialog()
@@ -4980,3 +5379,161 @@ class TestReviewFollowUps:
         assert f'URL: {redacted}' in await toolset.click('a#next')
         assert f'URL: {redacted}' in await toolset.go_back()
         assert redacted in await toolset.tabs('list')
+
+
+class TestSequentialExecution:
+    """Page-changing tools run in model emission order while read-only tools stay concurrent."""
+
+    async def test_page_changing_tools_are_sequential(self) -> None:
+        tools = await _toolset(_FakePage()).get_tools(_ctx())
+        sequential = {name for name, tool in tools.items() if tool.tool_def.sequential}
+        concurrent = {name for name, tool in tools.items() if not tool.tool_def.sequential}
+        assert sequential == {
+            'navigate',
+            'click',
+            'type_text',
+            'press_key',
+            'select_option',
+            'hover',
+            'scroll',
+            'go_back',
+            'go_forward',
+            'execute_js',
+            'tabs',
+            'handle_next_dialog',
+        }
+        assert concurrent == {
+            'snapshot',
+            'get_text',
+            'screenshot',
+            'wait_for',
+            'console_messages',
+            'network_requests',
+        }
+
+    async def test_click_and_type_text_in_one_response_run_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+
+        class _OrderPage(_FakePage):
+            async def click(self, selector: str, *, timeout: float | None = None) -> None:
+                events.append(f'click:{selector}')
+                await super().click(selector, timeout=timeout)
+
+            async def fill(self, selector: str, value: str, *, timeout: float | None = None) -> None:
+                events.append(f'fill:{selector}={value}')
+                await super().fill(selector, value, timeout=timeout)
+
+        page = _OrderPage()
+        _install_fake_driver(monkeypatch, page)
+
+        # Any async hook (approval, budget, policy) that suspends on the first call lets a
+        # non-sequential sibling grab `_operation_lock` ahead of it.
+        hooks: Hooks[object] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def yield_before_click(
+            ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'click':
+                await anyio.lowlevel.checkpoint()
+            return args
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('click', {'selector': 'button#open'}),
+                        ToolCallPart('type_text', {'selector': 'input#name', 'text': 'Alice'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser(), hooks])
+        result = await agent.run('open the field and fill it')
+        assert result.output == 'done'
+        assert events == ['click:button#open', 'fill:input#name=Alice']
+
+    async def test_navigate_and_click_in_one_response_run_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+
+        class _OrderPage(_FakePage):
+            async def goto(self, url: str, *, timeout: float | None = None) -> None:
+                events.append(f'goto:{url}')
+                await super().goto(url, timeout=timeout)
+
+            async def click(self, selector: str, *, timeout: float | None = None) -> None:
+                events.append(f'click:{selector}')
+                await super().click(selector, timeout=timeout)
+
+        looked_up: list[str] = []
+
+        async def resolve_async(host: str) -> tuple[str, ...]:
+            looked_up.append(host)
+            await anyio.lowlevel.checkpoint()
+            return ('93.184.216.34',)
+
+        egress_module.resolution_cache.clear()
+        monkeypatch.setattr(egress_module, 'getaddrinfo', resolve_async)
+        page = _OrderPage()
+        _install_fake_driver(monkeypatch, page)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('navigate', {'url': 'https://example.com/'}),
+                        ToolCallPart('click', {'selector': 'button#go'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser()])
+        result = await agent.run('open and click')
+        assert result.output == 'done'
+        assert looked_up == ['example.com']
+        assert events == ['goto:https://example.com/', 'click:button#go']
+
+    async def test_read_only_tools_stay_concurrent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        snapshot_started = anyio.Event()
+        screenshot_started = anyio.Event()
+
+        hooks: Hooks[object] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def wait_for_sibling(
+            ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                if call.tool_name == 'snapshot':
+                    snapshot_started.set()
+                    await screenshot_started.wait()
+                else:
+                    screenshot_started.set()
+                    await snapshot_started.wait()
+            return args
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('snapshot', {}), ToolCallPart('screenshot', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser(), hooks])
+        result = await agent.run('inspect page')
+        assert result.output == 'done'
+        assert snapshot_started.is_set() and screenshot_started.is_set()
+
+
+@pytest.mark.parametrize(
+    ('url', 'reason'),
+    [
+        ('https://example.com/a', 'domain in blocked_domains'),
+        ('https://example.com/a?b=c#d', 'domain in blocked_domains'),
+        ('https://example.com/a?b=c\\d', 'domain in blocked_domains'),
+        ('https://example.com\\a?b=c', 'URL with no host'),
+    ],
+)
+def test_url_host_parses_up_to_the_query(url: str, reason: str) -> None:
+    policy = EgressPolicy(blocked_domains=['example.com'])
+    assert policy.refuse(EgressRequest(url=url, kind='navigation')) == reason
