@@ -86,7 +86,12 @@ from .._compaction_requests import RequestedCompaction, claim_compaction_only_ru
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
-from .._run_context import RealtimeEventBuffer, dispatch_event_stream, set_current_run_context
+from .._run_context import (
+    RealtimeEventBuffer,
+    check_realtime_durability,
+    dispatch_event_stream,
+    set_current_run_context,
+)
 from .._run_conversation import failed_run_conversation
 from .._template import validate_from_spec_args
 from .._warnings import PydanticAIDeprecationWarning
@@ -99,7 +104,12 @@ from ..capabilities import (
     ModelSelector,
     ToolSearch as ToolSearchCap,
 )
-from ..capabilities._dynamic import wrap_capability_funcs
+from ..capabilities._dynamic import (
+    DynamicCapability,
+    ResolvedDynamicCapability,
+    called_factories,
+    wrap_capability_funcs,
+)
 from ..capabilities._ordering import collect_leaves, has_capability_type
 from ..capabilities._pending_messages import PendingMessageDrainCapability
 from ..capabilities.abstract import (
@@ -179,7 +189,7 @@ from .abstract import (
     _RealtimeSessionLifecycle,  # pyright: ignore[reportPrivateUsage]
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from .spec import AgentSpec, get_capability_registry
+from .spec import AgentSpec, CapabilityNamespace, get_capability_registry
 from .wrapper import WrapperAgent
 
 if TYPE_CHECKING:
@@ -788,8 +798,9 @@ def _select_post_for_run_workspace(
 ) -> None:
     """Ask a workspace capability that exists only after `for_run`, and raise when the run's workspace is unresolved.
 
-    A capability function's workspace capability is asked now, setting the workspace on `initial_ctx`. One
-    selected before `for_run` is final: `for_run` may have used it.
+    A workspace capability that exists only after `for_run` (one a `for_run` returns, or a capability function's
+    the run couldn't call first) is asked now, setting the workspace on `initial_ctx`. One selected before
+    `for_run` is final: `for_run` may have used it.
     """
     run_capability = resolved_caps.run_capability
     if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
@@ -1300,6 +1311,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec,
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1326,6 +1338,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1351,6 +1364,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec,
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1378,6 +1392,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1404,6 +1419,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1436,6 +1452,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 compiled and validated against this type.
             custom_capability_types: Additional capability classes to make available
                 beyond the built-in defaults.
+            capability_namespace: Where the spec's capability names resolve to classes, beyond the
+                built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
+                See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
             model: Override the model from the spec.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
@@ -1475,7 +1494,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         merged_instructions.extend(_instructions.normalize_instructions(instructions))
 
         all_capabilities: list[AgentCapability[Any]] = list(
-            _capabilities_from_spec(validated_spec, custom_capability_types, template_context)
+            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, capability_namespace)
         )
         if capabilities:
             all_capabilities.extend(capabilities)
@@ -1515,6 +1534,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1542,6 +1562,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1568,6 +1589,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1596,6 +1618,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1623,6 +1646,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1656,6 +1680,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             spec,
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
+            capability_namespace=capability_namespace,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -1971,7 +1996,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         if infer_name and self.name is None:
-            self._infer_name(inspect.currentframe())
+            self._infer_name_from_generator(inspect.currentframe())
 
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
         # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.
@@ -2257,14 +2282,21 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instrumentation-settings resolution above, the deferred loader (`inject_deferred_loader=True`),
         # the output toolset below, and the layered `_StepModelSettingsResolver`. Keep those in sync
         # with the realtime call site.
-        resolved_caps = await self._resolve_run_capabilities(
-            initial_ctx,
-            base_capability=base_capability,
-            extra_capabilities=extra_capabilities,
-            instrumentation_cap=instrumentation_cap,
-            inject_deferred_loader=True,
-            base_is_override=base_is_override,
+        # With no workspace selected yet, a capability function may still supply one: call them now and
+        # ask what they return, so `for_run` can use that workspace too. Each `DynamicCapability.for_run`
+        # below takes its factory's result instead of calling it again.
+        selected_workspace, called = await _select_capability_function_workspace(
+            initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
+        with called_factories(called):
+            resolved_caps = await self._resolve_run_capabilities(
+                initial_ctx,
+                base_capability=base_capability,
+                extra_capabilities=extra_capabilities,
+                instrumentation_cap=instrumentation_cap,
+                inject_deferred_loader=True,
+                base_is_override=base_is_override,
+            )
         run_capability = resolved_caps.run_capability
         # Read back off the resolved tree, which also sees an `Instrumentation` that only a `for_run`
         # contributed, so every later step's `RunContext` describes what the run's spans use.
@@ -2816,7 +2848,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         validated_spec, template_context = _validate_spec(spec, self._deps_type)
 
-        capabilities = list(_capabilities_from_spec(validated_spec, custom_capability_types, template_context))
+        capabilities = list(_capabilities_from_spec(validated_spec, custom_capability_types, template_context, None))
         combined = CombinedCapability(capabilities) if capabilities else None
 
         retry_overrides = _retry_overrides_from_spec(validated_spec)
@@ -3549,7 +3581,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -3731,7 +3763,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -4472,6 +4504,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return schema
 
+    def _check_realtime_signaling(self) -> None:
+        """Let the agent's durability capability refuse a realtime session or signaling in its container's code.
+
+        `_resolve_realtime_session` calls this first, and `hang_up` calls it directly, so every realtime
+        entry point is checked before any configuration is resolved or the provider is contacted.
+        """
+        check_realtime_durability([self.root_capability])
+
     @asynccontextmanager
     async def _resolve_realtime_session(
         self,
@@ -4498,6 +4538,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         asks for that: signaling only reads back the instructions and tools a session would advertise,
         and is not itself a run.
         """
+        self._check_realtime_signaling()
+        # A durability capability passed for this session isn't the agent's, so the check above doesn't see it.
+        run_capabilities = wrap_capability_funcs(capabilities)
+        check_realtime_durability(run_capabilities)
         from ..realtime import RealtimeModel, infer_realtime_model
         from ..realtime._utils import resolve_realtime_request_tools, session_instructions
 
@@ -4544,7 +4588,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # a `RealtimeModel`, never an `InstrumentedModel`, so there's no wrapped model to unwrap; the
         # settings come straight from `_resolve_instrumentation_settings()`. The helper skips injection if
         # the user already supplied an `Instrumentation` capability (agent- or call-level).
-        extra_capabilities = self._bind_run_capabilities(wrap_capability_funcs(capabilities))
+        extra_capabilities = self._bind_run_capabilities(run_capabilities)
         instrumentation_settings = self._resolve_instrumentation_settings()
         instrumentation_cap = (
             InstrumentationCap(settings=instrumentation_settings) if instrumentation_settings is not None else None
@@ -5071,7 +5115,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the agent can be entered cleanly.
+            return None
+        async with _utils.acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0 and self._exit_stack is not None:
                 try:
@@ -5802,6 +5849,61 @@ def _compose_run_capabilities(
     return agent, run, _combine_duplicate_capabilities(CombinedCapability([agent, run]), [[agent], [run]])
 
 
+async def _select_capability_function_workspace(
+    ctx: RunContext[AgentDepsT],
+    base_capability: AbstractCapability[AgentDepsT],
+    extra_capabilities: Sequence[AbstractCapability[AgentDepsT]],
+    *,
+    selected: Workspace | None,
+    ref: WorkspaceRef | None,
+) -> tuple[Workspace | None, dict[int, AbstractCapability[AgentDepsT] | None]]:
+    """Call the run's capability functions and select the workspace their capabilities supply, if any.
+
+    Attaches it to `ctx` and returns it, with each `DynamicCapability`'s result keyed by its `id`, for
+    `called_factories`. A capability function a wrapper hides from `apply` is left to its `for_run`.
+    A workspace `selected` before is final, so the functions are then left to their `for_run`.
+    """
+    if selected is not None:
+        return selected, {}
+    factories: dict[int, DynamicCapability[AgentDepsT]] = {}
+
+    def collect(capability: AbstractCapability[AgentDepsT]) -> None:
+        if isinstance(capability, DynamicCapability):
+            factories[id(capability)] = capability
+
+    for layer in (base_capability, *extra_capabilities):
+        layer.apply(collect)
+    if not factories:
+        return None, {}
+    called = dict(
+        zip(factories, await _utils.gather(*(factory._call(ctx) for factory in factories.values())))  # pyright: ignore[reportPrivateUsage]
+    )
+    # The other capabilities supplied no workspace before, so only a returned one can.
+    if not any(capability is not None and capability._has_get_workspace for capability in called.values()):  # pyright: ignore[reportPrivateUsage]
+        return None, called
+
+    def resolved(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        # What the run's tree will hold once `for_run` has run, so selection walks the same structure.
+        if isinstance(capability, DynamicCapability) and (returned := called.get(id(capability))) is not None:
+            return ResolvedDynamicCapability(wrapped=returned, dynamic_toolset=capability.get_toolset())
+        return capability
+
+    def substituted(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        replaced = capability.visit_and_replace(resolved)
+        assert replaced is not None, 'nothing is removed'
+        return replaced
+
+    # Composed like the run's tree, as for the selection before them.
+    _, run_root, root = _compose_run_capabilities(
+        [substituted(base_capability)], [substituted(capability) for capability in extra_capabilities]
+    )
+    selection_ctx = replace(ctx, root_capability=root)
+    selected = select_workspace(root, selection_ctx, ref=ref, run_layer=run_root)
+    if selected is not None:
+        ctx.workspace = root._prepare_workspace(selection_ctx, selected, explicit=False)  # pyright: ignore[reportPrivateUsage]
+    return selected, called
+
+
 def _raise_for_unresolved_workspace(
     workspace: WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'] | None,
     *,
@@ -6207,6 +6309,7 @@ def _capabilities_from_spec(
     spec: AgentSpec,
     custom_capability_types: Sequence[type[AbstractCapability[Any]]],
     template_context: dict[str, Any],
+    capability_namespace: CapabilityNamespace | None,
 ) -> list[AbstractCapability[Any]]:
     """Instantiate capabilities from an AgentSpec using the capability registry.
 
@@ -6214,7 +6317,7 @@ def _capabilities_from_spec(
     """
     from pydantic_ai.agent import spec as _agent_spec
 
-    registry = get_capability_registry(custom_capability_types)
+    registry = get_capability_registry(custom_capability_types, capability_namespace)
 
     def _instantiate_cap(
         cap_cls: type[AbstractCapability[Any]],
@@ -6234,7 +6337,7 @@ def _capabilities_from_spec(
                 registry,
                 cap_spec,
                 label='capability',
-                custom_types_param='custom_capability_types',
+                custom_types_param=('custom_capability_types', 'capability_namespace'),
                 instantiate=_instantiate_cap,
             )
             capabilities.append(capability)
