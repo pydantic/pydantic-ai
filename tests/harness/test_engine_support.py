@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from .. import capability_cases
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
@@ -25,10 +26,11 @@ from ..capability_cases import (
     SCENARIO_RUNS,
     SCENARIO_SUPPORT,
     SCENARIOS,
+    Contract,
     Support,
     engine_support,
 )
-from ._contracts import CASES, PUBLIC
+from ._contracts import CASES, PUBLIC, assert_cell_holds
 from .capability_cases import HARNESS_CAPABILITY_PACKAGES
 
 DURABILITY_PACKAGES = ('pydantic_ai.durable_exec', *HARNESS_CAPABILITY_PACKAGES)
@@ -174,3 +176,16 @@ def test_every_broken_scenario_cell_has_a_signature() -> None:
     """
     broken = {cell.issue for cells in SCENARIO_SUPPORT.values() for cell in cells.values() if cell.level == 'broken'}
     assert broken == set(BROKEN_SIGNATURES)
+
+
+def test_a_refused_cell_must_still_raise_what_it_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `refused` cell passes while the case's breaks show what it names, and fails once they don't.
+
+    It checks the suites' own judgement on a stand-in cell, with no provider exchange to record, so it isn't a VCR test.
+    """
+    cell = Support('refused', 'no id', raises='needs an `id`', issue=1)
+    monkeypatch.setattr(capability_cases, 'ENGINE_SUPPORT', {'Planning': {'temporal': cell}})
+    contract = Contract('durable_temporal', applies=lambda _name, _case: True, exempt={'Planning': cell.exempt})
+    assert_cell_holds('temporal', contract, 'Planning', ['the workflow fails: UserError: toolsets needs an `id`'])
+    with pytest.raises(AssertionError, match='Planning no longer raises'):
+        assert_cell_holds('temporal', contract, 'Planning', ['the workflow fails: something else'])
