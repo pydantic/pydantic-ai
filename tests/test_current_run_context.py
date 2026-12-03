@@ -1,4 +1,8 @@
-"""`get_current_run_context()` is set for the whole agent run, so code without a `RunContext` can find its run."""
+"""`get_current_run_context()` is set for the whole agent run, so code without a `RunContext` can find its run.
+
+These use `TestModel` and `FunctionModel` rather than VCR because what they assert, which `RunContext` is current at
+each hook and that a task or sub-agent run restores the outer one, never appears in a recorded provider exchange.
+"""
 
 from __future__ import annotations
 
