@@ -257,6 +257,7 @@ Abilities the provider executes natively, and connections to any MCP server.
 |---|---|---|
 | [MCP](https://ai.pydantic.dev/capabilities/mcp/) | Core | Connect any MCP server's tools; local by default, provider-native connectors opt-in |
 | [Image Generation](https://ai.pydantic.dev/capabilities/image-generation/) | Core | Generate and edit images; provider-native where supported, sub-agent fallback elsewhere |
+| [Convert Files](pydantic_ai_harness/convert_files/) | Harness | Convert images in a format the model rejects, such as HEIC, AVIF, or BMP, into JPEG or PNG for each request |
 
 ### Integrations
 
@@ -385,7 +386,7 @@ Outside the loop: how runs persist, survive failures, and get observed and confi
 
 | Capability | Package | What it does |
 |---|---|---|
-| [Durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) | Core | Runs that survive restarts and failures, on nine engines: [Temporal](https://ai.pydantic.dev/capabilities/durable_execution/temporal/), [DBOS](https://ai.pydantic.dev/capabilities/durable_execution/dbos/), [Prefect](https://ai.pydantic.dev/capabilities/durable_execution/prefect/), [Restate](https://ai.pydantic.dev/capabilities/durable_execution/restate/), [Airflow](https://ai.pydantic.dev/capabilities/durable_execution/airflow/), and the Harness engines AWS Lambda, Absurd, pgtask, and Azure Durable Task below. See the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) for Coder, Shell, and FileSystem |
+| [Durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) | Core | Runs that survive restarts and failures, on ten engines: [Temporal](https://ai.pydantic.dev/capabilities/durable_execution/temporal/), [DBOS](https://ai.pydantic.dev/capabilities/durable_execution/dbos/), [Prefect](https://ai.pydantic.dev/capabilities/durable_execution/prefect/), [Restate](https://ai.pydantic.dev/capabilities/durable_execution/restate/), [Airflow](https://ai.pydantic.dev/capabilities/durable_execution/airflow/), [Hatchet](https://ai.pydantic.dev/capabilities/durable_execution/hatchet/), and the Harness engines AWS Lambda, Absurd, pgtask, and Azure Durable Task below. See the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) for Coder, Shell, and FileSystem |
 | [Temporal durability](pydantic_ai_harness/temporal/) | Harness | Run model requests, tool calls, and MCP communication as Temporal activities; the code lives in `pydantic_ai.durable_exec.temporal` until v3 |
 | [DBOS durability](pydantic_ai_harness/dbos/) | Harness | Run model requests and MCP communication as DBOS steps; the code lives in `pydantic_ai.durable_exec.dbos` until v3 |
 | [Prefect durability](pydantic_ai_harness/prefect/) | Harness | Run model requests, tool calls, and MCP communication as Prefect tasks; the code lives in `pydantic_ai.durable_exec.prefect` until v3 |

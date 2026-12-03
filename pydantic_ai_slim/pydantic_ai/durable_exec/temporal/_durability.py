@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal, TypeAlias, cast
 
 from pydantic_core import PydanticSerializationError
-from temporalio import workflow
+from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalActivityConfig
 
@@ -19,8 +19,6 @@ from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler
-from pydantic_ai.capabilities.retry_on_model_errors import RetryOnModelErrors
-from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.durable_exec._base import (
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
     REJECTED_EVENT_DISPATCH_PATCH,
@@ -36,7 +34,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetValidateToolArgumentsId,
 )
 from pydantic_ai.durable_exec._toolset import DurableToolsetBase
-from pydantic_ai.durable_exec._utils import disable_threads, managed_model_scope
+from pydantic_ai.durable_exec._utils import disable_threads, has_retry_on_model_errors, managed_model_scope
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelQuotaExceededError,
@@ -65,6 +63,7 @@ from ._event_stream import (
 )
 from ._external_events import TemporalExternalEventWaiter, ask_activity
 from ._function_toolset import gate_tool_instance_defaults
+from ._keep_partial import keeps_partial_on_cancel
 from ._operation_backend import (
     TemporalBoundOperation,
     TemporalOperationBackend,
@@ -382,7 +381,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         self._child_workflow_metadata_capability = False
         agent.root_capability.apply(self._detect_child_workflow_metadata)
         non_retryable_model_errors = self._non_retryable_model_errors
-        self._retry_on_model_errors = _has_retry_on_model_errors(agent.root_capability)
+        self._retry_on_model_errors = has_retry_on_model_errors(agent.root_capability)
         if self._retry_on_model_errors:
             # `RetryOnModelErrors` retries model errors in the workflow, waiting on a durable timer, so the activity
             # doesn't retry them too: its retry policy is left to crashes and timeouts, which never reach a hook.
@@ -640,6 +639,18 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 
+    def _returns_cancelled_stream_output(self) -> bool:
+        # Only for a workflow that waits for the result (see `_keep_partial`), and for a cancellation it requested: a
+        # worker shutting down, a pause, a reset or a heartbeat timeout ends the attempt for Temporal to retry, so the
+        # activity still fails.
+        details = activity.cancellation_details() if activity.in_activity() else None
+        return (
+            keeps_partial_on_cancel()
+            and details is not None
+            and details.cancel_requested
+            and not (details.worker_shutdown or details.paused or details.reset or details.timed_out)
+        )
+
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None
 
@@ -663,7 +674,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         if (
             not self._retry_on_model_errors
             and ctx.root_capability is not None
-            and _has_retry_on_model_errors(ctx.root_capability)
+            and has_retry_on_model_errors(ctx.root_capability)
         ):
             # The model activity's retry policy is set when the agent is bound, so it would retry model errors too.
             raise UserError(
@@ -921,21 +932,3 @@ def worker_registrations(
 def _publishes_from_workflow(topic: WorkflowStreamTopic, event: AgentStreamEvent) -> bool:
     """Whether workflow code publishes `event` to `topic`: model events go out from the activity that produced them."""
     return not isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES) and (topic.events is None or topic.events(event))
-
-
-def _has_retry_on_model_errors(capability: AbstractCapability[Any]) -> bool:
-    """Whether the agent's capabilities include `RetryOnModelErrors`, including one a wrapper capability wraps.
-
-    `apply` doesn't visit what a wrapper wraps, like the capability a `DynamicCapability` returned for the run, whose
-    hooks still run, so wrappers are unwrapped here.
-    """
-    found = False
-
-    def visit(cap: AbstractCapability[Any]) -> None:
-        nonlocal found
-        if isinstance(cap, WrapperCapability):
-            found = found or _has_retry_on_model_errors(cap.wrapped)
-        found = found or isinstance(cap, RetryOnModelErrors)
-
-    capability.apply(visit)
-    return found

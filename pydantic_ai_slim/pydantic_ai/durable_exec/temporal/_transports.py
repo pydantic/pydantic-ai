@@ -96,8 +96,8 @@ class _FunctionCallTransport(TemporalParameterTransport[ToolsetCallToolParams, t
         return (
             CallToolParams(
                 name=params.name,
-                # `PydanticAIPayloadConverter` dumps with `to_json`'s defaults.
-                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=None),
+                # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=True),
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
