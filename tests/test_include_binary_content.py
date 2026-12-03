@@ -149,6 +149,25 @@ def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str
     return agent
 
 
+def tool_return_part_attachment_agent(settings: InstrumentationSettings) -> Agent[None, str]:
+    """An agent whose tool keeps a nested tool's return part, with an image attached to its result, in its metadata."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gen_image', {})])
+        return ModelResponse(parts=[TextPart('a kiwi')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)], name='agent')
+
+    @agent.tool_plain
+    def gen_image() -> ToolReturn:
+        attachment = ToolResultAttachment(content=IMAGE, tool_call_id='nested', tool_name='draw')
+        part = ToolReturnPart('draw', 'drawn', tool_call_id='nested', attachments=[attachment])
+        return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
+
+    return agent
+
+
 def image_output_agent(settings: InstrumentationSettings) -> Agent[None, BinaryImage]:
     """An agent whose own output is an image."""
 
@@ -350,6 +369,44 @@ CASES = [
                             'retry': None,
                             'part_kind': 'tool-return',
                             'content_file_digests': [],
+                        }
+                    }
+                },
+                'tools': None,
+                'kind': 'tool-return',
+            }
+        ),
+    ),
+    Case(
+        id='tool_return_part_attachment_in_tool_return_metadata',
+        build=tool_return_part_attachment_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=snapshot(
+            {
+                'return_value': 'stored',
+                'content': None,
+                'metadata': {
+                    'tool_returns': {
+                        'nested': {
+                            'tool_name': 'draw',
+                            'content': 'drawn',
+                            'tool_call_id': 'nested',
+                            'tool_kind': None,
+                            'ui_visibility': None,
+                            'metadata': None,
+                            'timestamp': IsStr(),
+                            'outcome': 'success',
+                            'retry': None,
+                            'part_kind': 'tool-return',
+                            'attachments': [
+                                {
+                                    'content': REDACTED_IMAGE,
+                                    'tool_call_id': 'nested',
+                                    'tool_name': 'draw',
+                                    'capability_id': None,
+                                }
+                            ],
                         }
                     }
                 },

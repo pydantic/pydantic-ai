@@ -17,7 +17,7 @@ from opentelemetry.baggage import get_baggage, remove_baggage
 from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, Status, StatusCode, Tracer, get_current_span
 from opentelemetry.util.types import AttributeValue
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter
-from pydantic_core import PydanticSerializationError, to_json
+from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_graph._utils import get_traceparent
 
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.capabilities.abstract import AbstractCapability
     from pydantic_ai.messages import (
+        BaseToolReturnPart,
         InstructionPart,
         ModelMessage,
         ModelRequest,
@@ -424,12 +425,35 @@ def _redact_attachments(
     }
 
 
+def _redact_tool_return_part(part: BaseToolReturnPart[object, object], walk: Callable[[Any], object]) -> object:
+    """Redact the binary content in a tool return part, keeping its own serialization where its fields allow it.
+
+    Attachments are part of the result, so they can hold binary content too. An attachment's content must be
+    `UserContent`, which a redacted one isn't, so a part with attachments is serialized here instead.
+    """
+    from pydantic_ai._mcp_apps import redact_mcp_app_binary
+    from pydantic_ai.messages import ToolReturnPart
+
+    redacted = replace(part, content=walk(part.content), metadata=walk(redact_mcp_app_binary(part.metadata)))
+    if isinstance(redacted, ToolReturnPart) and redacted.attachments:
+        return {
+            **to_jsonable_python(replace(redacted, attachments=())),
+            **_redact_attachments(redacted.attachments, walk),
+        }
+    return redacted
+
+
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
-    from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
+    from pydantic_ai.messages import (
+        BaseToolReturnPart,
+        BinaryContent,
+        ToolReturn,
+        is_multi_modal_content,
+    )
 
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
@@ -476,9 +500,8 @@ def _replace_binary_content(
                 part: BaseToolReturnPart[object, object] = value  # pyright: ignore[reportUnknownVariableType]
                 if not redact:
                     return part
-                redact_walk = partial(_replace_binary_content, active=active, media_part=None, redact=True)
-                return replace(
-                    part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
+                return _redact_tool_return_part(
+                    part, partial(_replace_binary_content, active=active, media_part=None, redact=True)
                 )
             case DeferredToolRequests():
                 # Carries the metadata a deferring tool attached, so the run's own output has to drop
