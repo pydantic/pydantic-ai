@@ -297,6 +297,15 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None, 'an unparsable editor falls back to the one-line input'
 
 
+def test_no_editor_starts_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in other text fields, since Windows starts a bare `$EDITOR` from the current directory before `PATH`."""
+    started = tmp_path / 'started'
+    monkeypatch.setenv('VISUAL', f'touch {started}')
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    assert edit_in_editor('{}') is None
+    assert not started.exists()
+
+
 async def test_project_file_trust(tmp_path: Path) -> None:
     command, store = make(tmp_path)
     assert 'No .clai/mcp_servers.json' in await command(['trust'])
