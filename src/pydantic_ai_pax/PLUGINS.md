@@ -1225,12 +1225,12 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
-| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, and Agent Skills with a `/command` each |
+| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
-| `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
+| `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
@@ -1356,6 +1356,17 @@ to run its tests, lint, type checks, or build. While it is on, a separate harnes
 the requests are unchanged. The setting is tagged `coder-require-verification`, so older builds
 ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
 counts as an edit and a check, and the instruction the model gets.
+
+`session_recall=true` (the default) adds repo-scoped harness `ConversationSearch`
+(`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
+covering this conversation (including messages dropped by compaction) and earlier unarchived saved
+sessions in the same repository and its verified worktrees (or the exact directory outside Git).
+While it is on only by default, earlier sessions are restricted to those held with the current model
+(excluding imported sessions with no recorded model), matching background naming's privacy default;
+saving `session_recall=true` in `/plugins configure coder` opts in to searching across all models in
+the repository, and `session_recall=false` omits the tool and its instructions. The setting is
+tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
+`open_stock_agent` has no session catalog or step store and leaves the tool out.
 
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
@@ -3759,8 +3770,10 @@ again. Services with Dynamic Client Registration need none of this: add them as
 `await record_usage(source, messages, *, conversation_id=None)` aggregates usage and
 unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
 `result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
-modifying `messages`, `await commit_messages(...)` persists and swaps history between turns, and `resolved_model()` is the
-model Pax or the user selected for the next prompt. A capability that selects a model, such as
+modifying `messages`, `await commit_messages(...)` persists and swaps history between turns,
+`model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
+recorded as `ConversationSummary.model`, for comparing against saved summaries), and `resolved_model()`
+is what the next prompt actually runs on. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
 `sessions.naming_model`) run on it. `conversation_id` is the ID `--resume` restores it by, and
