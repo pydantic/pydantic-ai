@@ -397,8 +397,9 @@ def test_neon_thinking_levels_on_every_transport(
     ]
     assert sent == [{'thinking_level': expected[0]}, {'include_thoughts': True, 'thinking_level': expected[1]}]
     if profile is None:
-        # The transport branch sets the level set, so the flag derived from it must agree.
-        assert m.profile.get('google_supports_minimal_thinking_level') is (expected[0] == 'MINIMAL')
+        # The flag derives from the documented level set in `profiles/google.py`, which has no `MINIMAL` for Neon, so
+        # it is off on every transport.
+        assert m.profile.get('google_supports_minimal_thinking_level') is False
 
 
 @pytest.mark.parametrize(
