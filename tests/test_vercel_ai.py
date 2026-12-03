@@ -15377,6 +15377,35 @@ async def test_approval_responded_beside_its_output_is_not_pending(
     assert conversation_view(requests[-1]) == expected
 
 
+@pytest.mark.parametrize(
+    'approval_first', [pytest.param(True, id='output-later'), pytest.param(False, id='output-earlier')]
+)
+def test_approval_responded_is_read_beside_an_output_in_another_message(approval_first: bool):
+    """Only an output part in the approval's own message supersedes it.
+
+    A provider can reuse a call id across responses (#6531), so an output for the same `toolCallId` in another message
+    can belong to another call.
+    """
+    agent, _, _ = server_history_agent()
+    output = UIMessage(
+        id='a-output',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            )
+        ],
+    )
+    approval = _responded(('del-1', 'b.txt'))
+    messages = [
+        UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')]),
+        *([approval, output] if approval_first else [output, approval]),
+    ]
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), sdk_version=6)
+
+    assert adapter.deferred_tool_results == DeferredToolResults(approvals={'del-1': True})
+
+
 async def test_server_message_history_ignores_an_approval_responded_beside_its_output():
     """With the history on the server, an `approval-responded` part sent beside its call's output answers nothing."""
     agent, requests, deleted = server_history_agent()
