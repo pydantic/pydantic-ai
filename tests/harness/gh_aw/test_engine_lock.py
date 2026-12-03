@@ -23,9 +23,14 @@ ENGINE = ROOT / 'src' / 'pydantic_ai_harness' / 'gh-aw'
 
 @cache
 def _committed_root_pyproject() -> str:
-    return subprocess.run(
-        ['git', 'show', 'HEAD:pyproject.toml'], cwd=ROOT, capture_output=True, text=True, check=True
-    ).stdout
+    # Read from git, not the working tree: the latest-versions canary deletes the root `exclude-newer` cutoffs before
+    # pytest runs, and the engine lock's root project model requires them.
+    try:
+        return subprocess.run(
+            ['git', 'show', 'HEAD:pyproject.toml'], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):  # pragma: no cover
+        pytest.skip('reading the committed `pyproject.toml` needs `git` and a git checkout')
 
 
 @runtime_checkable
@@ -96,7 +101,7 @@ members = []
     [
         (
             _BUMPED_LOCK,
-            _committed_root_pyproject(),
+            None,  # the committed root project, read when the test runs
             "requirements.txt pins pydantic-ai-harness at ['9.9.9'], not at engine.version ",
             'Regenerate the lock with '
             '`uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`.',
@@ -117,7 +122,7 @@ def test_check_fails_and_says_how_to_clear_the_problem(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     lock: bytes,
-    root_project: str,
+    root_project: str | None,
     first: str,
     hint: str,
 ) -> None:
@@ -126,7 +131,7 @@ def test_check_fails_and_says_how_to_clear_the_problem(
     for name in ('pydantic.md', 'requirements.in'):
         shutil.copy(ENGINE / name, engine / name)
     (engine / 'requirements.txt').write_bytes(lock)
-    (tmp_path / 'pyproject.toml').write_text(root_project)
+    (tmp_path / 'pyproject.toml').write_text(root_project or _committed_root_pyproject())
     monkeypatch.setattr(engine_lock, 'ENGINE', engine)
     monkeypatch.setattr(engine_lock, 'ROOT', tmp_path)
     monkeypatch.setattr(sys, 'argv', ['gh_aw_engine_lock.py', 'check'])
