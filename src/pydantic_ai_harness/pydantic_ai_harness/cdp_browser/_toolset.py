@@ -408,7 +408,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             ctx: The run context.
             goal: What to accomplish on the page.
             url: An `http://` or `https://` URL to open before driving.
-            max_steps: The most browser actions to take; defaults to the driver's configured limit.
+            max_steps: The most browser actions to take, up to the driver's configured limit, which is the default.
         """
         assert self.driver is not None
         if url is not None:

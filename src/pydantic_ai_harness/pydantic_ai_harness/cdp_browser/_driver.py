@@ -540,7 +540,8 @@ class PageDriver:
         The drive is one `cdp_browser.drive` span; the nested decision, text, tiebreak and dialog model runs appear
         inside it when the outer run is traced (see `_nested_instrumentation`).
         """
-        limit = self.config.max_steps if max_steps is None else max_steps
+        # The configured limit is a ceiling: the model can ask for fewer steps, never more.
+        limit = self.config.max_steps if max_steps is None else min(max_steps, self.config.max_steps)
         with self.ctx.tracer.start_as_current_span('cdp_browser.drive') as span:
             self._trace_context = otel_context.get_current()
             status, report = await self._drive(url, limit)

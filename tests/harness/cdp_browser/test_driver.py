@@ -297,6 +297,19 @@ class TestCDPDriver:
         assert 'status: max_steps' in report
         assert 'Reached max_steps (2)' in report
 
+    async def test_the_model_cannot_raise_the_configured_step_limit(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'More'}], text=f'{len(chrome.received)}')
+            if op == 'snapshot'
+            else {'x': 5.0, 'y': 5.0}
+        )
+        agent = Agent(
+            outer_agent_model('Keep clicking', max_steps=10),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['click_1']), max_steps=2))],
+        )
+        report = drive_report(await agent.run('go'))
+        assert 'Reached max_steps (2)' in report
+
     async def test_drive_refuses_disallowed_url(self, chrome: FakeChrome) -> None:
         called = False
 
