@@ -127,6 +127,12 @@ def retry_readonly_legacy(
     retry_readonly(function, path, error[1])
 
 
+# Keep this released signature available independently of the cloning implementation.
+def git_executable(*, windows: bool = os.name == 'nt') -> str:
+    """Resolve Git using Pax's native executable selection policy."""
+    return native_executable('git', windows=windows)
+
+
 async def clone_repository(url: str, destination: Path) -> tuple[int, bytes]:
     """Own Git's process group until cloning finishes or cancellation cleanup completes."""
     executable = await to_thread.run_sync(native_executable, 'git')

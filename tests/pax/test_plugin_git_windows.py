@@ -12,6 +12,10 @@ from pydantic_ai_pax.runtime.processes import native_executable
 from .test_plugin_loader import Harness
 
 
+def test_public_git_executable_returns_a_native_path(native_cli: Path) -> None:
+    assert git.git_executable(windows=True) == str(native_cli / 'git.exe')
+
+
 async def test_missing_windows_git_reports_install_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
