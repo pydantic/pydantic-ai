@@ -4,6 +4,8 @@ description: "Use Anthropic Claude models with Pydantic AI, with prompt caching,
 
 # Anthropic
 
+To choose between Anthropic's Claude models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=claude). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `AnthropicModel`, install either `pydantic-ai` or `pydantic-ai-slim` with the `anthropic` optional group:

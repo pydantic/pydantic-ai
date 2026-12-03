@@ -34,6 +34,7 @@ CURATED = {
     'persistence',
     'observability',
     'notifications',
+    'terminal_status',
     'hooks',
     'herdr',
     'aoe',

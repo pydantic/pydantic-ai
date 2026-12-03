@@ -251,6 +251,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     elif isinstance(obj, ModelRequestParameters) and not obj._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
         # Left out while unset, as for `ui_visibility`: a run that unforced the tool choice sends a different request.
         excluded_fields |= {'_unforced_tool_choice'}
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'annotations'}
     return excluded_fields
 
 
