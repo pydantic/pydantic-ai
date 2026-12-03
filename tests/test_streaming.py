@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import datetime
 import gc
+import inspect
 import json
 import re
 import sys
@@ -8499,6 +8500,35 @@ async def test_stream_rejection_under_eager_task_factory():
     assert run.result is not None
     assert run.result.output == 'hello back'
     assert [(event.response.text, event.run_step) for event in rejected] == [('hello back', 1)]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='`asyncio.eager_task_factory` needs Python 3.12')
+async def test_stream_replaced_by_wrap_model_request_driving_its_handler_under_eager_task_factory():
+    """A `wrap_model_request` that stops its handler mid-stream and answers itself does so under an eager task factory too.
+
+    The hook resumes its handler without the event loop, so the handler stops while the task running the hook is still
+    being created. Not a VCR test: the task factory, not the response, decides when the handler runs.
+    """
+
+    class DrivesHandlerByHand(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handling = handler(request_context)
+            assert inspect.iscoroutine(handling)
+            # Runs the handler to its first suspension, stops it there without the event loop, then drops it.
+            handling.send(None)
+            handling.throw(RuntimeError('stop'))
+            handling.close()
+            return ModelResponse(parts=[TextPart('replacement')])
+
+    agent = Agent(TestModel(custom_output_text='hello back'), deps_type=NoneType, capabilities=[DrivesHandlerByHand()])
+
+    with _eager_task_factory():
+        async with agent.run_stream('hello') as result:
+            output = await result.get_output()
+
+    assert output == 'replacement'
 
 
 # endregion

@@ -3547,18 +3547,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         else:
             wrap_awaitable = _tracked_handler(wrap_request_context)
 
-        # Bound before the task below starts, since an eager task factory runs the handler before `wrap` is assigned.
-        # `wrap` is only looked up once the consumer, which is handed the stream after that, has the model's response.
+        # These two are bound before the task below starts, since an eager task factory runs the handler before `wrap`
+        # is assigned. `wrap` is only looked up once the consumer, which is handed the stream after that, calls them.
         def rejection(
             streamed: _messages.ModelResponse, cut_short: bool, attempt: int
         ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
             return self._stream_rejection(
                 ctx, streamed, cut_short, attempt, stream_done=stream_done, handler=handler_verdict, wrap=wrap
             )
-
-        # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
-        # consumer can't cut the model stream's shielded close short.
-        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
 
         async def _wrap_response() -> _messages.ModelResponse | None:
             """The response `wrap_model_request` finishes with after abandoning the stream.
@@ -3573,6 +3569,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return e.response
             except exceptions.ModelRetry:
                 return None
+
+        # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
+        # consumer can't cut the model stream's shielded close short.
+        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
