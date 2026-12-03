@@ -1451,9 +1451,8 @@ class TestMCPToolsetIntegration:
             return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
 
         def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart('sample_three_times', {})])
-            return ModelResponse(parts=[TextPart('done')])
+            # The cost limit stops the run before its second request.
+            return ModelResponse(parts=[ToolCallPart('sample_three_times', {})])
 
         # Only a legacy session lets the server send a request in the middle of a tool call.
         toolset = MCPToolset(make_legacy_client(sampling_server))
