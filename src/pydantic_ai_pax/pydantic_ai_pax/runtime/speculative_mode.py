@@ -291,9 +291,10 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     `ToolCallJudge` or `Hooks` is a restriction `pathlib` would bypass too (`_guarded`): one that may
     check `read_file` leaves nothing mounted, and one that may check a tool that writes, `run_code`
     included, keeps the mount read-only. `Permissions` mode/rules (`_permitted`) and
-    `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow the mount in `_MountWorkspace.for_run`.
-    `leaves` is `None` when the agent does not expose its capabilities, which may guard tools too:
-    nothing is mounted.
+    `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow the mount in `_MountWorkspace.for_run`;
+    an `.approval_required()` wrapper returned from inside a toolset function (`@agent.toolset` or
+    `Toolset(func)`) isn't detected, so the mount follows the other rules. `leaves` is `None` when
+    the agent does not expose its capabilities, which may guard tools too: nothing is mounted.
     """
     if leaves is None:
         return None
@@ -386,7 +387,11 @@ def _toolset_requires_approval(
 
 
 def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT]) -> _MountMode | None:
-    """`mode`, narrowed when `toolset` wraps `read_file` or a writing tool in `ApprovalRequiredToolset`."""
+    """`mode`, narrowed when `toolset` wraps `read_file` or a writing tool in `ApprovalRequiredToolset`.
+
+    An `.approval_required()` wrapper returned from inside a `DynamicToolset` factory (such as
+    `@agent.toolset` or `Toolset(func)`) isn't inspected here, so the mount follows the other rules.
+    """
     if mode is None or _toolset_requires_approval(toolset, _READ_TOOLS):
         return None
     if mode == 'read-write' and _toolset_requires_approval(toolset, _WRITING_TOOLS):
@@ -525,7 +530,7 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
     repl_states: ReplStates | None = None
     """Where `WorkspaceCodeMode` keeps the session's REPL, so the guidance says whether state outlives the run."""
     permissions: _RunPermissions[AgentDepsT] = None
-    """The run's `Permissions`, one or several; any of them in `read-only` mode mounts the directory read-only, as the guidance then says."""
+    """The run's `Permissions`, one or several; `read-only` mode and ask/deny rules restrict the mount for that run, as the guidance then says."""
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
         """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime."""

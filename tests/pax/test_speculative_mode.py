@@ -449,11 +449,6 @@ def selects(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
     return True  # pragma: no cover -- only inspected, never run.
 
 
-def run_shell(command: str) -> str:
-    # Only inspected for its tool metadata, never called.
-    return command  # pragma: no cover
-
-
 def noop() -> str:
     # Only inspected for its tool metadata, never called.
     return 'ok'  # pragma: no cover
@@ -1016,17 +1011,18 @@ class TestWorkspaceMount:
         assert content == 'original'
 
     async def test_approval_required_on_unrelated_toolset_keeps_read_write_mount(self, tmp_path: Path) -> None:
-        """`.approval_required()` on unrelated/external toolsets or an unwrapped dynamic toolset keeps read-write."""
+        """`.approval_required()` on unrelated/external toolsets or inside a `DynamicToolset` factory keeps read-write."""
         unrelated = FunctionToolset[object]([Tool(noop, name='publish')]).approval_required()
         external = ExternalToolset[object](
             [ToolDefinition(name='ext_op', return_schema={'type': 'string'})]
         ).approval_required()
-        # Unwrapped dynamic toolsets (e.g. MCP servers or a dynamic toolset with `requires_approval=True`)
-        # are not wrapped in `ApprovalRequiredToolset`, so they do not downgrade the workspace mount.
+        # An `.approval_required()` wrapper returned inside a toolset function (`@agent.toolset` / `Toolset(func)`)
+        # isn't inspected at mount time, so the mount follows the other rules (uses `edit_file` to avoid duplicating
+        # `FileSystem`'s `write_file`).
         dynamic = DynamicToolset[object](
-            lambda ctx: FunctionToolset[object]([Tool(run_shell, name='shell', requires_approval=True)])
+            lambda ctx: FunctionToolset[object]([Tool(noop, name='edit_file')]).approval_required()
         )
-        file_system = FileSystem[object](read_only_patterns=[])
+        file_system = FileSystem[object](read_only_patterns=[], tools=['read_file', 'write_file'])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
         returned, instructions, content = await run_pathlib_probe(
             tmp_path, [file_system, *sandbox], toolsets=[unrelated, external, dynamic]

@@ -2419,8 +2419,10 @@ not the filesystem the file tools act on there.
   `Hooks`, such as a `before_tool` hooks table, and a `ToolCallJudge` or
   non-command `Permissions` ask/deny rule over every tool or chosen by metadata
   or a function: which tools they check can't be read before the run. An
-  `after_tool` table only reports, so it keeps the mount. File access then goes
-  through the file tools only.
+  `after_tool` table only reports, so it keeps the mount, and an
+  `.approval_required()` wrapper returned from inside a toolset function (such
+  as `@agent.toolset` or `Toolset(func)`) isn't detected, so the mount follows
+  the other rules. File access then goes through the file tools only.
 
 While the model writes:
 
