@@ -2,7 +2,6 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import dataclasses
-import functools
 import inspect
 import time
 import weakref
@@ -3596,6 +3595,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             )
         else:
             wrap_awaitable = _tracked_handler(wrap_request_context)
+
+        # Bound before the task below starts, since an eager task factory runs the handler before `wrap` is assigned.
+        # `wrap` is only looked up once the consumer, which is handed the stream after that, has the model's response.
+        def rejection(
+            streamed: _messages.ModelResponse, cut_short: bool, attempt: int
+        ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
+            return self._stream_rejection(
+                ctx, streamed, cut_short, attempt, stream_done=stream_done, handler=handler_verdict, wrap=wrap
+            )
+
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short.
         wrap = ScopedTask(_outside_attempts(wrap_awaitable))
@@ -3613,10 +3622,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return e.response
             except exceptions.ModelRetry:
                 return None
-
-        rejection = functools.partial(
-            self._stream_rejection, ctx, stream_done=stream_done, handler=handler_verdict, wrap=wrap
-        )
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
@@ -5510,11 +5515,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 raise exceptions.RetryModelRequest()
             if not root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
                 raise error
-            # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
-            return _stamp_ui_visibility(
-                await root_capability.on_model_request_error(run_context, request_context=request_context, error=error),
-                request_context.model_request_parameters,
+            recovered = await root_capability.on_model_request_error(
+                run_context, request_context=request_context, error=error
             )
+            if not isinstance(recovered, _messages.ModelResponse):
+                raise exceptions.UserError(
+                    f'An `on_model_request_error` hook returned {recovered!r} instead of a `ModelResponse`. '
+                    'Return a `ModelResponse` to recover from the error, or raise to let it propagate.'
+                ) from error
+            # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
+            return _stamp_ui_visibility(recovered, request_context.model_request_parameters)
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, error, start, retry)
             raise

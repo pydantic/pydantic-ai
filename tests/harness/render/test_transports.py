@@ -7,7 +7,7 @@ from datetime import date
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, computed_field, with_config
+from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
@@ -348,6 +348,51 @@ async def test_json_function_arguments_cross_the_json_boundary_as_json_strings()
         'sum_named': {'a': [5], 'b': [6]},
         'tally': ([('image/png', [7]), ('image/gif', None)], 'images'),
     }
+
+
+class Creds(BaseModel):
+    token: SecretStr = Field(alias='apiToken')
+
+
+def secret_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('logged in')])
+    return ModelResponse(parts=[ToolCallPart('login', {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}})])
+
+
+async def test_secret_function_arguments_cross_the_json_boundary_as_their_values() -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret after the boundary.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: list[tuple[str, str]] = []
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(secret_argument_model),
+        name='secret-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('log in')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'logged in'
+    assert seen == [('hunter2', 'swordfish')]
 
 
 class Venue(TypedDict):
