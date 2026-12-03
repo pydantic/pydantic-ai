@@ -509,7 +509,8 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
         if unavailable == 'missing':
             raise FileNotFoundError('git')
         timeout_scope.cancel()
-        await anyio.sleep_forever()
+        await anyio.lowlevel.checkpoint()
+        pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
 
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
     if unavailable == 'lookup-timeout':
@@ -517,7 +518,8 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
         async def lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> None:
             assert abandon_on_cancel
             timeout_scope.cancel()
-            await anyio.sleep_forever()
+            await anyio.lowlevel.checkpoint()
+            pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
 
         monkeypatch.setattr(logfire_session.to_thread, 'run_sync', lookup)
         monkeypatch.setattr(

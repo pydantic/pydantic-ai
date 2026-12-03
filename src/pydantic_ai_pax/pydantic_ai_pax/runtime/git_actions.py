@@ -8,7 +8,7 @@ commit, raises `GitError` with what the command printed, so the user sees why.
 import os
 import re
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -92,7 +92,7 @@ class _Ran:
 async def _run(
     workspace: Path,
     *args: str,
-    timeout: float = GIT_TIMEOUT,
+    timeout: float | None = GIT_TIMEOUT,
     env: dict[str, str] | None = None,
     input: bytes | None = None,
     exact: bool = False,
@@ -103,7 +103,7 @@ async def _run(
     the output reaches Git again unchanged; otherwise they are replaced, for text a person or model reads.
     """
     try:
-        with anyio.fail_after(timeout):
+        with anyio.fail_after(timeout) if timeout is not None else nullcontext():
             result = await anyio.run_process(
                 list(args),
                 cwd=workspace,
@@ -113,6 +113,8 @@ async def _run(
                 env=env,
             )
     except TimeoutError:
+        if timeout is None:
+            raise
         raise GitError(f'{_label(args)} did not finish within {timeout:g} seconds.') from None
     except OSError as exc:
         if not await to_thread.run_sync(workspace.is_dir, abandon_on_cancel=True):
@@ -182,7 +184,7 @@ async def _git(
             await _git_executable(workspace),
             '--literal-pathspecs',
             *args,
-            timeout=timeout,
+            timeout=None,
             env=_git_environment(),
             input=input,
             exact=exact,
@@ -195,7 +197,7 @@ async def _git(
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
     with _git_deadline(args, GIT_TIMEOUT):
-        ran = await _run(workspace, await _git_executable(workspace), *args, env=_git_environment())
+        ran = await _run(workspace, await _git_executable(workspace), *args, timeout=None, env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 

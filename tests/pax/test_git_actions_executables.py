@@ -85,7 +85,8 @@ async def test_git_resolution_deadline(tmp_path: Path, monkeypatch: pytest.Monke
 
     async def stalled_lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> None:
         assert abandon_on_cancel
-        await anyio.sleep_forever()
+        await anyio.lowlevel.checkpoint()
+        pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
 
     monkeypatch.setattr(git_actions.anyio, 'fail_after', expire_lookup)
     monkeypatch.setattr(git_actions.to_thread, 'run_sync', stalled_lookup)
@@ -101,6 +102,8 @@ async def test_git_lookup_and_process_share_a_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner
 ) -> None:
     deadlines: list[float] = []
+    deadline = Mock(wraps=anyio.fail_after)
+    monkeypatch.setattr(git_actions.anyio, 'fail_after', deadline)
 
     async def lookup(function: object, *args: object, abandon_on_cancel: bool = False) -> str:
         deadlines.append(anyio.current_effective_deadline())
@@ -115,6 +118,26 @@ async def test_git_lookup_and_process_share_a_deadline(
     assert await run_git(tmp_path, 'status') == ''
     assert len(deadlines) == 2
     assert deadlines[0] == deadlines[1] < float('inf')
+    assert deadline.call_count == 1
+
+
+@pytest.mark.parametrize('run_git', [git_actions._git, git_actions._try_git])  # pyright: ignore[reportPrivateUsage]
+async def test_git_process_timeout_uses_its_callers_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner
+) -> None:
+    monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
+    monkeypatch.setattr(git_actions.anyio, 'run_process', AsyncMock(side_effect=TimeoutError))
+    with pytest.raises(GitError, match='git status did not finish within'):
+        await run_git(tmp_path, 'status')
+
+
+async def test_generic_runner_keeps_its_gh_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    deadline = Mock(wraps=anyio.fail_after)
+    monkeypatch.setattr(git_actions.anyio, 'fail_after', deadline)
+    monkeypatch.setattr(git_actions.anyio, 'run_process', AsyncMock(side_effect=TimeoutError))
+    with pytest.raises(GitError, match='gh status did not finish within 5 seconds'):
+        await git_actions._run(tmp_path, 'gh', 'status', timeout=5)  # pyright: ignore[reportPrivateUsage]
+    deadline.assert_called_once_with(5)
 
 
 @pytest.mark.parametrize('run_git', [git_actions._git, git_actions._try_git])  # pyright: ignore[reportPrivateUsage]
@@ -139,7 +162,8 @@ async def test_git_error_classification_shares_the_deadline(
             return 'git'
         assert function == tmp_path.is_dir
         scopes[0].deadline = 0
-        await anyio.sleep_forever()
+        await anyio.lowlevel.checkpoint()
+        pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
 
     run = AsyncMock(side_effect=OSError('process failed'))
     monkeypatch.setattr(git_actions.anyio, 'fail_after', track_deadline)
@@ -158,7 +182,8 @@ async def test_generic_error_classification_is_cancellable(
         assert function == tmp_path.is_dir
         assert abandon_on_cancel
         scope.deadline = 0
-        await anyio.sleep_forever()
+        await anyio.lowlevel.checkpoint()
+        pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
 
     monkeypatch.setattr(git_actions.anyio, 'run_process', AsyncMock(side_effect=OSError('process failed')))
     monkeypatch.setattr(git_actions.to_thread, 'run_sync', directory_check)
