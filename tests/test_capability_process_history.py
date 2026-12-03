@@ -94,7 +94,6 @@ class Logged(AbstractCapability[Any]):
 
     name: str
     log: list[str]
-    processes: bool = True
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         self.log.append(f'{self.name}.process_history {texts(messages)}')
