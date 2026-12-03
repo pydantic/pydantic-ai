@@ -31,8 +31,11 @@ def split_content_into_text_and_thinking(content: str, thinking_tags: tuple[str,
             thinking.append(segment.text)
         elif isinstance(segment, TagEnd):
             content, thinking = ''.join(thinking), []
-            # A thinking tag that is never closed is lost, and what follows it is text.
-            parts.append(ThinkingPart(content=content) if segment.closed else TextPart(content=content))
+            if segment.closed:
+                parts.append(ThinkingPart(content=content))
+            elif content:
+                # A thinking tag that is never closed is lost, and what follows it is text.
+                parts.append(TextPart(content=content))
     return parts
 
 

@@ -49,7 +49,12 @@ from ._inline_snapshot import snapshot
         (
             ('<think>', '</think>'),
             'foo<think>',
-            [TextPart(content='foo'), TextPart(content='')],
+            [TextPart(content='foo')],
+        ),
+        (
+            ('<think>', '</think>'),
+            '<think>',
+            [],
         ),
         (
             ('<think>', '</think>'),

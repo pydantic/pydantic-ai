@@ -566,13 +566,27 @@ THINK_TAGS = ('<think>', '</think>')
 
 
 def _feed_thinking_deltas(
-    deltas: list[str], *, vendor_part_id: str | None = 'content', **kwargs: Any
+    deltas: list[str],
+    *,
+    vendor_part_id: str | None = 'content',
+    provider_name: str | None = None,
+    provider_details: dict[str, Any] | None = None,
+    citations: list[Citation] | None = None,
+    ignore_leading_whitespace: bool = False,
 ) -> tuple[ModelResponsePartsManager, list[ModelResponseStreamEvent]]:
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     events: list[ModelResponseStreamEvent] = []
     for delta in deltas:
         events.extend(
-            manager.handle_text_delta(vendor_part_id=vendor_part_id, content=delta, thinking_tags=THINK_TAGS, **kwargs)
+            manager.handle_text_delta(
+                vendor_part_id=vendor_part_id,
+                content=delta,
+                provider_name=provider_name,
+                provider_details=provider_details,
+                citations=citations,
+                thinking_tags=THINK_TAGS,
+                ignore_leading_whitespace=ignore_leading_whitespace,
+            )
         )
     events.extend(manager.flush_text_tags())
     return manager, events
