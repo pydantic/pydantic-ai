@@ -188,6 +188,7 @@ def run(*, splash: Splash | None = None) -> None:
         metavar='PROMPT',
         help='Run PROMPT, and any words after it, as -p does; acp, config, plugins, sessions, and update are subcommands',
     )
+    parser.add_argument('--relaunch-only', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('arguments', nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = _parse_args(parser)
     if args.version:
@@ -211,7 +212,7 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
         from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
 
         only: frozenset[str] = MINIMAL_PLUGINS | {'web'} if args.web else MINIMAL_PLUGINS
-    elif args.agent is not None and args.plugin:
+    elif args.agent is not None and (args.plugin or args.relaunch_only):
         only = frozenset({'web'}) if args.web else frozenset()
     else:
         return None
@@ -454,6 +455,10 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
     if relaunch.only_plugins is not None:
         # Kept through `/update` as through `/reload`: a plugin enabled meanwhile, such as `web` for `/web`.
         os.environ[_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
+        if args.agent is not None and not relaunch.launch_plugins:
+            # Marks a relaunch whose `--agent -x` plugins were all disabled or removed, so an ambient
+            # `CLAI_RELAUNCH_ONLY` (e.g. from `.env`) cannot turn plugins on for a bare `--agent` launch.
+            argv.append('--relaunch-only')
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 

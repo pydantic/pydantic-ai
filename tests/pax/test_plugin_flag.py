@@ -608,10 +608,11 @@ async def test_reload_under_agent_keeps_launch_and_enabled_plugins(
 
 
 @pytest.mark.parametrize(
-    ('relaunch_launch', 'relaunch_only', 'expected_load', 'expected_only'),
+    ('relaunch_launch', 'relaunch_only', 'expected_only'),
     [
-        pytest.param(['probe'], {'enabled'}, True, frozenset({'enabled'}), id='keeps-enabled-and-launched'),
-        pytest.param([], set[str](), False, None, id='all-disabled-turns-plugins-off'),
+        pytest.param(['probe'], {'enabled'}, frozenset({'enabled'}), id='keeps-enabled-and-launched'),
+        pytest.param([], {'enabled'}, frozenset({'enabled'}), id='keeps-enabled-when-launched-removed'),
+        pytest.param([], set[str](), frozenset[str](), id='all-disabled-stays-limited'),
     ],
 )
 def test_update_relaunch_keeps_agent_plugins_restriction(
@@ -619,8 +620,7 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     monkeypatch: pytest.MonkeyPatch,
     relaunch_launch: list[str],
     relaunch_only: set[str],
-    expected_load: bool,
-    expected_only: frozenset[str] | None,
+    expected_only: frozenset[str],
 ) -> None:
     """`/update` carries `--agent -x`'s `only_plugins` limit and enabled plugins into the new build."""
     monkeypatch.chdir(tmp_path)
@@ -660,7 +660,7 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     assert 'CLAI_RELAUNCH_ONLY' not in os.environ
     assert seen == [
         (True, frozenset(), ['probe']),
-        (expected_load, expected_only, relaunch_launch),
+        (True, expected_only, relaunch_launch),
     ]
 
 

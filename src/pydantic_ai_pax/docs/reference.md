@@ -4242,34 +4242,36 @@ instructions: Review code changes for bugs and unclear names.
 
 Pax names the file in the error when it is missing or not a valid spec.
 
-For that session
-only, no plugins load: no built-ins (including the stock coder tools), no saved or
-drop-in user plugins, and no project plugins, and `/plugins` reports that they are
-off. Nothing saved changes, so plain `pax` loads plugins as before. The agent
-keeps its own model unless `-m` or `CLAI_MODEL` selects another, and code mode
-starts off, whatever is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`,
-`--web`, and `--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
-With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha) runs the agent,
-including the ones the sidebar opens, and the model picker switches its model as `/model`
-does. The `web` plugin is the one plugin that loads, with its saved settings. It adds no
-tool or instructions of its own, so the model sees only the tools the agent defines. It
+For that session only, no plugins load unless `-x` names some: no built-ins
+(including the stock coder tools), no saved or drop-in user plugins, and no
+project plugins, and `/plugins` reports that they are off. Nothing saved
+changes, so plain `pax` loads plugins as before. The agent keeps its own model
+unless `-m` or `CLAI_MODEL` selects another, and code mode starts off, whatever
+is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, `--web`, and
+`--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
+With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha)
+runs the agent, including the ones the sidebar opens, and the model picker
+switches its model as `/model` does. The `web` plugin is the one plugin that
+loads unless `-x` names others, with its saved settings. It adds no tool or
+instructions of its own, so the model sees only the tools the agent defines. It
 asks in the browser about each call that needs approval, such as a call to a
-`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed reason tells
-the model it was denied. With `web`'s `ask_user` setting off, such calls are denied
-without asking.
+`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed
+reason tells the model it was denied. With `web`'s `ask_user` setting off, such
+calls are denied without asking.
 
 To give the agent some of Pax's plugins, name them with `-x`, as in
 `pax --agent my_agents:reviewer -x sandbox -x observability`, in the terminal, with `-p`,
 or with `--web` (which also loads `web`). Then only those plugins load, whether enabled or
 not: nothing else does, and the stock `coder` and `ask_user` plugins load only if you name
 them. Plugin names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before
-the first prompt, and a plugin the project declares waits for `/plugins enable NAME`.
-`/plugins enable` and `/plugins add` can load more plugins for the rest of the launch, and
-`/reload` and `/update` keep the launch's restriction. Pax does not check the plugins' tools
-against the agent's own, so a plugin that adds a tool the agent already has fails with the
-usual duplicate tool name error. If the agent already configures history compaction, Pax skips the `compaction` plugin with a notice instead of
-running a second compaction chain. To pass deps or plugins from code instead, write a
-launcher that calls `chat` (see `customization.md`).
+the first prompt, and naming a plugin the project declares fails until `/plugins enable NAME`
+approves it. `/plugins enable` and `/plugins add` can load more plugins for the rest of the
+launch, and `/reload` and `/update` keep the launch's restriction. Pax does not check the
+plugins' tools against the agent's own, so a plugin that adds a tool the agent already has
+fails with the usual duplicate tool name error. If the agent already configures history
+compaction, Pax skips the `compaction` plugin with a notice instead of running a second
+compaction chain. To pass deps or plugins from code instead, write a launcher that calls
+`chat` (see `customization.md`).
 
 ### Headless mode
 
