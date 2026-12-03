@@ -64,6 +64,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
+from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.compatibility import INCLUDED, Binds, included_by
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
@@ -250,6 +251,9 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
+        # SPIKE (#14518): plugins the model loaded mid-conversation, whose instructions append rather than rewrite,
+        # with the wrapper built for each of their capabilities, so the snapshot a run binds keeps its identity.
+        self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
@@ -399,11 +403,30 @@ class SessionPlugins(Generic[DepsT]):
 
     def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
         return [
-            (name, capability)
+            (name, self._appended(name, capability))
             for name, host in self._loaded.items()
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
         ]
+
+    def append_instructions(self, name: str) -> None:
+        """SPIKE (#14518): bind `name`'s capabilities so their instructions append to the conversation from now on."""
+        self._appending.setdefault(name, {})
+
+    def loaded_capabilities(self, name: str) -> tuple[AgentCapability[DepsT], ...]:
+        """SPIKE (#14518): the capabilities `name` contributes while it is loaded, else none."""
+        loaded = self._loaded.get(name)
+        return () if loaded is None else loaded.capabilities
+
+    def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
+        wrappers = self._appending.get(name)
+        if wrappers is None or not isinstance(capability, AbstractCapability):
+            return capability
+        kept = wrappers.get(id(capability))
+        if kept is None or kept[0] is not capability:
+            kept = (capability, AppendedInstructions[DepsT](capability, key=f'plugin_{name}'))
+            wrappers[id(capability)] = kept
+        return kept[1]
 
     def suspend(self, error: CapabilitySetupError) -> str:
         """Leave the failed capability out of later runs until its plugin loads again; return the notice."""
