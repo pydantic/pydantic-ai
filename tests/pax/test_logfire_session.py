@@ -536,4 +536,7 @@ async def test_git_email_uses_resolved_executable(native_cli: Path, monkeypatch:
 
 async def test_git_email_without_resolved_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(logfire_session, 'native_executable', Mock(side_effect=FileNotFoundError))
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(logfire_session, 'run_process', run)
     assert await logfire_session.git_email(cwd=tmp_path) is None
+    run.assert_not_called()

@@ -780,5 +780,8 @@ def test_worktree_listing_uses_resolved_git(native_cli: Path, monkeypatch: pytes
 
 def test_identity_without_resolved_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(identity_module, 'native_executable', Mock(side_effect=FileNotFoundError))
+    run = Mock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(subprocess, 'run', run)
     assert project_identity(str(tmp_path)) == ProjectIdentity(key=str(tmp_path), name=tmp_path.name, root=str(tmp_path))
     assert worktree_roots(ProjectIdentity(key='repository', name='repo', root=str(tmp_path))) == []
+    run.assert_not_called()

@@ -63,6 +63,18 @@ async def test_git_resolution_preserves_os_errors(
     assert raised.value is error
 
 
+@pytest.mark.parametrize('run_git', [git_actions._git, git_actions._try_git])  # pyright: ignore[reportPrivateUsage]
+async def test_git_resolution_timeout_is_a_git_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_git: GitRunner
+) -> None:
+    monkeypatch.setattr(git_actions, 'native_executable', Mock(side_effect=TimeoutError))
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    with pytest.raises(GitError, match='git executable lookup timed out'):
+        await run_git(tmp_path, 'status')
+    run.assert_not_called()
+
+
 async def test_generic_runner_preserves_its_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     resolver = Mock(side_effect=AssertionError('The generic runner must not resolve a program.'))
     monkeypatch.setattr(git_actions, 'native_executable', resolver)

@@ -91,6 +91,7 @@ def test_windows_native_executable_uses_absolute_path_directories(
 ) -> None:
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
+    (workspace / 'relative').mkdir()
     trusted = tmp_path / 'installed tools'
     trusted.mkdir()
     later = tmp_path / 'later'
@@ -110,6 +111,7 @@ def test_windows_native_executable_uses_absolute_path_directories(
     candidates = {workspace / f'{program}.exe', trusted / f'{program}.exe', later / f'{program}.exe'}
 
     def is_candidate(path: Path) -> bool:
+        assert path.parent != workspace / 'relative'
         return path in candidates
 
     monkeypatch.setattr(Path, 'is_file', is_candidate)

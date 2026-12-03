@@ -1,6 +1,7 @@
 """The `github` plugin's GitHub CLI sign-in, driven through a fake `gh` (see `conftest.fake_gh`)."""
 
 import io
+import os
 import time
 import webbrowser
 from collections.abc import Callable
@@ -211,9 +212,10 @@ def test_gh_host(url: str, host: str) -> None:
 def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PATH', str(tmp_path))
     assert gh_command() is None
-    executable = tmp_path / 'gh'
-    executable.write_text('#!/bin/sh\n')
-    executable.chmod(0o755)
+    executable = tmp_path / ('gh.exe' if os.name == 'nt' else 'gh')
+    executable.touch()
+    # Model the POSIX executable bit without creating an executable fixture.
+    monkeypatch.setattr(os, 'access', Mock(return_value=True))
     assert gh_command() == [str(executable)]
 
 

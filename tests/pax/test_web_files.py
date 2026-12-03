@@ -149,4 +149,7 @@ async def test_git_listing_uses_resolved_executable(native_cli: Path, monkeypatc
 
 async def test_listing_without_resolved_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(files, 'native_executable', Mock(side_effect=FileNotFoundError))
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(files.anyio, 'open_process', run)
     assert await files._git_files(tmp_path) is None  # pyright: ignore[reportPrivateUsage]
+    run.assert_not_called()

@@ -151,6 +151,8 @@ async def _git_executable(workspace: Path) -> str:
     """Resolve Git and report unavailable workspaces or missing installations."""
     try:
         return await to_thread.run_sync(native_executable, 'git')
+    except TimeoutError:
+        raise GitError('git executable lookup timed out.') from None
     except OSError as exc:
         if not await to_thread.run_sync(workspace.is_dir):
             raise LookupError(f'{workspace} no longer exists.') from None
