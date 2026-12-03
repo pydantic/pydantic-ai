@@ -500,19 +500,6 @@ async def test_a_file_name_that_is_not_utf8_is_shown_and_committed(repo: Path) -
     assert status is not None and status.files == []
 
 
-async def test_a_workspace_gone_while_git_runs_is_reported_gone(tmp_path: Path) -> None:
-    run = git_actions._run  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(LookupError, match='no longer exists'):
-        await run(tmp_path / 'missing', 'git', 'status')
-    (tmp_path / 'file').write_text('')
-    with pytest.raises(LookupError, match='no longer exists'):
-        await run(tmp_path / 'file', 'git', 'status')
-    program = tmp_path / 'not-executable'
-    program.write_text('')
-    with pytest.raises(PermissionError):
-        await run(tmp_path, str(program))
-
-
 async def test_a_branch_tracking_another_one_is_pushed_under_its_own_name(repo: Path, gh_state: Path) -> None:
     git(repo, 'checkout', '-q', '-b', 'feature', '--track', 'origin/main')
     status = await git_status(repo)
@@ -520,13 +507,6 @@ async def test_a_branch_tracking_another_one_is_pushed_under_its_own_name(repo: 
     assert (status.upstream, status.ahead, status.pull_request) == ('origin/main', 0, None)
     assert await open_pull_request(repo, title='Feature', body='') == PR_URL
     assert git(repo, 'ls-remote', str(repo.parent / 'remote.git'), 'refs/heads/feature').strip()
-
-
-async def test_run_failures(tmp_path: Path) -> None:
-    with pytest.raises(GitError, match=r'sleep 5 did not finish within 0.01 seconds'):
-        await git_actions._run(tmp_path, 'sleep', '5', timeout=0.01)  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(GitError, match='no-such-command-here is not installed'):
-        await git_actions._run(tmp_path, 'no-such-command-here', 'x')  # pyright: ignore[reportPrivateUsage]
 
 
 class Drafter:

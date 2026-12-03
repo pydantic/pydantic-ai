@@ -91,18 +91,54 @@ async def test_git_resolution_missing(
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-async def test_git_resolution_preserves_os_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe
+@pytest.mark.parametrize('stage', ['lookup', 'process'])
+async def test_git_failures_preserve_os_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe, stage: str
 ) -> None:
     error = PermissionError('denied')
-    resolver = Mock(side_effect=['git', error] if probe == 'status' else error)
+    resolver = Mock(return_value='git')
+    if stage == 'lookup':
+        resolver.side_effect = ['git', error] if probe == 'status' else error
     monkeypatch.setattr(git_actions, 'native_executable', resolver)
-    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), AssertionError('Process must not start.')])
+    failure = error if stage == 'process' else AssertionError('Process must not start.')
+    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), failure])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
     with pytest.raises(PermissionError, match='denied') as raised:
         await git_actions.git_status(tmp_path)
     assert raised.value is error
-    assert run.call_count == (probe == 'status')
+    assert run.call_count == (probe == 'status') + (stage == 'process')
+
+
+@pytest.mark.parametrize('replaced_by_file', [False, True])
+async def test_workspace_gone_during_process_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced_by_file: bool
+) -> None:
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
+
+    async def start(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        workspace.rmdir()
+        if replaced_by_file:
+            workspace.touch()
+        raise FileNotFoundError
+
+    run = AsyncMock(side_effect=start)
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    with pytest.raises(LookupError, match='no longer exists'):
+        await git_actions.git_status(workspace)
+    assert run.call_count == 1
+    assert run.call_args.args[0] == ['git', 'rev-parse', '--show-toplevel']
+
+
+@pytest.mark.parametrize('probe', ['rev-parse', 'status'])
+async def test_git_missing_at_process_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe) -> None:
+    monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
+    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), FileNotFoundError()])
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    with pytest.raises(GitError, match='git is not installed'):
+        await git_actions.git_status(tmp_path)
+    assert run.call_count == 1 + (probe == 'status')
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
@@ -179,7 +215,7 @@ async def test_git_process_timeout_is_reported(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
     run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), TimeoutError()])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(GitError, match=f'git {probe} did not finish within'):
+    with pytest.raises(GitError, match=f'git {probe} did not finish within {git_actions.GIT_TIMEOUT:g} seconds'):
         await git_actions.git_status(tmp_path)
     assert run.call_count == 1 + (probe == 'status')
 
