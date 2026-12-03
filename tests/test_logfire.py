@@ -611,10 +611,10 @@ def _run_with_span_metadata_keys(
 @pytest.mark.parametrize('include_content', [True, False])
 def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> None:
     settings = InstrumentationSettings(
-        include_content=include_content, span_metadata_keys=['tenant', 'attempts', 'tags', 'missing']
+        include_content=include_content, span_metadata_keys=['tenant', 'attempts', 'tags', 'missing', 'unset']
     )
     by_operation = _run_with_span_metadata_keys(
-        capfire, settings, {'tenant': 'acme', 'attempts': 3, 'tags': ['a', 'b'], 'unlisted': 'x'}
+        capfire, settings, {'tenant': 'acme', 'attempts': 3, 'tags': ['a', 'b'], 'unset': None, 'unlisted': 'x'}
     )
 
     # `invoke_agent`, `chat`, `execute_tool` for the plain tool and for the output tool
@@ -625,6 +625,7 @@ def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> N
             assert attrs['pydantic_ai.run.metadata.attempts'] == 3
             assert attrs['pydantic_ai.run.metadata.tags'] == '["a","b"]'
             assert 'pydantic_ai.run.metadata.missing' not in attrs
+            assert 'pydantic_ai.run.metadata.unset' not in attrs
             assert 'pydantic_ai.run.metadata.unlisted' not in attrs
 
 
