@@ -13,7 +13,7 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -2928,6 +2928,16 @@ def test_shell_lists_and_limits_conjoin() -> None:
         {'TOKEN': 'x'},
         ['OPENAI_*', 'GEMINI_*'],
     )
+
+
+def test_a_subclass_default_for_tools_survives_combining() -> None:
+    """Instances leaving `tools` unstated keep their class's own default, which a subclass may restrict."""
+
+    @dataclass
+    class RunCommandOnly(Shell[None]):
+        tools: Sequence[str] = ('run_command',)
+
+    assert list(_combined_shell(RunCommandOnly(), RunCommandOnly()).tools) == ['run_command']
 
 
 def test_a_denied_command_leaves_the_combined_allowlist() -> None:

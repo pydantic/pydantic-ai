@@ -11,7 +11,7 @@ import socket
 import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -3459,11 +3459,33 @@ def test_file_system_fields_conjoin() -> None:
         ['read_file'],
     )
     plain = _combined_file_system(FileSystem(), FileSystem())
-    assert (list(plain.read_only_patterns), plain.tools, plain.max_list_results) == (
+    assert (list(plain.read_only_patterns), list(plain.tools), plain.max_list_results) == (
         list(FileSystem().read_only_patterns),
-        FileSystem().tools,
+        list(FileSystem().tools),
         1000,
     )
+
+
+def test_file_system_limits_conjoin() -> None:
+    """The smaller limit wins, whichever instance states it; a stated `None` is unbounded."""
+    first = FileSystem(max_read_lines=500, max_list_results=100, max_read_chars=None, max_image_side=512)
+    second = FileSystem(max_read_lines=100, max_find_results=7, max_read_chars=10_000)
+    for pair in ((first, second), (second, first)):
+        merged = _combined_file_system(*pair)
+        assert (merged.max_read_lines, merged.max_list_results, merged.max_find_results) == (100, 100, 7)
+        assert (merged.max_read_chars, merged.max_image_side) == (10_000, 512)
+    # An instance that leaves a limit unstated does not bound it: a stated `None` stays unbounded.
+    assert _combined_file_system(FileSystem(max_read_chars=None), FileSystem()).max_read_chars is None
+
+
+def test_a_subclass_default_for_tools_survives_combining() -> None:
+    """Instances leaving `tools` unstated keep their class's own default, which a subclass may restrict."""
+
+    @dataclass
+    class ReadOnlyTools(FileSystem[None]):
+        tools: Sequence[str] = ('read_file',)
+
+    assert list(_combined_file_system(ReadOnlyTools(), ReadOnlyTools()).tools) == ['read_file']
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
-from pydantic_ai_harness._conjoin import RecordsStated, agreed, intersection, union
+from pydantic_ai_harness._conjoin import RecordsStated, agreed, stated_or_own_tools, union
 from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     positional_args_deprecated,
@@ -259,12 +259,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
                 f'have to apply, but one `FileSystem` holds one list: {", ".join(map(repr, allowed))}. State one '
                 'list, or give each `FileSystem` its own `id` to keep them apart.'
             )
-        tools = intersection(
-            cls._stated_values(file_systems, 'tools', lambda fs: fs.tools),
-            owner='FileSystem',
-            field='tools',
-            empty_means_all=False,
-        )
+        tools = stated_or_own_tools(file_systems, owner='FileSystem')
         root_dir = _innermost_root([fs.root_dir for fs in file_systems])
         # The default read-only patterns match at any depth, so only stated ones are tied to their root.
         patterned = [
@@ -290,7 +285,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             max_find_results=cls._smallest(file_systems, 'max_find_results', lambda fs: fs.max_find_results),
             read_only=any(fs.read_only for fs in file_systems),
             content_hashes=all(fs.content_hashes for fs in file_systems),
-            tools=DEFAULT_TOOL_NAMES if tools is None else tools,
+            tools=tools,
             max_retries=agreed([fs.max_retries for fs in file_systems], owner='FileSystem', field='max_retries'),
         )
         # `replace` resets the `init=False` authority ceiling; lowering authority is a restriction, so all apply.

@@ -13,7 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Wra
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._conjoin import RecordsStated, intersection, merged_mapping, union
+from pydantic_ai_harness._conjoin import RecordsStated, intersection, merged_mapping, stated_or_own_tools, union
 from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     positional_args_deprecated,
@@ -207,12 +207,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
         shells = [capability for capability in capabilities if isinstance(capability, Shell)]
         assert len(shells) == len(capabilities)
         allowed, denied = _combined_commands(shells)
-        tools = intersection(
-            cls._stated_values(shells, 'tools', lambda shell: shell.tools),
-            owner='Shell',
-            field='tools',
-            empty_means_all=False,
-        )
+        tools = stated_or_own_tools(shells, owner='Shell')
         merged = replace(
             shells[-1],
             cwd=None,
@@ -228,7 +223,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
             env=merged_mapping((shell.env for shell in shells), owner='Shell', field='env'),
             denied_env_patterns=union(shell.denied_env_patterns for shell in shells),
             secret_env=merged_mapping((shell.secret_env for shell in shells), owner='Shell', field='secret_env'),
-            tools=RUN_SCOPED_TOOL_NAMES if tools is None else tools,
+            tools=tools,
         )
         _require_supported_by_the_persistent_tool(merged)
         # `replace` resets the `init=False` authority ceiling; lowering authority is a restriction, so all apply.
