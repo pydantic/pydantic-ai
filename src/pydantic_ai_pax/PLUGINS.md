@@ -1992,9 +1992,9 @@ card that names a workspace has an **Open** button that shows that session in th
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
 | `session_send(workspace, text)` | another prompt, queued behind a running turn |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
-| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer) or the session asks something |
+| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or a tool call waits for your approval |
 | `session_interrupt(workspace)` | stop the running turn |
-| `session_answer(workspace, request, answers=None)` | answer a question request; no `answers` declines |
+| `session_answer(workspace, request, answers=None)` | answer a question request, not a tool approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
 | `sessions_archive(ids)` | archive them, reporting each one archived and each refused (the current session, running ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
@@ -2008,6 +2008,13 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 orchestrator's conversation picked the option `Destroy ID` for that workspace; the model is told to
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
+
+**Approving is yours.** A tool call a workspace's session holds for approval, as `/permissions`
+does outside `full`, waits for you in that session's page or the terminal. `session_read` and
+`session_wait` list its approval card as a tool call waiting for your approval, not as a question,
+and `session_answer` checks whether a request is such a card and, when it is, returns a message
+saying you answer it. The model is told to pass that on to you. It still sends the session prompts
+and reads its output, which can steer that session's model.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
 it and the model asks you to type it yourself. A settings dialog you open in the page never

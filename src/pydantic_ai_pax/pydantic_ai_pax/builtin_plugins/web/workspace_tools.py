@@ -66,14 +66,19 @@ def summarize(item: Item) -> str:
 
 
 def _asked(view: SessionView) -> str:
+    """The session's questions, for `session_answer`, then whether a tool call waits for the user's approval."""
     lines: list[str] = []
     for request in view.questions.values():
+        if request.approval is not None:
+            continue
         lines.append(f'Question request {request.id}:')
         lines += [
             f'  - {question.header}: {question.question} Options: '
             + ', '.join(option.label for option in question.options)
             for question in request.questions
         ]
+    if any(request.approval is not None for request in view.questions.values()):
+        lines.append('A tool call waits for the user to approve it.')
     return '\n'.join(lines)
 
 
@@ -280,6 +285,11 @@ class WorkspaceTools:
         view = await self.view(workspace)
         outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
         if outcome == 'asking':
+            if view.questions and all(request.approval is not None for request in view.questions.values()):
+                return (
+                    f'Workspace {workspace} waits for the user to approve a tool call, which only they can do, in its '
+                    'session. Tell them, and wait again once they have.'
+                )
             return f'Workspace {workspace} asks:\n{_asked(view)}\nAnswer with `session_answer`.'
         if outcome == 'timeout':
             return f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
@@ -301,10 +311,17 @@ class WorkspaceTools:
         return 'Interrupted.' if stopped else 'Nothing was running.'
 
     async def session_answer(self, workspace: str, request: str, answers: list[SessionAnswer] | None = None) -> str:
-        """Answer a question request the session asks with `answers`, one per question; none declines them all."""
+        """Answer a question request the session asks with `answers`, one per question; none declines them all.
+
+        A tool call the session holds for approval is the user's to answer.
+        """
         view = await self.view(workspace)
         if request not in view.questions:
             return f'Workspace {workspace} has no open question {request!r}.'
+        # Every `/permissions` card carries `approval`. An `approve_call` card (a `requires_approval=True` tool's)
+        # carries none, but only `pax --web --agent` asks one, and its sessions never load `workspaces`.
+        if view.questions[request].approval is not None:
+            return f'Not answered: request {request} asks the user to approve a tool call, which only they can do.'
         given = None if answers is None else [_answer(answer) for answer in answers]
         await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'

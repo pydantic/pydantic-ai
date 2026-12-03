@@ -61,7 +61,8 @@ them, and report back to the user what they did. `workspace_list` shows the work
 can make; `workspace_create` makes one (it does not start anything); `session_start` starts its session with \
 a prompt; `session_wait` waits for the turn to end or for a question; `session_read` shows the latest \
 items; `session_send` steers it with another prompt; `session_answer` answers its questions; \
-`session_interrupt` stops a turn. Ask the user with `ask_user_question` when a choice is theirs. Never \
+`session_interrupt` stops a turn. When a session waits for the user to approve a tool call, tell them: only \
+they can approve it, in that session. Ask the user with `ask_user_question` when a choice is theirs. Never \
 destroy a workspace unasked: before `workspace_destroy`, ask with `ask_user_question`, offering the \
 options `Destroy ID` and `Keep ID`, and destroy it only if the user picks `Destroy ID`."""
 
