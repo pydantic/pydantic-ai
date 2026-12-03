@@ -34,7 +34,7 @@ from pydantic_ai.durable_exec.conformance import (
     Support,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
@@ -525,7 +525,7 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
     """
 
     async def ask(ctx: RunContext[None]) -> None:
-        assert isinstance(ctx.model, Model)
+        assert isinstance(ctx.model, FunctionModel)
         assert (await Agent(ctx.model).run('nested')).output == ANSWER
 
     nested = {'model.unprompted_request': 1}
