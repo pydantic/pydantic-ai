@@ -45,14 +45,12 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
-from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.cache_notice import cache_notice_row
 from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
@@ -535,13 +533,7 @@ class StreamRenderer:
                 pass
 
     async def _render_capability(self, event: CapabilityEvent) -> bool:
-        """Return whether the event was handled. A diff or cache notice ends the tool-call group."""
-        if isinstance(event, CacheBustDetectedEvent):
-            await self.finish()
-            self.stop_loading()
-            self.console.print(cache_notice_row(event))
-            self.console.print()
-            return True
+        """Return whether the event was handled. A diff ends the tool-call group."""
         await self._drain()
         if self._tool_output.prints_diff(event):
             self._close_group()
@@ -598,14 +590,18 @@ class StreamRenderer:
             arguments = tool_arguments_text(event.part.args_as_dict(), max_chars=self.tool_arg_chars)
             self._tool_output.header(event.part.tool_call_id, name=name, argument=arguments)
 
+    async def print_renderable(self, renderable: RenderableType) -> None:
+        """Finish open output and print a standalone renderable followed by a blank line."""
+        await self.finish()
+        self.stop_loading()
+        self.console.print(renderable)
+        self.console.print()
+
     async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
-                await self.finish()
-                self.stop_loading()
-                self.console.print(renderable)
-                self.console.print()
+                await self.print_renderable(renderable)
                 return True
         return False
 

@@ -81,7 +81,6 @@ def test_default_footer_order_and_field_styles_survive_reordering() -> None:
         output_tokens=42,
         cost=Decimal('0.01'),
         activity='running: shell',
-        cache_notice='cache miss 0/166k',
         status_segments=(lambda: 'plugin',),
         updates=lambda: 'update',
         live=lambda: '2 live',
@@ -92,7 +91,7 @@ def test_default_footer_order_and_field_styles_survive_reordering() -> None:
         assert name not in repr(status)
     assert status.text() == (
         'main | /work | context: 100/1k tokens | 42 output tokens | $0.0100 | running: shell'
-        ' | cache miss 0/166k | plugin | update | 2 live | queued: 3'
+        ' | plugin | update | 2 live | queued: 3'
     )
     expected_styles = dict((text, role) for role, text in status.toolbar() if text != ' | ')
     visible: list[FooterField] = []
@@ -109,9 +108,7 @@ def test_default_footer_order_and_field_styles_survive_reordering() -> None:
 
 
 async def test_conditional_fields_empty_layout_and_narrow_terminal() -> None:
-    status = Status(
-        fields=lambda: ['cost', 'workspace', 'cache', 'plugins', 'updates', 'live', 'queued', 'assistant_age']
-    )
+    status = Status(fields=lambda: ['cost', 'workspace', 'plugins', 'updates', 'live', 'queued', 'assistant_age'])
     assert status.text() == ''
     status.fields = lambda: []
     assert status.text() == '' and status.toolbar() == []

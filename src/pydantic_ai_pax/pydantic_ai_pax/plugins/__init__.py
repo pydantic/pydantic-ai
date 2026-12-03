@@ -798,6 +798,8 @@ class TurnStart:
     """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it."""
 
     text: str
+    automated: bool = False
+    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -970,6 +972,8 @@ HostEvent = (
 )
 Renderer = Callable[[AgentStreamEvent], RenderableType | None]
 """Draws an event, or returns `None` to fall back to the default display; see `Plugin.render`."""
+TaskRenderer = Callable[[TaskProgress], RenderableType | None]
+"""Draws a delegated task's stream event in the transcript, or returns `None` to leave it out; see `Plugin.render_task`."""
 FullScreen = Callable[[], AbstractAsyncContextManager[None]]
 """Enter it to own the whole terminal for a widget while the agent runs; see `PluginHost.full_screen`."""
 
@@ -1436,6 +1440,10 @@ class Plugin(Generic[SettingsT, DepsT]):
         """Draw an event yourself; return `None` to fall back to the default display."""
         return None
 
+    def render_task(self, event: TaskProgress) -> RenderableType | None:
+        """Draw a delegated task's stream event in the transcript; return `None` to leave it out."""
+        return None
+
     def settings_menu(self) -> SettingsMenu | None:
         """This plugin's settings menu, declared rather than run, so any surface can show it; `None` for none.
 
@@ -1521,6 +1529,11 @@ class Plugin(Generic[SettingsT, DepsT]):
         return type(self).render is not Plugin.render
 
     @property
+    def has_render_task(self) -> bool:
+        """Whether this plugin overrides `render_task`."""
+        return type(self).render_task is not Plugin.render_task
+
+    @property
     def hook_count(self) -> int:
         """How many host events this plugin overrides a handler for."""
         return sum(getattr(type(self), name) is not getattr(Plugin, name) for name in _HANDLERS.values())
@@ -1590,7 +1603,7 @@ class LoadedPlugin(Generic[DepsT]):
             (len(list(self.commands)), 'command', 'commands'),
             (self.plugin.hook_count, 'hook', 'hooks'),
             (len(self.capabilities), 'capability', 'capabilities'),
-            (int(self.plugin.has_render), 'renderer', 'renderers'),
+            (int(self.plugin.has_render or self.plugin.has_render_task), 'renderer', 'renderers'),
             (len(self.status_segments), 'status segment', 'status segments'),
         )
         parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]

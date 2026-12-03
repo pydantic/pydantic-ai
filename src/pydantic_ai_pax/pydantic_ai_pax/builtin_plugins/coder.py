@@ -23,8 +23,9 @@ from pydantic import (
     field_validator,
     model_serializer,
 )
+from rich.console import RenderableType
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
@@ -48,7 +49,7 @@ from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
-from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
+from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
@@ -56,13 +57,23 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd, SessionStart
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    DepsT,
+    Plugin,
+    PluginHost,
+    SessionStart,
+    TaskProgress,
+    TurnStart,
+)
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.cache_notice import cache_footer_label, cache_notice_row
+from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -482,6 +493,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._cache_monitor: WarnOnCacheBusts[DepsT] | None = (
             WarnOnCacheBusts[DepsT](warn=False, id=CACHE_NOTICES_CAPABILITY_ID) if settings.cache_notices else None
         )
+        self._cache_notice: str = ''
+        self._conversation_id: str = host.conversation.conversation_id
 
     async def prepare(self) -> None:
         """Read the saved models and the skill folders once, for the delegate menu, the `/skill-name` commands, and load notices.
@@ -658,14 +671,36 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self.host.submit_prompt(skill.render(args[0] if args else ''))
         return ''
 
+    def get_status_segments(self) -> Sequence[StatusSegment]:
+        return (self._cache_notice_segment,) if self.settings.cache_notices else ()
+
+    def _cache_notice_segment(self) -> str:
+        return self._cache_notice
+
+    def render(self, event: AgentStreamEvent) -> RenderableType | None:
+        if not self.settings.cache_notices or not isinstance(event, CacheBustDetectedEvent):
+            return None
+        self._cache_notice = cache_footer_label(event)
+        return cache_notice_row(event)
+
+    def render_task(self, event: TaskProgress) -> RenderableType | None:
+        if not self.settings.cache_notices or not isinstance(event.event, CacheBustDetectedEvent):
+            return None
+        self._cache_notice = cache_footer_label(event.event, subagent=True)
+        return cache_notice_row(event.event, subagent=f'{event.task.agent} [{event.task.id[:8]}]')
+
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
             self.host.console.print(terminal_text(notice), style=theme.color(theme.WARNING), markup=False)
 
-    async def on_session_end(self, event: SessionEnd) -> None:
-        del event
-        if self.settings.cache_notices:
-            self.host.status.cache_notice = ''
+    async def on_turn_start(self, event: TurnStart) -> None:
+        if not event.automated:
+            self._cache_notice = ''
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        if event.conversation_id != self._conversation_id:
+            self._conversation_id = event.conversation_id
+            self._cache_notice = ''
 
     def settings_menu(self) -> SettingsMenu:
         source = CoderSource(self.host)

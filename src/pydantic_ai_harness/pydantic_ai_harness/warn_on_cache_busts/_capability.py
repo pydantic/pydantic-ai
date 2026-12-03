@@ -27,7 +27,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored
-from pydantic_ai_harness.warn_on_cache_busts._events import CacheBustDetectedEvent
+from pydantic_ai_harness.warn_on_cache_busts._events import CacheBustDetectedEvent, CacheNotEnabledEvent
 
 _WARN_ON: frozenset[CollapseReason] = frozenset({'unexpected', 'unknown'})
 """The collapses the provider's retention window doesn't explain (see `CacheBustWarning.reason`)."""
@@ -230,8 +230,9 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
     warn: bool = True
     """Emit Python `CacheBustWarning` and `CacheNotEnabledWarning` warnings via `warnings.warn`.
 
-    Set `False` in host applications (such as terminal UIs) that surface collapses through
-    `CacheBustDetectedEvent` rather than Python warnings.
+    Set `False` in host applications (such as terminal UIs) that surface these signals through
+    `CacheBustDetectedEvent` and `CacheNotEnabledEvent` rather than Python warnings; setting `False`
+    only suppresses `warnings.warn` and still emits both events into the run's event stream.
     """
 
     _store: ConversationCacheMarkStore = field(
@@ -319,6 +320,7 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         state.step += 1
         health = state.detector.observe(request_context, response)
         if health is not None and health.not_enabled:
+            await ctx.emit(_not_enabled_event(response, step=state.step))
             if self.warn:
                 warnings.warn(_not_enabled_warning(response, step=state.step), stacklevel=2)
         elif health is not None and (collapse := health.collapse) is not None and collapse.alert:
@@ -326,6 +328,15 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
             if self.warn:
                 warnings.warn(_bust_warning(collapse, step=state.step, run_id=state.detector.run_id), stacklevel=2)
         return response
+
+
+def _not_enabled_event(response: ModelResponse, *, step: int) -> CacheNotEnabledEvent:
+    return CacheNotEnabledEvent(
+        step=step,
+        input_tokens=response.usage.input_tokens,
+        provider_name=response.provider_name,
+        model_name=response.model_name,
+    )
 
 
 def _bust_event(

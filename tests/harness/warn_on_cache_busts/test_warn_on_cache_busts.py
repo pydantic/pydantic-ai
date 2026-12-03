@@ -58,6 +58,7 @@ from pydantic_ai_harness.warn_on_cache_busts import (
     WARN_ON_CACHE_BUSTS_EVENTS,
     CacheBustDetectedEvent,
     CacheBustWarning,
+    CacheNotEnabledEvent,
     CacheNotEnabledWarning,
     WarnOnCacheBusts,
 )
@@ -1169,14 +1170,47 @@ async def test_warn_false_emits_event_without_python_warnings(monkeypatch: pytes
         ]
     )
 
-    uncached = _uncached_agent({}, WarnOnCacheBusts(warn=False))
+    not_enabled_events: list[CacheNotEnabledEvent] = []
+    not_enabled_hooks = Hooks[None]()
+
+    @not_enabled_hooks.on.event(CacheNotEnabledEvent)
+    async def record_not_enabled(ctx: RunContext[None], event: CacheNotEnabledEvent) -> None:
+        not_enabled_events.append(event)
+
+    uncached = Agent(
+        _ReplayModel(
+            [
+                ModelResponse(
+                    parts=[TextPart('done')],
+                    usage=RequestUsage(input_tokens=5000),
+                    provider_name='anthropic',
+                    model_name='cached-model',
+                )
+            ],
+            profile=ModelProfile(supports_cache=True),
+        ),
+        deps_type=type(None),
+        capabilities=[WarnOnCacheBusts[None](warn=False, id='cache_monitor'), not_enabled_hooks],
+    )
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         await uncached.run('prompt')
 
+    assert not_enabled_events == snapshot(
+        [
+            CacheNotEnabledEvent(
+                capability_id='cache_monitor',
+                step=1,
+                input_tokens=5000,
+                provider_name='anthropic',
+                model_name='cached-model',
+            )
+        ]
+    )
+
 
 def test_cache_bust_event_serializes_and_roundtrips() -> None:
-    event = CacheBustDetectedEvent(
+    bust = CacheBustDetectedEvent(
         step=2,
         reason='unknown',
         established_tokens=166_000,
@@ -1188,7 +1222,15 @@ def test_cache_bust_event_serializes_and_roundtrips() -> None:
         provider_name='anthropic',
         model_name='claude-sonnet-4-5',
     )
-    assert event.kind == f'{WARN_ON_CACHE_BUSTS_EVENTS}.cache_bust_detected'
+    not_enabled = CacheNotEnabledEvent(
+        step=1,
+        input_tokens=5_000,
+        provider_name='anthropic',
+        model_name='claude-sonnet-4-5',
+    )
+    assert bust.kind == f'{WARN_ON_CACHE_BUSTS_EVENTS}.cache_bust_detected'
+    assert not_enabled.kind == f'{WARN_ON_CACHE_BUSTS_EVENTS}.cache_not_enabled'
     adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
-    payload = adapter.dump_python(event, mode='json')
-    assert adapter.validate_python(payload) == event
+    for event in (bust, not_enabled):
+        payload = adapter.dump_python(event, mode='json')
+        assert adapter.validate_python(payload) == event

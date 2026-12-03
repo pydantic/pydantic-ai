@@ -158,8 +158,9 @@ that does).
   with a small prompt.
 - `warn` (default `True`): emit `CacheBustWarning` and `CacheNotEnabledWarning` via
   `warnings.warn`. Set `False` in host applications (such as terminal UIs) that
-  consume `CacheBustDetectedEvent` from the run's event stream instead of printing
-  Python warnings to stderr.
+  consume `CacheBustDetectedEvent` and `CacheNotEnabledEvent` from the run's event
+  stream instead of printing Python warnings to stderr; `warn=False` only suppresses
+  `warnings.warn` and still emits both events.
 - `collapse_ratio`: deprecated, with a `HarnessDeprecationWarning`. It warned when a
   request read back less than this fraction of the established prefix, and is still
   honored as `min_missed_ratio=1 - collapse_ratio`; pass that instead.
@@ -173,12 +174,17 @@ that does).
 
 ## Events
 
-Whenever a collapse alerts (`unexpected` or `unknown`), `WarnOnCacheBusts` emits a
-`CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`, exported from
-`pydantic_ai_harness.warn_on_cache_busts`) into the run's event stream with `step`,
-`reason`, `established_tokens`, `cache_read_tokens`, `missed_tokens`, `earlier_run`,
-`idle_seconds`, `retention_seconds`, `provider_name`, and `model_name`. It emits even
-when `warn=False`.
+`WarnOnCacheBusts` emits structured events into the run's event stream (exported from
+`pydantic_ai_harness.warn_on_cache_busts`), even when `warn=False`:
+
+- `CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`): emitted on every
+  alerting collapse (`unexpected` or `unknown`) with `step`, `reason`,
+  `established_tokens`, `cache_read_tokens`, `missed_tokens`, `earlier_run`,
+  `idle_seconds`, `retention_seconds`, `provider_name`, and `model_name`.
+- `CacheNotEnabledEvent` (`warn_on_cache_busts.cache_not_enabled`): emitted once per
+  conversation and model when a long request reaches a model that needs prompt caching
+  configured and has none, with `step`, `input_tokens`, `provider_name`, and
+  `model_name`.
 
 ## Silencing and escalation
 

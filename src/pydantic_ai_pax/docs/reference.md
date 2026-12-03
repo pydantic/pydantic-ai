@@ -110,7 +110,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.task_models` | `true` | Name the model each subagent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
 | `display.spinner` | `working` | Working animation; /spinner previews the choices. An unknown name shows working. |
-| `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "cache", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
+| `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
 | `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
@@ -254,17 +254,18 @@ older Pax build ignores a saved value.
 By default, the `coder` plugin binds harness
 [`WarnOnCacheBusts`](../../../docs/harness/warn-on-cache-busts.md) (`warn=False`) on the
 main agent and its sub-agents. When a request misses an established prompt-cache prefix
-within the provider's retention window (or on a provider with no published window), Pax
-shows a muted `cache` footer field (`cache miss 0/166k`, `cache drop 41k/166k`, or
-`sub-agent cache miss 0/166k`) until your next prompt and prints a muted single-line note
-in the transcript (`Prompt cache: request 2 reused 0 of ~166,000 previously cached tokens ...`,
-naming the sub-agent when a delegated task missed). Cache expiries past the provider's
-retention window, provider-native compactions, and unreported usage stay silent.
+within the provider's retention window (or on a provider with no published window), `coder`
+shows a muted fragment in the footer's `plugins` field (`cache miss 0/166k`,
+`cache drop 41k/166k`, or `sub-agent cache miss 0/166k`) until your next prompt and prints
+a muted single-line note in the transcript (`Prompt cache: request 2 reused 0 of ~166,000
+previously cached tokens ...`, naming the sub-agent when a delegated task missed). Cache
+expiries past the provider's retention window, provider-native compactions, and unreported
+usage stay silent.
 
 To turn notices off, set **Cache notices** to `false` in `/plugins configure coder`
 (`cache_notices`, tagged `coder-cache-notices` so older builds ignore a saved value). To
-hide only the footer indicator while keeping transcript notes, hide `cache` in
-`/set` under `display.footer_fields`.
+hide only the footer indicator while keeping transcript notes, hide `plugins` in `/set`
+under `display.footer_fields`.
 
 ### Folder trust
 
@@ -2096,7 +2097,7 @@ fields are hidden; `[]` hides the footer figures, not the prompt or task panel.
 The default order is:
 
 ```json
-["model", "workspace", "permissions", "context", "output", "cost", "activity", "cache", "plugins", "updates", "live", "queued"]
+["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]
 ```
 
 Every field is independently selectable and reorderable:
@@ -2110,7 +2111,6 @@ Every field is independently selectable and reorderable:
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
 | `activity` | Current activity, including the tool name while one runs |
-| `cache` | Latest prompt-cache miss notice (`cache miss 0/166k`, `sub-agent cache drop 41k/166k`), kept until the next prompt; hidden until a miss occurs |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2133,7 +2133,7 @@ loading.
 When the row is wider than the terminal, `workspace` shortens to its last folder
 (`…/jsonrc`), then fields are hidden, least important first, until it fits:
 `assistant_age`, `output`, `cost`, `queued`, `updates`, `live`, `workspace`,
-`cache`, `plugins`, `permissions`, the `context` labels, then `model`. `activity` and the context figure
+`plugins`, `permissions`, the `context` labels, then `model`. `activity` and the context figure
 always stay. The row is cut at the edge rather than wrapped if it still does not fit.
 
 To set the list directly, keep the JSON in one quoted argument:

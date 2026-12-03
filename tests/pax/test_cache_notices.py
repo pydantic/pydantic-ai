@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 from pydantic import JsonValue
-from rich.console import Console
+from rich.console import Console, RenderableType
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -26,7 +26,7 @@ from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import DelegationStartedEvent, DelegationTask, DelegationTaskEvent, SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
@@ -38,10 +38,20 @@ from pydantic_ai_pax.builtin_plugins.coder import (
     CoderSource,
 )
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Conversation, PluginHost, SessionEnd, SessionStart, TurnStart
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    NoSettings,
+    Plugin,
+    PluginHost,
+    SessionStart,
+    TaskInfo,
+    TaskProgress,
+    TurnStart,
+    collect,
+)
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
@@ -203,6 +213,7 @@ async def _shell(
         trust=WorkspaceTrust(scope=trust_scope(tmp_path), trusted=True),
     )
     await shell.loader.load_all()
+    shell.status.status_segments = tuple(shell.loader.status_segments())
     return shell, output
 
 
@@ -295,22 +306,64 @@ def test_coder_plugin_enables_cache_monitor_by_default_and_menu_saves_setting() 
     assert source.current(row) == 'true'
 
 
-async def test_coder_on_session_end_clears_stale_cache_notice_when_enabled() -> None:
-    status = Status(cache_notice='cache miss 0/10k')
-    enabled = CoderPlugin[None].from_host(
-        PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={}, status=status)
+async def test_coder_plugin_owns_cache_notice_lifecycle_and_respects_opt_out() -> None:
+    bust = CacheBustDetectedEvent(
+        step=2,
+        reason='unexpected',
+        established_tokens=10_000,
+        cache_read_tokens=0,
+        missed_tokens=10_000,
+        earlier_run=False,
+        idle_seconds=5.0,
+        retention_seconds=300.0,
+        provider_name='anthropic',
+        model_name='claude-sonnet-4-5',
     )
-    await enabled.on_session_end(SessionEnd(reason='exit'))
-    assert status.cache_notice == ''
+    task = TaskInfo(
+        id='abcd1234efgh',
+        parent_id=None,
+        agent='Explore',
+        model='claude-sonnet-4-5',
+        prompt='scan',
+        status='running',
+        outcome=None,
+        started_at=datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
+        finished_at=None,
+        background=False,
+        resumable=False,
+        activity='working',
+        usage=RunUsage(),
+    )
 
-    status.cache_notice = 'cache miss 0/10k'
-    disabled = CoderPlugin[None].from_host(
-        PluginHost[None](
-            name='coder', console=Console(file=io.StringIO()), settings={'cache_notices': False}, status=status
-        )
+    enabled = CoderPlugin[None].from_host(
+        PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={})
     )
-    await disabled.on_session_end(SessionEnd(reason='exit'))
-    assert status.cache_notice == 'cache miss 0/10k'
+    (segment,) = enabled.get_status_segments()
+    assert segment() == ''
+    assert enabled.render(bust) is not None
+    assert segment() == 'cache miss 0/10k'
+    # Same conversation retitled keeps the notice; switching conversation clears it.
+    await enabled.on_conversation_changed(
+        ConversationChanged(conversation_id=enabled.host.conversation.conversation_id, title='Renamed')
+    )
+    assert segment() == 'cache miss 0/10k'
+    await enabled.on_conversation_changed(ConversationChanged(conversation_id='other-conv', title=None))
+    assert segment() == ''
+
+    # Sub-agent task event updates the segment and returns a labeled transcript row; automated turn keeps it.
+    assert enabled.render_task(TaskProgress(task=task, event=bust)) is not None
+    assert segment() == 'sub-agent cache miss 0/10k'
+    await enabled.on_turn_start(TurnStart(text='', automated=True))
+    assert segment() == 'sub-agent cache miss 0/10k'
+    await enabled.on_turn_start(TurnStart(text='next prompt'))
+    assert segment() == ''
+
+    disabled = CoderPlugin[None].from_host(
+        PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={'cache_notices': False})
+    )
+    assert disabled.get_status_segments() == ()
+    assert disabled.render(bust) is None
+    assert disabled.render_task(TaskProgress(task=task, event=bust)) is None
 
 
 @pytest.mark.parametrize(
@@ -389,7 +442,6 @@ async def test_main_turn_and_continuation_surface_footer_and_transcript_notices(
             warnings.simplefilter('error')
             first = await shell.run_turn(TurnStart(text='read note'))
         assert first.outcome == 'completed'
-        assert shell.status.cache_notice == 'cache miss 0/8k'
         assert 'cache miss 0/8k' in shell.status.text()
         assert (theme.MUTED, 'cache miss 0/8k') in shell.status.toolbar()
         assert (
@@ -402,31 +454,33 @@ async def test_main_turn_and_continuation_surface_footer_and_transcript_notices(
         output.truncate()
         second = await shell.run_turn(TurnStart(text='continue'))
         assert second.outcome == 'completed'
-        assert shell.status.cache_notice == ''
+        assert 'cache miss' not in shell.status.text()
         assert 'Prompt cache:' not in output.getvalue()
 
         # Across-turn cache drop surfaces `cache drop` and `earlier turn`.
         third = await shell.run_turn(TurnStart(text='after change'))
         assert third.outcome == 'completed'
-        assert shell.status.cache_notice == 'cache drop 2k/9k'
+        assert 'cache drop 2k/9k' in shell.status.text()
         assert (
             'Prompt cache: request 1 reused 2,000 of ~8,600 tokens cached in an earlier turn '
             '(anthropic/claude-sonnet-4-5).' in output.getvalue()
         )
 
         # Automated wake-up turn does not erase the previous footer notice before the user prompts again.
-        automated = await shell.run_turn(TurnStart(text=''), automated=True)
+        automated = await shell.run_turn(TurnStart(text='', automated=True), automated=True)
         assert automated.outcome == 'completed'
-        assert shell.status.cache_notice == 'cache drop 2k/9k'
+        assert 'cache drop 2k/9k' in shell.status.text()
 
         # Switching conversations clears the notice.
         await shell.session.clear()
-        assert shell.status.cache_notice == ''
+        assert 'cache drop' not in shell.status.text()
     finally:
         await shell.close('exit')
 
 
-async def test_hiding_cache_footer_field_keeps_transcript_note_and_narrow_row_hides_cache(tmp_path: Path) -> None:
+async def test_hiding_plugins_footer_field_keeps_transcript_note_and_unloading_coder_removes_segment(
+    tmp_path: Path,
+) -> None:
     (tmp_path / 'note.txt').write_text('hello\n')
     responses = [
         _response([ToolCallPart('read_file', {'path': 'note.txt'})], read=0, write=10_000),
@@ -436,26 +490,28 @@ async def test_hiding_cache_footer_field_keeps_transcript_note_and_narrow_row_hi
     try:
         ended = await shell.run_turn(TurnStart(text='go'))
         assert ended.outcome == 'completed'
-        assert shell.status.cache_notice == 'cache miss 0/10k'
         assert 'cache miss 0/10k' not in shell.status.text()
         assert 'Prompt cache: request 2 reused 0 of ~10,000 previously cached tokens' in output.getvalue()
+        # Unloading `coder` leaves no stale cache segment behind in the footer.
+        await shell.loader.unload('coder')
+        shell.status.status_segments = tuple(shell.loader.status_segments())
+        assert shell.status.status_segments == ()
     finally:
         await shell.close('exit')
 
-    # Narrow width drops `cache` before `plugins`, `permissions`, `context`, and `model`.
+    # Narrow width drops `plugins` (carrying the cache notice) before `permissions`, `context`, and `model`.
     status = Status(
-        fields=lambda: ['model', 'context', 'activity', 'cache', 'plugins'],
+        fields=lambda: ['model', 'context', 'activity', 'plugins'],
         model='opus',
         context_tokens=50_000,
         context_window=200_000,
         activity='ready',
-        cache_notice='cache miss 0/166k',
-        status_segments=(lambda: 'sandbox',),
+        status_segments=(lambda: 'cache miss 0/166k',),
     )
     assert 'cache miss 0/166k' in status.text()
-    narrow = ''.join(text for _, text in status.toolbar(width=62))
+    narrow = ''.join(text for _, text in status.toolbar(width=45))
     assert 'cache miss 0/166k' not in narrow
-    assert 'sandbox' in narrow
+    assert 'ready' in narrow
 
 
 async def test_subagent_self_and_specialist_cache_busts_label_separately_without_duplicating(tmp_path: Path) -> None:
@@ -490,20 +546,20 @@ async def test_subagent_self_and_specialist_cache_busts_label_separately_without
         # Specialist `Explore` also ran `WarnOnCacheBusts` via `shared_capabilities`.
         assert text.count('Prompt cache (Explore [') == 1
         assert 'reused 2,000 of ~10,000 previously cached tokens (anthropic/claude-sonnet-4-5).' in text
-        # Footer shows the latest sub-agent cache drop label.
-        assert shell.status.cache_notice == 'sub-agent cache drop 2k/10k'
+        # Footer shows the latest sub-agent cache drop label via `coder`'s status segment.
         assert 'sub-agent cache drop 2k/10k' in shell.status.text()
     finally:
         shell.session.delegations = None
         await shell.close('exit')
 
 
-async def test_background_subagent_cache_bust_prints_and_releases_held_start_row() -> None:
-    """Between turns (`sink=None`), a background task's cache bust updates the footer and prints after any held start row."""
+async def test_background_subagent_render_task_prints_and_releases_held_start_row() -> None:
+    """Between turns (`render_sink=None`), `Plugin.render_task` updates the footer segment and prints after any held start row."""
     output = io.StringIO()
     console = Console(file=output, force_terminal=False, width=200)
-    notices: list[str] = []
-    tasks = Tasks(console=console, conversation_id=lambda: 'conv-1', on_cache_bust=notices.append)
+    coder = CoderPlugin[None].from_host(PluginHost[None](name='coder', console=console, settings={}))
+    (segment,) = coder.get_status_segments()
+    tasks = Tasks(console=console, conversation_id=lambda: 'conv-1', render_task=coder.render_task)
     record = DelegationTask(
         id='abcd1234efgh',
         conversation_id='conv-1',
@@ -536,7 +592,7 @@ async def test_background_subagent_cache_bust_prints_and_releases_held_start_row
     await tasks.deliver(DelegationTaskEvent(task=record, event=started))
     assert output.getvalue() == '', 'start row waits for model name until another lifecycle event arrives'
     await tasks.deliver(DelegationTaskEvent(task=record, event=bust))
-    assert notices == ['sub-agent cache miss 0/20k']
+    assert segment() == 'sub-agent cache miss 0/20k'
     lines = [line for line in output.getvalue().splitlines() if line.strip()]
     assert len(lines) == 2
     assert 'Explore [abcd1234] scan files' in lines[0]
@@ -544,45 +600,57 @@ async def test_background_subagent_cache_bust_prints_and_releases_held_start_row
         lines[1]
         == 'Prompt cache (Explore [abcd1234]): request 2 reused 0 of ~20,000 previously cached tokens (anthropic/claude-sonnet-4-5).'
     )
-    # A main-run CacheBustDetectedEvent not tracked by `Tasks` returns None from `row`.
-    assert tasks.row(bust) is None
-    # Delivering without an `on_cache_bust` callback still prints the transcript note cleanly.
-    tasks.on_cache_bust = None
-    await tasks.deliver(DelegationTaskEvent(task=record, event=bust))
-    assert len(notices) == 1
 
 
-async def test_rewind_clears_previous_cache_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class _FakeEditor:
-        @asynccontextmanager
-        async def suspended(self) -> AsyncGenerator[None]:
-            yield
+async def test_plugin_loader_render_task_consults_plugins_in_load_order(tmp_path: Path) -> None:
+    """`Plugin.render_task` counts as a renderer in `LoadedPlugin.summary` and returns the first non-None match."""
 
-    responses = [ModelResponse(parts=[TextPart('ok')], usage=_usage(write=10_000), provider_name='anthropic')]
-    shell, _ = await _shell(tmp_path, responses)
-    try:
-        await shell.run_turn(TurnStart(text='first'))
-        shell.status.cache_notice = 'cache miss 0/10k'
+    class Silent(Plugin[NoSettings, None]):
+        def render_task(self, event: TaskProgress) -> RenderableType | None:
+            del event
+            return None
 
-        async def cancel_rewind(session: object, editor: object) -> str:
-            return 'No changes.'
+    class Label(Plugin[NoSettings, None]):
+        def render_task(self, event: TaskProgress) -> RenderableType | None:
+            return f'task:{event.task.agent}'
 
-        monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.rewind', cancel_rewind)
-        shell.editor = _FakeEditor()  # type: ignore[assignment]
-        await shell._rewind()  # pyright: ignore[reportPrivateUsage]
-        assert shell.status.cache_notice == 'cache miss 0/10k'
+    host = PluginHost[None](name='label', console=Console(file=io.StringIO()), settings={})
+    loaded = collect(Label.from_host(host))
+    assert loaded.plugin.has_render_task is True
+    assert loaded.summary() == '1 renderer'
 
-        async def apply_rewind(session: Conversation, editor: object) -> str:
-            await session.commit_messages([])
-            return 'Conversation rewound.'
+    base = Plugin[NoSettings, None](host, NoSettings())
+    assert base.has_render_task is False
+    task = TaskInfo(
+        id='t1',
+        parent_id=None,
+        agent='Explore',
+        model=None,
+        prompt='go',
+        status='running',
+        outcome=None,
+        started_at=datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
+        finished_at=None,
+        background=False,
+        resumable=False,
+        activity='working',
+        usage=RunUsage(),
+    )
+    progress = TaskProgress(task=task, event=None)
+    assert base.render_task(progress) is None
 
-        monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.rewind', apply_rewind)
-        await shell._rewind()  # pyright: ignore[reportPrivateUsage]
-        assert shell.status.cache_notice == ''
-    finally:
-        shell.editor = None
-        await shell.close('exit')
-
-
-def test_default_settings_include_cache_footer_field() -> None:
-    assert 'cache' in Settings().footer_fields
+    store = SettingsStore(tmp_path / 'plugins.db')
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+    )
+    assert loader.has_task_renderers() is False
+    assert loader.render_task(progress) is None
+    loader._loaded['a'] = collect(Silent.from_host(host))  # pyright: ignore[reportPrivateUsage]
+    loader._loaded['b'] = loaded  # pyright: ignore[reportPrivateUsage]
+    assert loader.has_task_renderers() is True
+    assert loader.render_task(progress) == 'task:Explore'
+    loader._loaded.pop('b')  # pyright: ignore[reportPrivateUsage]
+    assert loader.render_task(progress) is None

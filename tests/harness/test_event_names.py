@@ -97,6 +97,7 @@ def test_derived_kinds_are_unchanged() -> None:
         sub_agents.TaskProgressEvent: 'sub_agents.task_progress',
         sub_agents.TaskStartedEvent: 'sub_agents.task_started',
         warn_on_cache_busts.CacheBustDetectedEvent: 'warn_on_cache_busts.cache_bust_detected',
+        warn_on_cache_busts.CacheNotEnabledEvent: 'warn_on_cache_busts.cache_not_enabled',
     }
     assert {event_type: event_type.kind for event_type in kinds} == kinds
     assert step_persistence.SnapshotSavedEvent.kind == f'{step_persistence.STEP_PERSISTENCE_EVENTS}.snapshot_saved'

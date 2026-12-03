@@ -43,3 +43,20 @@ class CacheBustDetectedEvent(CapabilityEvent, namespace=WARN_ON_CACHE_BUSTS_EVEN
 
     model_name: str | None = None
     """Model that served the collapsing response, when reported."""
+
+
+@dataclass(kw_only=True)
+class CacheNotEnabledEvent(CapabilityEvent, namespace=WARN_ON_CACHE_BUSTS_EVENTS):
+    """A request long enough to cache went to a model whose prompt caching was not configured."""
+
+    step: int
+    """1-based model request number within the run."""
+
+    input_tokens: int
+    """Input tokens sent uncached on the request."""
+
+    provider_name: str | None = None
+    """Provider that served the request, when reported."""
+
+    model_name: str | None = None
+    """Model that served the request, when reported."""

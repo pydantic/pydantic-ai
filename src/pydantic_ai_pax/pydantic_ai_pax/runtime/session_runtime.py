@@ -42,7 +42,6 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
-from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
@@ -144,7 +143,6 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.cache_notice import cache_footer_label
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
@@ -1099,7 +1097,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             send_input=self.send_input,
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
-            on_cache_bust=self._set_cache_notice,
+            render_task=self.loader.render_task,
+            has_task_renderers=self.loader.has_task_renderers,
         )
         self.status.subagent = self.tasks.focused
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
@@ -1122,9 +1121,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def refresh_cost(self) -> None:
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
-
-    def _set_cache_notice(self, notice: str) -> None:
-        self.status.cache_notice = notice
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
@@ -1601,14 +1597,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         assert self.editor is not None
         with self._handling_input():
             async with self.forks.busy(), self._released():
-                before = len(self.session.messages)
                 try:
                     notice = await rewind(self.session, self.editor)
                 except Exception as exc:  # noqa: BLE001 -- a failed save must not end the shell.
                     self.console.print(f'Rewind failed: {exc}', style=theme.color(theme.WARNING), markup=False)
                 else:
-                    if len(self.session.messages) != before:
-                        self.status.cache_notice = ''
                     self.status.restore_text_age(self.session.messages, keep_live=False)
                     self.console.print(notice, markup=False)
 
@@ -1788,7 +1781,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _turn(self, text: str | None, images: Sequence[BinaryContent] = ()) -> bool:
         """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`."""
         automated = text is None
-        start = TurnStart(text=text or '')
+        start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None
 
         async def run_turn() -> None:
@@ -2083,28 +2076,25 @@ async def _run_prompt(
     status.streamed_chars = 0
     status.output_tokens = None
     status.activity = 'waiting'
-    if text is not None:
-        status.cache_notice = ''
 
     render_lock = Lock()
 
     async def observe(event: AgentStreamEvent) -> None:
         async with render_lock:
             status.observe(event)
-            if isinstance(event, CacheBustDetectedEvent):
-                status.cache_notice = cache_footer_label(event)
-            await renderer.on_stream_event(event)
-
-    async def observe_task(event: AgentStreamEvent) -> None:
-        async with render_lock:
             await renderer.on_stream_event(event)
 
     async def echo_steering(text: str) -> None:
         async with render_lock:
             await renderer.echo_prompt(text)
 
+    async def render_task_output(renderable: RenderableType) -> None:
+        async with render_lock:
+            await renderer.print_renderable(renderable)
+
     if tasks is not None:
-        tasks.sink = observe_task
+        tasks.sink = observe
+        tasks.render_sink = render_task_output
 
     session.on_stream_event = _run_events(observe, tasks)
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
@@ -2148,5 +2138,6 @@ async def _run_prompt(
         finally:
             if tasks is not None:
                 tasks.sink = None
+                tasks.render_sink = None
             status.activity = 'ready'
             await renderer.finish()
