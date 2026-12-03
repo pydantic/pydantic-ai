@@ -230,12 +230,11 @@ a repository cannot trust itself. A stdio server whose `command` is a relative
 path (such as `./scripts/mcp-server`) resolves against the folder holding
 `.mcp.json` or `.clai`, while its `cwd` stays relative to the session's folder;
 trust covers the project MCP file's bytes, not the programs it invokes. A
-symlinked project file or `.clai` folder is
-never trusted, so a repository cannot point at a file you trusted elsewhere.
-`/mcp stop` on a project server lasts for the
-session; edit the project file to change it permanently. When a name exists in
-more than one place, your own server wins, then plugin settings, then
-`.clai/mcp_servers.json`, then `.mcp.json`.
+symlinked project file or `.clai` folder is never trusted, so a repository
+cannot point at a file you trusted elsewhere. `/mcp stop` on a project server
+lasts for the session; edit the project file to change it permanently. When a
+name exists in more than one place, your own server wins, then plugin settings,
+then `.clai/mcp_servers.json`, then `.mcp.json`.
 
 ### Plugin settings and gaps
 

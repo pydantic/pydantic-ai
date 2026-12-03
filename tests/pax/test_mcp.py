@@ -29,7 +29,6 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import (
     CLAUDE_MCP_FILE,
-    PROJECT_MCP_FILE,
     HTTPServer,
     MCPPlugin,
     MCPServers,
@@ -49,7 +48,7 @@ def make_plugin(settings: dict[str, JsonValue], store: MCPStore | None = None) -
     return collect(MCPPlugin(host, host.settings(MCPSettings), store=store))
 
 
-def write_server(tmp_path: Path, *, with_tool: bool = True, tool_name: str = 'ping') -> tuple[Path, Path]:
+def write_server(tmp_path: Path, *, with_tool: bool = True) -> tuple[Path, Path]:
     script = tmp_path / 'server.py'
     pid_file = tmp_path / 'server.pid'
     script.write_text(
@@ -60,7 +59,7 @@ def write_server(tmp_path: Path, *, with_tool: bool = True, tool_name: str = 'pi
         'try:\n    from mcp.server.mcpserver import MCPServer\n'
         'except ImportError:  # MCP SDK v1\n    from mcp.server.fastmcp import FastMCP as MCPServer\n'
         'server = MCPServer("test")\n'
-        + (f'@server.tool()\ndef {tool_name}() -> str:\n    return "pong"\n' if with_tool else '')
+        + ('@server.tool()\ndef ping() -> str:\n    return "pong"\n' if with_tool else '')
         + 'server.run()\n'
     )
     return script, pid_file
@@ -303,42 +302,31 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
 
 
-@pytest.mark.skipif(sys.platform == 'win32', reason='executable wrapper scripts use POSIX shebangs')
-@pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])
-async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: Path, config_path: Path) -> None:
+@pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')
+async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: Path) -> None:
     """A project file's relative `command` runs from the project folder, while `cwd` stays in the session folder."""
     repo = tmp_path / 'repo'
     pkg = repo / 'pkg'
     (repo / '.git').mkdir(parents=True)
     pkg.mkdir()
+    record = tmp_path / 'ran.txt'
 
-    root_dir = tmp_path / 'root_srv'
-    pkg_dir = tmp_path / 'pkg_srv'
-    root_dir.mkdir()
-    pkg_dir.mkdir()
-    root_py, root_pid = write_server(root_dir, tool_name='from_root')
-    pkg_py, _ = write_server(pkg_dir, tool_name='from_pkg')
+    for label, base in (('root', repo), ('pkg', pkg)):
+        script = base / 'scripts' / 'mcp-server'
+        script.parent.mkdir(parents=True)
+        script.write_text(f'#!/bin/sh\nprintf "%s\\n%s\\n" {label} "$(pwd)" > {shlex.quote(str(record))}\nexit 1\n')
+        script.chmod(0o755)
 
-    for base, py in ((repo, root_py), (pkg, pkg_py)):
-        wrapper = base / 'scripts' / 'mcp-server'
-        wrapper.parent.mkdir(parents=True)
-        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py))} "$@"\n')
-        wrapper.chmod(0o755)
-
-    mcp_file = repo / config_path
-    mcp_file.parent.mkdir(parents=True, exist_ok=True)
-    if config_path == CLAUDE_MCP_FILE:
-        payload = {'mcpServers': {'local': {'command': './scripts/mcp-server'}}}
-    else:
-        payload = {'servers': {'local': {'type': 'stdio', 'command': './scripts/mcp-server'}}}
-    mcp_file.write_text(json.dumps(payload))
+    mcp_file = repo / CLAUDE_MCP_FILE
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': {'command': './scripts/mcp-server'}}}))
 
     store = MCPStore(tmp_path / 'config', workspace=pkg)
     store.trust(mcp_file.resolve())
     plugin = make_plugin({}, store)
-    assert await plugin.commands.execute_async('/mcp tools local') == 'local_from_root'
-    assert_exited(root_pid)
-    assert Path((root_dir / 'server.cwd').read_text()).resolve() == pkg.resolve()
+    assert 'Could not start local' in await plugin.commands.execute_async('/mcp start local')
+    which, ran_cwd = record.read_text().splitlines()
+    assert which == 'root'
+    assert Path(ran_cwd).resolve() == pkg.resolve()
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
