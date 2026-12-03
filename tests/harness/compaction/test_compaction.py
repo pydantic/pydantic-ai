@@ -11,7 +11,7 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -1297,11 +1297,21 @@ class TestCompaction:
                 id='summary-settings-override',
             ),
             pytest.param(
+                ModelSettings(max_tokens=1_000),
+                ModelSettings(max_tokens=256, extra_body={'store': False}),
+                ModelSettings(max_tokens=1_000, extra_body={'store': False}),
+                id='summary-max-tokens-override',
+            ),
+            pytest.param(
                 None,
-                ModelSettings(
-                    tool_choice=ToolOrOutput(function_tools=['lookup']),
-                    parallel_tool_calls=False,
-                    extra_body={'store': False},
+                cast(
+                    ModelSettings,
+                    {
+                        'tool_choice': ToolOrOutput(function_tools=['lookup']),
+                        'parallel_tool_calls': False,
+                        'openai_native_tools': [{'type': 'web_search'}],
+                        'extra_body': {'store': False},
+                    },
                 ),
                 ModelSettings(extra_body={'store': False}),
                 id='leaves-out-tool-settings',
@@ -1310,12 +1320,59 @@ class TestCompaction:
                 None,
                 ModelSettings(tool_choice='none', extra_body={'store': False}),
                 ModelSettings(tool_choice='none', extra_body={'store': False}),
-                id='keeps-tools-off',
+                id='keeps-tools-off-none',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice=[], extra_body={'store': False}),
+                ModelSettings(tool_choice='none', extra_body={'store': False}),
+                id='keeps-tools-off-empty-list',
+            ),
+            pytest.param(
+                None,
+                cast(
+                    ModelSettings,
+                    {
+                        'tool_choice': ToolOrOutput(function_tools=[]),
+                        'openai_native_tools': [{'type': 'web_search'}],
+                        'extra_body': {'store': False},
+                    },
+                ),
+                ModelSettings(tool_choice='none', extra_body={'store': False}),
+                id='keeps-tools-off-empty-tool-or-output',
+            ),
+            pytest.param(
+                None,
+                cast(
+                    ModelSettings,
+                    {
+                        'openai_store': False,
+                        'openai_conversation_id': 'conv_123',
+                        'openai_previous_response_id': 'resp_123',
+                        'xai_previous_response_id': 'xai_123',
+                        'anthropic_previous_message_id': 'auto',
+                        'google_cached_content': 'cachedContents/1',
+                    },
+                ),
+                cast(ModelSettings, {'openai_store': False}),
+                id='leaves-out-conversation-state',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(max_tokens=256, stop_sequences=['END'], extra_body={'store': False}),
+                ModelSettings(extra_body={'store': False}),
+                id='leaves-out-output-limits',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(max_tokens=256),
+                None,
+                id='all-settings-stripped',
             ),
         ],
     )
     async def test_summary_on_the_run_model_inherits_run_model_settings(
-        self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings
+        self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings | None
     ):
         """A data-handling setting like a storage opt-out reaches the summary request, not just the run's own."""
         model, observed_settings = _settings_recorder()
@@ -1326,7 +1383,15 @@ class TestCompaction:
         comp = SummarizingCompaction(max_messages=2, keep_messages=1, model_settings=summary_settings)
         agent = Agent(model, tools=[lookup], capabilities=[comp])
 
-        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+        # `Agent` rejects a static list `tool_choice`, so a run reaches compaction with `[]` via a callable layer.
+        def _dynamic_settings(_ctx: RunContext[object]) -> ModelSettings:
+            return run_settings
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=_dynamic_settings if isinstance(run_settings.get('tool_choice'), list) else run_settings,
+        )
 
         assert observed_settings == [expected, run_settings]
 

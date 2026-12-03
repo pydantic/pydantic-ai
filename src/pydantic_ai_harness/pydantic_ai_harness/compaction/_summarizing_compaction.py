@@ -52,7 +52,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
-from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
@@ -104,6 +104,7 @@ from pydantic_ai_harness.compaction._summary import (
 if TYPE_CHECKING:
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
+    from pydantic_ai.realtime import RealtimeModelSettings
 
 _DEFAULT_SUMMARY_PROMPT = """\
 You are a context summarization assistant.  The conversation below will be replaced by \
@@ -700,8 +701,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     These merge over defaults carried by `model`, allowing the summary call to use a
     policy that differs from the running agent without mutating the model. When `model` is
-    `None`, they also merge over the settings of the request being compacted, which the
-    summary call inherits so that a setting like `openai_store=False` applies to it too.
+    `None`, they also merge over the settings of the request being compacted (excluding
+    run-only settings such as `max_tokens`, `stop_sequences`, server-side conversation IDs,
+    and tools), so that a setting like `openai_store=False` applies to the summary call too.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -1172,6 +1174,55 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         return await write_summary(self, messages, ctx, previous_summary=previous_summary)
 
 
+# Run settings that bind a request to the outer conversation, shape its reply length/format,
+# or configure tools — none of which belong on a standalone text summary call.
+_NON_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+    {
+        # Output length/format limits belong to the run's reply, not the summary.
+        'max_tokens',
+        'stop_sequences',
+        'openai_prediction',
+        'google_interactions_response_format',
+        'google_interactions_generation_config',
+        # Server-side conversation state and caches belong to the outer run.
+        'openai_conversation_id',
+        'openai_previous_response_id',
+        'xai_previous_response_id',
+        'anthropic_previous_message_id',
+        'anthropic_container',
+        'anthropic_task_budget',
+        'anthropic_context_management',
+        'openai_context_management',
+        'google_cached_content',
+        # The summary agent has no outer tools (`tool_choice` is handled separately below).
+        'parallel_tool_calls',
+        'openai_native_tools',
+        'google_interactions_native_tools',
+    }
+)
+
+
+def _is_tools_off_choice(tool_choice: object) -> bool:
+    return tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools)
+
+
+def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
+    """Copy the run's settings for a summary written with the run's model, dropping run-only settings."""
+    if not ctx_settings:
+        return None
+    # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
+    raw = cast('dict[str, Any]', ctx_settings)
+    inherited: dict[str, Any] = {
+        k: v for k, v in raw.items() if k not in _NON_INHERITED_SUMMARY_SETTINGS and k != 'tool_choice'
+    }
+    # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
+    # Normalize any tools-off choice to `'none'` (static `[]` is rejected by `Agent._prepare_run`), so native tools
+    # configured on `model.settings` stay off too.
+    if _is_tools_off_choice(raw.get('tool_choice')):
+        inherited['tool_choice'] = 'none'
+    return cast('ModelSettings', inherited) or None
+
+
 async def write_summary(
     summarizer: SummarizingCompaction[AgentDepsT],
     messages: list[ModelMessage],
@@ -1210,15 +1261,7 @@ async def write_summary(
             'to a language model to summarize with.'
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
-    inherited_settings: ModelSettings | None = None
-    if summarizer.model is None and ctx.model_settings:
-        # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
-        inherited_settings = copy.copy(cast('ModelSettings', ctx.model_settings))
-        # The summary agent has no function tools, so a `tool_choice` naming the run's tools would fail its request.
-        # One that turns tools off stays, so inherited native tools like `openai_native_tools` stay off too.
-        if inherited_settings.get('tool_choice') not in ('none', []):
-            inherited_settings.pop('tool_choice', None)
-        inherited_settings.pop('parallel_tool_calls', None)
+    inherited_settings = _inherit_run_model_settings(ctx.model_settings) if summarizer.model is None else None
     model_settings = merge_model_settings(inherited_settings, summarizer.model_settings)
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
@@ -1234,7 +1277,7 @@ async def write_summary(
     )
     requests = _SummaryRequests(
         summarizer,
-        _summary_input_budget(summarizer, model, model_settings),
+        _summary_input_budget(summarizer, model),
         messages,
         skip_previous_summary=previous_summary is not None,
     )
@@ -1279,21 +1322,19 @@ def record_summary_calls(written: WrittenSummary | str) -> None:
 
 
 def _summary_input_budget(
-    summarizer: SummarizingCompaction[AgentDepsT],
-    model: Model | AbstractModel | str,
-    model_settings: ModelSettings | None,
+    summarizer: SummarizingCompaction[AgentDepsT], model: Model | AbstractModel | str
 ) -> int | None:
     """The tokens a summary request's prompt can take in the summarizer's context window, or `None` when it isn't known.
 
     The window is the summarizer model's own (its profile's, else the pricing registry's). What's left for the
-    summary is the summary request's `max_tokens` setting, else 8,192 tokens or a quarter of the window, whichever is
+    summary is the summarizer's `max_tokens` setting, else 8,192 tokens or a quarter of the window, whichever is
     smaller. The instructions are sent with every request, so they're taken off too.
     """
     default_reserve = 8_192
     window = resolve_context_window(model)
     if window is None:
         return None
-    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, model_settings)
+    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, summarizer.model_settings)
     reserve = (settings or {}).get('max_tokens') or min(default_reserve, window // 4)
     return window - reserve - estimate_text_tokens(summarizer.instructions, summarizer.tokenizer)
 
