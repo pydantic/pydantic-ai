@@ -308,6 +308,16 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
             return response
+        if (
+            request_context.streaming
+            and ctx.in_durable_context
+            and (durability := ctx._durability) is not None  # pyright: ignore[reportPrivateUsage]
+            and not await durability._model_fallback_judges_streamed_responses()  # pyright: ignore[reportPrivateUsage]
+        ):
+            # A durable run recorded while streamed responses were accepted as is replays that way.
+            self._chain.rejected_responses.pop()
+            self._chain.warn_if_streamed_responses_unjudged()
+            return response
         # The core records a rejected response's tokens and cost before the next attempt, so a
         # rejected generation is still paid for in `RunUsage` even though it never enters history,
         # and records the attempt on the response that answers, as `FallbackModel` does.

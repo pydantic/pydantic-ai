@@ -148,7 +148,12 @@ pytest.importorskip('dbos')
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 from dbos._core import DEFAULT_STEP_OPTIONS
-from dbos._error import DBOSAwaitedWorkflowCancelledError, DBOSMaxStepRetriesExceeded, DBOSPatchNondeterminismError
+from dbos._error import (
+    DBOSAwaitedWorkflowCancelledError,
+    DBOSMaxStepRetriesExceeded,
+    DBOSPatchNondeterminismError,
+    DBOSUnexpectedStepError,
+)
 
 from pydantic_ai.durable_exec._toolset import unwrap_recorded_tool_call_result, wrap_tool_call_result
 from pydantic_ai.durable_exec.dbos import (
@@ -1205,11 +1210,134 @@ async def test_dbos_streamed_response_rejected_for_another_attempt_is_reported_b
     assert steps == snapshot(
         [
             'reattempt_stream_agent__model.request_stream',
+            'DBOS.patch-pydantic_ai:model_fallback_judges_streamed_responses',
             'DBOS.patch-pydantic_ai:rejected_event_dispatch',
             'reattempt_stream_agent__event_stream_handler',
             'reattempt_stream_agent__model.request_stream',
         ]
     )
+
+
+UNJUDGED_STREAMED_RESPONSE_WARNING = '`ModelFallback` response handlers in `fallback_on` are not applied'
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker falls back from a streamed response `ModelFallback` rejected.
+
+    A workflow recorded while `ModelFallback` accepted streamed responses as is has one model step, so the code
+    after the upgrade must accept the response too, with the warning it gave then. Faking `DBOS.patch_async` stands
+    in for the code before the upgrade, which never called it, and for a probe another step interrupted, which
+    records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    _rejection_events.clear()
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def run_reattempt_workflow() -> tuple[str, list[str]]:
+        result = await reattempt_stream_agent.run('When does the store open?')
+        return result.output, [attempt.model_name or '' for attempt in result.response.failed_attempts or []]
+
+    warns = nullcontext() if patch == 'patched' else pytest.warns(UserWarning, match=UNJUDGED_STREAMED_RESPONSE_WARNING)
+    with SetWorkflowID(workflow_id), warns:
+        output = await run_reattempt_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert output == (ANSWER, ['announcing'])
+        assert steps == snapshot(
+            [
+                'reattempt_stream_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:model_fallback_judges_streamed_responses',
+                'DBOS.patch-pydantic_ai:rejected_event_dispatch',
+                'reattempt_stream_agent__event_stream_handler',
+                'reattempt_stream_agent__model.request_stream',
+            ]
+        )
+    else:
+        assert output == (ANNOUNCEMENT, [])
+        assert steps == snapshot(['reattempt_stream_agent__model.request_stream'])
+        assert 'model_response_rejected' not in [event.event_kind for event in _rejection_events]
+
+
+_reattempt_crash_armed = threading.Event()
+
+
+@DBOS.step()
+async def _keep_output(output: str) -> str:
+    """A step after the run, so recovery finds a recorded step where `ModelFallback` would make another attempt."""
+    return output
+
+
+@DBOS.workflow()
+async def _reattempt_then_crash_workflow() -> str:
+    output = await _keep_output((await reattempt_stream_agent.run('When does the store open?')).output)
+    if _reattempt_crash_armed.is_set():
+        _reattempt_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+async def test_dbos_workflow_that_accepted_a_streamed_response_before_the_patch_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow that accepted a streamed response `ModelFallback` would now reject recovers by accepting it again.
+
+    Recovery's `DBOS.patch_async` finds the step recorded after the run where the patched code would make another
+    attempt, so it takes the unpatched branch. Without the gate, that attempt's model step meets the recorded step
+    and recovery fails. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def judging_streamed_responses(self: DBOSDurability[object]) -> bool:
+        return True
+
+    async def start_before_the_patch_and_crash() -> str:
+        workflow_id = f'reattempt-recovery-{uuid.uuid4()}'
+        _reattempt_crash_armed.set()
+        with monkeypatch.context() as before_upgrade:
+            before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+            with (
+                SetWorkflowID(workflow_id),
+                pytest.warns(UserWarning, match=UNJUDGED_STREAMED_RESPONSE_WARNING),
+                pytest.raises(_ProcessCrash),
+            ):
+                await _reattempt_then_crash_workflow()
+        return workflow_id
+
+    gated_id = await start_before_the_patch_and_crash()
+    ungated_id = await start_before_the_patch_and_crash()
+
+    with pytest.warns(UserWarning, match=UNJUDGED_STREAMED_RESPONSE_WARNING):
+        handle = await DBOS.resume_workflow_async(gated_id)
+        assert await handle.get_result() == ANNOUNCEMENT
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(gated_id)] == snapshot(
+        ['reattempt_stream_agent__model.request_stream', '_keep_output']
+    )
+
+    monkeypatch.setattr(DBOSDurability, '_model_fallback_judges_streamed_responses', judging_streamed_responses)
+    handle = await DBOS.resume_workflow_async(ungated_id)
+    with pytest.raises(DBOSUnexpectedStepError):
+        await handle.get_result()
 
 
 async def test_dbos_reports_a_rejection_that_ends_the_run_before_the_error(

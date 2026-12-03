@@ -151,6 +151,11 @@ with extra steps; let it finish on the previous version before upgrading. Withou
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
 
+With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+streamed response the handlers reject now makes another attempt instead of being accepted, which
+adds steps to the run. A task already in flight that streams with such a `ModelFallback` can
+therefore resume with extra steps; let it finish on the previous version before upgrading.
+
 ## Constraints
 
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or

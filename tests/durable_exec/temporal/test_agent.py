@@ -10,7 +10,7 @@ import sys
 import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -140,7 +140,7 @@ try:
     from temporalio.exceptions import ApplicationError, CancelledError as TemporalCancelledError
     from temporalio.testing import ActivityEnvironment
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
-    from temporalio.workflow import ActivityCancellationType, ActivityConfig
+    from temporalio.workflow import ActivityCancellationType, ActivityConfig, NondeterminismError
 
     from pydantic_ai.durable_exec._utils import (
         ResolvedOutputModeResult,
@@ -5031,6 +5031,69 @@ async def test_temporal_streamed_response_rejected_for_another_attempt_is_report
             'agent__durability_reattempt_agent__model_request_stream',
         ]
     )
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_temporal_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker falls back from a streamed response `ModelFallback` rejected.
+
+    A history recorded while `ModelFallback` accepted streamed responses as is schedules one model activity, so
+    replaying it under this code must accept the response too, with the warning it gave then. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it. Replaying
+    that history with the patch forced on schedules the next attempt, which fails replay: the gate is what keeps it
+    replayable. Unsandboxed, so the fake reaches the workflow.
+    """
+    real_patched = workflow.patched
+
+    def before_the_patch(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:model_fallback_judges_streamed_responses' and real_patched(patch_id)
+
+    def judging_streamed_responses(patch_id: str) -> bool:
+        return patch_id == 'pydantic_ai:model_fallback_judges_streamed_responses' or real_patched(patch_id)
+
+    warns = (
+        nullcontext()
+        if patched
+        else pytest.warns(UserWarning, match='`ModelFallback` response handlers in `fallback_on` are not applied')
+    )
+    replayer = Replayer(
+        workflows=[ReattemptDurableAgentWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    )
+    with warns:
+        if not patched:
+            monkeypatch.setattr(workflow, 'patched', before_the_patch)
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[ReattemptDurableAgentWorkflow],
+            plugins=[AgentPlugin(_reattempt_durable_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await client.start_workflow(
+                ReattemptDurableAgentWorkflow.run,
+                args=['When does the store open?'],
+                id=f'{ReattemptDurableAgentWorkflow.__name__}-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )
+            output = await handle.result()
+        monkeypatch.undo()
+        history = await handle.fetch_history()
+        assert (await replayer.replay_workflow(history)).replay_failure is None
+
+    requests = scheduled_activity_types(history).count('agent__durability_reattempt_agent__model_request_stream')
+    if patched:
+        assert output == (ANSWER, ['announcing'])
+        assert requests == 2
+    else:
+        assert output == (ANNOUNCEMENT, [])
+        assert requests == 1
+        monkeypatch.setattr(workflow, 'patched', judging_streamed_responses)
+        replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
 
 
 async def test_temporal_event_stream_handler_rejects_enqueue(client: Client) -> None:

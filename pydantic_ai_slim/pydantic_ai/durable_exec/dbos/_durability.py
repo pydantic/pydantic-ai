@@ -28,6 +28,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
+    MODEL_FALLBACK_STREAMED_JUDGING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
@@ -484,6 +485,14 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 await event_operation.call_reserved(reservation, EventStreamHandlerParams(event, run_context=ctx))
                 return
         await super()._dispatch_event_stream_event(ctx, event)
+
+    async def _model_fallback_judges_streamed_responses(self) -> bool:
+        try:
+            return await DBOS.patch_async(MODEL_FALLBACK_STREAMED_JUDGING_PATCH)
+        except DBOSPatchNondeterminismError:
+            # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe finds
+            # that step at this position, so it takes the same branch.
+            return False
 
     # --- Capability hooks ---
 
