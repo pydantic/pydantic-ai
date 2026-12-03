@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 import threading
@@ -25,8 +26,8 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
-from pydantic_ai_pax import app, chat, cli
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_pax import app, chat, cli, paths
 from pydantic_ai_pax.cli import cli as cli_module, self_update
 from pydantic_ai_pax.cli.cli import relaunch_argv
 from pydantic_ai_pax.cli.self_update import (
@@ -51,10 +52,13 @@ from pydantic_ai_pax.cli.self_update import (
     installed,
     latest,
     powershell,
+    required_extras,
+    tool_build,
     tool_executable,
 )
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import Settings, UpdateChannel
+from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import InstallProgress
@@ -67,6 +71,7 @@ from pydantic_ai_pax.ui.menus.update_menu import ABOUT_MAX_AGE, VERSION, AboutSo
 from tests.pax.dialog_script import Back, Confirm, ScriptedDialogs
 from tests.pax.menu_script import Script, make_context, pick
 from tests.pax.test_app_edges import inputs
+from tests.pax.test_plugin_flag import PROBE
 
 SHA = '4bd401a5539aa96b9b67753092fd7f8b90e4dc8a'
 NEWER = '9e08a34ee0000000000000000000000000000000'
@@ -139,6 +144,85 @@ def test_installed_reads_metadata_and_receipt(
     assert installed() == Installed(version='0.52.0', commit=commit, tool=False)
     (tmp_path / 'uv-receipt.toml').write_text('[tool]\n')
     assert installed().tool
+
+
+@pytest.mark.parametrize(
+    ('environment', 'receipt', 'extras'),
+    [
+        pytest.param(
+            'pydantic-ai-pax',
+            '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq", "e2b"] }, '
+            '{ name = "pydantic-ai-harness", extras = ["exa"] }]\n',
+            ('e2b', 'groq'),
+            id='extras',
+        ),
+        pytest.param(
+            'pydantic-clai2',
+            '[tool]\nrequirements = [{ name = "pydantic-clai2", extras = ["modal"] }]\n',
+            ('modal',),
+            id='legacy',
+        ),
+        pytest.param('pydantic-ai-pax', '[tool]\nrequirements = [{ name = "pydantic-ai-pax" }]\n', (), id='none'),
+        pytest.param('pydantic-ai-pax', '[tool\n', (), id='unreadable'),
+        pytest.param('pydantic-ai-pax', '[tool]\nrequirements = "pydantic-ai-pax"\n', (), id='unexpected'),
+        pytest.param('pydantic-ai-pax', None, (), id='no-receipt'),
+    ],
+)
+def test_installed_reads_extras_from_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, environment: str, receipt: str | None, extras: tuple[str, ...]
+) -> None:
+    """The receipt records the requirement `uv tool install` was given, with its extras, which `/update` keeps."""
+    prefix = tmp_path / environment
+    prefix.mkdir()
+    if receipt is not None:
+        (prefix / 'uv-receipt.toml').write_text(receipt, encoding='utf-8')
+    monkeypatch.setattr(sys, 'prefix', str(prefix))
+    assert installed().extras == extras
+    assert find_update('stable', installed(), '99.0.0') == Update(channel='stable', target='99.0.0', extras=extras)
+
+
+def test_install_commands_keep_extras(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An install with extras is reinstalled with them, and on `main` the overrides keep what they require."""
+    assert Update(channel='stable', target='0.53.0', extras=('e2b', 'groq')).command(uv='uv', overrides=None) == [
+        'uv',
+        'tool',
+        'install',
+        '--force',
+        '--compile-bytecode',
+        'pydantic-ai-pax[e2b,groq]==0.53.0',
+    ]
+    monkeypatch.delenv('CLAI_BLEEDING_URL', raising=False)
+    release = 'https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding'
+    update = Update(channel='main', target=NEWER, extras=('e2b', 'groq', 'local'))
+    overrides = tmp_path / 'overrides.txt'
+    assert update.command(uv='uv', overrides=overrides)[-1] == 'pydantic-ai-pax[e2b,groq,local]'
+    # An override replaces every requirement on its package, extras included, so each names what the extras need.
+    assert update.overrides() == (
+        f'pydantic-ai-pax[e2b,groq,local] @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
+        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
+        f'pydantic-ai-harness[boxlite,coder,e2b,skills,smol] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
+        f'pydantic-ai-slim[anthropic,google,groq,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
+        f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
+    )
+
+
+def test_overrides_skip_packages_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outside its own environment the `pydantic-clai2` shim is not installed, so its requirements add nothing."""
+    requires = metadata.requires
+
+    def installed_only(name: str) -> list[str] | None:
+        if name == 'pydantic-clai2':
+            raise metadata.PackageNotFoundError(name)
+        return requires(name)
+
+    monkeypatch.setattr(self_update.metadata, 'requires', installed_only)
+    assert required_extras({'pydantic-ai-pax': {'groq'}})['pydantic-ai-slim'] == {
+        'anthropic',
+        'google',
+        'groq',
+        'mcp',
+        'openai',
+    }
 
 
 def test_labels() -> None:
@@ -225,7 +309,7 @@ def test_install_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         f'pydantic-ai-pax @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
         f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[coder,skills] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
-        f'pydantic-ai-slim[anthropic,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
+        f'pydantic-ai-slim[anthropic,google,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
     )
     monkeypatch.setenv('CLAI_BLEEDING_URL', 'http://localhost:8000')
@@ -259,7 +343,7 @@ def test_archive_overrides_preserve_declared_extras() -> None:
 
 
 def test_skills_dependency_survives_overrides_from_older_builds() -> None:
-    """An older build's `/update` overrides the harness without its `skills` extra, so CLAI requires PyYAML itself."""
+    """An older build's `/update` overrides the harness without its `skills` extra, so Pax requires PyYAML itself."""
 
     def pyyaml(name: str) -> list[Requirement]:
         return [
@@ -300,7 +384,7 @@ def _updates(
             overrides = Path(command[command.index('--overrides') + 1])
             text = await anyio.to_thread.run_sync(partial(overrides.read_text, encoding='utf-8'))
             assert 'pydantic-ai-harness[coder,skills] @ ' in text
-            assert 'pydantic-ai-slim[anthropic,mcp,openai] @ ' in text
+            assert 'pydantic-ai-slim[anthropic,google,mcp,openai] @ ' in text
         return (codes or [0]).pop(0)
 
     async def locate(uv: str) -> str | None:
@@ -318,6 +402,8 @@ def _updates(
         hand_off=lambda script: pytest.fail('only Windows hands the install off'),
         locate=locate,
         others=AsyncMock(return_value=[]),
+        on_disk=lambda: current,
+        tool=AsyncMock(return_value=None),
     )
     return updates, ran
 
@@ -361,7 +447,7 @@ def test_segment_ignores_a_result_for_another_channel() -> None:
 
 async def test_command_installs_and_restarts() -> None:
     updates, ran = _updates(['main'])
-    assert await updates.command([]) == 'Updated CLAI to 9e08a34ee (main). Restarting...'
+    assert await updates.command([]) == 'Updated Pax to 9e08a34ee (main). Restarting...'
     assert updates.restart_required
     assert updates.relaunch == '/tools/pax'
     [command] = ran
@@ -372,7 +458,7 @@ async def test_command_installs_and_restarts() -> None:
 
 async def test_command_reports_current_failure_and_manual_installs() -> None:
     current, ran = _updates(['main'], fetch=lambda channel: SHA)
-    assert await current.command([]) == 'CLAI 4bd401a55 is the newest on the main channel.'
+    assert await current.command([]) == 'Pax 4bd401a55 is the newest on the main channel.'
     failed, _ = _updates(['stable'], codes=[2])
     assert await failed.command([]) == 'uv exited with status 2; see its output above.'
     assert not failed.restart_required
@@ -380,12 +466,12 @@ async def test_command_reports_current_failure_and_manual_installs() -> None:
     assert (await no_uv.command([])).endswith(
         'To update by hand, run:\nuv tool install --force --compile-bytecode pydantic-ai-pax==0.53.0'
     )
-    # A source checkout installs too, as a `uv tool` CLAI.
+    # A source checkout installs too, as a `uv tool` Pax.
     source, installs = _updates(['main'], current=Installed(version='0.52.0'))
-    assert await source.command([]) == 'Updated CLAI to 9e08a34ee (main). Restarting...'
+    assert await source.command([]) == 'Updated Pax to 9e08a34ee (main). Restarting...'
     assert len(installs) == 1
     lost, _ = _updates(['stable'], executable=None)
-    assert await lost.command([]) == 'Updated CLAI to 0.53.0 (stable). Exiting; start pax again to use it.'
+    assert await lost.command([]) == 'Updated Pax to 0.53.0 (stable). Exiting; start pax again to use it.'
     assert lost.restart_required
     assert lost.relaunch is None
     manual, _ = _updates(['main'], uv=None)
@@ -399,7 +485,7 @@ async def test_command_reports_current_failure_and_manual_installs() -> None:
     overrides.unlink()
     assert ran == []
     assert (current.failed, failed.failed, no_uv.failed, manual.failed, lost.failed) == (False, True, True, True, False)
-    assert await current.command(['now']) == 'CLAI 4bd401a55 is the newest on the main channel.'
+    assert await current.command(['now']) == 'Pax 4bd401a55 is the newest on the main channel.'
     with pytest.raises(ValueError, match='Usage: /update opens the update menu; /update now installs'):
         await current.command(['later'])
 
@@ -442,7 +528,7 @@ async def test_command_reports_its_progress() -> None:
     restarted.capture = lambda: True
     served = WebHandoff(port=4321, token=WEB_TOKEN)
     restarted.serving = lambda: served
-    assert await restarted.command([]) == 'Updated CLAI to 0.53.0 (stable). Restarting...'
+    assert await restarted.command([]) == 'Updated Pax to 0.53.0 (stable). Restarting...'
     assert restarted.web == served, 'the new build serves the page again'
     assert heard == [
         InstallProgress(stage='installing', target='0.53.0'),
@@ -539,13 +625,73 @@ async def test_command_refuses_while_other_processes_run_from_the_install(tmp_pa
         assert not (running / '4242-0a1b2c3d.lock').exists(), 'the check removes files nobody holds'
     # Once the siblings have exited, the kernel has released their locks and the install goes ahead.
     updated, ran = updates()
-    assert await updated.command([]) == 'Updated CLAI to 9e08a34ee (main). Exiting; start pax again to use it.'
+    assert await updated.command([]) == 'Updated Pax to 9e08a34ee (main). Exiting; start pax again to use it.'
     assert len(ran) == 1
     assert sorted(path.name for path in running.iterdir()) == ['1.lock', Path(held.name).with_suffix('.lock').name]
     held.close()
     # uv cannot say where its tools live: nothing to check.
     uv.write_text('#!/bin/sh\nexit 2\n')
     assert await self_update.sibling_processes(str(uv)) == []
+
+
+async def test_command_refuses_once_another_process_replaced_the_install() -> None:
+    """A Pax another process updated under it runs code the files no longer match: an update would import the new
+    files' modules into the old build, so it says to restart instead of failing on an import halfway.
+    """
+    newer = Installed(version='0.53.0', tool=True)
+    replaced, ran = _updates(['main'], fetch=lambda channel: pytest.fail('a replaced install checks nothing'))
+    replaced.on_disk = lambda: newer
+    refusal = (
+        'Not updating: another process installed Pax 0.53.0 in place of the 4bd401a55 this one runs, '
+        'so this one cannot update or restart itself. Quit, then run {} to use it.'
+    )
+    assert await replaced.command(['now']) == refusal.format('pax')
+    replaced.resume = lambda: 'abc123'
+    assert await replaced.command([]) == refusal.format('pax --resume abc123')
+    assert ran == []
+    assert (replaced.failed, replaced.restart_required) == (True, False)
+    # A source checkout is not a `uv tool` install that another process's update replaces.
+    source, installs = _updates(['main'], current=Installed(version='0.52.0'))
+    source.on_disk = lambda: newer
+    assert await source.command([]) == 'Updated Pax to 9e08a34ee (main). Restarting...'
+    assert len(installs) == 1
+
+
+async def test_a_later_shell_compares_against_the_build_this_process_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The web UI builds a shell per session: one built after another process replaced the install still gets the
+    build in memory as `current`, so its `/update` refuses instead of importing the new files' modules.
+    """
+    old, new = Installed(version='0.52.0', tool=True), Installed(version='0.53.0', tool=True)
+    on_disk = old
+    monkeypatch.setattr(self_update, 'installed', lambda: on_disk)
+    built: list[Installed] = []
+
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
+        built.append(current)
+        return _updates(['stable'])[0]
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+
+    async def shell() -> None:
+        inputs(monkeypatch, ['/exit'])
+        await chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test'),
+            console=Console(file=StringIO()),
+            store=SettingsStore(tmp_path / 'config.db'),
+        )
+
+    self_update.running.cache_clear()
+    try:
+        await shell()
+        on_disk = new
+        await shell()
+    finally:
+        self_update.running.cache_clear()
+    assert built == [old, old]
 
 
 def test_hold_environment_only_in_a_writable_uv_tool_environment(tmp_path: Path) -> None:
@@ -556,7 +702,7 @@ def test_hold_environment_only_in_a_writable_uv_tool_environment(tmp_path: Path)
 
 
 def test_hold_environment_without_a_lock_leaves_nothing_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Where the file system cannot lock, such as some network mounts, CLAI still starts."""
+    """Where the file system cannot lock, such as some network mounts, Pax still starts."""
     import fcntl
 
     def no_lock(file: object, operation: int) -> None:
@@ -634,16 +780,18 @@ async def test_windows_hands_the_install_off_and_exits() -> None:
     updates.hand_off = scripts.append
     message = await updates.command([])
     assert message == (
-        'Installing CLAI 9e08a34ee (main) in a new window once CLAI exits. Exiting; start pax again when it finishes.'
+        'Installing Pax 9e08a34ee (main) in a new window once Pax exits. Exiting; start pax again when it finishes.'
     )
     assert updates.restart_required
     assert ran == []
     [script] = scripts
     assert f'Wait-Process -Id {os.getpid()} ' in script
     assert "& '/bin/uv' 'tool' 'install' '--force' '--compile-bytecode' '--overrides' " in script
-    # The overrides file outlives CLAI; the script removes it after uv reads it.
+    # The overrides file outlives Pax; the script removes it after uv reads it.
     overrides = Path(script.split("Remove-Item -LiteralPath '")[1].split("'")[0])
-    assert overrides.read_text(encoding='utf-8') == Update(channel='main', target=NEWER).overrides()
+    assert overrides.read_text(encoding='utf-8') == await anyio.to_thread.run_sync(
+        Update(channel='main', target=NEWER).overrides
+    )
     assert script.splitlines()[2].endswith(" 'pydantic-ai-pax'")
     overrides.unlink()
 
@@ -659,7 +807,9 @@ async def test_windows_manual_command_is_powershell(channel: UpdateChannel) -> N
         assert printed.startswith("& 'uv' 'tool' 'install' '--force' '--compile-bytecode' '--overrides' ")
         assert printed.endswith(" 'pydantic-ai-pax'")
         overrides = Path(printed.split("'--overrides' '")[1].split("'")[0])
-        assert overrides.read_text(encoding='utf-8') == Update(channel='main', target=NEWER).overrides()
+        assert overrides.read_text(encoding='utf-8') == await anyio.to_thread.run_sync(
+            Update(channel='main', target=NEWER).overrides
+        )
         overrides.unlink()
 
 
@@ -680,21 +830,285 @@ async def test_tool_executable_asks_uv_for_its_bin_directory(tmp_path: Path) -> 
     assert await tool_executable(str(uv)) is None
 
 
-async def test_a_pydantic_clai2_environment_keeps_updating_as_clai2(
+MOVED = (
+    'clai2 is now pax, installed as its own uv tool: start it with pax from now on{}'
+    ' clai2 keeps working until you remove it: once no session uses it, run uv tool uninstall pydantic-clai2.'
+)
+"""What `/update` from a `pydantic-clai2` environment tells the person, with how to resume the conversation."""
+
+
+def _in_environment(monkeypatch: pytest.MonkeyPatch, tools: Path, name: str) -> None:
+    """Run as if from the `uv tool` environment `name` in `tools`, as `sys.prefix` says."""
+    monkeypatch.setattr(sys, 'prefix', str(tools / name))
+
+
+async def test_a_pydantic_clai2_environment_installs_pax_as_its_own_tool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A `uv tool install pydantic-clai2` from before the rename reinstalls the shim, so its `clai2` command stays."""
-    monkeypatch.setattr(sys, 'prefix', str(tmp_path / 'tools' / 'pydantic-clai2'))
-    assert Update(channel='stable', target='0.53.0').command(uv='uv', overrides=None)[-1] == 'pydantic-clai2==0.53.0'
-    assert Update(channel='main', target=NEWER).command(uv='uv', overrides=tmp_path)[-1] == 'pydantic-clai2'
-    assert 'Start clai2 again.' in after_exit_script(['uv'], pid=42, overrides=None)
+    """A `uv tool install pydantic-clai2` from before the rename gets `pydantic-ai-pax` as a tool of its own.
+
+    That is the install a `pydantic-ai-pax` environment runs, byte for byte. It replaces nothing the `clai2`
+    processes running from the old environment use, so only processes running from the Pax environment hold it up.
+    """
+    stable, main = (
+        Update(channel='stable', target='0.53.0', extras=('groq',)),
+        Update(channel='main', target=NEWER, extras=('groq',)),
+    )
+    commands = [stable.command(uv='uv', overrides=None), main.command(uv='uv', overrides=tmp_path)]
+    overrides = await anyio.to_thread.run_sync(main.overrides)
+    assert self_update.moved_notice('abc') is None, 'only a `pydantic-clai2` environment has moved'
+    tools, bin_dir = tmp_path / 'tools', tmp_path / 'bin'
+    bin_dir.mkdir()
+    _in_environment(monkeypatch, tools, 'pydantic-clai2')
+    assert [stable.command(uv='uv', overrides=None), main.command(uv='uv', overrides=tmp_path)] == commands
+    assert await anyio.to_thread.run_sync(main.overrides) == overrides
+    assert commands[0][-1] == 'pydantic-ai-pax[groq]==0.53.0'
+    assert 'Start pax again.' in after_exit_script(['uv'], pid=42, overrides=None)
     uv = tmp_path / 'uv'
-    uv.write_text(f'#!/bin/sh\n[ "$*" = "tool dir --bin" ] && echo {tmp_path}\n')
+    uv.write_text(f'#!/bin/sh\ncase "$*" in "tool dir") echo {tools};; "tool dir --bin") echo {bin_dir};; esac\n')
     uv.chmod(0o755)
-    (tmp_path / 'pax').write_text('')
-    assert await tool_executable(str(uv)) is None, 'the shim environment has no `pax` command'
-    (tmp_path / 'clai2').write_text('')
-    assert await tool_executable(str(uv)) == str(tmp_path / 'clai2')
+    (bin_dir / 'clai2').write_text('')
+    assert await tool_executable(str(uv)) is None, 'the restart needs the `pax` the install wrote'
+    (bin_dir / 'pax').write_text('')
+    assert await tool_executable(str(uv)) == str(bin_dir / 'pax')
+    import fcntl
+
+    legacy, pax = tools / 'pydantic-clai2' / self_update.RUNNING, tools / 'pydantic-ai-pax' / self_update.RUNNING
+    legacy.mkdir(parents=True)
+    with (legacy / '4343-0-a.lock').open('wb') as clai2:
+        fcntl.flock(clai2, fcntl.LOCK_EX)
+        assert await self_update.sibling_processes(str(uv)) == [], 'a running `clai2` keeps its environment'
+        pax.mkdir(parents=True)
+        with (pax / '4545-0-b.lock').open('wb') as sibling:
+            fcntl.flock(sibling, fcntl.LOCK_EX)
+            assert await self_update.sibling_processes(str(uv)) == ['4545']
+
+
+async def test_update_in_a_pydantic_clai2_environment_restarts_as_pax_with_the_same_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The restart resumes the conversation in `pax`, which finds it in the config folder both installs share."""
+    tools = tmp_path / 'tools'
+    _in_environment(monkeypatch, tools, 'pydantic-clai2')
+    # The folder an older `clai2` kept its files in, which the first Pax to look moves to the new name.
+    legacy = Path(os.environ['XDG_CONFIG_HOME']) / 'pydantic-clai2'
+    legacy.mkdir(parents=True)
+    updates, ran = _updates(['main'])
+
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
+        return updates
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+    inputs(monkeypatch, ['hello', '/update now', '/exit'])
+    with pytest.raises(Relaunch) as raised:
+        await chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test', update_channel='main'),
+            console=Console(file=StringIO(), width=200),
+            store=SettingsStore(),
+        )
+    [command] = ran
+    assert command[-1] == 'pydantic-ai-pax'
+    relaunch = raised.value
+    assert (relaunch.executable, relaunch.new_session_id) == ('/tools/pax', None)
+    session_id = relaunch.session_id
+    assert session_id is not None
+
+    async def relaunching(*args: object, **kwargs: object) -> None:
+        raise relaunch
+
+    execs: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(app, 'chat', relaunching)
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append((path, argv))
+
+    monkeypatch.setattr(os, 'execv', execv)
+    monkeypatch.setattr('sys.argv', ['clai2'])
+    capsys.readouterr()
+    await anyio.to_thread.run_sync(cli_module.run)
+    assert execs == [('/tools/pax', ['/tools/pax', '--resume', session_id])]
+    notice = MOVED.format(f'. This conversation continues in it; to reopen it later, run pax --resume {session_id}.')
+    assert capsys.readouterr().out == f'{notice}\n'
+    # The new `pax`, a process of its own, opens the same settings and finds the conversation there.
+    _in_environment(monkeypatch, tools, 'pydantic-ai-pax')
+    paths.pax_dir.cache_clear()
+    store = SettingsStore()
+    assert store.path.parent.name == 'pydantic-ai-pax'
+    assert legacy.resolve() == store.path.parent.resolve(), 'an older `clai2` still finds the same files'
+    saved = await SqliteSessionStore(database=store.path.with_name('sessions.db')).get(conversation_id=session_id)
+    assert saved.messages
+
+
+async def test_an_install_from_a_pydantic_clai2_environment_that_does_not_restart_says_pax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`clai2 --update`, a `pax` uv did not write, and Windows name the new command without restarting into it."""
+    _in_environment(monkeypatch, tmp_path, 'pydantic-clai2')
+    notice = MOVED.format(', and resume a conversation with pax --resume <ID>.')
+    updates, ran = _updates(['stable'], executable=None)
+    assert await updates.command([]) == f'Updated Pax to 0.53.0 (stable). Exiting; start pax again to use it.\n{notice}'
+    assert [command[-1] for command in ran] == ['pydantic-ai-pax==0.53.0']
+    # What holds an install up is a `pax` running from the Pax environment it would replace.
+    refused, _ = _updates(['stable'])
+    refused.others = AsyncMock(return_value=['4545'])
+    assert await refused.command([]) == (
+        'Not updating to 0.53.0: other pax processes run from the install it would replace, '
+        'and would break (PID 4545). Quit them, then update again.'
+    )
+    windows, _ = _updates(['stable'])
+    windows.windows, windows.hand_off = True, Mock()
+    assert await windows.command([]) == (
+        'Installing Pax 0.53.0 (stable) in a new window once Pax exits. '
+        f'Exiting; start pax again when it finishes.\n{notice}'
+    )
+
+
+async def test_a_pydantic_clai2_environment_on_the_newest_version_moves_to_pax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing newer, `/update` still installs what runs, as `pax`: otherwise the last `pydantic-clai2`
+    release would stay on `clai2` for good. Outside a `pydantic-clai2` environment, what runs stays the newest.
+    """
+    context, _ = make_context(tmp_path)
+    stable = Installed(version='0.53.0', tool=True)
+
+    def newest(channel: UpdateChannel) -> tuple[Updates, list[Sequence[str]]]:
+        return _updates(
+            [channel],
+            current=stable if channel == 'stable' else TOOL,
+            fetch=lambda _: '0.53.0' if channel == 'stable' else SHA,
+        )
+
+    for channel in ('stable', 'main'):
+        assert (
+            find_update(channel, stable if channel == 'stable' else TOOL, '0.53.0' if channel == 'stable' else SHA)
+            is None
+        )
+    current, ran = newest('stable')
+    assert current.segment() == ''
+    assert AboutSource(context, current).rows()[0].note == (
+        'pax is already on the latest version 0.53.0 on the stable channel (checked just now).'
+    )
+    assert await current.command([]) == 'Pax 0.53.0 is the newest on the stable channel.'
+    assert ran == []
+    _in_environment(monkeypatch, tmp_path, 'pydantic-clai2')
+    assert find_update('stable', stable, '0.53.0') == Update(channel='stable', target='0.53.0', move=True)
+    assert find_update('main', TOOL, SHA) == Update(channel='main', target=SHA, move=True)
+    assert find_update('stable', Installed(version='0.52.0'), '0.53.0') == Update(channel='stable', target='0.53.0')
+    moving, ran = newest('stable')
+    assert moving.segment() == 'move to pax: /update'
+    assert AboutSource(context, moving).rows()[0].note == (
+        'clai2 is now pax: Update installs 0.53.0, the latest on the stable channel, as pax (checked just now).'
+    )
+    assert await moving.command([]) == 'Moved clai2 to pax 0.53.0 (stable). Restarting...'
+    assert [command[-1] for command in ran] == ['pydantic-ai-pax==0.53.0']
+    # `main` installs the running commit's sdists, through the same overrides.
+    main, ran = newest('main')
+    assert await main.command([]) == 'Moved clai2 to pax 4bd401a55 (main). Restarting...'
+    [command] = ran
+    assert command[-1] == 'pydantic-ai-pax'
+    refused, ran = newest('stable')
+    refused.others = AsyncMock(return_value=['4545'])
+    assert await refused.command([]) == (
+        'Not moving to pax: other pax processes run from the install it would replace, '
+        'and would break (PID 4545). Quit them, then update again.'
+    )
+    by_hand, _ = _updates(['stable'], current=stable, fetch=lambda _: '0.53.0', uv=None)
+    assert await by_hand.command([]) == (
+        'clai2 moves itself to pax only when uv is on PATH. To move it by hand, run:\n'
+        'uv tool install --force --compile-bytecode pydantic-ai-pax==0.53.0'
+    )
+
+
+async def test_a_pydantic_clai2_session_restarts_into_the_pax_another_one_moved_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once one `clai2` session has moved, `/update` in another restarts into that `pax` rather than install it again,
+    which the moved `pax` running from it would refuse. Any other build there is installed over as before.
+    """
+    _in_environment(monkeypatch, tmp_path, 'pydantic-clai2')
+    stable = Installed(version='0.53.0', tool=True)
+    cases: list[tuple[UpdateChannel, Installed, str, str, Installed]] = [
+        ('stable', stable, '0.53.0', '0.53.0', stable),
+        ('main', TOOL, SHA, SHA[:9], TOOL),
+        # An older `clai2`, to which the `pax` another session moved to is an update too.
+        ('stable', Installed(version='0.52.0', tool=True), '0.53.0', '0.53.0', stable),
+        # Extras already present on `pax` (or a superset of them) still restart without reinstalling.
+        (
+            'stable',
+            Installed(version='0.53.0', tool=True, extras=('groq',)),
+            '0.53.0',
+            '0.53.0',
+            Installed(version='0.53.0', tool=True, extras=('e2b', 'groq')),
+        ),
+    ]
+    for channel, current, target, label, there in cases:
+        moved, ran = _updates([channel], current=current, fetch=lambda _, target=target: target)
+        moved.tool = AsyncMock(return_value=there)
+        moved.others = AsyncMock(return_value=['4545'])
+        assert await moved.command([]) == f'pax {label} ({channel}) is installed already. Restarting...'
+        assert (ran, moved.restart_required, moved.relaunch) == ([], True, '/tools/pax')
+    notice = MOVED.format(', and resume a conversation with pax --resume <ID>.')
+    not_restarting, ran = _updates(['stable'], current=stable, fetch=lambda _: '0.53.0', executable=None)
+    not_restarting.tool = AsyncMock(return_value=stable)
+    heard: list[InstallProgress] = []
+
+    async def hear(progress: InstallProgress) -> None:
+        heard.append(progress)
+
+    not_restarting.report = lambda: hear
+    assert await not_restarting.command([]) == (
+        f'pax 0.53.0 (stable) is installed already. Exiting; start pax to use it.\n{notice}'
+    )
+    assert (ran, heard) == ([], [InstallProgress(stage='installed', target='0.53.0')])
+    # On Windows the install is handed off to run after exit, as every update there is, rather than restarting.
+    windows, ran = _updates(['stable'], current=stable, fetch=lambda _: '0.53.0')
+    windows.tool = AsyncMock(return_value=stable)
+    windows.windows = True
+    windows.hand_off = lambda _: None
+    assert (await windows.command([])).startswith('Installing Pax 0.53.0 (stable) in a new window once Pax exits.')
+    assert (ran, windows.relaunch) == ([], None)
+    # A `pax` from another build, from Git on `stable`, or missing an extra is not the one this session would move to.
+    for other in (Installed(version='0.52.0', tool=True), Installed(version='0.53.0', commit=SHA, tool=True)):
+        replaced, ran = _updates(['stable'], current=stable, fetch=lambda _: '0.53.0')
+        replaced.tool = AsyncMock(return_value=other)
+        assert await replaced.command([]) == 'Moved clai2 to pax 0.53.0 (stable). Restarting...'
+        assert [command[-1] for command in ran] == ['pydantic-ai-pax==0.53.0']
+    missing_extra, ran = _updates(
+        ['stable'], current=Installed(version='0.53.0', tool=True, extras=('groq',)), fetch=lambda _: '0.53.0'
+    )
+    missing_extra.tool = AsyncMock(return_value=stable)
+    assert await missing_extra.command([]) == 'Moved clai2 to pax 0.53.0 (stable). Restarting...'
+    assert [command[-1] for command in ran] == ['pydantic-ai-pax[groq]==0.53.0']
+
+
+async def test_tool_build_reads_the_pax_environment_without_running_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = tmp_path / 'tools'
+    legacy = tools / 'pydantic-clai2'
+    legacy.mkdir(parents=True)
+    (legacy / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-clai2", extras = ["modal"] }]\n'
+    )
+    _in_environment(monkeypatch, tools, 'pydantic-clai2')
+    uv = tmp_path / 'uv'
+    uv.write_text(f'#!/bin/sh\n[ "$*" = "tool dir" ] && echo {tools}\n')
+    uv.chmod(0o755)
+    assert await tool_build(str(uv)) is None, 'no `pydantic-ai-pax` environment'
+    environment = tools / 'pydantic-ai-pax'
+    info = environment / 'lib' / 'python3.13' / 'site-packages' / 'pydantic_ai_pax-0.53.0.dev1.dist-info'
+    info.mkdir(parents=True)
+    (info / 'METADATA').write_text('Metadata-Version: 2.1\nName: pydantic-ai-pax\nVersion: 0.53.0.dev1\n')
+    (info / 'direct_url.json').write_text(json.dumps({'url': f'{BLEEDING_URL}/pydantic_ai_pax-{SHA}.tar.gz'}))
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n'
+    )
+    assert await tool_build(str(uv)) == Installed(version='0.53.0.dev1', commit=SHA, tool=True, extras=('groq',))
+    uv.write_text('#!/bin/sh\nexit 2\n')
+    assert await tool_build(str(uv)) is None
 
 
 async def _relaunch_after(
@@ -708,7 +1122,7 @@ async def _relaunch_after(
     if updates is None:
         updates, _ = _updates(['main'])
 
-    def build(*, channel: Callable[[], UpdateChannel]) -> Updates:
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
         return updates
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
@@ -744,12 +1158,12 @@ async def test_shell_relaunches_after_an_install(tmp_path: Path, monkeypatch: py
     assert (reloaded.session_id, reloaded.new_session_id) == (None, '0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f')
     resumed = await _relaunch_after(monkeypatch, tmp_path, ['hello'])
     assert resumed.session_id is not None
-    saved = await SqliteConversationStore(database=tmp_path / 'sessions.db').get(conversation_id=resumed.session_id)
+    saved = await SqliteSessionStore(database=tmp_path / 'sessions.db').get(conversation_id=resumed.session_id)
     assert saved.messages
 
 
 class _NewBuild(MetaPathFinder):
-    """The code uv installed: once it has run, a CLAI module imported for the first time is the new build's."""
+    """The code uv installed: once it has run, a Pax module imported for the first time is the new build's."""
 
     def __init__(self) -> None:
         self.installed = False
@@ -783,9 +1197,59 @@ async def test_restart_imports_nothing_after_the_install(tmp_path: Path, monkeyp
     assert relaunched.web is None
 
 
+@pytest.mark.parametrize('saved', [True, False])
+async def test_update_after_another_process_replaced_the_install_imports_nothing(
+    saved: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process updated the install under this Pax: `/update` says to restart, with the resume command
+    once the conversation is saved, rather than import the web UI's module from the new files and fail on it.
+    """
+    new_build = _NewBuild()
+    new_build.installed = True
+    monkeypatch.setattr(sys, 'meta_path', [new_build, *sys.meta_path])
+    monkeypatch.delitem(sys.modules, 'pydantic_ai_pax.cli.web', raising=False)
+    monkeypatch.delattr(cli, 'web', raising=False)
+    updates, ran = _updates(['main'])
+    updates.on_disk = lambda: Installed(version='0.53.0', tool=True)
+
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
+        return updates
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+    inputs(monkeypatch, [*(['hello'] if saved else []), '/update now', '/exit'])
+    output = StringIO()
+    await chat(
+        Agent(TestModel()),
+        deps=None,
+        settings=Settings(model='test', update_channel='main'),
+        console=Console(file=output, width=400),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    refusal = re.search(
+        r'Not updating: another process installed Pax 0\.53\.0 in place of the 4bd401a55 this one runs, so this one '
+        r'cannot update or restart itself\. Quit, then run pax( --resume (\S+))? to use it\.',
+        output.getvalue(),
+    )
+    assert refusal is not None
+    assert ran == []
+    if not saved:
+        assert refusal[1] is None, 'nothing saved to resume'
+        return
+    conversation = await SqliteSessionStore(database=tmp_path / 'sessions.db').get(conversation_id=refusal[2])
+    assert conversation.messages, 'the command resumes the conversation this Pax saved'
+
+
 def _args(**options: object) -> argparse.Namespace:
     defaults: dict[str, object] = dict(
-        agent=None, model=None, request_limit=None, database=None, web=False, port=None, token_file=None
+        agent=None,
+        model=None,
+        request_limit=None,
+        database=None,
+        web=False,
+        port=None,
+        token_file=None,
+        minimal=False,
+        plugin=[],
     )
     return argparse.Namespace(**(defaults | options))
 
@@ -829,6 +1293,33 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '--resume',
         'abc',
     ]
+    # A `--minimal` launch keeps its plugin restriction, in the terminal and with `--web`.
+    assert relaunch_argv(_args(minimal=True), executable='/b/pax', session_id='s') == [
+        '/b/pax',
+        '--minimal',
+        '--resume',
+        's',
+    ]
+    assert relaunch_argv(_args(minimal=True, web=True), executable='/b/pax', session_id=None) == [
+        '/b/pax',
+        '--web',
+        '--minimal',
+    ]
+    # With `-x`, `--minimal` comes first and the launch's plugins after it, as the new build parses them.
+    assert relaunch_argv(
+        _args(minimal=True, plugin=['scanner']), executable='/b/pax', session_id='s', launch_plugins=['scanner']
+    ) == ['/b/pax', '--minimal', '--plugin', 'scanner', '--resume', 's']
+    # The launch's `-x` plugins still loaded restart too; one dropped since launch (`gone`) stays off.
+    plugins = _args(plugin=['sandbox', 'gone', 'mcp'])
+    assert relaunch_argv(plugins, executable='/b/pax', session_id='s', launch_plugins=['sandbox', 'mcp']) == [
+        '/b/pax',
+        '--plugin',
+        'sandbox',
+        '--plugin',
+        'mcp',
+        '--resume',
+        's',
+    ]
 
 
 def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -850,6 +1341,43 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         ('/b/pax', ['/b/pax', '--model', 'test', '--database', str(tmp_path / 'config.db'), '--resume', 'new'])
     ]
     assert 'CLAI_RELAUNCH_WEB' not in os.environ, 'no web UI to hand over'
+
+
+def test_cli_execs_the_new_build_with_resolved_agent_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative `--agent` spec path is resolved at launch so `/update` finds it from a `--worktree` checkout."""
+    spec = tmp_path / 'agent.yml'
+    spec.write_text('model: test\n', encoding='utf-8')
+    other = tmp_path / 'worktree'
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '--agent', 'agent.yml'])
+
+    async def chat(*args: object, **kwargs: object) -> None:
+        monkeypatch.chdir(other)
+        raise Relaunch(executable='/b/pax', session_id='new')
+
+    execs: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(app, 'chat', chat)
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append((path, argv))
+
+    monkeypatch.setattr(os, 'execv', execv)
+    cli_module.run()
+    assert execs == [
+        (
+            '/b/pax',
+            [
+                '/b/pax',
+                '--agent',
+                str(spec.resolve()),
+                '--database',
+                str((tmp_path / 'config.db').resolve()),
+                '--resume',
+                'new',
+            ],
+        )
+    ]
 
 
 WEB_TOKEN = 'k' * 43
@@ -897,6 +1425,88 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
     assert os.environ['CLAI_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
 
 
+def test_update_restarts_with_the_plugins_still_launched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plugin disabled during the launch stays off after `/update`, as after `/reload`."""
+    updates, _ = _updates(['main'])
+
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
+        return updates
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+    inputs(monkeypatch, ['/plugins disable first', '/update now', '/exit'])
+    real_chat = app.chat
+
+    async def chat(*args: object, store: SettingsStore, launch_plugins: Sequence[str], **kwargs: object) -> None:
+        # The CLI's own session, over plugins that load without a model or network.
+        await real_chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test', update_channel='main'),
+            console=Console(file=StringIO(), width=200),
+            store=store,
+            builtin_plugins=[PROBE.model_copy(update={'id': name}) for name in ('first', 'second')],
+            launch_plugins=launch_plugins,
+        )
+
+    execs: list[list[str]] = []
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append(argv)
+
+    monkeypatch.setattr(app, 'chat', chat)
+    monkeypatch.setattr(os, 'execv', execv)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '-x', 'first', '-x', 'second'])
+    cli_module.run()
+    assert execs == [['/tools/pax', '--plugin', 'second', '--database', str(tmp_path / 'config.db')]]
+
+
+def test_update_keeps_what_a_minimal_launch_let_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plugin enabled during a `--minimal` launch stays loaded after `/update`, as after `/reload`."""
+    updates, _ = _updates(['main'])
+
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
+        return updates
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+    inputs(monkeypatch, ['/plugins enable first', '/update now', '/exit'])
+    real_chat = app.chat
+    seen: list[object] = []
+
+    async def chat(*args: object, store: SettingsStore, only_plugins: frozenset[str] | None, **kwargs: object) -> None:
+        seen.append(only_plugins)
+        if len(seen) > 1:
+            return
+        await real_chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test', update_channel='main'),
+            console=Console(file=StringIO(), width=200),
+            store=store,
+            # `--minimal` names plugins every launch declares; stubs stand in for them.
+            builtin_plugins=[PROBE.model_copy(update={'id': name}) for name in ('first', 'second', *MINIMAL_PLUGINS)],
+            only_plugins=only_plugins,
+        )
+
+    execs: list[list[str]] = []
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append(argv)
+
+    monkeypatch.setattr(app, 'chat', chat)
+    monkeypatch.setattr(os, 'execv', execv)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CLAI_RELAUNCH_ONLY', '')  # So the variable the CLI sets is unset again after the test.
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '--minimal'])
+    cli_module.run()
+    assert execs == [['/tools/pax', '--minimal', '--database', str(tmp_path / 'config.db')]]
+    assert os.environ['CLAI_RELAUNCH_ONLY'] == '\n'.join(sorted({*MINIMAL_PLUGINS, 'first'}))
+    # The new build's `--minimal` launch lets `first` in again, and leaves the variable out of the environment.
+    cli_module.run()
+    assert seen == [MINIMAL_PLUGINS, {*MINIMAL_PLUGINS, 'first'}]
+    assert 'CLAI_RELAUNCH_ONLY' not in os.environ
+
+
 @pytest.mark.parametrize(
     ('value', 'handoff'),
     [
@@ -928,7 +1538,7 @@ async def test_shell_exits_after_an_install(tmp_path: Path, monkeypatch: pytest.
     updates, ran = _updates(['stable'], executable=None)
     channels: list[UpdateChannel] = []
 
-    def build(*, channel: Callable[[], UpdateChannel]) -> Updates:
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
         channels.append(channel())
         return updates
 
@@ -944,7 +1554,7 @@ async def test_shell_exits_after_an_install(tmp_path: Path, monkeypatch: pytest.
     )
     text = output.getvalue()
     assert channels == ['main']
-    assert 'Updated CLAI to 0.53.0 (stable). Exiting; start pax again to use it.' in text
+    assert 'Updated Pax to 0.53.0 (stable). Exiting; start pax again to use it.' in text
     assert 'Goodbye.' not in text
     assert len(ran) == 1
 
@@ -1005,14 +1615,14 @@ def test_the_about_menu_says_whether_a_newer_clai_is_out(tmp_path: Path, monkeyp
     assert note(source) == 'a new version 0.53.0 of pax is available on the stable channel (checked just now).'
     assert source.segment() == '', 'the footer still checks only `uv tool` installs'
     failing, _ = _updates(['stable'], fetch=offline)
-    assert note(failing) == 'Could not check for a newer CLAI: offline'
+    assert note(failing) == 'Could not check for a newer Pax: offline'
     assert failing.segment() == ''
     # The menu cannot redraw when the answer comes, so it waits a moment for it before it shows.
     monkeypatch.setattr(update_menu_module, 'CHECK_WAIT', 0.0)
     checks: list[Callable[[], None]] = []
     pending = Updates(channel=lambda: 'stable', current=TOOL, fetch=lambda channel: '0.53.0', spawn=checks.append)
-    assert note(pending) == 'Checking for a newer CLAI…'
-    assert note(pending) == 'Checking for a newer CLAI…' and len(checks) == 1, 'one check per channel'
+    assert note(pending) == 'Checking for a newer Pax…'
+    assert note(pending) == 'Checking for a newer Pax…' and len(checks) == 1, 'one check per channel'
     checks[0]()
     assert note(pending) == 'a new version 0.53.0 of pax is available on the stable channel (checked just now).'
 
@@ -1094,7 +1704,7 @@ async def test_bare_update_opens_the_menu_and_installs_once_it_closes(
     """In the terminal, bare `/update` shows the menu; its Update action closes it and installs at once."""
     updates, ran = _updates(['stable'], executable=None)
 
-    def build(*, channel: Callable[[], UpdateChannel]) -> Updates:
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
         return updates
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
@@ -1113,11 +1723,11 @@ async def test_bare_update_opens_the_menu_and_installs_once_it_closes(
     if confirm:
         # No second list: the action closed the menu, and the install followed without `/update now` typed.
         assert shown.opened == ['list', 'choice']
-        assert text.index('Running /update now on the stable channel.') < text.index('Updated CLAI to 0.53.0')
+        assert text.index('Running /update now on the stable channel.') < text.index('Updated Pax to 0.53.0')
         assert len(ran) == 1
     else:
         assert shown.opened == ['list', 'choice', 'list'], 'Cancel returns to the menu'
-        assert 'Updated CLAI' not in text
+        assert 'Updated Pax' not in text
         assert ran == []
 
 
@@ -1125,7 +1735,7 @@ async def test_bare_update_opens_the_menu_and_installs_once_it_closes(
 @pytest.mark.parametrize(
     ('code', 'exit_code', 'printed'),
     [
-        (0, 0, 'Updated CLAI to 9e08a34ee (main). Exiting; start pax again to use it.'),
+        (0, 0, 'Updated Pax to 9e08a34ee (main). Exiting; start pax again to use it.'),
         (2, 1, 'uv exited with status 2; see its output above.'),
     ],
 )
@@ -1207,7 +1817,7 @@ def test_update_flag_reports_a_failed_check(
     with pytest.raises(SystemExit) as exited:
         cli_module.run()
     assert exited.value.code == 1
-    assert capsys.readouterr().err == 'Could not check for a newer CLAI: offline\n'
+    assert capsys.readouterr().err == 'Could not check for a newer Pax: offline\n'
 
 
 @pytest.mark.parametrize(
@@ -1285,6 +1895,6 @@ def test_help_lists_update(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     with pytest.raises(SystemExit) as exited:
         cli_module.run()
     assert exited.value.code == 0
-    text = capsys.readouterr().out
-    assert '{config,plugins,sessions,update}' in text
+    text = ' '.join(capsys.readouterr().out.split())
+    assert 'acp, config, plugins, sessions, and update are subcommands' in text
     assert '--update' in text

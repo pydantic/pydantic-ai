@@ -1,6 +1,6 @@
-"""`open_stock_agent`: CLAI's stock agent run from code, apart from the user's saved CLAI configuration.
+"""`open_stock_agent`: Pax's stock agent run from code, apart from the user's saved Pax configuration.
 
-The agent is driven by `FunctionModel` and `TestModel`: what is under test is how CLAI assembles the
+The agent is driven by `FunctionModel` and `TestModel`: what is under test is how Pax assembles the
 agent, not what a provider returns.
 """
 
@@ -22,12 +22,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
-from pydantic_ai_pax import app, open_stock_agent
+from pydantic_ai_pax import open_stock_agent
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.customization import customization_guide
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.loader import PluginSettingsError
+from pydantic_ai_pax.runtime import stock_agent
 
 
 def _answered(messages: list[ModelMessage]) -> str | None:
@@ -119,7 +120,7 @@ async def test_plugin_settings_override_the_stock_coder(
 
 
 async def test_only_the_coding_loop_is_eager(tmp_path: Path) -> None:
-    """Everything else, starting with the CLAI docs capability, is one catalog line until the model loads it."""
+    """Everything else, starting with the Pax docs capability, is one catalog line until the model loads it."""
     seen: list[AgentInfo] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -131,7 +132,9 @@ async def test_only_the_coding_loop_is_eager(tmp_path: Path) -> None:
 
     # The CLI adds the docs capability to this stock set, as `create_stock_agent` does.
     async with open_stock_agent(
-        workspace=tmp_path, model=FunctionModel(stream_function=stream), capabilities=[customization_guide()]
+        workspace=tmp_path,
+        model=FunctionModel(stream_function=stream),
+        capabilities=[create_stock_agent().root_capability],
     ) as agent:
         await agent.run('hello')
     first, second = seen
@@ -144,7 +147,8 @@ async def test_only_the_coding_loop_is_eager(tmp_path: Path) -> None:
         if 'capability:deferred_capabilities' in part.content
     ]
     assert len(catalog) == 1
-    assert '- clai_customization: Use when asked to customize CLAI itself' in catalog[0]
+    assert 'clai_customization' not in catalog[0]
+    assert '- pax_customization: Use when asked to customize Pax itself' in catalog[0]
     assert catalog == [
         part.content
         for part in second.model_request_parameters.instruction_parts or ()
@@ -278,7 +282,7 @@ async def test_plugins_get_their_settings_and_close_on_exit(
     stock = PluginSettings(
         id='compaction', factory='lifecycle_probe', path=str(plugin), settings={'greeting': 'stock', 'target': 'stock'}
     )
-    monkeypatch.setattr(app, 'STOCK_PLUGINS', (stock,))
+    monkeypatch.setattr(stock_agent, 'STOCK_PLUGINS', (stock,))
     with pytest.raises(RuntimeError, match='host failed') if fail else nullcontext():
         async with open_stock_agent(workspace=tmp_path, plugin_settings={'compaction': {'target': 'host'}}):
             assert log.read_text() == 'stock host'
@@ -333,3 +337,63 @@ async def test_approval_gated_host_configuration(tmp_path: Path, monkeypatch: py
     assert isinstance(result.output, str)
     assert 'HOST_VARIABLE=forwarded' in result.output
     assert 'gateway-secret' not in result.output
+
+
+async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_path: Path) -> None:
+    """`open_stock_agent` defaults host user-global files off; opting in loads them on the agent and `self` once."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Global rule: skip heavy local runs.\n')
+
+    workspace = tmp_path / 'project'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Repo rule: use uv.\n')
+
+    # By default, `open_stock_agent` does not read host user-global instruction files.
+    default_model = TestModel(call_tools=[], custom_output_text='done')
+    async with open_stock_agent(workspace=workspace, model=default_model) as agent:
+        await agent.run('hello')
+    assert default_model.last_model_request_parameters is not None
+    default_text = '\n'.join(
+        part.content for part in default_model.last_model_request_parameters.instruction_parts or ()
+    )
+    assert 'Global rule: skip heavy local runs.' not in default_text
+    assert 'Repo rule: use uv.' in default_text
+
+    # Opting in loads user-global files before repository instructions on both the agent and its `self` delegate.
+    seen_parent: list[str] = []
+    seen_self: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        instructions = info.instructions or ''
+        prompts = [
+            part.content
+            for msg in messages
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        if prompts == ['self work']:
+            seen_self.append(instructions)
+            yield 'self ok'
+            return
+        if _answered(messages) is not None:
+            yield 'all done'
+            return
+        seen_parent.append(instructions)
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task', json_args='{"agent_name": "self", "task": "self work"}', tool_call_id='d1'
+            ),
+        }
+
+    async with open_stock_agent(
+        workspace=workspace,
+        model=FunctionModel(stream_function=stream),
+        plugin_settings={'repo_context': {'global_files': True}},
+    ) as agent:
+        await agent.run('start')
+
+    assert seen_parent[0].index('Global rule: skip heavy local runs.') < seen_parent[0].index('Repo rule: use uv.')
+    assert 'path="~/.claude/CLAUDE.md"' in seen_parent[0]
+    assert seen_self[0].count('Global rule: skip heavy local runs.') == 1
+    assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')

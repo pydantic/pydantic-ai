@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid5
 
@@ -10,11 +11,18 @@ import pytest
 from pydantic import ValidationError
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteConversationStore
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionName, SessionNamer, generate_name
+
+from .._timeouts import READINESS_WAIT_TIMEOUT
 
 
 async def test_structured_name_and_auxiliary_usage() -> None:
@@ -30,8 +38,37 @@ async def test_structured_name_and_auxiliary_usage() -> None:
     assert name.tags == ['sqlite', 'tools']
 
 
+async def test_a_reasoning_model_is_asked_for_no_reasoning_and_has_room_to_answer() -> None:
+    """A reasoning model spends output tokens thinking before its title; a tight cap left it no answer (#14082).
+
+    Naming asks for no reasoning through the unified `thinking` setting, which each provider's adapter turns into
+    its own lowest level; core's model tests pin that translation, so this pins only what Pax sends.
+
+    Not a VCR test: a recording doesn't show the settings sent, and only a fake model can stand in for a
+    reasoning model that runs out of a tight cap.
+    """
+    sent: list[tuple[int | None, ThinkingLevel | None]] = []
+
+    async def reasoning_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        cap = (info.model_settings or {}).get('max_tokens')
+        sent.append((cap, info.model_request_parameters.thinking))
+        # It reasons for about 2000 tokens; a smaller cap leaves no answer, as GLM-5.3 had with 250.
+        answered = cap is not None and cap >= 2000
+        title = [ToolCallPart(info.output_tools[0].name, {'title': 'Greet the user'})] if answered else []
+        return ModelResponse(
+            parts=[ThinkingPart('Considering the conversation...'), *title],
+            finish_reason='stop' if answered else 'length',
+        )
+
+    model = FunctionModel(reasoning_model, profile=ModelProfile(supports_thinking=True))
+    result = await generate_name(model=model, prompt='Current conversation tail:\nuser: hi')
+    assert result.name.title == 'Greet the user'
+    # No reasoning asked for, and still bounded, so a model that never stops costs a known amount.
+    assert sent == [(4096, False)]
+
+
 async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(workspace='/a', title='Fallback'),
         messages=[ModelRequest(parts=[UserPromptPart('old' * 2000 + ' fix renderer')])],
@@ -59,7 +96,7 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
 
 
 async def test_empty_missing_model_and_late_result(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
 
     async def no_model(prompt: str) -> None:
@@ -79,7 +116,7 @@ async def test_empty_missing_model_and_late_result(tmp_path: Path) -> None:
 
 
 async def test_worker_is_bounded_single_flight_and_drained(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(workspace='/a'), messages=[ModelRequest(parts=[UserPromptPart('hello')])]
     )
@@ -115,7 +152,7 @@ async def test_worker_is_bounded_single_flight_and_drained(tmp_path: Path) -> No
 
 
 async def test_backfill_disabled_and_failure_containment(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(workspace='/a'), messages=[ModelRequest(parts=[UserPromptPart('hello')])]
     )
@@ -139,7 +176,7 @@ async def test_backfill_disabled_and_failure_containment(tmp_path: Path) -> None
 
 
 async def test_queued_work_disabled_before_execution(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     checked = anyio.Event()
 
     async def generate(prompt: str) -> NamingResult:
@@ -162,7 +199,7 @@ async def test_queued_work_disabled_before_execution(tmp_path: Path) -> None:
 
 async def test_a_slow_notice_outlives_the_naming_timeout(tmp_path: Path) -> None:
     """The shell may hold the notice until a long turn ends; the saved name still reaches it."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(workspace='/a'), messages=[ModelRequest(parts=[UserPromptPart('fix renderer')])]
     )
@@ -202,7 +239,7 @@ async def test_one_worker_names_each_conversation_with_the_model_of_the_session_
     tmp_path: Path,
 ) -> None:
     """The process's one namer uses the asking session's model, and tells every live session the title."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first, second = [
         await store.save(
             summary=ConversationSummary(workspace='/a'), messages=[ModelRequest(parts=[UserPromptPart(text)])]
@@ -245,7 +282,7 @@ async def test_one_worker_names_each_conversation_with_the_model_of_the_session_
 
 async def test_a_session_waiting_to_hear_a_title_holds_up_no_other_naming(tmp_path: Path) -> None:
     """A listener waits for its terminal; meanwhile the next conversation is named, and a failing one is logged."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first, second = [
         await store.save(
             summary=ConversationSummary(workspace='/a'), messages=[ModelRequest(parts=[UserPromptPart(text)])]
@@ -284,14 +321,14 @@ async def test_a_session_waiting_to_hear_a_title_holds_up_no_other_naming(tmp_pa
 
 
 async def test_naming_keeps_where_an_imported_session_came_from(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(
             id=str(uuid5(UUID(int=0), 'claude:session')), workspace='/a', title='Fallback', tags=('claude',)
         ),
         messages=[ModelRequest(parts=[UserPromptPart('fix renderer')])],
     )
-    # A fork of an import has an ID of its own, so it is CLAI's, whatever tag it copied.
+    # A fork of an import has an ID of its own, so it is Pax's, whatever tag it copied.
     native = await store.save(
         summary=ConversationSummary(workspace='/a', title='Fallback', tags=('claude',)),
         messages=[ModelRequest(parts=[UserPromptPart('ask claude')])],
@@ -310,7 +347,7 @@ async def test_naming_keeps_where_an_imported_session_came_from(tmp_path: Path) 
 
 async def test_templated_sessions_get_their_own_titles_not_the_prompt_prefix(tmp_path: Path) -> None:
     """The prompt-prefix fallback is a placeholder, not a previous title to keep."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     # Long enough that the issue number, past the fallback's cut, also leaves the naming tail.
     template = (
         'You are fixing GitHub issue https://github.com/pydantic/pydantic-ai/issues/{} ' + 'Follow the steps. ' * 200
@@ -345,7 +382,7 @@ async def test_templated_sessions_get_their_own_titles_not_the_prompt_prefix(tmp
 
 async def test_a_generated_title_survives_later_unrelated_turns(tmp_path: Path) -> None:
     """Later renames refresh only the detail, so a session stays findable under the title it was given."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     saved = await store.save(
         summary=ConversationSummary(workspace='/a'),
         messages=[ModelRequest(parts=[UserPromptPart('Reply with just the word OK.')])],
@@ -377,7 +414,7 @@ async def test_a_generated_title_survives_later_unrelated_turns(tmp_path: Path) 
 
 async def test_templated_sessions_in_one_workspace_get_titles_that_differ_beyond_case(tmp_path: Path) -> None:
     """Prompts differing only in their last word must not end up with titles differing only in case."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     template = 'Templated stress prompt for round three of the web UI test, please answer with exactly one word: {}'
     elsewhere = await store.save(
         summary=ConversationSummary(workspace='/elsewhere'),
@@ -416,9 +453,38 @@ async def test_templated_sessions_in_one_workspace_get_titles_that_differ_beyond
     assert '- web ui stress test round three (2)\n' in prompts[3]
 
 
+async def test_naming_shows_only_sessions_the_naming_model_may_see(tmp_path: Path) -> None:
+    """A session, or a sibling's title, the client rules out never reaches the prompt; its title is still taken."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('fix renderer')])]
+    hidden = await store.save(
+        summary=ConversationSummary(workspace='/a', title='Fix renderer', model='ollama:llama'), messages=messages
+    )
+    shown = await store.save(
+        summary=ConversationSummary(workspace='/a', title='Write docs', model='openai:gpt-5'), messages=messages
+    )
+    named = await store.save(summary=ConversationSummary(workspace='/a', model='openai:gpt-5'), messages=messages)
+    prompts: list[str] = []
+
+    async def generate(prompt: str) -> NamingResult:
+        prompts.append(prompt)
+        return NamingResult(name=SessionName(title='Fix renderer'))
+
+    namer = SessionNamer(store=store)
+    client = NamingClient(generate=generate, may_see=lambda summary: summary.model == 'openai:gpt-5')
+    assert not await namer.name(conversation_id=hidden.id, client=client)
+    assert prompts == []
+    assert await namer.name(conversation_id=named.id, client=client)
+    assert f'- {shown.title}\n' in prompts[0] and 'Fix renderer' not in prompts[0]
+    assert (await store.get(conversation_id=named.id)).summary.title == 'Fix renderer (2)'
+    # `backfill` leaves out what the client rules out, so it never fills the bounded queue.
+    namer.backfill([hidden], client=client)
+    assert namer.submit(hidden.id, client=client)
+
+
 async def test_titles_stay_distinct_behind_many_newer_sessions_elsewhere(tmp_path: Path) -> None:
     """A workspace's siblings are found however many newer sessions other workspaces have."""
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     messages = [ModelRequest(parts=[UserPromptPart('fix renderer')])]
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=messages)
     second = await store.save(summary=ConversationSummary(workspace='/a'), messages=messages)
@@ -433,3 +499,149 @@ async def test_titles_stay_distinct_behind_many_newer_sessions_elsewhere(tmp_pat
     assert await namer.name(conversation_id=second.id, client=client)
     titles = [(await store.get(conversation_id=s.id)).summary.title for s in (first, second)]
     assert titles == ['Fix renderer', 'Fix renderer (2)']
+
+
+async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_listeners(tmp_path: Path) -> None:
+    """Naming records each response as it arrives, including unpriced models and stale renames, and skips deleted sessions."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    aux_store = AuxiliaryUsageStore(database=store.database)
+    saved = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('fix renderer')])],
+    )
+
+    def priced_namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': 'Fix renderer', 'subtitle': 'Cost tracking'})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=120, output_tokens=25, cost=Decimal('0.0004')),
+        )
+
+    notified: list[str] = []
+    done = anyio.Event()
+
+    async def on_usage(conversation_id: str) -> None:
+        notified.append(conversation_id)
+        done.set()
+
+    async def broken_usage(conversation_id: str) -> None:
+        raise RuntimeError('usage listener failed')
+
+    namer = SessionNamer(store=store)
+    namer.usage_listeners.extend([on_usage, broken_usage])
+
+    # Background worker records usage per response and notifies listeners (containing failures).
+    async def generate_priced(prompt: str) -> NamingResult:
+        return await generate_name(model=FunctionModel(priced_namer), prompt=prompt)
+
+    assert namer.submit(saved.id, client=NamingClient(generate=generate_priced))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(namer.run)
+            await done.wait()
+            group.cancel_scope.cancel()
+    assert notified == [saved.id]
+    recorded = await aux_store.get(saved.id)
+    assert len(recorded) == 1
+    assert (
+        recorded[0].source == 'naming'
+        and recorded[0].usage.requests == 1
+        and recorded[0].usage.cost == Decimal('0.0004')
+        and recorded[0].unpriced == ()
+    )
+
+    # Unpriced naming model records its model name for `/cost`'s unpriced notice.
+    unpriced_target = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('unpriced session')])],
+    )
+
+    async def generate_unpriced(prompt: str) -> NamingResult:
+        return await generate_name(model=TestModel(model_name='no-price-namer'), prompt=prompt)
+
+    notified.clear()
+    namer.usage_listeners = [on_usage]
+    assert await namer.name(conversation_id=unpriced_target.id, client=NamingClient(generate=generate_unpriced))
+    assert notified == [unpriced_target.id]
+    assert (await aux_store.get(unpriced_target.id))[0].unpriced == ('no-price-namer',)
+
+    # A stale rename (user renamed manually while generate ran) still records the billed naming request.
+    stale_target = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('another session')])],
+    )
+
+    def late_namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': 'Late title'})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0003')),
+        )
+
+    async def stale_generate(prompt: str) -> NamingResult:
+        await store.name(source=stale_target, title='User title', manual=True)
+        return await generate_name(model=FunctionModel(late_namer), prompt=prompt)
+
+    notified.clear()
+    assert not await namer.name(conversation_id=stale_target.id, client=NamingClient(generate=stale_generate))
+    assert notified == [stale_target.id]
+    stale_recorded = await aux_store.get(stale_target.id)
+    assert len(stale_recorded) == 1 and stale_recorded[0].usage.cost == Decimal('0.0003')
+
+    # A conversation deleted mid-naming leaves no orphan auxiliary usage row.
+    doomed = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('doomed')])],
+    )
+
+    async def delete_mid_name(prompt: str) -> NamingResult:
+        await store.delete(source=doomed)
+        return await generate_name(model=FunctionModel(priced_namer), prompt=prompt)
+
+    notified.clear()
+    assert not await namer.name(conversation_id=doomed.id, client=NamingClient(generate=delete_mid_name))
+    assert notified == []
+    assert await aux_store.get(doomed.id) == ()
+
+
+async def test_naming_records_billed_responses_when_run_fails(tmp_path: Path) -> None:
+    """Exhausted naming validation retries still record every billed response and notify usage listeners."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    aux_store = AuxiliaryUsageStore(database=store.database)
+    target = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('invalid naming output')])],
+    )
+
+    def always_invalid(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': ''})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=60, output_tokens=15, cost=Decimal('0.0002')),
+        )
+
+    async def generate_invalid(prompt: str) -> NamingResult:
+        return await generate_name(model=FunctionModel(always_invalid), prompt=prompt)
+
+    notified: list[str] = []
+    done = anyio.Event()
+
+    async def on_usage(conversation_id: str) -> None:
+        notified.append(conversation_id)
+        done.set()
+
+    namer = SessionNamer(store=store)
+    namer.usage_listeners.append(on_usage)
+    assert namer.submit(target.id, client=NamingClient(generate=generate_invalid))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(namer.run)
+            await done.wait()
+            group.cancel_scope.cancel()
+    assert notified == [target.id]
+    recorded = await aux_store.get(target.id)
+    assert len(recorded) == 1
+    assert recorded[0].source == 'naming'
+    assert recorded[0].usage.requests == 2
+    assert recorded[0].usage.cost == Decimal('0.0004')
+    assert (await store.get(conversation_id=target.id)).summary.title_source == 'fallback'

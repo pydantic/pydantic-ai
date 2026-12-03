@@ -142,13 +142,13 @@ def test_headings_and_header_use_the_terminal_foreground(monkeypatch: pytest.Mon
     widget, _ = browser()
     frame = widget.frame(width=120, height=24)
     lines = '\n'.join(frame)
-    assert frame[0] == 'CLAI > Resume session    3 sessions / 2 projects'
+    assert frame[0] == 'Pax > Resume session    3 sessions / 2 projects | Source: all'
     assert '\x1b[1mSELECT PROJECT\x1b[0m' in lines
     assert '\x1b[0m SESSIONS: /a/project | Sort: recent' in lines
     widget.handle_key(Key.ENTER)
     frame = widget.frame(width=120, height=24)
     lines = '\n'.join(frame)
-    assert frame[0] == 'CLAI > Resume session    3 sessions / 2 projects'
+    assert frame[0] == 'Pax > Resume session    3 sessions / 2 projects | Source: all'
     assert any(line.startswith('PROJECTS ') for line in frame)
     assert '\x1b[1mSELECT SESSION: /a/project | Sort: recent\x1b[0m' in lines
     assert not any(module.theme.sgr(module.theme.INFO) in line for line in frame)
@@ -231,6 +231,43 @@ def test_empty_search_and_scripted_loop() -> None:
     assert widget.handle_key(Key.ENTER) is None
     widget.handle_key(Key.ESCAPE)
     assert widget.handle_key(Key.ESCAPE) == ''
+
+
+def test_delete_confirmation_survives_idle_poll_then_y_deletes() -> None:
+    widget, entries = browser(keys=['', Key.ENTER, Key.DOWN, 'd', '', 'y', 'ctrl-c'])
+    scripted = widget.key_source
+    seen: list[tuple[str, bool]] = []
+
+    def poll() -> str:
+        pending = scripted()
+        seen.append((pending, bool(widget.confirm)))
+        return pending
+
+    widget.key_source = poll
+    assert widget.loop() == ''
+    assert [key for key, _ in seen[:4]] == ['', Key.ENTER, Key.DOWN, 'd']
+    assert seen[4] == ('', True)  # idle poll with the delete confirmation open
+    assert widget.confirm is None
+    assert len(entries) == 2
+
+
+def test_delete_confirmation_survives_idle_poll_then_n_cancels() -> None:
+    widget, entries = browser(keys=['', Key.ENTER, Key.DOWN, 'd', '', '', 'n', 'ctrl-c'])
+    scripted = widget.key_source
+    seen: list[tuple[str, bool]] = []
+
+    def poll() -> str:
+        pending = scripted()
+        seen.append((pending, bool(widget.confirm)))
+        return pending
+
+    widget.key_source = poll
+    assert widget.loop() == ''
+    assert [key for key, _ in seen[:4]] == ['', Key.ENTER, Key.DOWN, 'd']
+    assert seen[4] == ('', True)  # idle polls with the delete confirmation open
+    assert seen[5] == ('', True)
+    assert widget.confirm is None
+    assert len(entries) == 3
 
 
 @pytest.mark.parametrize('workspace', ['/a/project', '/b/project', '/missing/clai2/worktree'])
@@ -377,7 +414,7 @@ def test_idle_loop_redraws_only_for_changes(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: 0.0))
     assert widget.loop() == ''
     assert isinstance(widget.output, StringIO)
-    assert widget.output.getvalue().count('CLAI > Resume session') == 2
+    assert widget.output.getvalue().count('Pax > Resume session') == 2
 
 
 def test_failed_idle_refresh_waits_before_retry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -659,6 +696,12 @@ def test_sources_filter_and_idle_worktrees_fold(tmp_path: Path) -> None:
             updated_at=now - timedelta(days=35),
         ),
     ]
+
+    # The agents' sessions are not imported yet, so the Pax filter leaves them out.
+    def not_imported(entry: ConversationSummary) -> bool:
+        return bool(entry.tags)
+
+    widget.importing = not_imported
     widget.reload()
     key = widget.project
     assert widget.rows == [
@@ -682,7 +725,7 @@ def test_sources_filter_and_idle_worktrees_fold(tmp_path: Path) -> None:
         titles.append([e.title for e in widget.sessions])
     assert titles == [['Native'], ['From Claude'], ['From Codex'], ['Native', 'From Claude', 'From Codex']]
     widget.handle_key('f')
-    assert widget.notice == 'Listing CLAI sessions.' and 'Source: CLAI' in widget.frame(width=120, height=30)[0]
+    assert widget.notice == 'Listing Pax sessions.' and 'Source: Pax' in widget.frame(width=120, height=30)[0]
     # The older row is gone with the worktrees it gathered, so the project is selected instead.
     assert widget.rows == [(key, '')] and widget.checkout == ''
     for _ in range(3):

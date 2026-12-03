@@ -1,15 +1,15 @@
-# Customizing CLAI 2
+# Customizing Pax
 
 This guide describes the installed pydantic_ai_pax shell. Read relevant installed
 source before editing: versions of Pydantic AI and Termflow can differ. Do not
-invent registration APIs. PLUGINS.md in the CLAI repository is the full plugin
+invent registration APIs. PLUGINS.md in the Pax repository is the full plugin
 contract; this guide is shipped with the package for use without a checkout.
 
 ## Choose the extension point
 
 A plugin is a `Plugin` subclass from pydantic_ai_pax.plugins. Like a Pydantic AI
 AbstractCapability, it declares what it contributes by overriding `get_*`
-methods, each defaulting to nothing; CLAI calls them once when the plugin loads.
+methods, each defaulting to nothing; Pax calls them once when the plugin loads.
 
 - Add tools, instructions, or agent hooks: return Pydantic AI capabilities
   (including `Hooks`) from get_capabilities, or install a capability class
@@ -20,11 +20,11 @@ methods, each defaulting to nothing; CLAI calls them once when the plugin loads.
   each returning a short string.
 - Add a working animation: return build_spinner(name, frames, interval=...,
   description=...) values from get_spinners, or add an entry in spinners.json next
-  to CLAI's settings (/spinner init writes a starter). /spinner picks one; the
+  to Pax's settings (/spinner init writes a starter). /spinner picks one; the
   choice persists as display.spinner.
 - React to prompts or session lifecycle: override on_session_start,
-  on_session_end, on_turn_start, on_turn_end, on_conversation_changed, or
-  on_command_end. Follow delegated tasks with on_task_progress, which fires for every
+  on_session_end, on_turn_start, on_turn_end, on_conversation_changed,
+  on_conversation_deleted, or on_command_end. Follow delegated tasks with on_task_progress, which fires for every
   stream event of every task, text deltas included, so keep it cheap. It also gets
   the task's sub_agents events, such as TaskQuestionAskedEvent when a task asks its parent.
 - Drive the prompt from somewhere other than the keyboard, such as a remote UI:
@@ -48,15 +48,15 @@ methods, each defaulting to nothing; CLAI calls them once when the plugin loads.
   once it succeeds. ModelProvider(settings_from='anthropic') gives its models
   Anthropic's /model settings controls.
 - Give the model standing instructions without a plugin: /system_prompt edits
-  run.instructions, which CLAI sends after its built-in, AGENTS.md, and plugin
+  run.instructions, which Pax sends after its built-in, AGENTS.md, and plugin
   instructions, and shows the full system prompt read-only. A plugin adds
   instructions with get_capabilities instead.
 - Select colours: /theme opens the Termflow palette picker; /theme tokyo_night
-  selects directly and persists display.theme. /theme default restores CLAI's
+  selects directly and persists display.theme. /theme default restores Pax's
   existing appearance. Browsing previews a sample conversation without applying
   the candidate. /set exposes the same preference.
 - Replace the prompt editor, splash, streaming Markdown, built-in model catalog,
-  or add custom palettes: currently a CLAI source change, not a supported
+  or add custom palettes: currently a Pax source change, not a supported
   plugin extension. A command can own its own UI instead. You can add a
   fragment to the status row with get_status_segments; you cannot redesign or
   replace the row itself.
@@ -72,15 +72,15 @@ worktree** saves that choice for this checkout in the settings database; a new
 checkout reusing the same path is asked again.
 
 Pydantic AI core owns the agent loop, model/provider protocols, hooks and tools.
-Harness owns reusable, non-terminal capabilities. CLAI owns the prompt loop,
+Harness owns reusable, non-terminal capabilities. Pax owns the prompt loop,
 commands, plugin loading and rendering. Do not implement a second agent loop in
-CLAI or print terminal output from a reusable Harness capability.
+Pax or print terminal output from a reusable Harness capability.
 
 ## Create and install a plugin
 
 The quickest plugin is an existing Pydantic AI capability. Pydantic AI Harness
 ships several; ExaSearch adds web_search and get_page tools backed by Exa. It
-needs the exa extra installed in CLAI's Python environment and EXA_API_KEY set,
+needs the exa extra installed in Pax's Python environment and EXA_API_KEY set,
 then one command, no file:
 
 ```text
@@ -99,8 +99,9 @@ plugin may do as many things as it likes: several capabilities, commands, hooks,
 renderers, in any combination. The example below deliberately does two
 unrelated things, adding ExaSearch and registering a /greet command, to show
 both shapes side by side; a real plugin would usually pick one purpose. Create
-~/.config/pydantic-clai2/plugins/search.py, or use
-$XDG_CONFIG_HOME/pydantic-clai2/plugins/search.py when XDG_CONFIG_HOME is set:
+~/.config/pydantic-ai-pax/plugins/search.py, or use
+$XDG_CONFIG_HOME/pydantic-ai-pax/plugins/search.py when XDG_CONFIG_HOME is set. With
+--database, the plugins folder is the one next to that database:
 
 ```python
 from collections.abc import Sequence
@@ -126,10 +127,9 @@ class Search(Plugin):
         )
 ```
 
-Restart CLAI to discover the drop-in, or use /plugins enable search while running.
-The agent has the search tools on the next prompt and /greet Ada prints Hello Ada.
-Use /plugins reload search after editing. Alternatively install an importable
-Python package in CLAI's Python environment and run /plugins add search
+Restart Pax to discover the drop-in, or use /plugins enable search while running.
+/greet Ada prints Hello Ada. Use /plugins reload search after editing. Or
+install a package in Pax's Python environment and run /plugins add search
 my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability
 class. For a bare capability class, the optional JSON supplies constructor
@@ -150,9 +150,9 @@ second Coder under another name. To change its options, declare coder again
 with the same name and different JSON; that replaces the built-in. Keep
 "repo_context": false in that JSON: the second built-in, repo_context
 (pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.md or CLAUDE.md from the
-launch directory, and Coder's bundled RepoContext would load it again. CLAI
+launch directory, and Coder's bundled RepoContext would load it again. Pax
 enables task delegation in the stock Coder plugin. When the active plugin
-capabilities change, CLAI rebuilds its stock agent before the next prompt with
+capabilities change, Pax rebuilds its stock agent before the next prompt with
 those capabilities bound to it. A delegated task gets a fresh conversation with
 the same plugin tools, instructions, and guardrails. Supplied agents are unchanged
 and still receive plugins per run; self-delegation on them requires capabilities
@@ -178,28 +178,21 @@ delete its source file yourself to remove it from disk.
 
 ### Repository instruction boundaries
 
-The built-in repo_context plugin's `walk_up` option, on by default, loads ancestor
-instructions. List the inclusive stops with
-`/set repo_context.walk_up_roots '["~", "/srv/projects"]'` (default `["~"]`,
-home): roots are resolved, following symlinks, and the walk stops at the nearest
-one containing the workspace, or at the repository root when none does.
-Authorize shared instruction targets with
-`/set repo_context.autoload_symlink_roots '["~/agent-context"]'` (default `[]`).
+Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.clai/settings.json`; effective next run) configure `repo_context`:
 
-Use absolute paths, `~`, or `~/...`, and single-quote the whole JSON list,
-which also covers paths containing spaces. Keep these user-only settings out of
-plugin JSON and `.clai/settings.json`; changes apply next run. Choose a directory
-containing only trusted instructions, not `/` or all of home. See the user
-reference's Repository instructions section for setup and path rules, and
-[Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
-for loading and backend requirements.
+- `repo_context.walk_up_roots` (default `["~"]`): inclusive stops for `walk_up` (resolved through symlinks; nearest containing the workspace, else repo root).
+- `repo_context.autoload_symlink_roots` (default `[]`): authorized external symlink target directories (trusted instruction dirs only, not `/` or all of home).
+- `repo_context.global_file_paths` (default `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`): user-global files loaded before repo instructions (`[]` or `{"global_files": false}` turns them off).
+
+See the user reference's Repository instructions section and
+[Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks).
 
 ### Git plugins
 
-Inside a CLAI session only, /plugins add GIT_URL clones and loads a trusted
+Inside a Pax session only, /plugins add GIT_URL clones and loads a trusted
 repository over HTTPS or SSH (or a local file:// URL). Its root __init__.py or
 plugin.py must define one public Plugin subclass; dependencies must already be
-installed in CLAI's environment. Checkouts live in plugins/_git/ID under the
+installed in Pax's environment. Checkouts live in plugins/_git/ID under the
 configuration directory. Reload reads local code, not Git updates: pull into the
 checkout with Git first, then /plugins reload ID. Removing a Git plugin forgets
 its declaration but keeps its checkout; clear the printed checkout directory
@@ -208,17 +201,34 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. The conversation remains visible, and the question stays pinned
-above its choices while output streams. Enter or a number selects;
-for multiple selections it toggles, then Done submits. /plugins disable ask_user removes the tool. To answer the
+ask_user_question. /plugins disable ask_user removes the tool. To answer the
 questions somewhere other than the terminal, declare ask_user again with a
 module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
 own async answerer; see PLUGINS.md.
 
+With input.questions set to composer, pending questions and approvals instead leave
+composer focus, cursor, undo history, draft and attachments intact. F2 explicitly focuses
+the question's choices; F2 returns to the composer. Sending a draft while a question waits
+then offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
+resets it. Each later question in a batch requires review or an explicit routing
+choice. Generic send, steering, queued prompts, custom text and this preference
+never approve tools. Approvals require explicit F2 focus before choosing an
+approval option. The live composer uses one input reader for all these controls;
+standalone answerers keep their exclusive picker handoff.
+
+/input configures send, steer and newline bindings and Mac/PC/neutral labels.
+Labels do not detect key transport or recover modifiers lost over SSH. /input test
+explicitly shows decoded keys/actions without submitting, interrupting, or
+showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
+fallback in the composer and custom answers, never question confirmation, except
+on Windows, where Ctrl+Enter and Ctrl+J steer.
+F4 shows the queue's Edit, Remove and Steer actions. See the reference's
+Keyboard setup and Prompt area sections for the complete controls.
+
 The inline `ask_user_question` picker also offers `Other (type answer)`.
 Choose it to type your own answer instead of the suggested options, including for
 multi-select questions. Enter submits nonblank text. Esc returns to the choices
-and keeps your draft; Ctrl-C declines the whole request. Backspace and arrow keys
+and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow keys
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
 not submit an answer or select choices. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
@@ -226,7 +236,7 @@ appear in the transcript and reach the model as a one-item list under the questi
 The built-in observability plugin (pydantic_ai_pax.builtin_plugins.logfire) is enabled by default in the
 stock CLI. It contributes core's Instrumentation capability using an isolated
 Logfire instance. It exports to Logfire only when credentials are present, with
-no interactive setup or console logging. Errors CLAI shows and recovers from (plugin
+no interactive setup or console logging. Errors Pax shows and recovers from (plugin
 load failures, failed turns, unexpected slash command failures, failing plugin
 handlers) are recorded with their traceback, or only their type with include_content
 false; usage errors are not. Prompts, results, and binary images are left out by
@@ -239,7 +249,10 @@ settings with:
 /plugins add observability pydantic_ai_pax.builtin_plugins.logfire '{"include_content": true, "include_binary_content": true}'
 ```
 
-Other options are service_name (default pydantic-clai2), send_to_logfire
+Traces carry Pax's own version as service.version; LOGFIRE_SERVICE_VERSION
+and OTEL_SERVICE_VERSION do not change it.
+
+Other options are service_name (default pydantic-ai-pax), send_to_logfire
 (default "if-token-present", or false), token (the name of a /keys entry
 holding a Logfire write token, as {"name": "CLAI2_LOGFIRE_TOKEN"}, whose project
 then receives the telemetry), variables_key (the name of a /keys entry holding a
@@ -254,7 +267,7 @@ Its Logfire project row sets token and base_url for you, and turns sending on:
 pick Logfire US, EU, or a self-hosted URL, sign in in the browser, and pick a
 project; its new write token is saved in /keys. This explicit option overrides
 LOGFIRE_SEND_TO_LOGFIRE. Use LOGFIRE_TOKEN or the SDK credential file in
-$XDG_CONFIG_HOME/pydantic-clai2/logfire (default ~/.config/pydantic-clai2/logfire).
+$XDG_CONFIG_HOME/pydantic-ai-pax/logfire (default ~/.config/pydantic-ai-pax/logfire).
 Both SDK configuration and credentials are read from that user directory, not
 from the checkout. LOGFIRE_CONFIG_DIR and LOGFIRE_CREDENTIALS_DIR are ignored;
 relative XDG_CONFIG_HOME falls back to ~/.config. Keep tokens out of plugin JSON. Disabling or reloading shuts down only the plugin's own
@@ -284,7 +297,7 @@ guard it on what was acquired. Drop-in entry modules reload from fresh source;
 installed modules use importlib.reload, which can retain globals absent from the
 new source. Do not mutate another plugin or the agent to add a plugin's tools.
 
-## Finding CLAI source
+## Finding Pax source
 
 The package root keeps the shell entry point (`app.py`) and the documented
 plugin-author imports `pydantic_ai_pax.plugins` and `pydantic_ai_pax.commands`.
@@ -314,7 +327,7 @@ and report the error; correct the source and retry. Import-time side effects
 cannot be undone.
 
 Reload ordering follows module-scope imports in the current source, including
-newly added dependencies between CLAI modules and new local modules. Function-local
+newly added dependencies between Pax modules and new local modules. Function-local
 imports and `TYPE_CHECKING` guards do not create eager dependencies. Literal
 guards and direct platform/version comparisons select their active branch without
 executing source expressions. Other conditions are analyzed conservatively and
@@ -326,7 +339,7 @@ are not recursively reloaded. Use `/plugins reload NAME` to reload only one plug
 
 ## Hooks, tools and settings
 
-The CLAI moments are async methods returning None:
+The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
@@ -335,6 +348,7 @@ The CLAI moments are async methods returning None:
 | on_turn_start | TurnStart(text) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -346,6 +360,7 @@ return a replacement string or a boolean to decide a host action.
 from collections.abc import Sequence
 
 from pydantic import BaseModel
+from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Capability
 from pydantic_ai_pax.plugins import Plugin, TurnStart
 
@@ -359,14 +374,26 @@ class Concise(Plugin[Options]):
         event.text = self.settings.prefix + event.text
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        tools = Capability[None](instructions='Use word_count for exact counts.')
+        tools = Capability[None](instructions='Use word_count and line_count.')
 
         @tools.tool_plain
         def word_count(*, text: str) -> int:
             return len(text.split())
 
+        @tools.tool
+        async def line_count(ctx: RunContext[None], path: str) -> int:
+            try:
+                return len((await ctx.workspace.read_text(path)).splitlines())
+            except FileNotFoundError:
+                raise ModelRetry(f'{path} does not exist.')
+
         return (tools,)
 ```
+
+A tool that takes `ctx: RunContext[None]` first gets the run's context:
+`ctx.workspace`, `ctx.messages`, and `ctx.deps` (None in Pax). Read files through
+the workspace, as `line_count` does, not `Path` or `open()`, which read Pax's own
+machine. The workspace follows the agent into a sandbox and respects read-only limits.
 
 Pass options as JSON with /plugins add NAME module '{"prefix": "..."}'. Settings
 are validated when the plugin loads; a plugin without a type parameter takes none.
@@ -377,7 +404,7 @@ Hooks into the agent run are Pydantic AI capabilities: return a Hooks capability
 (or your own AbstractCapability subclass) from get_capabilities, using Hooks().on
 names and signatures. Check https://pydantic.dev/docs/ai/core-concepts/hooks/ and
 installed source. For example, before_model_request returns its
-ModelRequestContext; it is not a None-returning host observer. Do not add CLAI
+ModelRequestContext; it is not a None-returning host observer. Do not add Pax
 moments for core behaviour. Raising before_tool_execute fails the run; consult
 core's documented SkipToolExecution when only one tool execution should be skipped.
 Any bound Hooks leaves code mode's workspace unmounted, since its checked tools
@@ -391,7 +418,7 @@ cancel(), use its documented cancellation semantics.
 
 ## Settings that need a feature: requirement tags
 
-Every CLAI on a machine shares one settings database (~/.config/pydantic-clai2/config.db),
+Every Pax on a machine shares one settings database (~/.config/pydantic-ai-pax/config.db),
 whatever code it runs: other worktrees, branches, and installs. A plugin setting that one
 build supports can break another. Version numbers cannot tell them apart, because worktrees
 are diverging branches that report the same dev version. Feature names can.
@@ -476,11 +503,11 @@ the notice. A build older than tags still applies true; with fail-soft, only its
 ### Fail-soft at run setup
 
 A setting that slips through untagged costs one turn and then one capability, not every
-turn. CLAI guards each capability it builds itself from a module:Class declaration's saved
+turn. Pax guards each capability it builds itself from a module:Class declaration's saved
 settings (such as coder), unless any part of it is a Hooks. Capabilities a plugin's get_capabilities
 returns, and every policy hook, are never guarded. When a guarded one raises UserError while
 the run is set up (in for_run, or in wrap_run before it hands over to the run), that turn fails
-closed with the plugin named, and CLAI leaves the capability out of later turns until
+closed with the plugin named, and Pax leaves the capability out of later turns until
 /plugins reload. The turn is not retried, so no other capability's setup runs twice, and a
 capability that refuses to run never gets skipped within the turn it refused.
 Errors from the model, tools, or hooks once the run is under way propagate as before, and
@@ -494,7 +521,7 @@ unique, including built-ins. Unknown command-shaped input such as `/missing`
 does not reach the model. Path-like input (a slash, dot, or backslash in the first
 token after `/`) is passed through as a prompt instead. Routing itself does not
 read files. Separately, the editor converts bracketed pastes of existing image
-paths into attachments. Ctrl-V or Alt-V attaches clipboard images. Attachment
+paths into attachments. Ctrl+V or Alt+V attaches clipboard images. Attachment
 markers are removed before host turn hooks run; those hooks receive the text
 caption, while core hooks receive the multimodal request. Quoted paths are also
 prompts.
@@ -517,13 +544,13 @@ class Writes(Plugin):
 ```
 
 Return a Rich renderable, or None to let the next renderer/default handle it.
-CLAI flushes streaming text before printing it. First matching non-None renderer
+Pax flushes streaming text before printing it. First matching non-None renderer
 wins. Do not print from an event observer when a renderer can do the job.
 Use self.host.console for plugin-owned console output outside streaming handlers.
 Resolve pydantic_ai_pax.ui.rendering.theme roles ACCENT, INFO, WARNING, ERROR, MUTED, THINKING
 with theme.color(role) at render time, not hard-coded colours. Raw ANSI uses
 theme.sgr(role), which resolves the selected colours itself. Choices are default
-(the unchanged CLAI appearance) and termflow.themes.PALETTES. theme.current()
+(the unchanged Pax appearance) and termflow.themes.PALETTES. theme.current()
 returns the selected TerminalPalette or None for default. Starting and exiting
 in default leaves terminal colours untouched. For bundled palettes, Termflow
 applies foreground, background, and ANSI slots via OSC; returning to default or
@@ -549,12 +576,12 @@ class Where(Plugin):
 Fragments form the main footer's `plugins` group and are painted muted. Users
 control the group's position and visibility with `display.footer_fields`; see the
 [status-line reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#status-line).
-The row repaints about ten times a second while CLAI works and once a second while idle,
+The row repaints about ten times a second while Pax works and once a second while idle,
 so it runs that often: no blocking IO, no awaits, no printing. Return an empty
-string to contribute nothing that frame. Fragments are truncated from the right
-on narrow terminals and cannot set their own colours. get_status_segments adds
-to the row; replacing the row, prompt editor, splash, or adding custom palettes
-is still a CLAI source change.
+string to contribute nothing that frame. On a narrow terminal the whole group is
+hidden before the model. Fragments cannot set their own colours. get_status_segments
+adds to the row; replacing the row, prompt editor, splash, or adding custom palettes
+is still a Pax source change.
 
 Offer a working animation with get_spinners; the user selects it with /spinner:
 
@@ -579,7 +606,7 @@ without frames only retunes an existing spinner's interval or description.
 Register an async slash command that builds and runs a Termflow MenuBuilder.
 Keep the builder pure so tests can drive it without a terminal. The existing
 plugin_menu.py, model_menu.py and field_menu.py are working source examples.
-The following uses CLAI's internal UI helpers; check them when upgrading:
+The following uses Pax's internal UI helpers; check them when upgrading:
 
 ```python
 from termflow.tui import MenuBuilder, MenuItem
@@ -614,7 +641,7 @@ class MyMenu(Plugin):
 
 Termflow owns the alternate screen. Do not print while it is open. Put errors and
 empty states in disabled rows or the preview. Use .on_key for single-key actions,
-apply changes immediately, then replace_items to redraw. Esc and Ctrl-C should
+apply changes immediately, then replace_items to redraw. Esc and Ctrl+C should
 close normally. menu_key and run_worker cooperate on cancellation, keeping the
 terminal owned until the worker restores its screen. Do not fire-and-forget a
 thread that is still reading input. If a menu key needs an async action, follow
@@ -622,7 +649,7 @@ plugin_menu.py's bridge back to the main event loop.
 
 Pass during_turn=True to Command when the menu is safe to open mid-turn, so the
 bare command opens at once instead of queueing behind the running turn. While
-run_worker runs, CLAI leaves the live panel temporarily. The turn's output stays
+run_worker runs, Pax leaves the live panel temporarily. The turn's output stays
 in the transcript and paints when the menu closes.
 Only opt in when the running turn cannot observe what the menu changes.
 during_turn_subcommands=('add',) does the same for a bare subcommand such as
@@ -631,7 +658,7 @@ mid-turn; it then runs at once with arguments too, ahead of queued follow-ups,
 as /plugins does.
 
 Pass live=True to Command for a slow handler that only prints, such as /compact,
-so the editor stays live while it runs: the working spinner shows, Esc or Ctrl-C
+so the editor stays live while it runs: the working spinner shows, Esc or Ctrl+C
 cancels it, and Enter queues a follow-up. Leave it off for anything that reads
 keys or opens a menu; those need the suspended editor.
 
@@ -654,7 +681,7 @@ In `/model`, Ctrl+D or Delete removes a saved model and its per-model settings
 after confirmation. The current model and saved default are protected; select
 another model or change the default with `/set model NAME` first. Provider
 credentials and plugins are left alone.
-Adding a model also selects it and saves it for later sessions. Install optional provider dependencies in the same environment as CLAI
+Adding a model also selects it and saves it for later sessions. Install optional provider dependencies in the same environment as Pax
 and supply credentials via the provider's supported environment variables.
 
 For an OpenAI-compatible endpoint, write a Python launcher:
@@ -667,7 +694,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_pax import chat
-from pydantic_ai_pax.clai_docs import ClaiDocs
+from pydantic_ai_pax.pax_docs import PaxDocs
 
 model = OpenAIChatModel(
     'my-model',
@@ -676,45 +703,41 @@ model = OpenAIChatModel(
         api_key=os.environ['MY_MODEL_API_KEY'],
     ),
 )
-agent = Agent(model, capabilities=[Coder(), ClaiDocs()])
+agent = Agent(model, capabilities=[Coder(), PaxDocs()])
 asyncio.run(chat(agent, deps=None))
 ```
 
-CLAI attaches the launch directory as the workspace, so Coder() needs none of
+Pax attaches the launch directory as the workspace, so Coder() needs none of
 its own. Here it restricts file tools to that directory, unlike the stock CLI's
 unrestricted Coder. A launcher gets no built-in plugins unless it passes them.
 Choose one source of coding tools, never both: either keep Coder() in
 capabilities as above, or drop it from capabilities and call chat(agent,
 deps=None, builtin_plugins=DEFAULT_PLUGINS) with DEFAULT_PLUGINS from
 pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
-/plugins manage them. Passing both loads two sets of coding tools. A fully custom protocol belongs in a Pydantic AI Model and
+/plugins manage them. A fully custom protocol belongs in a Pydantic AI Model and
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
 classes for required methods. Supply that Model instance to Agent as above.
-To chat with an Agent instance you already have, skip the launcher and run
-pax --agent MODULE:ATTR (or -a), for example
-pax --agent pydantic_ai.main:my_cool_agent. CLAI appends the launch directory to
-sys.path, after installed packages, so a module next to where you start CLAI
-resolves without installing it. It does so only when nothing installed has the
-module's top-level name. A module there whose top-level name is also installed
-resolves against the installed package instead, so it usually fails with "module
-not found". ATTR must
-name an Agent instance, not a class or factory; the agent runs with deps=None.
-For that session only, CLAI loads no plugins at all: no built-ins (so no stock
-Coder or ask_user), no saved or drop-in user plugins, and no project plugins, and
-/plugins reports that plugins are off. Nothing saved changes, so the next plain
-pax loads plugins as before. The agent keeps its own model unless -m or
-CLAI_MODEL selects another; a saved or project model does not replace it. Code
-mode starts off, whatever is saved, until /set run.code_mode true. -p runs
-the same agent headlessly, --resume and --worktree work as usual, and --agent
-cannot be combined with the config or plugins subcommands. A launcher is still the
-way to pass deps, plugins, or builtin_plugins.
+To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
+-a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
+agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR must
+name an Agent instance, not a class or factory; Pax appends the launch directory
+to sys.path after installed packages only when nothing installed shares the
+module's top-level name (otherwise the installed package wins). Either runs with
+deps=None, so an agent with required deps_type or deps_schema is refused at
+launch. For that session only (without changing saved settings), Pax loads no
+plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
+reports them off. The agent keeps its model unless -m or CLAI_MODEL overrides it
+(saved/project models do not). Code mode starts off until /set run.code_mode
+true. -p, --resume, and --worktree work as usual; --agent cannot combine with
+the config or plugins subcommands. Use a launcher to pass deps, plugins, or
+builtin_plugins.
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
 identifier, not an alias for your custom instance. Noninteractive Session exposes
 resolve_model for translating overrides; chat configures its own resolver for
-Codex and CLAI's other connections, then for prefixes plugins register.
+Codex and Pax's other connections, then for prefixes plugins register.
 
 To offer a Model you build from a plugin, keeping the stock agent, Coder, and
 every other plugin, register a prefix of your own:
@@ -741,7 +764,7 @@ without the prefix and runs in a worker thread before every run with that
 model, so it may read the keyring; raise UserError with setup instructions
 when it cannot build the model. The prefix starts with a lowercase letter,
 followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
-CLAI already runs, aliases like openai-chat included, is rejected with
+Pax already runs, aliases like openai-chat included, is rejected with
 ValueError.
 
 `/effort` shows the active model's configured reasoning effort and supported values.
@@ -758,7 +781,7 @@ branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
-by them, and CLAI says so.
+by them, and Pax says so.
 
 For `openai-codex` models, open `/model settings openai-codex:gpt-6-astra`
 (or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol,
@@ -768,7 +791,7 @@ GPT-6.1 Sol, and GPT-6 Astra, the Codex models that offer
 both off. Faster speeds use more ChatGPT credits and depend on your plan. They do
 not lower reasoning effort. Reset restores the model's default. Picking a tier in
 the **Service Tier** row replaces the speed, and a custom `service_tier` body
-parameter takes precedence over both. Older CLAI builds see a speed as its nearest
+parameter takes precedence over both. Older Pax builds see a speed as its nearest
 service tier, `priority` for fast and ultrafast, and a different tier they save picks
 the speed here.
 
@@ -782,7 +805,7 @@ reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
 ineffective change.
 
-To extend the built-in picker in a CLAI source change, add a source returning
+To extend the built-in picker in a Pax source change, add a source returning
 CatalogModel values in model_catalog.py and merge it in catalog(). Adding a
 catalog row does not implement provider support. Editable per-model settings
 are declared in ModelSettingsForm in model_settings.py; extend that form, not a
@@ -801,7 +824,7 @@ for agent/tool integration; no real model or credentials are required. Use real
 cancel scopes and Events, not sleeps, to order cancellation tests. Drive menu
 builders headlessly, with injected runners instead of a real terminal.
 
-In a CLAI checkout run Ruff format/check, strict Pyright on changed source/tests,
+In a Pax checkout run Ruff format/check, strict Pyright on changed source/tests,
 and focused pytest tests. Check /plugins list for loading errors, reload after
 edits, and verify disable removes your commands and tools. Keep README.md, docs/reference.md, and
 PLUGINS.md aligned with user-facing API changes. For UI capabilities not exposed
@@ -810,13 +833,16 @@ than monkeypatching a private global registry.
 
 ## Headless invocation
 
-`pax --web` (or `/web` in a session, once `/plugins enable web` is on) drives CLAI
+`pax --web` (or `/web` in a session, once `/plugins enable web` is on) drives Pax
 from a local browser UI instead; the built-in `web` plugin is a worked example of
 `host.send_input`, `host.complete`, `host.sessions`, `host.plugins`, and `on_command_end`.
 
-`pax -p "PROMPT" -m PROVIDER:NAME` runs one saved turn and prints only the final
-answer. Prompt text is required as an argument; stdin is not read. Use
-`--resume SESSION-ID` to continue saved history without opening the browser.
+`pax PROMPT` or `pax -p "PROMPT"` (with `-m PROVIDER:NAME` if needed) runs one saved
+turn and prints only the final answer. Words after `--` are always prompt text.
+`-p` with no text, or the prompt `-`, reads the prompt from stdin. A string output
+prints as it is and any other output as JSON; `--output-format json` prints a JSON
+object with an `output` key. Use `--resume SESSION-ID` to continue saved history
+without opening the browser.
 The `ask_user` plugin is skipped without changing saved preferences. Full-screen
 requests fail, stream renderers are not called, and host console output is
 suppressed. Plugins must not read input or print directly to stdout. Errors go
@@ -829,7 +855,7 @@ pydantic_ai_pax is an async context manager that yields the CLI's stock agent wi
 terminal, for agent.run, run_stream_events, iter, or harness run_acp_stdio. It binds the
 coder, repo_context, and compaction built-ins, then `capabilities`, so delegated tasks carry
 them. The tools work in `workspace` unless a passed capability supplies a workspace, such as
-a sandbox. Model names resolve as in the CLI, with CLAI's per-model defaults.
+a sandbox. Model names resolve as in the CLI, with Pax's per-model defaults.
 `plugin_settings` merges settings over a built-in's stock ones, for example
 {'coder': {'sub_agents': False, 'agent_folders': []}}. Saved, drop-in, and project plugins,
 .clai/settings.json, saved model settings, and chain: fallback chains do not apply; nor do

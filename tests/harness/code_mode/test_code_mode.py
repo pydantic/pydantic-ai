@@ -50,6 +50,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, ToolSearch, Toolset
+from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -1192,15 +1193,15 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_temporal_disables_elapsed_time_limits_but_keeps_memory_limit(
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Temporal replays `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
 
-        def in_temporal_workflow() -> bool:
+        def in_durable_execution(ctx: object) -> bool:
             return True
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_temporal_workflow', in_temporal_workflow)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
@@ -2029,6 +2030,21 @@ class TestCodeMode:
         assert 'load_capability' not in description
         assert 'load_capability' in tools
         assert tools['load_capability'].tool_def.tool_kind == 'capability-load'
+
+    async def test_computer_tool_not_sandboxed(self) -> None:
+        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns."""
+        td_computer = ToolDefinition(name='computer', description='Run actions on the screen.', tool_kind=COMPUTER_KIND)
+        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_computer])
+        wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert 'async def get_user' in description
+        assert 'async def computer' not in description
+        assert tools['computer'].tool_def.tool_kind == COMPUTER_KIND.id
 
     async def test_code_execution_tool_not_sandboxed(self) -> None:
         """A tool that is itself a code sandbox (carries `code_arg_name` metadata) stays native.
@@ -3404,6 +3420,110 @@ class TestCodeMode:
         add_span = next(s for s in tool_spans if s['attributes']['gen_ai.tool.name'] == 'add')
         assert add_span['attributes']['gen_ai.tool.name'] == 'add'
         assert 'gen_ai.tool.call.id' in add_span['attributes']
+
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    @pytest.mark.parametrize(
+        ('include_binary_content', 'expected'),
+        [
+            pytest.param(
+                False,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                        {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-excluded',
+            ),
+            pytest.param(
+                True,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
+                        {
+                            'data': 'iVBORyBuZXN0ZWQ=',
+                            'media_type': 'image/png',
+                            'vendor_metadata': None,
+                            'kind': 'binary',
+                            'identifier': 'b9e1dd',
+                        },
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-included',
+            ),
+        ],
+    )
+    async def test_run_code_span_records_nested_tool_return_binary_content(
+        self, include_binary_content: bool, expected: object, capfire: CaptureLogfire
+    ) -> None:
+        """Without binary content, the return part `CodeMode` keeps for a nested call drops its binary data.
+
+        That covers an image and the base64 an MCP Apps record in the part's metadata keeps in wire form.
+        With binary content, the part keeps its own serialization.
+
+        The record is the one `MCPToolset` attaches to an MCP App tool's return, built by hand so this
+        module stays out of the CI lane that runs every module importing FastMCP under FastMCP 3.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await gen_image()'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                CodeMode[object](),
+                Instrumentation(settings=InstrumentationSettings(include_binary_content=include_binary_content)),
+            ],
+        )
+
+        @agent.tool_plain
+        def gen_image() -> ToolReturnMsg:
+            """Generate an image."""
+            return ToolReturnMsg(
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'),
+                metadata={
+                    'mcp_app': {
+                        'resource_uri': 'ui://charts/view',
+                        'tool_input': {},
+                        'result': {
+                            'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                            'isError': False,
+                        },
+                        'toolset_id': 'charts',
+                    }
+                },
+            )
+
+        await agent.run('test')
+
+        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
+        [nested] = result['metadata']['tool_returns'].values()
+        assert (result['return_value'], nested['content'], nested['metadata']) == expected
 
     # ---------------------------------------------------------------------------
     # Error handling improvements
@@ -5754,6 +5874,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     definitions = AgentSpec.model_json_schema_with_capabilities([CodeMode])['$defs']
     assert sorted(definitions['spec_params_CodeMode']['properties']) == snapshot(
         [
+            'allow_final_output',
             'defer_loading',
             'description',
             'dynamic_catalog',
@@ -5771,7 +5892,12 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
 
 def test_from_spec_forwards_the_spec_fields() -> None:
     code_mode = CodeMode[None].from_spec(
-        tools=['add'], max_tool_calls=5, resource_limits={'max_duration_seconds': 2.0}, speculate='declared', id='code'
+        tools=['add'],
+        max_tool_calls=5,
+        resource_limits={'max_duration_seconds': 2.0},
+        speculate='declared',
+        id='code',
+        allow_final_output=True,
     )
     assert (
         code_mode.tools,
@@ -5779,10 +5905,12 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         code_mode.resource_limits,
         code_mode.speculate,
         code_mode.id,
+        code_mode.allow_final_output,
     ) == (
         ['add'],
         5,
         {'max_duration_seconds': 2.0},
         'declared',
         'code',
+        True,
     )

@@ -5,8 +5,8 @@ import os
 import sqlite3
 import sys
 import weakref
-from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
-from anyio import get_cancelled_exc_class, move_on_after, to_thread
+from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
 
 from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext, capture_run_messages
 from pydantic_ai._context_size import context_tokens
@@ -33,7 +33,15 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserContent, UserPromptPart
+from pydantic_ai.messages import (
+    Authority,
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    UserContent,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext, infer_model
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
@@ -50,19 +58,30 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from pydantic_ai_harness.step_persistence.conversations import (
-    ConversationConflict,
     ConversationSummary,
-    SqliteConversationStore,
+    SessionConflict,
+    SqliteSessionStore,
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
-from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.models.context_window import ContextWindowModel
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
+from pydantic_ai_pax.runtime.auxiliary_usage import (
+    AuxiliaryUsage,
+    AuxiliaryUsageStore,
+    has_recorded_usage,
+    is_lock_error,
+    merge_auxiliary_usage,
+    usage_from_messages,
+)
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -70,7 +89,7 @@ OutputT = TypeVar('OutputT')
 
 STEERING = 'clai2_steering'
 """Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
-_CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('clai2_session_id', default=None)
+_CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
 
 
 def current_session_id() -> str | None:
@@ -88,10 +107,26 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
+_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority] | None] = ContextVar('pax_folder_authority', default=None)
+"""The running session's folder (`Session.workspace`) and the `authority` its `LocalWorkspace` gives its files."""
+
+
+async def folder_authority(directory: str | Path) -> Authority:
+    """The `authority` the running session gives the files in `directory`, when `directory` is the session's folder.
+
+    `'operator'` for any other directory, a subfolder included, and outside a session's run.
+    """
+    if (folder := _FOLDER_AUTHORITY.get()) is None:
+        return 'operator'
+    session_folder, authority = folder
+    resolved = await to_thread.run_sync(Path(directory).resolve)
+    return authority if str(resolved) == session_folder else 'operator'
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 
-    Every CLAI on the machine writes to the one `sessions.db`, and SQLite lets one of them write at a time.
+    Every Pax on the machine writes to the one `sessions.db`, and SQLite lets one of them write at a time.
     Step records are a recovery aid beside the saved conversation, which stays the record of the turn,
     so a run, event, checkpoint or tool effect still locked out after the store's busy timeout is logged
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
@@ -116,30 +151,28 @@ async def _unless_locked(
     try:
         await write
     except sqlite3.OperationalError as exc:
-        # One raised by hand rather than by SQLite carries no code; it is no lock either.
-        code = getattr(exc, 'sqlite_errorcode', None)
-        if code is None or code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if not is_lock_error(exc):
             raise
         # Below `WARNING`, so mid-turn `logging` does not fall back to printing it over the live display.
         logging.getLogger(__name__).info('Skipped saving a %s: %s', kind, exc)
 
 
-def step_store(conversations: SqliteConversationStore) -> SessionStepStore:
+def step_store(conversations: SqliteSessionStore) -> SessionStepStore:
     """Where runs over `conversations`, delegated tasks' included, capture their steps."""
     return SessionStepStore(database=conversations.database, max_snapshots_per_run=8)
 
 
 FamilyDefaults = Callable[[str], ModelSettings | None]
-"""CLAI's family default settings for a model, given its name."""
+"""Pax's family default settings for a model, given its name."""
 
 
 def supports_local_workspace() -> bool:
-    """Whether CLAI can give runs a `LocalWorkspace` on this platform; on Windows, it gives them a `WindowsWorkspace`."""
+    """Whether Pax can give runs a `LocalWorkspace` on this platform; on Windows, it gives them a `WindowsWorkspace`."""
     return sys.platform != 'win32'
 
 
 def local_workspace_provider() -> str:
-    """The `WorkspaceRef.provider` of the folder workspace CLAI gives runs on this platform."""
+    """The `WorkspaceRef.provider` of the folder workspace Pax gives runs on this platform."""
     return 'local' if supports_local_workspace() else 'windows'
 
 
@@ -174,30 +207,38 @@ def _supplies_workspace(
     )
 
 
-def _overrides_get_workspace(
-    leaf: AbstractCapability[DepsT], *, include_dynamic: bool, messages: Sequence[ModelMessage]
-) -> bool:
-    while isinstance(leaf, WrapperCapability):
-        if type(leaf).get_workspace is not WrapperCapability.get_workspace:
-            return True
+def _workspace_leaf(leaf: AbstractCapability[DepsT]) -> AbstractCapability[DepsT] | None:
+    """The capability `leaf` takes its workspace from: itself, or the one its plain wrappers pass `get_workspace` to.
+
+    A wrapper overriding `get_workspace` is that capability itself. `None` for a wrapper around several
+    capabilities, as `apply` visits them on their own.
+    """
+    while isinstance(leaf, WrapperCapability) and type(leaf).get_workspace is WrapperCapability.get_workspace:
         wrapped: list[AbstractCapability[DepsT]] = []
         leaf.wrapped.apply(wrapped.append)
         if len(wrapped) != 1 or wrapped[0] is not leaf.wrapped:
-            # A wrapped tree's leaves are visited on their own; only a lone wrapped capability hides behind its wrapper.
-            return False
+            return None
         leaf = leaf.wrapped
-    if isinstance(leaf, ConversationWorkspace):
-        return leaf.supplies(messages)
-    if isinstance(leaf, DynamicCapability):
+    return leaf
+
+
+def _overrides_get_workspace(
+    leaf: AbstractCapability[DepsT], *, include_dynamic: bool, messages: Sequence[ModelMessage]
+) -> bool:
+    if (supplier := _workspace_leaf(leaf)) is None:
+        return False
+    if isinstance(supplier, ConversationWorkspace):
+        return supplier.supplies(messages)
+    if isinstance(supplier, DynamicCapability):
         # A capability function's capability, and so its workspace, is known only once the run starts.
-        return include_dynamic and not isinstance(leaf, WorkspacelessCapability)
-    return type(leaf).get_workspace is not AbstractCapability.get_workspace
+        return include_dynamic and not isinstance(supplier, WorkspacelessCapability)
+    return type(supplier).get_workspace is not AbstractCapability.get_workspace
 
 
 class ConversationWorkspace(AbstractCapability[DepsT]):
     """A capability that supplies the run's workspace in some conversations only, such as the `sandbox` plugin's.
 
-    CLAI asks `supplies` before each run, with the history the run continues. While it is false, CLAI attaches
+    Pax asks `supplies` before each run, with the history the run continues. While it is false, Pax attaches
     the session's directory as it would without this capability; while it is true, `get_workspace` supplies
     the run's workspace instead.
     """
@@ -206,14 +247,52 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """Whether the workspace of a run continuing `messages` comes from this capability."""
         return False
 
+    def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> 'ShellLineWorkspace | None':
+        """Where a `!command` line typed in a conversation continuing `messages` runs, while `supplies` is true.
+
+        `None` runs it on this machine, in the session's directory.
+        """
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ShellLineWorkspace:
+    """The workspace a `!command` line runs in instead of this machine, such as the conversation's sandbox."""
+
+    workspace: WorkspaceBackend
+    name: str
+    """Where the command runs, as Pax's messages say it: `the Daytona sandbox`."""
+
+
+def shell_line_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> ShellLineWorkspace | None:
+    """The workspace a `!command` line runs in for a conversation over `messages`; `None` runs it on this machine.
+
+    Pass the capabilities a run's workspace is chosen from, the agent's own and the run's. Like that choice,
+    a leaf loaded only on request (`defer_loading`) does not count, and plain wrappers are looked through,
+    so a `!` line runs in the sandbox a
+    `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
+    not asked, and its `!` lines run on this machine.
+    """
+    leaves: list[AbstractCapability[DepsT]] = []
+    for plugin in plugins:
+        if isinstance(plugin, AbstractCapability):
+            cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
+    for leaf in leaves:
+        if leaf.defer_loading:
+            continue
+        if isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace) and supplier.supplies(messages):
+            return supplier.shell_line_workspace(messages)
+    return None
+
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
-    """A capability function that never supplies the run's workspace, such as a built-in plugin's MCP server.
+    """A capability function that never supplies the run's workspace.
 
-    A plain capability function might return a sandbox, so CLAI attaches the session's directory (`Session.workspace`) only once the
-    run's capability functions have resolved, after every `for_run`; harness `Skills` reads its libraries
-    there and finds no workspace. For this one, CLAI attaches it before `for_run`, and a
-    run whose function does return a workspace fails.
+    Pax attaches the session's directory up front, beside it, rather than deferring to what the
+    function returns, and a run whose function does return a workspace fails. A plain capability
+    function works too: core asks the workspace it supplies before any `for_run`.
     """
 
 
@@ -221,8 +300,8 @@ class WorkspacelessCapability(DynamicCapability[DepsT]):
 class _LocalFallback(LocalWorkspace[DepsT]):
     """The session directory, for a run whose capability functions turn out to supply no workspace.
 
-    Returned from a capability function itself, so core asks it only after the run's capability functions
-    have resolved, alongside whatever workspace they supplied, which it defers to.
+    Returned from a capability function itself, so core asks it once the run's capability functions have
+    been called, before `for_run`, alongside whatever workspace they supplied, which it defers to.
     """
 
     _asking: bool = field(default=False, init=False, repr=False)
@@ -253,11 +332,11 @@ def _requested_model(ctx: RunContext[DepsT]) -> str:
 
 @dataclass
 class ModelDefaults(AbstractCapability[DepsT]):
-    """CLAI's default settings for the model each request uses, beneath other capabilities' settings.
+    """Pax's default settings for the model each request uses, beneath other capabilities' settings.
 
     Merged first among capabilities, wrapping every other one, even another `outermost` one, so
     another capability's settings and the run's own take precedence. An agent's own `model_settings`
-    merge before any capability's, so these defaults still override them, as they did when CLAI
+    merge before any capability's, so these defaults still override them, as they did when Pax
     passed them to the run. Resolved per request, so the defaults follow a model a capability selects.
     """
 
@@ -272,11 +351,35 @@ class ModelDefaults(AbstractCapability[DepsT]):
 
 
 @dataclass
+class SavedContextWindows(AbstractCapability[DepsT]):
+    """Each step's model with the context window `/model settings` saved for it as its profile's.
+
+    Outermost, so the compaction capabilities and the status row read it. The model the run resolved still
+    serves the request, so a saved window never changes which provider gets it.
+    """
+
+    window: Callable[[str], int | None]
+    """The window saved for a model, given the name its request goes by."""
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        name = request_context.model_id or _requested_model(ctx)
+        window = await to_thread.run_sync(self.window, name, abandon_on_cancel=True)
+        if window is None:
+            return request_context
+        return replace(request_context, model=ContextWindowModel(request_context.model, window=window))
+
+
+@dataclass
 class SessionModels(ResolveModelId[DepsT]):
-    """Resolve model names through CLAI first, as when CLAI resolved the selected model before each run.
+    """Resolve model names through Pax first, as when Pax resolved the selected model before each run.
 
     Outermost, so it is tried before a resolver on the agent or a plugin, unless that one is outermost
-    too. Names CLAI returns unchanged are left to those resolvers, then to `infer_model`.
+    too. Names Pax returns unchanged are left to those resolvers, then to `infer_model`.
     """
 
     def get_ordering(self) -> CapabilityOrdering:
@@ -396,14 +499,38 @@ def _command_env() -> dict[str, str]:
     }
 
 
-def local_workspace(
-    configured: Sequence[AgentCapability[DepsT]], directory: str | Path, messages: Sequence[ModelMessage] = ()
-) -> AgentCapability[DepsT] | None:
-    """The workspace at `directory` that CLAI adds beside `configured`; `None` when it adds none.
+def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
+    """`'operator'` `path_authority` entries for user-global instruction files that do not contain `working_dir`.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows. None is added when a capability loaded
-    up front supplies the workspace of a run continuing `messages`, such as a sandbox. When only a capability
-    function might, the local one defers to it.
+    Skipping any path that resolves to `working_dir` or one of its ancestors keeps a broad entry such as `~`
+    from elevating an untrusted repository beneath it.
+    """
+    if not paths:
+        return None
+    resolved_working_dir = Path(working_dir).resolve()
+    authority: dict[str, Authority] = {}
+    for raw in paths:
+        expanded = Path(raw).expanduser()
+        # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
+        with suppress(OSError, RuntimeError):
+            if not resolved_working_dir.is_relative_to(expanded.resolve()):
+                authority[str(expanded)] = 'operator'
+    return authority or None
+
+
+def local_workspace(
+    configured: Sequence[AgentCapability[DepsT]],
+    directory: str | Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    authority: Authority = 'operator',
+    path_authority: Mapping[str, Authority] | None = None,
+) -> AgentCapability[DepsT] | None:
+    """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
+
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
+    added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
+    sandbox. When only a capability function might, the local one defers to it.
     """
     if _supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -414,9 +541,11 @@ def local_workspace(
     )
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(directory, env=_command_env(), id=None)
+        fallback = fallback_type(
+            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env())
+    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -442,11 +571,11 @@ def fork_summary(source: ConversationSummary) -> ConversationSummary:
     )
 
 
-def busy_conflict(summary: ConversationSummary) -> ConversationConflict | None:
+def busy_conflict(summary: ConversationSummary) -> SessionConflict | None:
     """Why `summary` cannot be continued here, when a live process runs it; `None` when none does."""
     try:
         ensure_inactive(summary)
-    except ConversationConflict as conflict:
+    except SessionConflict as conflict:
         return conflict
     return None
 
@@ -460,7 +589,7 @@ def stale_fork_mark(summary: ConversationSummary) -> bool:
 
 
 def busy_elsewhere(summary: ConversationSummary) -> bool:
-    """Whether another live CLAI process runs this saved session now, rather than one that died mid-turn."""
+    """Whether another live Pax process runs this saved session now, rather than one that died mid-turn."""
     # This process's own turn either belongs to a live session here or ended without saving its outcome.
     return summary.owner_pid != os.getpid() and busy_conflict(summary) is not None
 
@@ -471,12 +600,12 @@ class Continuation:
 
     conversation_id: str
     """The one asked for, or the existing fork of it that `busy` sends the resume to."""
-    busy: ConversationConflict | None = None
+    busy: SessionConflict | None = None
     """Why the one asked for cannot be continued here, when `conversation_id` is an existing fork of it."""
 
 
-async def continuing_fork(conversations: SqliteConversationStore, source: ConversationSummary) -> Continuation | None:
-    """When a live process runs `source`, the newest copy CLAI made to continue it that no other process runs.
+async def continuing_fork(conversations: SqliteSessionStore, source: ConversationSummary) -> Continuation | None:
+    """When a live process runs `source`, the newest copy Pax made to continue it that no other process runs.
 
     Only those copies record `forked_from`; a fork the user asked for is theirs to open. `None` when nothing
     runs `source`, or it has no such copy, so continuing it here saves a new one. Checking a process can spawn
@@ -527,7 +656,7 @@ def _first_title(text: str | None) -> str:
 
 
 class StockAgent(Agent[DepsT, OutputT]):
-    """A CLAI-owned agent whose configuration can be rebuilt with active plugins."""
+    """A Pax-owned agent whose configuration can be rebuilt with active plugins."""
 
     def __init__(
         self,
@@ -569,7 +698,7 @@ class StockAgent(Agent[DepsT, OutputT]):
 class Session(Generic[DepsT, OutputT]):
     """Run prompts to completion, retaining successful and interrupted turns in memory.
 
-    Stock agents are rebuilt when the plugin snapshot or CLAI's unchosen default model changes,
+    Stock agents are rebuilt when the plugin snapshot or Pax's unchosen default model changes,
     so delegates carry the same capabilities. Supplied agents keep their existing run-level plugins.
     """
 
@@ -581,7 +710,7 @@ class Session(Generic[DepsT, OutputT]):
         plugins: Sequence[AgentCapability[DepsT]] = (),
         message_history: Sequence[ModelMessage] = (),
         usage_limits: UsageLimits | None = None,
-        conversations: SqliteConversationStore | None = None,
+        conversations: SqliteSessionStore | None = None,
         workspace: Path | None = None,
         on_stream_event: Callable[[AgentStreamEvent], Awaitable[None]] | None = None,
         summary: ConversationSummary | None = None,
@@ -594,12 +723,19 @@ class Session(Generic[DepsT, OutputT]):
         """The Git checkout `workspace` is in, read once, when a session is first saved here."""
         self.on_change: Callable[[ConversationChanged], Awaitable[None]] | None = None
         """Told when `conversation_id` or `title` changes; the shell fires it to plugins."""
+        self.on_delete: Callable[[ConversationDeleted], Awaitable[None]] | None = None
+        """Told when a conversation is deleted or an explicit unused ID is claimed; the shell fires it to plugins."""
         self.claim: Callable[[str], AbstractContextManager[None]] = lambda conversation_id: nullcontext()
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        self.auxiliary_store: AuxiliaryUsageStore | None = (
+            AuxiliaryUsageStore(database=conversations.database) if conversations else None
+        )
+        self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
+        self._auxiliary_lock = Lock()
         self.repl_states: ReplStates | None = (
             ReplStates(directory=conversations.database.with_suffix('.repl'), session_id=current_session_id)
             if conversations
@@ -608,25 +744,36 @@ class Session(Generic[DepsT, OutputT]):
         """Where code mode keeps each saved conversation's `run_code` REPL between prompts."""
         self.model: str | None = None
         self.model_chosen = True
-        """Whether the user chose `model`. A stock agent takes CLAI's default as its own model instead,
+        """Whether the user chose `model`. A stock agent takes Pax's default as its own model instead,
         so a capability that selects a model takes precedence over it; a chosen model is passed to each run."""
         self.model_settings: AgentModelSettings[DepsT] | None = None
         """Settings the user chose for this session's model, passed to each run, where they take precedence
         over all others. A request on another model, which a capability selected, does not get them. A
         callable is resolved before every model request, so it can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
-        """CLAI's default settings for a model name, beneath the agent's capabilities' settings."""
+        """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
 
         A stock agent rebuilt for its plugins binds them too, so delegated tasks get them; otherwise each run
         gets them. Either way they are read on each request, so changing them does not rebuild the agent."""
+        self.trust: WorkspaceTrust | None = None
+        """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
+
+        `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
+        """
+        self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
+        """Active user-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
+        self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
+        """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
         self.project_instructions: Callable[[], ProjectInstructions[DepsT] | None] = lambda: None
         """The project file's `instructions` you have not approved, added to each run as marked user-channel data."""
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
+        self.saved_context_window: Callable[[str], int | None] | None = None
+        """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.agent = agent
         self._base_agent = agent
         self._bound_plugins: tuple[AgentCapability[DepsT], ...] = ()
@@ -638,6 +785,7 @@ class Session(Generic[DepsT, OutputT]):
         self.on_stream_event = on_stream_event
         self._messages: list[ModelMessage] = list(message_history)
         self._running = False
+        self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
         self._run_context: RunContext[DepsT] | None = None
@@ -647,6 +795,8 @@ class Session(Generic[DepsT, OutputT]):
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
         """Told the conversation so far, history included, after each model response of a streamed run."""
+        self.on_usage_changed: Callable[[], None] | None = None
+        """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -661,6 +811,60 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Recorded auxiliary model usage for the current conversation, in first-recorded source order."""
+        return tuple(self._auxiliary_usage.values())
+
+    async def record_usage(
+        self,
+        source: str,
+        messages: Sequence[ModelMessage],
+        *,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record usage from the `ModelResponse`s in `messages` under `source` beside the saved history.
+
+        Usage for another conversation ID (such as a background `/fork` sharing this plugin) is
+        persisted only when that conversation exists in the store, leaving delegated task IDs out.
+        """
+        usage, unpriced = usage_from_messages(messages)
+        if not has_recorded_usage(usage):
+            return
+        target_id = conversation_id or self.summary.id
+        if target_id != self.summary.id:
+            if self.auxiliary_store is not None:
+                await self.auxiliary_store.record(target_id, source, usage, unpriced=unpriced, only_if_saved=True)
+            return
+        async with self._auxiliary_lock:
+            saved = (
+                await self.auxiliary_store.record(target_id, source, usage, unpriced=unpriced)
+                if self.auxiliary_store is not None
+                else None
+            )
+            if target_id != self.summary.id:
+                return
+            self._auxiliary_usage[source] = (
+                saved
+                if saved is not None
+                else merge_auxiliary_usage(self._auxiliary_usage.get(source), source, usage, unpriced)
+            )
+            if self.on_usage_changed is not None:
+                self.on_usage_changed()
+
+    async def refresh_auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Reload persisted auxiliary usage for the current conversation so background updates appear."""
+        if self.auxiliary_store is None:
+            return self.auxiliary_usage
+        async with self._auxiliary_lock:
+            conversation_id = self.summary.id
+            loaded = await self.auxiliary_store.get(conversation_id)
+            if self.summary.id == conversation_id:
+                self._auxiliary_usage = {entry.source: entry for entry in loaded}
+                if self.on_usage_changed is not None:
+                    self.on_usage_changed()
+            return self.auxiliary_usage
 
     @property
     def conversation_id(self) -> str:
@@ -681,24 +885,42 @@ class Session(Generic[DepsT, OutputT]):
         if self.on_change is not None:
             await self.on_change(ConversationChanged(conversation_id=identity[0], title=identity[1]))
 
-    async def clear(self, conversation_id: str | None = None) -> None:
+    async def deleted(self, conversation_id: str, *, reason: ConversationDeletedReason = 'deleted') -> None:
+        """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
+        if self.on_delete is not None:
+            await self.on_delete(ConversationDeleted(conversation_id=conversation_id, reason=reason))
+
+    async def clear(self, conversation_id: str | None = None, *, notify: bool = True) -> None:
         """Start a new conversation without replacing the agent or plugins.
 
         It is saved under `conversation_id` once its first prompt is, or under a random ID by default.
-        Raises `ValueError` when a saved conversation already uses `conversation_id`.
+        Raises `ValueError` when a saved conversation already uses `conversation_id`. `notify=False`
+        leaves `ConversationDeleted(reason='reused')` to the caller once startup plugins have loaded.
         """
-        if conversation_id is not None:
-            await self._ensure_unused(conversation_id)
-            if self.repl_states is not None:
-                # A REPL left by a session deleted outside CLAI must not reach the new conversation.
-                await to_thread.run_sync(self.repl_states.delete, conversation_id)
-        cleared = len(self._messages)
-        self.replace_messages(())
-        telemetry.record('conversation cleared', messages=cleared)
-        self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+        if self._running:
+            raise RuntimeError('Cannot replace the history of a running conversation')
+        self._running = True
+        try:
+            await self._flush_unsaved_turn()
+            if conversation_id is not None:
+                await self._ensure_unused(conversation_id)
+                if self.repl_states is not None:
+                    # A REPL left by a session deleted outside Pax must not reach the new conversation.
+                    await to_thread.run_sync(self.repl_states.delete, conversation_id)
+                if self.auxiliary_store is not None:
+                    await self.auxiliary_store.delete(conversation_id)
+            cleared = len(self._messages)
+            self._messages = []
+            self._auxiliary_usage.clear()
+            telemetry.record('conversation cleared', messages=cleared)
+            self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+        finally:
+            self._running = False
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         await self._publish()
 
-    async def _fork(self, conversation_id: str | None = None) -> str:
+    async def _fork(self, conversation_id: str | None = None, *, notify: bool = True) -> str:
         """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
 
         The original is left as it was saved. Raises `ValueError` when a saved conversation already
@@ -709,21 +931,31 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot fork a running conversation')
         if self.conversations is None:
             raise ValueError('Session persistence is not configured')
-        if conversation_id is not None:
-            await self._ensure_unused(conversation_id)
-        source = self.summary
-        copy = ConversationSummary(
-            id=conversation_id or str(uuid4()),
-            workspace=self.workspace,
-            title=source.title,
-            subtitle=source.subtitle,
-            tags=source.tags,
-            title_source=source.title_source,
-            model=self.model,
-        )
-        self.summary = await self.conversations.save(summary=await self._with_checkout(copy), messages=self._messages)
-        await self._copy_repl(source.id, self.summary.id)
-        telemetry.record('conversation forked', messages=len(self._messages))
+        self._running = True
+        try:
+            if conversation_id is not None:
+                await self._ensure_unused(conversation_id)
+            await self._flush_unsaved_turn()
+            source = self.summary
+            copy = ConversationSummary(
+                id=conversation_id or str(uuid4()),
+                workspace=self.workspace,
+                title=source.title,
+                subtitle=source.subtitle,
+                tags=source.tags,
+                title_source=source.title_source,
+                model=self.model,
+            )
+            self.summary = await self.conversations.save(
+                summary=await self._with_checkout(copy), messages=self._messages
+            )
+            self._auxiliary_usage.clear()
+            await self._copy_repl(source.id, self.summary.id)
+            telemetry.record('conversation forked', messages=len(self._messages))
+        finally:
+            self._running = False
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         await self._publish()
         return f'Forked {source.title} ({source.id}) into {self.summary.id}.'
 
@@ -764,9 +996,12 @@ class Session(Generic[DepsT, OutputT]):
                 self.summary = await self.conversations.save(
                     summary=await self._with_checkout(summary), messages=messages
                 )
+                self._unsaved_turn = False
             self._messages = list(messages)
         finally:
             self._running = False
+        if self.on_usage_changed is not None:
+            self.on_usage_changed()
 
     async def resume(
         self,
@@ -787,7 +1022,7 @@ class Session(Generic[DepsT, OutputT]):
         the history to the caller, for a startup restore that runs before the observability plugin subscribes
         and plugin renderers load. `unarchive=False` leaves an
         archived session archived, for a restore that continues in a fork of it. One another live session
-        of this CLAI holds raises `ValueError`. `continuation` is what `continuation(conversation_id)` returned to a
+        of this Pax holds raises `ValueError`. `continuation` is what `continuation(conversation_id)` returned to a
         caller that claimed it already, so it is not looked up again.
         """
         continuation = continuation or await self.continuation(conversation_id)
@@ -799,6 +1034,8 @@ class Session(Generic[DepsT, OutputT]):
                 unarchive=unarchive,
                 busy=continuation.busy,
             )
+        # Restoring parsed the whole saved history, and the one it replaced is freed.
+        release_freed_memory_soon()
         await self._publish()
         if record and self.on_resumed is not None:
             await self.on_resumed()
@@ -809,7 +1046,7 @@ class Session(Generic[DepsT, OutputT]):
 
         A caller that claims the conversation before resuming it claims this one, since `resume` does.
         """
-        if self.conversations is None:
+        if self.conversations is None or (conversation_id == self.summary.id and self._unsaved_turn):
             return Continuation(conversation_id=conversation_id)
         try:
             saved = await self.conversations.get(conversation_id=conversation_id)
@@ -829,7 +1066,7 @@ class Session(Generic[DepsT, OutputT]):
         allow_other_workspace: bool,
         record: bool,
         unarchive: bool,
-        busy: ConversationConflict | None = None,
+        busy: SessionConflict | None = None,
     ) -> str:
         """Restore `conversation_id`, or a new fork of it when a live process runs it.
 
@@ -841,6 +1078,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if self.conversations is None:
                 raise ValueError('Session persistence is not configured')
+            await self._flush_unsaved_turn()
             saved = await self.conversations.get(conversation_id=conversation_id)
             if not allow_other_workspace:
                 self.check_workspace(saved.summary.workspace)
@@ -848,14 +1086,13 @@ class Session(Generic[DepsT, OutputT]):
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
             messages = saved.messages
             interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
             if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
                 snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
                 if snapshot is not None:
                     messages = snapshot.messages
+            warning = ''
             if interrupted:
+                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
                 messages = interrupted_history(messages)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
@@ -866,7 +1103,7 @@ class Session(Generic[DepsT, OutputT]):
                 )
             if unarchive and forking is None and summary.archived_at is not None:
                 # The session being worked in is listed again. Saving new content lists one archived while open
-                # in another CLAI again.
+                # in another Pax again.
                 await self.conversations.set_archived(conversation_id=summary.id, archived=False)
                 summary = replace(summary, archived_at=None)
             if forking is not None:
@@ -878,8 +1115,11 @@ class Session(Generic[DepsT, OutputT]):
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
                 )
+            assert self.auxiliary_store is not None
+            loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self.summary = summary
+            self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -921,9 +1161,42 @@ class Session(Generic[DepsT, OutputT]):
         self.summary = await self.conversations.save(
             summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
         )
+        self._unsaved_turn = False
+
+    async def _save_completed_turn(self) -> None:
+        """Save a finished turn; while another Pax holds the database too long, keep it to save later instead.
+
+        The run finished, so a locked database doesn't fail the turn: the next save, such as the next prompt's,
+        before switching conversations, or `save_unsaved_turn` when the session closes, writes the whole history,
+        this turn included.
+        """
+        try:
+            await self._save_turn(outcome='completed')
+        except sqlite3.OperationalError as exc:
+            if not is_lock_error(exc):
+                raise
+            self._unsaved_turn = True
+            # Below `WARNING`, so `logging` does not print it over the live display.
+            logging.getLogger(__name__).info('Could not save the finished turn yet; will retry: %s', exc)
+
+    async def _flush_unsaved_turn(self) -> None:
+        """Save a deferred finished turn before replacing this conversation, failing if the database is still locked."""
+        if self._unsaved_turn:
+            await self._save_turn(outcome='completed')
+
+    async def save_unsaved_turn(self) -> None:
+        """Save the last finished turn if the database was locked when it ended; it stays unsaved if it still is."""
+        if not self._unsaved_turn:
+            return
+        try:
+            await self._save_turn(outcome='completed')
+        except sqlite3.OperationalError as exc:
+            if not is_lock_error(exc):
+                raise
+            logging.getLogger(__name__).error('Could not save the last finished turn: %s', exc)
 
     async def resolved_model(self) -> Model | str | None:
-        """The selected model after `resolve_model`, else the agent's own (CLAI's default).
+        """The selected model after `resolve_model`, else the agent's own (Pax's default).
 
         A capability that selects a model can replace that default per request, so a run may use another.
         """
@@ -969,7 +1242,7 @@ class Session(Generic[DepsT, OutputT]):
         run_model = selected
         capabilities = [*self.plugins, *selection]
         if isinstance(self._base_agent, StockAgent):
-            # CLAI's default is the agent's own model, so a capability that selects one wins.
+            # Pax's default is the agent's own model, so a capability that selects one wins.
             agent_model = None if self.model_chosen else selected
             if agent_model is not None:
                 run_model = None
@@ -988,11 +1261,18 @@ class Session(Generic[DepsT, OutputT]):
                 self._bound_selection = bound_selection
             # Already bound to the stock agent, including delegation and guardrails.
             capabilities = []
+        return run_model, [*capabilities, *self._per_run_capabilities()]
+
+    def _per_run_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
+        capabilities: list[AgentCapability[DepsT]] = []
         if self.model_defaults is not None:
             capabilities.append(ModelDefaults[DepsT](self.model_defaults))
+        if self.saved_context_window is not None:
+            capabilities.append(SavedContextWindows[DepsT](self.saved_context_window))
         if (project_instructions := self.project_instructions()) is not None:
             capabilities.append(project_instructions)
-        return run_model, capabilities
+        return capabilities
 
     def _user_instructions(self) -> str | None:
         return self.instructions or None
@@ -1024,7 +1304,7 @@ class Session(Generic[DepsT, OutputT]):
         cell = MontyCell(code=code)
         self._running = True
         try:
-            with session_context(self.summary.id):
+            with session_context(self.summary.id), self._folder_authority():
                 _, capabilities = self._bind(await self._models())
                 self._add_local_workspace(capabilities)
                 await self.agent.run(
@@ -1053,7 +1333,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.delegations is None:
             raise RuntimeError('This session delegates no tasks.')
         script = TaskPrompt(agent_name=agent_name, task_id=task_id, text=text)
-        with session_context(self.summary.id), self.delegations.bind():
+        with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
             run_model, capabilities = self._bind(await self._models())
             capabilities.append(script)
             self._add_local_workspace(capabilities)
@@ -1072,10 +1352,29 @@ class Session(Generic[DepsT, OutputT]):
         if script.refused is not None:
             raise ValueError(script.refused)
 
+    @contextmanager
+    def _folder_authority(self) -> Generator[None]:
+        """Keep the folder and level that `_add_local_workspace` sets for `folder_authority` to one run."""
+        token = _FOLDER_AUTHORITY.set(_FOLDER_AUTHORITY.get())
+        try:
+            yield
+        finally:
+            _FOLDER_AUTHORITY.reset(token)
+
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
-        """Add CLAI's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did."""
+        """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
+
+        It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
+        """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        if (local := local_workspace(configured, self.workspace, self._messages)) is None:
+        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
+        if (
+            local := local_workspace(
+                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+            )
+        ) is None:
             return False
         capabilities.append(local)
         return True
@@ -1097,7 +1396,7 @@ class Session(Generic[DepsT, OutputT]):
     def _bind_prompt(
         self, text: str | None, previous: Sequence[ModelMessage], models: Sequence[str]
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
-        """`_bind` for a prompt, plus its task reports and CLAI's `LocalWorkspace`, and the run's `workspace`.
+        """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in another local directory.
         """
@@ -1124,7 +1423,7 @@ class Session(Generic[DepsT, OutputT]):
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
         self._running = True
         self._accepting_steering = True
-        with session_context(self.summary.id):
+        with session_context(self.summary.id), self._folder_authority():
             try:
                 previous = self._messages
                 run_id = str(uuid4())
@@ -1136,6 +1435,8 @@ class Session(Generic[DepsT, OutputT]):
                     self.summary = await self.conversations.save(
                         summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
                     )
+                    # `accepted` holds every earlier turn, one left unsaved by a locked database included.
+                    self._unsaved_turn = False
                     self._messages = accepted
                 with (
                     capture_run_messages() as messages,
@@ -1166,7 +1467,7 @@ class Session(Generic[DepsT, OutputT]):
                         )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
-                        await self._save_turn(outcome='completed')
+                        await self._save_completed_turn()
                         return result
                     except get_cancelled_exc_class() as cancelled:
                         self._accepting_steering = False
@@ -1194,6 +1495,8 @@ class Session(Generic[DepsT, OutputT]):
                 self._run_context = None
                 self._pending_steering.clear()
                 self._running = False
+                # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
+                release_freed_memory_soon()
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
@@ -1203,13 +1506,21 @@ class Session(Generic[DepsT, OutputT]):
             if raised_here(self.plugins, setup_error):
                 self.on_setup_error(setup_error)
 
+    async def _context_window(self, ctx: RunContext[DepsT]) -> int | None:
+        """The streamed request's window: the one `/model settings` saved for its model, else its profile's."""
+        if self.saved_context_window is not None:
+            name = _requested_model(ctx)
+            if saved := await to_thread.run_sync(self.saved_context_window, name, abandon_on_cancel=True):
+                return saved
+        return ctx.model.context_window
+
     async def _stream(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
         self._accepting_steering = True
         self._run_context = ctx
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()
-        if self.on_context_window is not None and (window := ctx.model.context_window):
+        if self.on_context_window is not None and (window := await self._context_window(ctx)):
             self.on_context_window(window)
         # Preserve a supplied agent's handler instead of replacing its observers.
         handler = self.agent.event_stream_handler
