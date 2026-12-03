@@ -46,7 +46,7 @@ from .usage import RunUsage, UsageLimits
 from .workspaces import Workspace, WorkspaceRef
 
 if TYPE_CHECKING:
-    from ._agent_graph import GraphAgentState, NextOpenedStream, OpenedStream, ResponseRejection
+    from ._agent_graph import GraphAgentState, NextOpenedStream, ResponseRejection
     from ._appended_messages import AppendedMessages
     from .capabilities.abstract import AbstractCapability
     from .run import AgentRunResult
@@ -590,39 +590,6 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
         return True
 
-    async def _pull_model_event(
-        self, events: AsyncIterator[ModelResponseStreamEvent]
-    ) -> ModelResponseStreamEvent | None:
-        """The model stream's next event, or `None` once it has finished or `_abandon_model_stream()` stopped the pull."""
-        event: ModelResponseStreamEvent | None = None
-        with anyio.CancelScope() as self._model_pull_scope:
-            async with self._model_pull_lock:
-                try:
-                    event = await anext(events)
-                except StopAsyncIteration:
-                    pass
-        return event
-
-    async def _next_opened_stream(self) -> OpenedStream | None:
-        """The stream of the attempt the request step makes instead of the rejected response, if it makes one."""
-        # Set along with `_rejection`, which reported the rejection this follows.
-        assert self._next_stream is not None
-        return await self._next_stream()
-
-    def _read_attempt(self, opened: OpenedStream) -> None:
-        """Read another attempt's `opened` stream from here on, as the request step's response.
-
-        The rejected response's usage is already in the run's, so the usage snapshot is taken again.
-        """
-        self._raw_stream_response = opened.stream
-        self._model_request_parameters = opened.model_request_parameters
-        self._model_id = opened.model_id
-        self._attempt = opened.attempt
-        self._origin = None
-        self._model_stream_finished = False
-        self._response_usage_recorded = False
-        self._refresh_initial_run_ctx_usage()
-
     async def _rejected(
         self, streamed: _messages.ModelResponse, *, cut_short: bool
     ) -> _messages.ModelResponseRejectedEvent | None:
@@ -650,7 +617,14 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """
         events = aiter(self._raw_stream_response)
         while self._replacement_response is None:
-            if (event := await self._pull_model_event(events)) is not None:
+            event: ModelResponseStreamEvent | None = None
+            with anyio.CancelScope() as self._model_pull_scope:
+                async with self._model_pull_lock:
+                    try:
+                        event = await anext(events)
+                    except StopAsyncIteration:
+                        pass
+            if event is not None:
                 yield self._with_origin(event)
                 continue
             if self._replacement_response is not None:
@@ -659,9 +633,19 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             if not (rejected := await self._rejected(self.response, cut_short=False)):
                 return
             yield rejected
-            if (opened := await self._next_opened_stream()) is None:
+            # Set along with `_rejection`, which reported the rejection this follows.
+            assert self._next_stream is not None
+            if (opened := await self._next_stream()) is None:
                 return
-            self._read_attempt(opened)
+            # The rejected response's usage is already in the run's, so the usage snapshot is taken again.
+            self._raw_stream_response = opened.stream
+            self._model_request_parameters = opened.model_request_parameters
+            self._model_id = opened.model_id
+            self._attempt = opened.attempt
+            self._origin = None
+            self._model_stream_finished = False
+            self._response_usage_recorded = False
+            self._refresh_initial_run_ctx_usage()
             events = aiter(self._raw_stream_response)
 
         streamed = self.response

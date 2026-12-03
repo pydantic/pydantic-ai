@@ -1223,9 +1223,44 @@ async def test_dbos_streamed_response_rejected_for_another_attempt_is_reported_b
 UNJUDGED_STREAMED_RESPONSE_WARNING = '`ModelFallback` response handlers in `fallback_on` are not applied'
 
 
-@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+@pytest.mark.parametrize(
+    ('patch', 'expected_output', 'expected_steps'),
+    [
+        pytest.param(
+            'patched',
+            (ANSWER, ['announcing']),
+            snapshot(
+                [
+                    'reattempt_stream_agent__model.request_stream',
+                    'DBOS.patch-pydantic_ai:model_fallback_judges_streamed_responses',
+                    'DBOS.patch-pydantic_ai:rejected_event_dispatch',
+                    'reattempt_stream_agent__event_stream_handler',
+                    'reattempt_stream_agent__model.request_stream',
+                ]
+            ),
+            id='patched',
+        ),
+        pytest.param(
+            'recorded before the patch',
+            (ANNOUNCEMENT, list[str]()),
+            snapshot(['reattempt_stream_agent__model.request_stream']),
+            id='recorded before the patch',
+        ),
+        pytest.param(
+            'probe interrupted',
+            (ANNOUNCEMENT, list[str]()),
+            snapshot(['reattempt_stream_agent__model.request_stream']),
+            id='probe interrupted',
+        ),
+    ],
+)
 async def test_dbos_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
-    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+    allow_model_requests: None,
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    patch: str,
+    expected_output: tuple[str, list[str]],
+    expected_steps: list[str],
 ) -> None:
     """Only a workflow with the patch marker falls back from a streamed response `ModelFallback` rejected.
 
@@ -1259,22 +1294,10 @@ async def test_dbos_model_fallback_judging_a_streamed_response_is_gated_by_a_pat
     with SetWorkflowID(workflow_id), warns:
         output = await run_reattempt_workflow()
 
-    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
-    if patch == 'patched':
-        assert output == (ANSWER, ['announcing'])
-        assert steps == snapshot(
-            [
-                'reattempt_stream_agent__model.request_stream',
-                'DBOS.patch-pydantic_ai:model_fallback_judges_streamed_responses',
-                'DBOS.patch-pydantic_ai:rejected_event_dispatch',
-                'reattempt_stream_agent__event_stream_handler',
-                'reattempt_stream_agent__model.request_stream',
-            ]
-        )
-    else:
-        assert output == (ANNOUNCEMENT, [])
-        assert steps == snapshot(['reattempt_stream_agent__model.request_stream'])
-        assert 'model_response_rejected' not in [event.event_kind for event in _rejection_events]
+    assert output == expected_output
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == expected_steps
+    # Only the patched workflow reports the rejection.
+    assert ('model_response_rejected' in [event.event_kind for event in _rejection_events]) == (patch == 'patched')
 
 
 _reattempt_crash_armed = threading.Event()

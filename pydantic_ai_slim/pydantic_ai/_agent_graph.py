@@ -3275,18 +3275,20 @@ class _HandlerVerdict:
         self.rejected = True
         decided.set()
 
-    def take_rejection(self) -> _messages.ModelResponseRejectedEvent | None:
-        rejection, self.rejection = self.rejection, None
-        return rejection
 
-    def hand_over(self, opened: OpenedStream) -> None:
-        self.next_stream = opened
-        self.handed_over.set()
+async def _wrap_response(wrap_task: asyncio.Task[_messages.ModelResponse]) -> _messages.ModelResponse | None:
+    """The response `wrap_model_request` finishes with after the stream it was serving was abandoned.
 
-    def take_next_stream(self) -> OpenedStream | None:
-        opened, self.next_stream = self.next_stream, None
-        self.handed_over = anyio.Event()
-        return opened
+    Any error it raises instead is raised to the consumer, so it can't act on the cut-short stream, except `ModelRetry`,
+    which ends the stream for the retry the stream's teardown builds.
+    """
+    try:
+        # Shielded so a cancelled consumer leaves `wrap_task` to the stream teardown.
+        return await asyncio.shield(wrap_task)
+    except exceptions.SkipModelRequest as e:
+        return e.response
+    except exceptions.ModelRetry:
+        return None
 
 
 async def _read_left_attempts(agent_stream: result.AgentStream[Any, Any], verdict: _HandlerVerdict) -> None:
@@ -3301,43 +3303,6 @@ async def _read_left_attempts(agent_stream: result.AgentStream[Any, Any], verdic
         return
     async for _ in agent_stream:
         pass
-
-
-async def _stream_until_accepted(
-    stream_attempt: Callable[
-        [ModelRequestContext, _AttemptBaseline, _FailedAttempts],
-        Awaitable[tuple[ModelRequestContext, _messages.ModelResponse | None]],
-    ],
-    request_context: ModelRequestContext,
-    baseline: _AttemptBaseline,
-) -> _messages.ModelResponse:
-    """Stream attempts at a request step until the hooks accept a response, each after the one they rejected.
-
-    `stream_attempt` streams one attempt to the consumer and returns the request context the next attempt starts from,
-    with the response, or `None` when the hooks asked for another attempt.
-    """
-    failed = _FailedAttempts()
-    response: _messages.ModelResponse | None = None
-    while response is None:
-        request_context, response = await stream_attempt(request_context, baseline, failed)
-    return response
-
-
-async def _next_opened_stream(
-    handoff: _StreamHandoff, verdict: _HandlerVerdict, wrap_task: asyncio.Task[Any]
-) -> OpenedStream | None:
-    """The stream of the attempt made after the consumer's stream's response was rejected, once it's open.
-
-    Runs in the consuming task, which primes the stream the attempt loop offers, as it does before the first attempt's
-    stream is handed over. `None` when the handler finished without another stream, like when no attempt could open
-    one, which the stream's teardown then raises.
-    """
-    ready_waiter = asyncio.create_task(verdict.handed_over.wait())
-    try:
-        await _serve_stream_offers(handoff, ready_waiter, wrap_task)
-    finally:
-        await cancel_and_drain(ready_waiter)
-    return verdict.take_next_stream()
 
 
 def _rejected_response_event(
@@ -3578,94 +3543,89 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 copy_tool_definitions=ctx.deps.root_capability._has_prepare_model_request,  # pyright: ignore[reportPrivateUsage]
                 native_tool_factories=self._native_tool_factories,
             )
-            return await _stream_until_accepted(_stream_attempt, req_ctx, baseline)
-
-        async def _stream_attempt(
-            req_ctx: ModelRequestContext, baseline: _AttemptBaseline, failed: _FailedAttempts
-        ) -> tuple[ModelRequestContext, _messages.ModelResponse | None]:
-            """Stream an attempt at the request to the consumer, then pass the hooks' verdict on its response.
-
-            Returns the request context the next attempt starts from, and the response, or `None` when the verdict asked
-            for another attempt (`_judge_streamed`).
-            """
-            nonlocal _handler_response, _handler_usage_recorded, _stream_cut_short, time_to_first_chunk
-            nonlocal _interrupted_response, _pending, described_attempts
-            # A pending response an earlier attempt returned was settled when it was rejected.
-            _pending = None
-            try:
-                async with AsyncExitStack() as stream_stack:
-                    sr, req_ctx, request_start, attempt = await self._open_stream(
-                        ctx,
-                        run_context,
-                        req_ctx,
-                        baseline=baseline,
-                        failed=failed,
-                        stream_stack=stream_stack,
-                        handoff=handoff,
-                    )
-                    described_attempts = failed.log.attempts
-                    self._did_stream = True
-                    agent_stream = self._hand_over_stream(
-                        ctx,
-                        sr,
-                        req_ctx,
-                        agent_stream_holder,
-                        handler_verdict,
-                        rejection=rejection,
-                        next_stream=next_stream,
-                    )
-                    # Already set once the first attempt's stream was handed over: the consumer takes the next ones over.
-                    stream_ready.set()
-                    _handler_usage_recorded = False
-                    try:
-                        await handler_verdict.stream_done.wait()
-                    finally:
-                        if not handler_verdict.stream_done.is_set():
-                            # `wrap_model_request` stopped the handler while the stream is still being consumed,
-                            # e.g. a parallel `InputGuardrail` blocking the prompt. Stop the consumer's pull before
-                            # the stream closes; it continues with the response `wrap_model_request` returns instead.
-                            _stream_cut_short = await agent_stream._abandon_model_stream(_wrap_response)  # pyright: ignore[reportPrivateUsage]
-                        # Report TTFT in a `finally` so it also lands when the consumer raises
-                        # mid-iteration and graph teardown cancels `wrap.task` at the `wait()` above,
-                        # mirroring `InstrumentedModel.request_stream`. On
-                        # that cancelled path `finish` is never reached today (no metrics of any
-                        # kind are recorded), so this is symmetry rather than an observable fix.
-                        time_to_first_chunk = sr.time_to_first_chunk(request_start)
-                    # Before the wrapper is exited, so a pending response is still settled if exiting it fails.
-                    _pending = _pending_snapshot(req_ctx, sr.get())
-            except BaseException:
-                if stream_error is not None:
+            # Each attempt is streamed to the consumer, then the hooks pass their verdict on its response: `None` when
+            # they asked for another attempt, which streams next (`_judge_streamed`).
+            failed = _FailedAttempts()
+            response: _messages.ModelResponse | None = None
+            while response is None:
+                # A pending response an earlier attempt returned was settled when it was rejected.
+                _pending = None
+                try:
+                    async with AsyncExitStack() as stream_stack:
+                        sr, req_ctx, request_start, attempt = await self._open_stream(
+                            ctx,
+                            run_context,
+                            req_ctx,
+                            baseline=baseline,
+                            failed=failed,
+                            stream_stack=stream_stack,
+                            handoff=handoff,
+                        )
+                        described_attempts = failed.log.attempts
+                        self._did_stream = True
+                        agent_stream = self._hand_over_stream(
+                            ctx,
+                            sr,
+                            req_ctx,
+                            agent_stream_holder,
+                            handler_verdict,
+                            rejection=rejection,
+                            next_stream=next_stream,
+                        )
+                        # Already set once the first attempt's stream was handed over: the consumer takes the next ones over.
+                        stream_ready.set()
+                        _handler_usage_recorded = False
+                        try:
+                            await handler_verdict.stream_done.wait()
+                        finally:
+                            if not handler_verdict.stream_done.is_set():
+                                # `wrap_model_request` stopped the handler while the stream is still being consumed,
+                                # e.g. a parallel `InputGuardrail` blocking the prompt. Stop the consumer's pull before
+                                # the stream closes; it continues with the response `wrap_model_request` returns instead.
+                                _stream_cut_short = await agent_stream._abandon_model_stream(  # pyright: ignore[reportPrivateUsage]
+                                    lambda: _wrap_response(wrap.task)
+                                )
+                            # Report TTFT in a `finally` so it also lands when the consumer raises
+                            # mid-iteration and graph teardown cancels `wrap.task` at the `wait()` above,
+                            # mirroring `InstrumentedModel.request_stream`. On
+                            # that cancelled path `finish` is never reached today (no metrics of any
+                            # kind are recorded), so this is symmetry rather than an observable fix.
+                            time_to_first_chunk = sr.time_to_first_chunk(request_start)
+                        # Before the wrapper is exited, so a pending response is still settled if exiting it fails.
+                        _pending = _pending_snapshot(req_ctx, sr.get())
+                except BaseException:
                     _interrupted_response = self._record_interrupted_stream(
                         ctx,
                         req_ctx,
                         stream_error,
-                        agent_stream_holder[0],
+                        agent_stream_holder,
                         described=described_attempts,
                         time_to_first_chunk=time_to_first_chunk,
                         recorded=_handler_usage_recorded,
                     )
-                raise
-            # Streaming core errors surface in the consumer task, which cancels this wrap task;
-            # `on_model_request_error` cannot recover an error after streaming has begun.
-            response = sr.get()
-            _handler_response = response
-            _handler_usage_recorded = True
-            # The attempts the stream was handed over with are described, not billed again.
-            self._record_response_usage(ctx, response, request_context=req_ctx, described=described_attempts)
-            agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
-            accounted_responses.append(response)
-            capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
-            return req_ctx, await self._judge_streamed(
-                ctx,
-                run_context,
-                req_ctx,
-                response,
-                agent_stream.response,
-                attempt=attempt,
-                baseline=baseline,
-                failed=failed,
-                verdict=handler_verdict,
-            )
+                    raise
+                # Streaming core errors surface in the consumer task, which cancels this wrap task;
+                # `on_model_request_error` cannot recover an error after streaming has begun.
+                response = sr.get()
+                _handler_response = response
+                _handler_usage_recorded = True
+                # The attempts the stream was handed over with are described, not billed again.
+                self._record_response_usage(ctx, response, request_context=req_ctx, described=described_attempts)
+                agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
+                accounted_responses.append(response)
+                capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
+                response = await self._judge_streamed(
+                    ctx,
+                    run_context,
+                    req_ctx,
+                    response,
+                    agent_stream.response,
+                    attempt=attempt,
+                    baseline=baseline,
+                    failed=failed,
+                    verdict=handler_verdict,
+                )
+            return response
 
         def _tracked_handler(req_ctx: ModelRequestContext) -> Awaitable[_messages.ModelResponse]:
             return handler_verdict.track(_streaming_handler(req_ctx))
@@ -3688,26 +3648,23 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
             return self._stream_rejection(ctx, streamed, cut_short, attempt, handler=handler_verdict, wrap=wrap)
 
-        def next_stream() -> Awaitable[OpenedStream | None]:
-            return _next_opened_stream(handoff, handler_verdict, wrap.task)
+        async def next_stream() -> OpenedStream | None:
+            # The stream of the attempt made after the consumer's stream's response was rejected, once it's open. Runs
+            # in the consuming task, which primes the stream the attempt loop offers, as it does before the first
+            # attempt's stream is handed over. `None` when the handler finished without another stream, like when no
+            # attempt could open one, which the stream's teardown then raises.
+            ready_waiter = asyncio.create_task(handler_verdict.handed_over.wait())
+            try:
+                await _serve_stream_offers(handoff, ready_waiter, wrap.task)
+            finally:
+                await cancel_and_drain(ready_waiter)
+            opened, handler_verdict.next_stream = handler_verdict.next_stream, None
+            handler_verdict.handed_over = anyio.Event()
+            return opened
 
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short.
         wrap = ScopedTask(_outside_attempts(wrap_awaitable))
-
-        async def _wrap_response() -> _messages.ModelResponse | None:
-            """The response `wrap_model_request` finishes with after abandoning the stream.
-
-            Any error it raises instead is raised to the consumer, so it can't act on the cut-short
-            stream, except `ModelRetry`, which ends the stream for the retry below.
-            """
-            try:
-                # Shielded so a cancelled consumer leaves `wrap.task` to the stream teardown below.
-                return await asyncio.shield(wrap.task)
-            except exceptions.SkipModelRequest as e:
-                return e.response
-            except exceptions.ModelRetry:
-                return None
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
@@ -4016,8 +3973,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         request_context: ModelRequestContext,
-        error: BaseException,
-        agent_stream: result.AgentStream[DepsT, Any],
+        error: BaseException | None,
+        holder: Sequence[result.AgentStream[DepsT, Any]],
         *,
         described: Sequence[_messages.ModelRequestAttempt],
         time_to_first_chunk: float | None,
@@ -4027,11 +3984,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         The graph task cancelled the handler, so this is recorded before the `wrap_model_request` chain unwinds, so
         wrappers that account for billed responses, and the `chat` span, see it. The graph task commits this same
-        response afterwards. `None` when the consumer stopped it between attempts, once the rejected attempt's response
+        response afterwards. `None` when the handler failed for another reason, which can happen before any stream was
+        handed over to `holder`, or when the consumer stopped it between attempts, once the rejected attempt's response
         was `recorded`.
         """
-        if recorded:
+        if error is None or recorded:
             return None
+        # `error` is the consumer's, so the step's stream was handed over.
+        agent_stream = holder[0]
         interrupted = _interrupted_stream_response(error, agent_stream.response)
         request_context._usage_response_ledger.responses.append(  # pyright: ignore[reportPrivateUsage]
             _without_described(_billed_by_request(interrupted, request_context.messages), described)
@@ -4062,7 +4022,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             stream_response, request_context.model_request_parameters, self._serving_model_id, request_context.attempt
         )
         if holder:
-            verdict.hand_over(opened)
+            verdict.next_stream = opened
+            verdict.handed_over.set()
             return holder[0]
         agent_stream = self._build_agent_stream(
             ctx,
@@ -5834,7 +5795,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             handler.awaited = True
             handler.stream_done.set()
             await handler.decided.wait()
-            if (rejection := handler.take_rejection()) is not None:
+            if (rejection := handler.rejection) is not None:
+                handler.rejection = None
                 return rejection
             if not handler.retried:
                 return None

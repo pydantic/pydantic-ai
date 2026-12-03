@@ -8710,6 +8710,9 @@ class ModelResponseRejectedEvent:
       output, or the response had no usable output;
     - an `after_model_request` hook or a `wrap_model_request` hook raised
       [`ModelRetry`][pydantic_ai.exceptions.ModelRetry];
+    - an `after_model_request` hook raised [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] for a
+      response the consumer streamed to the end, like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falling
+      back from it, so another attempt at the request is streamed after it;
     - a `wrap_model_request` hook replaced the response while it was being streamed, like a parallel
       input guardrail raising [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest].
 
@@ -8729,7 +8732,8 @@ class ModelResponseRejectedEvent:
     - A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] when the model is asked again with
       feedback: it's the part the next request sends.
     - A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] with `outcome='rejected'` when a
-      capability replaced the response with one of its own.
+      capability replaced the response with one of its own, or when another attempt at the request takes its place.
+      The two look the same.
     """
 
     run_step: int

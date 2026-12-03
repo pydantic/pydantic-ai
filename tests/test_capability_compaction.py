@@ -491,10 +491,6 @@ async def test_streamed_compaction_failure_falls_back():
     assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
 
 
-def is_nope(response: ModelResponse) -> bool:
-    return response.text == 'nope'
-
-
 async def test_compaction_committed_at_handover_stays_when_the_streamed_response_is_rejected():
     """The compaction a streamed attempt committed when it was handed over stays when its response is rejected.
 
@@ -510,6 +506,9 @@ async def test_compaction_committed_at_handover_stays_when_the_streamed_response
     async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         seen.append(messages)
         yield 'hello'
+
+    def is_nope(response: ModelResponse) -> bool:
+        return response.text == 'nope'
 
     summarize = Summarize()
     events = RecordEvents()

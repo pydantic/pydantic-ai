@@ -762,8 +762,69 @@ def reattempting(source: str) -> list[AbstractCapability[Any]]:
     return [ModelFallback(answering_model(), fallback_on=is_announcement)]
 
 
-@pytest.mark.parametrize('source', ['RetryModelRequest', 'ModelFallback'])
-async def test_response_rejected_for_another_attempt_is_reported_before_its_stream(source: str):
+# A hook's `RetryModelRequest` and `ModelFallback` end the same way: the rejected announcement, then the answer.
+REATTEMPTED_REJECTION = snapshot(
+    ModelResponseRejectedEvent(
+        response=ModelResponse(
+            parts=[TextPart(content="I'll look that up.")],
+            usage=RequestUsage(input_tokens=50, output_tokens=5),
+            model_name='announcing',
+            model_id='function:announcing',
+            timestamp=IsDatetime(),
+        ),
+        reason=ModelRequestAttempt(
+            model_name='announcing',
+            provider_name='function',
+            outcome='rejected',
+            timestamp=IsDatetime(),
+            duration=IsInstance(timedelta),
+            usage=RequestUsage(input_tokens=50, output_tokens=5),
+        ),
+        run_step=1,
+        attempt=1,
+    )
+)
+REATTEMPTED_HISTORY = snapshot(
+    [
+        ModelRequest(
+            parts=[UserPromptPart(content='When does the store open?', timestamp=IsDatetime())],
+            timestamp=IsDatetime(),
+            run_id=IsStr(),
+            conversation_id=IsStr(),
+        ),
+        ModelResponse(
+            parts=[TextPart(content='The store opens at 9 am.')],
+            usage=RequestUsage(input_tokens=50, output_tokens=7),
+            model_name='answering',
+            model_id='function:answering',
+            timestamp=IsDatetime(),
+            run_id=IsStr(),
+            conversation_id=IsStr(),
+            failed_attempts=[
+                ModelRequestAttempt(
+                    model_name='announcing',
+                    provider_name='function',
+                    outcome='rejected',
+                    timestamp=IsDatetime(),
+                    duration=IsInstance(timedelta),
+                    usage=RequestUsage(input_tokens=50, output_tokens=5),
+                )
+            ],
+        ),
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    ('source', 'expected_rejection', 'expected_history'),
+    [
+        pytest.param('RetryModelRequest', REATTEMPTED_REJECTION, REATTEMPTED_HISTORY, id='RetryModelRequest'),
+        pytest.param('ModelFallback', REATTEMPTED_REJECTION, REATTEMPTED_HISTORY, id='ModelFallback'),
+    ],
+)
+async def test_response_rejected_for_another_attempt_is_reported_before_its_stream(
+    source: str, expected_rejection: ModelResponseRejectedEvent, expected_history: list[ModelMessage]
+):
     """A hook's `RetryModelRequest` after a streamed response makes another attempt, which streams after the rejection.
 
     The rejected response's events, then `ModelResponseRejectedEvent` with the failed attempt as its `reason`, then
@@ -787,58 +848,10 @@ async def test_response_rejected_for_another_attempt_is_reported_before_its_stre
         if isinstance(event, PartStartEvent) and event.origin is not None
     ] == [(1, 1), (1, 2)]
     rejected = next(event for event in events if isinstance(event, ModelResponseRejectedEvent))
-    assert rejected == snapshot(
-        ModelResponseRejectedEvent(
-            response=ModelResponse(
-                parts=[TextPart(content="I'll look that up.")],
-                usage=RequestUsage(input_tokens=50, output_tokens=5),
-                model_name='announcing',
-                model_id='function:announcing',
-                timestamp=IsDatetime(),
-            ),
-            reason=ModelRequestAttempt(
-                model_name='announcing',
-                provider_name='function',
-                outcome='rejected',
-                timestamp=IsDatetime(),
-                duration=IsInstance(timedelta),
-                usage=RequestUsage(input_tokens=50, output_tokens=5),
-            ),
-            run_step=1,
-            attempt=1,
-        )
-    )
+    assert rejected == expected_rejection
     run_result = events[-1]
     assert isinstance(run_result, AgentRunResultEvent)
-    assert run_result.result.all_messages() == snapshot(
-        [
-            ModelRequest(
-                parts=[UserPromptPart(content='When does the store open?', timestamp=IsDatetime())],
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-            ),
-            ModelResponse(
-                parts=[TextPart(content='The store opens at 9 am.')],
-                usage=RequestUsage(input_tokens=50, output_tokens=7),
-                model_name='answering',
-                model_id='function:answering',
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-                failed_attempts=[
-                    ModelRequestAttempt(
-                        model_name='announcing',
-                        provider_name='function',
-                        outcome='rejected',
-                        timestamp=IsDatetime(),
-                        duration=IsInstance(timedelta),
-                        usage=RequestUsage(input_tokens=50, output_tokens=5),
-                    )
-                ],
-            ),
-        ]
-    )
+    assert run_result.result.all_messages() == expected_history
     assert run_result.result.response.failed_attempts == [rejected.reason]
 
 
