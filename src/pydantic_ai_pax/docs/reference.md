@@ -4288,10 +4288,11 @@ without asking.
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 `capabilities=[LocalWorkspace(root), Coder()]`), passing it with `-a` does not confine
-its `shell` tool to `root`: `Coder`'s file tools stay inside `root`, while its `shell`
-tool runs unrestricted commands on your machine as you and can reach paths outside `root`.
-Pax does not add a sandbox around supplied agents. When you need confinement, give the
-agent a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
+its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
+`unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
+your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
+supplied agents. When you need confinement, give the agent a
+[sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
 (on the agent or with [`/permissions`](#permissions)) to require approval or rules for
 `shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/)
