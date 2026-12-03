@@ -467,15 +467,23 @@ def _target_pattern(pattern: str) -> re.Pattern[str]:
 
 
 def _has_template(value: Any) -> bool:
-    if isinstance(value, str):
-        return '{{' in value
-    if isinstance(value, bytes):
-        # YAML's `!!binary` gives bytes, which a `str` field decodes.
-        return b'{{' in value
-    if isinstance(value, Mapping):
-        return any(_has_template(item) for item in cast(Mapping[Any, Any], value).values())
-    if isinstance(value, list | tuple):
-        return any(_has_template(item) for item in cast(Sequence[Any], value))
+    # YAML anchors and aliases make the arguments a graph that shares objects, so each container is
+    # visited once: walking every path through it can take exponential time.
+    seen: set[int] = set()
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if '{{' in item:
+                return True
+        elif isinstance(item, bytes):
+            # YAML's `!!binary` gives bytes, which a `str` field decodes.
+            if b'{{' in item:
+                return True
+        elif isinstance(item, Mapping | list | tuple) and id(item) not in seen:
+            seen.add(id(item))
+            items = cast(Mapping[Any, Any], item).values() if isinstance(item, Mapping) else cast(Sequence[Any], item)
+            pending.extend(items)
     return False
 
 

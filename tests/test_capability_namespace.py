@@ -848,6 +848,9 @@ def test_the_strict_policy_allows_a_nested_built_in():
 
 def test_the_strict_policy_takes_more_patterns_and_checks():
     def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
+        if set(arguments) != {'url'}:
+            # Other arguments, like `local` or `native`, can connect somewhere else.
+            raise ValueError('only a server URL may be set')
         if not arguments['url'].startswith('https://mcp.corp.example/'):
             raise ValueError('only the corporate MCP servers are allowed')
         return arguments
@@ -859,6 +862,11 @@ def test_the_strict_policy_takes_more_patterns_and_checks():
     assert isinstance(_loaded(Agent.from_spec(_spec('Thinking'), spec_policy=policy))[0], Thinking)
     with pytest.raises(UserError, match='only the corporate MCP servers are allowed'):
         Agent.from_spec(_spec({'MCP': {'url': 'https://elsewhere.example/mcp'}}), spec_policy=policy)
+    with pytest.raises(UserError, match='only a server URL may be set'):
+        Agent.from_spec(
+            _spec({'MCP': {'url': 'https://mcp.corp.example/search', 'local': 'http://127.0.0.1:8765/mcp'}}),
+            spec_policy=policy,
+        )
     with pytest.raises(UserError, match='does not allow'):
         Agent.from_spec(_spec({'WebFetch': {}}), spec_policy=policy)
 
@@ -909,6 +917,23 @@ def test_a_policy_model_refuses_keyword_arguments_it_does_not_list():
         Agent.from_spec(
             _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True, 'secret': 'x'}}),
             spec_policy=policy,
+        )
+
+
+def test_a_policy_checks_aliased_arguments_once_per_object():
+    """YAML aliases share one object across many paths; the template check visits it once, not once per path."""
+    levels = ['l0: &l0 ["a"]'] + [f'l{i}: &l{i} [*l{i - 1}, *l{i - 1}]' for i in range(1, 60)]
+    spec = AgentSpec.from_text(
+        'model: test\ncapabilities:\n  - Greeting:\n      greeting: hi\n      extra:\n'
+        + ''.join(f'        {level}\n' for level in levels),
+        fmt='yaml',
+    )
+
+    with pytest.raises(UserError, match='does not allow the arguments'):
+        Agent.from_spec(
+            spec,
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: arguments}),
         )
 
 

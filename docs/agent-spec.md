@@ -179,6 +179,9 @@ from pydantic_ai import Agent, SpecPolicy
 
 
 def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
+    if set(arguments) != {'url'}:
+        # Other arguments, like `local` or `native`, can connect somewhere else.
+        raise ValueError('only a server URL may be set')
     if not arguments['url'].startswith('https://mcp.corp.example/'):
         raise ValueError('only the corporate MCP servers are allowed')
     return arguments
@@ -200,7 +203,7 @@ agent = Agent.from_spec(
 
 In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A pattern that covers a whole package, like `pydantic_ai.capabilities:*` or `pydantic_ai_harness.**:*`, allows everything in it, including capabilities that reach the network or run commands, so start a narrow policy from `SpecPolicy.strict()` and add only what you've checked. To start from nothing instead, construct `SpecPolicy(allow=[...], config={...})` directly. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
 
-A `config` check can be a function, which gets the arguments as a dict and returns the ones to use, or raises a `ValueError` or `TypeError` to refuse them. Or it can be a Pydantic model, which validates them: all of its fields, defaults included, are what the capability gets, so a field defaulting to `None` passes `None`. A positional argument reaches the check under its parameter name. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP` whichever target it's loaded from. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
+A `config` check can be a function, which gets the arguments as a dict and returns the ones to use, or raises a `ValueError` or `TypeError` to refuse them. Or it can be a Pydantic model, which validates them: all of its fields, defaults included, are what the capability gets, so a field defaulting to `None` passes `None`. A positional argument reaches the check under its parameter name. Refuse the arguments a check doesn't look at, since they reach the capability as given: `MCP`'s `local` and `native`, for example, connect somewhere other than its `url`. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP` whichever target it's loaded from. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
 
 A policy applies to every capability in the spec, including one nested inside another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] wraps. The nested capability has to be loaded on the thread loading the spec: a capability whose `from_spec` loads one on another thread loads it unchecked. A spec passed to `agent.run(spec=...)`, `iter` or `override` is loaded without a policy, so pass a spec that needs one to `Agent.from_spec` instead.
 
