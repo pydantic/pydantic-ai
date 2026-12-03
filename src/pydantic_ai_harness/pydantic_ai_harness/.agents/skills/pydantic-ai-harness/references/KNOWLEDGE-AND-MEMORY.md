@@ -261,8 +261,8 @@ Gotchas:
 - History a run inherits through `message_history` is indexed under the run that first
   persisted it; a request a later run adds an instruction change to is indexed again with that
   change, so its other parts can match twice. Excerpts are clipped to 500 characters; when the matched term lies past the cutoff,
-  the excerpt shows the text around it. The `\w+` tokenizer cannot match a word inside unspaced
-  CJK or Thai text.
+  the excerpt shows the text around it. The tokenizer separates Latin words and ASCII digits from
+  other scripts, but cannot match a word inside an unbroken run of unspaced CJK or Thai text.
 
 ## WorkLog
 

@@ -117,7 +117,9 @@ the tool it names under its own id, so the two entries share a `tool_call_id`, a
 
 - With a `query`, only entries containing a query word are returned, ranked with BM25 over the tool name, arguments and content, the same
   ranking as [Conversation Search](../conversation_search/): rare terms and exact words score
-  higher.
+  higher. The tokenizer separates Latin words and ASCII digits from other scripts, while scripts
+  written without spaces (Chinese, Japanese, Thai) still match only a whole unbroken run of that
+  script.
 - Without one, it returns the most recent entries, newest first.
 - `tool_name` keeps only entries for calls to that tool.
 

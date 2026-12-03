@@ -14,11 +14,16 @@ from dataclasses import dataclass
 
 from pydantic_ai import ModelRetry
 
-TOKENIZE_RE = re.compile(r'\w+')
-"""Tokenizer regex: word runs (unicode letters, digits, underscore).
+# Latin letters, ASCII digits, and `_` form one class and all other word characters the other, so a
+# Latin word or a number written against another script with no space between, like `GitHub` in
+# `调用GitHub接口` or `2024` in `销售报告2024`, stays a word of its own.
+_LATIN_LETTERS = r'a-zA-ZÀ-ÖØ-öø-ʯḀ-ỿ'
+TOKENIZE_RE = re.compile(rf'[{_LATIN_LETTERS}0-9_]+|[^\W_0-9{_LATIN_LETTERS}]+')
+"""Tokenizer regex: Latin/digit/underscore runs or runs of other word characters.
 
-Scripts written without spaces (Chinese, Japanese, Thai) form one token per unbroken run,
-so a query matches only the whole run, not a word inside it.
+Separating Latin letters and ASCII digits from other scripts keeps a Latin word or number
+written against CJK or Thai text without spaces as its own token, while scripts written without
+spaces still form one token per unbroken run of that script.
 """
 
 

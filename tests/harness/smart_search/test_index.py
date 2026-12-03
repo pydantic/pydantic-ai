@@ -207,6 +207,14 @@ class TestSmartSearchIndex:
         await search(search_agent(tmp_path, model), query=query, candidates=1)
         assert _judged_paths(model) == ['z.txt']
 
+    @pytest.mark.parametrize('query', ['git', 'issue', '2024'])
+    async def test_shortlist_finds_latin_words_and_numbers_against_cjk(self, tmp_path: Path, query: str) -> None:
+        (tmp_path / 'a.txt').write_text('unrelated filler line\n', encoding='utf-8')
+        (tmp_path / 'z.txt').write_text('# 调用GitHub接口创建issue\n# 销售报告2024已上传\n', encoding='utf-8')
+        model = FakeJev('')
+        await search(search_agent(tmp_path, model), query=query, candidates=1)
+        assert _judged_paths(model) == ['z.txt']
+
     # ------------------------------------------------------------ caching
 
     @pytest.mark.parametrize(('cache_index', 'second'), [(True, 0), (False, 1)])

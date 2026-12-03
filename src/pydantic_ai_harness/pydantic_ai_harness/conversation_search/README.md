@@ -135,7 +135,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.
 - Recovering compaction-dropped originals needs the pre-compaction snapshots. A store with bounded snapshot retention (a per-run snapshot cap) can prune them; the search then returns what the surviving snapshots carry.
 - If a snapshot that dropped a prefix also repeats the exchange that ends the accumulated history, the repeat is absorbed into the overlap and indexed once.
 - An inherited request that gets an instruction change in a later run is indexed again with that change, so its other parts can match twice. A run that branches from before such a change, followed by one that continues past it, indexes from the changed request onward once more.
-- The tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.
+- The tokenizer splits on word characters (separating Latin words and ASCII digits from other scripts), so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run of that script, not a word inside it.
 - The corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored ([#9361](https://github.com/pydantic/pydantic-ai/issues/9361)).
 - Reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search.
 

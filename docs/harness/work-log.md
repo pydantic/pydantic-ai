@@ -74,7 +74,7 @@ A tool that dispatches others records them under its own call: a Code Mode scrip
 
 `search_work_log(query=None, tool_name=None, limit=10)` finds entries:
 
-- With a `query`, only entries containing a query word are returned, ranked with BM25 over the tool name, arguments and content, the same ranking as [Conversation Search](conversation-search.md): rare terms and exact words score higher.
+- With a `query`, only entries containing a query word are returned, ranked with BM25 over the tool name, arguments and content, the same ranking as [Conversation Search](conversation-search.md): rare terms and exact words score higher. The tokenizer separates Latin words and ASCII digits from other scripts, while scripts written without spaces (Chinese, Japanese, Thai) still match only a whole unbroken run of that script.
 - Without one, it returns the most recent entries, newest first.
 - `tool_name` keeps only entries for calls to that tool.
 

@@ -936,6 +936,22 @@ class TestSearchScope:
         rendered = await _search(SnapshotHistorySource(store), 'münchen')
         assert 'München' in rendered
 
+    @pytest.mark.parametrize(
+        ('message', 'query'),
+        [
+            ('调用GitHub接口创建issue', 'github'),
+            ('调用GitHub接口创建issue', 'issue'),
+            ('Slackにメッセージを送信する', 'slack'),
+            ('GitHub에서 이슈를 만들었다', 'github'),
+            ('销售报告2024已上传', '2024'),
+        ],
+    )
+    async def test_latin_words_and_numbers_against_cjk_are_searchable(self, message: str, query: str) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(store, 'r1', [_user(message), _user('unrelated filler line')])
+        rendered = await _search(SnapshotHistorySource(store), query)
+        assert message in rendered
+
     async def test_rendering_covers_all_part_types(self) -> None:
         # A stub source is used deliberately: it does not filter summary artifacts,
         # exercising the renderer's defensive `[Compaction summary]` collapse for

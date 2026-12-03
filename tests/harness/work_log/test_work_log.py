@@ -961,6 +961,25 @@ class TestWorkLogTools:
             'capped': False,
         }
 
+    @pytest.mark.parametrize(
+        ('content', 'query'),
+        [
+            ('调用GitHub接口创建issue', 'github'),
+            ('调用GitHub接口创建issue', 'issue'),
+            ('Slackにメッセージを送信する', 'slack'),
+            ('GitHub에서 이슈를 만들었다', 'github'),
+            ('销售报告2024已上传', '2024'),
+        ],
+    )
+    async def test_search_finds_latin_words_and_numbers_against_cjk(self, content: str, query: str) -> None:
+        store = InMemoryWorkLogStore()
+        await store.append(_CONVERSATION, _record('k1', content))
+        await store.append(_CONVERSATION, _record('k2', 'unrelated filler line'))
+
+        (found,) = await _call_tools(store, ('search_work_log', {'query': query}))
+        parsed = _SEARCH.validate_python(found)
+        assert [match['seq'] for match in parsed['matches']] == [1]
+
     async def test_search_filters_and_lists_the_newest_first_without_a_query(self) -> None:
         store = InMemoryWorkLogStore()
         await store.append(_CONVERSATION, _record('k1', tool_name='lookup'))

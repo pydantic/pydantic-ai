@@ -32,8 +32,11 @@ _SYNONYM_GROUPS = (
 )
 _VOCABULARY = {term: group.split() for group in _SYNONYM_GROUPS for term in group.split()}
 
+# Latin letters and ASCII digits form one class and all other word characters the other, so a Latin word
+# or a number written against another script with no space between stays a word of its own.
+_LATIN_LETTERS = r'a-zÀ-ÖØ-öø-ʯḀ-ỿ'
 _CAMEL = re.compile(r'([a-z\d])([A-Z])')
-_WORD = re.compile(r'[^\W_]+')
+_WORD = re.compile(rf'[{_LATIN_LETTERS}0-9]+|[^\W_0-9{_LATIN_LETTERS}]+')
 _SYNONYM_WEIGHT = 0.3
 _META_BOOST = 3
 _K1, _B = 1.2, 0.75
