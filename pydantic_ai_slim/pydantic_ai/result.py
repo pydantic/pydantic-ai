@@ -605,8 +605,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
     async def _next_opened_stream(self) -> OpenedStream | None:
         """The stream of the attempt the request step makes instead of the rejected response, if it makes one."""
-        if self._next_stream is None:
-            return None
+        # Set along with `_rejection`, which reported the rejection this follows.
+        assert self._next_stream is not None
         return await self._next_stream()
 
     def _read_attempt(self, opened: OpenedStream) -> None:

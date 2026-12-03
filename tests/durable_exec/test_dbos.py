@@ -1188,6 +1188,8 @@ async def test_dbos_streamed_response_rejected_for_another_attempt_is_reported_b
 
     Each attempt streams in its own step, and `ModelFallback` judges the response in the workflow once the step's
     stream has read it, so the rejection is dispatched between the two steps.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
     """
     _rejection_events.clear()
     workflow_id = str(uuid.uuid4())

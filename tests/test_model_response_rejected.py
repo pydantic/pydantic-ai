@@ -27,6 +27,7 @@ from pydantic_ai import (
     ModelRetry,
     PartEndEvent,
     PartStartEvent,
+    PendingModelResponse,
     RequestUsage,
     RetryFeedbackPart,
     RetryInfo,
@@ -49,6 +50,7 @@ from pydantic_ai.usage import RunUsage
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import IsDatetime, IsInstance, IsStr, no_leaked_tasks
+from .continuation_utils import ScriptedContinuationModel, StreamSegment
 from .rejected_response_utils import (
     ANNOUNCEMENT,
     ANSWER,
@@ -1030,6 +1032,70 @@ async def test_next_attempt_failing_after_the_consumer_left_reaches_the_consumer
                         async for event in stream:  # pragma: no branch
                             if isinstance(event, ModelResponseRejectedEvent):
                                 break
+
+
+class PollingContinuationModel(ScriptedContinuationModel):
+    """A model whose suspended responses the provider is still working on, to be checked on again later."""
+
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 0.001
+
+
+async def test_rejected_pending_stream_has_its_job_cancelled():
+    """A streamed response the provider is still working on, which a hook rejects for another attempt, is cancelled.
+
+    With `PendingModelResponse` in the output type, the stream ends on the pending response instead of waiting for it.
+    Nothing continues the rejected one, so its job is cancelled, as for a request that isn't streamed. Not a VCR test:
+    `FunctionModel` can't stream a suspended response.
+    """
+    pending = PollingContinuationModel(
+        segments=[
+            StreamSegment(
+                texts=[ANNOUNCEMENT], state='suspended', provider_response_id='job', input_tokens=1, output_tokens=1
+            )
+        ]
+    )
+    agent = Agent(pending, output_type=[str, PendingModelResponse], capabilities=reattempting('RetryModelRequest'))
+
+    events = await collect(agent)
+
+    assert summarize(events) == [
+        ('text', ANNOUNCEMENT),
+        ('rejected', ANNOUNCEMENT, 1, 1),
+        ('text', ANSWER),
+        ('output', ANSWER),
+    ]
+    assert [response.provider_response_id for response in pending.cancelled] == ['job']
+
+
+@dataclass
+class GiveUpOnEveryResponse(AbstractCapability[Any]):
+    """Ends the request by giving up on its fallback chain, whatever the response."""
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        raise FallbackExceptionGroup('All fallback models failed', [RuntimeError('gave up')])
+
+
+async def test_chain_given_up_on_after_the_consumer_left_reports_no_rejection():
+    """A chain given up on over a response the consumer stopped reading ends the request without a rejection event.
+
+    The consumer is no longer reading the stream the event would be reported in.
+    """
+    agent = Agent(announcing_model(), capabilities=[GiveUpOnEveryResponse()])
+    seen: list[AgentStreamEvent] = []
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(FallbackExceptionGroup, match='All fallback'):
+        async with agent.iter('When does the store open?') as run:
+            async for node in run:  # pragma: no branch
+                if Agent.is_model_request_node(node):  # pragma: no branch
+                    async with node.stream(run.ctx) as stream:
+                        async for event in stream:  # pragma: no branch
+                            seen.append(event)
+                            break
+
+    assert not any(isinstance(event, ModelResponseRejectedEvent) for event in seen)
 
 
 async def test_consumer_raising_during_another_attempt_leaves_no_task_behind():
