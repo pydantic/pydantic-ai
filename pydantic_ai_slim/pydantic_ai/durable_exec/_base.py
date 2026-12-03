@@ -208,6 +208,56 @@ def construction_toolsets(agent: AbstractAgent[AgentDepsT, Any]) -> Sequence[Abs
     return agent.toolsets
 
 
+def _wrapper_toolset_leaves(agent: AbstractAgent[AgentDepsT, Any]) -> dict[str, AbstractToolset[AgentDepsT] | None]:
+    """The leaves with an `id` that the agent's capabilities add in `get_wrapper_toolset`, by `id`.
+
+    Calls each capability's hook once, around an empty placeholder toolset. `None` marks an `id` that two different
+    leaves share. A leaf under an `id` one of the agent's own toolsets has is left out, and so is every leaf when the
+    durability capability is inside a wrapper capability: the companion that swaps them in sits in another ordering
+    tier, so it can't be composed inside that wrapper with it.
+    """
+    capabilities = leaf_capabilities(agent.root_capability)
+    if any(_wraps_durability(capability) for capability in capabilities):
+        return {}
+    agent_ids = {leaf._explicit_id for toolset in agent.toolsets for leaf in _toolset_leaves(toolset)}  # pyright: ignore[reportPrivateUsage]
+    found: dict[str, AbstractToolset[AgentDepsT] | None] = {}
+    for leaf in _added_leaves(capabilities):
+        ts_id = leaf._explicit_id  # pyright: ignore[reportPrivateUsage]
+        if ts_id is None or ts_id in agent_ids:
+            continue
+        if found.setdefault(ts_id, leaf) is not leaf:
+            found[ts_id] = None
+    return found
+
+
+def _added_leaves(capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> list[AbstractToolset[AgentDepsT]]:
+    """The leaves each capability's `get_wrapper_toolset` adds around an empty placeholder toolset."""
+    placeholder = FunctionToolset[AgentDepsT]()
+    leaves: list[AbstractToolset[AgentDepsT]] = []
+    for capability in capabilities:
+        if isinstance(capability, BaseDurabilityCapability):
+            continue
+        if (wrapped := capability.get_wrapper_toolset(placeholder)) is not None:
+            leaves.extend(leaf for leaf in _toolset_leaves(wrapped) if leaf is not placeholder)
+    return leaves
+
+
+def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
+    leaves: list[AbstractToolset[AgentDepsT]] = []
+    toolset.apply(leaves.append)
+    return leaves
+
+
+def _wraps_durability(capability: AbstractCapability[AgentDepsT]) -> bool:
+    """Whether `capability` is a wrapper capability around a durability capability."""
+    if not isinstance(capability, WrapperCapability):
+        return False
+    inner: AbstractCapability[AgentDepsT] = capability
+    while isinstance(inner, WrapperCapability):
+        inner = inner.wrapped
+    return isinstance(inner, BaseDurabilityCapability)
+
+
 @runtime_checkable
 class _RestrictedRunContext(Protocol):
     def _expose_field(self, name: str) -> None: ...
@@ -443,6 +493,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     # would not add durability, it would take over dispatch from the first without either saying so.
     _one_per_agent: ClassVar[str | None] = 'durable execution engine'
 
+    _records_wrapper_toolset_leaves: ClassVar[bool] = False
+    """Whether this engine records the leaf toolsets a capability's `get_wrapper_toolset` adds.
+
+    An engine opts in once a durable unit inserted where an earlier release ran the tool in the container is safe for
+    the containers that release left in flight, as `_record_wrapper_toolset_leaves_in_run` decides per run. On an
+    engine that doesn't, those tools keep running in the container, as they did on every engine before.
+    """
+
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # The model-request hooks only route a run's model calls through the engine inside a durable
         # context and pass through outside one; a realtime session makes no such calls to route.
@@ -515,6 +573,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._event_stream_handler = event_stream_handler
         self._process_event_stream = ProcessEventStream(event_stream_handler) if event_stream_handler else None
         self._toolsets_by_id: dict[str, WrapperToolset[AgentDepsT]] = {}
+        self._wrapper_toolset_leaf_ids: frozenset[str] = frozenset()
         self._bound_model_operations: _BoundModelOperations | None = None
         self._bound_event_operation: BoundDurableOperation[EventStreamHandlerParams, Any, None] | None = None
         self._bound_capability_operations: dict[tuple[str, str], CapabilityBoundOperation] = {}
@@ -537,9 +596,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """Capabilities to compose around the bound copy, outermost first."""
-        if self._bound_workspace_operation is None:
-            return []
-        return [WorkspaceEnsurer()]
+        companions: list[AbstractCapability[AgentDepsT]] = []
+        if self._wrapper_toolset_leaf_ids:
+            companions.append(_WrapperToolsetLeafRecorder(self))
+        if self._bound_workspace_operation is not None:
+            companions.append(WorkspaceEnsurer())
+        return companions
 
     def _bind_for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> Self:
         """Bind to the agent and register this engine's durable units on a new copy."""
@@ -1112,6 +1174,41 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """Wrap the agent's leaf toolsets in engine wrappers and index them by toolset `id`."""
         for toolset in agent.toolsets:
             toolset.visit_and_replace(self._wrap_and_register_leaf)
+        self._wrapper_toolset_leaf_ids = (
+            self._register_wrapper_toolset_leaves(agent) if self._records_wrapper_toolset_leaves else frozenset()
+        )
+
+    def _register_wrapper_toolset_leaves(self, agent: AbstractAgent[AgentDepsT, Any]) -> frozenset[str]:
+        """Wrap and index the leaf toolsets the agent's capabilities add in `get_wrapper_toolset`, returning their `id`s.
+
+        This capability is `innermost`, so the toolset its own `get_wrapper_toolset` swaps leaves in doesn't hold
+        what an outer capability's wrapper adds; `_WrapperToolsetLeafRecorder` swaps those in after every wrapper
+        applied, matching them by `id`, since the hook may build a new toolset each run. Each capability's hook is
+        called once here, around an empty placeholder, to find them. A leaf without an `id`, of a kind this engine
+        doesn't wrap, under an `id` one of the agent's own toolsets has, or under an `id` two different leaves share
+        isn't registered, and keeps running in the durable container, as does every leaf when this capability is
+        inside a wrapper capability.
+        """
+        registered: set[str] = set()
+        for ts_id, leaf in _wrapper_toolset_leaves(agent).items():
+            if leaf is not None and (durable := self._wrap_leaf_toolset(leaf)) is not None:
+                self._toolsets_by_id[ts_id] = durable
+                registered.add(ts_id)
+        return frozenset(registered)
+
+    def _record_wrapper_toolset_leaves_in_run(self) -> bool:
+        """Whether this run's calls to tools in leaves a capability's `get_wrapper_toolset` adds run in durable units.
+
+        Asked inside the durable container, once the run assembles its toolset. An engine answers `False` for a
+        container recorded while those tools ran in it, so it replays as recorded.
+        """
+        return True
+
+    def _swap_wrapper_toolset_leaf(self, ts: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        ts_id = ts._explicit_id  # pyright: ignore[reportPrivateUsage]
+        if ts_id is None or ts_id not in self._wrapper_toolset_leaf_ids:
+            return ts
+        return self._toolsets_by_id[ts_id]
 
     def _wrap_and_register_leaf(self, ts: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         # Only an `id` chosen for the toolset names its durable units: one derived from a server URL could
@@ -2604,3 +2701,25 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             '(or pass the registered instance), or pass a model-name string and build the instance '
             'from it with a `ResolveModelId` capability.'
         )
+
+
+class _WrapperToolsetLeafRecorder(AbstractCapability[AgentDepsT]):
+    """Swaps the leaf toolsets other capabilities' `get_wrapper_toolset` add for their durable wrappers.
+
+    The durability capability is `innermost`, so it wraps the toolset before any other capability's wrapper adds to
+    it. This companion is in the `outermost` tier, so its `get_wrapper_toolset` sees what the wrappers inside it
+    added. It swaps only the leaves `_register_wrapper_toolset_leaves` registered, and only inside the durable
+    container: outside one the run is an ordinary agent run.
+    """
+
+    def __init__(self, durability: BaseDurabilityCapability[AgentDepsT]) -> None:
+        self._durability = durability
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
+        durability = self._durability
+        if not durability.in_durable_context or not durability._record_wrapper_toolset_leaves_in_run():  # pyright: ignore[reportPrivateUsage]
+            return None
+        return toolset.visit_and_replace(durability._swap_wrapper_toolset_leaf)  # pyright: ignore[reportPrivateUsage]

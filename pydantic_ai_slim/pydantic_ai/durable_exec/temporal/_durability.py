@@ -99,6 +99,9 @@ _DURABLE_COUNT_TOKENS_PATCH = 'pydantic_ai:durable_count_tokens'
 _PUBLISH_BEFORE_CONTINUE_AS_NEW_PATCH = 'pydantic_ai:publish_buffered_events_before_continue_as_new'
 """`workflow.patched()` ID marking histories in which the run's buffered events were published before `continue_as_new`."""
 
+_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH = 'pydantic_ai:record_wrapper_toolset_leaves'
+"""`workflow.patched()` ID marking histories in which a capability's `get_wrapper_toolset` leaves ran in activities."""
+
 _DEFAULT_NON_RETRYABLE_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
     ModelRequestRejectedError,
     ModelQuotaExceededError,
@@ -185,6 +188,8 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     """
 
     engine_spec = TEMPORAL_ENGINE_SPEC
+
+    _records_wrapper_toolset_leaves = True
 
     run_context_type: type[TemporalRunContext[AgentDepsT]]
     """The `TemporalRunContext` subclass used to serialize/deserialize the run context."""
@@ -634,6 +639,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
+
+    def _record_wrapper_toolset_leaves_in_run(self) -> bool:
+        return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)
 
     def _returns_cancelled_stream_output(self) -> bool:
         # Only for a workflow that waits for the result (see `_keep_partial`), and for a cancellation it requested: a
