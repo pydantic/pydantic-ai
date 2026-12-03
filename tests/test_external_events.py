@@ -165,7 +165,7 @@ def build_agent(
     return agent, asked
 
 
-async def stream_events(agent: Agent[None, Any]) -> list[AgentStreamEvent | AgentRunResultEvent[Any]]:
+async def stream_events(agent: Agent[None, str]) -> list[AgentStreamEvent | AgentRunResultEvent[str]]:
     async with agent.run_stream_events('clean up') as events:
         return [event async for event in events]
 
