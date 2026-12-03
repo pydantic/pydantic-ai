@@ -61,6 +61,12 @@ class _Tty(io.StringIO):
         return True
 
 
+@pytest.fixture(autouse=True)
+def _terminal_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.delenv('FORCE_COLOR', raising=False)
+
+
 def reports(output: io.StringIO) -> list[dict[str, str]]:
     """The OSC 7501 reports written to `output`, each checked for well-formed pairs, with `msg` decoded."""
     text = output.getvalue()
