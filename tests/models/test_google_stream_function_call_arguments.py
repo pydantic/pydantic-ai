@@ -71,7 +71,7 @@ async def _stream_chunks(
     model: GoogleModel,
     chunks: list[dict[str, Any]],
     capture: list[dict[str, Any]],
-    responses: list[ModelResponse] | None = None,
+    responses: list[ModelResponse],
 ) -> AsyncIterator[ModelResponseStreamEvent]:
     """Yield the model stream's events, stubbing the transport boundary and capturing request configs and the final response."""
 
@@ -93,8 +93,7 @@ async def _stream_chunks(
     ) as stream:
         async for event in stream:
             yield event
-        if responses is not None:
-            responses.append(stream.get())
+        responses.append(stream.get())
 
 
 @pytest.fixture
@@ -166,6 +165,8 @@ async def test_google_model_iter_stream_function_call_arguments_partial_args_del
         _fragment_chunk([{'json_path': '$.meta.author', 'string_value': 'Pydantic', 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.meta.pages', 'number_value': 3.0, 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.priority', 'number_value': 2.0, 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.draft', 'bool_value': False, 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.reviewer', 'null_value': 'NULL_VALUE', 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.tags[0]', 'string_value': 'a', 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.tags[1]', 'string_value': 'b', 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.tags[]', 'will_continue': False}]),
@@ -184,6 +185,8 @@ async def test_google_model_iter_stream_function_call_arguments_partial_args_del
         'body': 'Body start. The rest.',
         'meta': {'author': 'Pydantic', 'pages': 3.0},
         'priority': 2.0,
+        'draft': False,
+        'reviewer': None,
         'tags': ['a', 'b'],
     }
     # One call has one part lifecycle: the opening chunk starts it, and the closing chunk only appends a delta.
