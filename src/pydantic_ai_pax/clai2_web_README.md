@@ -67,10 +67,10 @@ after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Sen
 turn instead: its model reads the message at its next request, and the transcript shows it then.
 Commands are never steered, a message with images attached is queued as Enter queues it, and a
 message typed while no turn runs is just sent. Alt+Enter with nothing typed steers the oldest queued
-message. Everything waiting is listed above the composer,
-whether you queued it here, in another browser, or in the terminal: edit a message in place (Enter
-saves, Esc cancels), steer it now, or remove it before it runs. A message that runs while you edit it
-is queued again as a new follow-up when you save, as in the terminal.
+message, as Ctrl+N does in the terminal prompt while keeping the draft. Everything waiting is listed
+above the composer, whether you queued it here, in another browser, or in the terminal: edit a
+message in place (Enter saves, Esc cancels), steer it now, or remove it before it runs. A message
+that runs while you edit it is queued again as a new follow-up when you save, as in the terminal.
 
 Between turns, hover or focus one of your prompts for **Edit** and **Retry**, the browser's
 [rewind](README.md#rewind-a-conversation). Edit opens the prompt in place; Send (or Enter) removes it
