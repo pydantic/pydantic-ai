@@ -80,7 +80,7 @@ For more control over spec loading, use [`AgentSpec.from_file`][pydantic_ai.agen
 
 A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on.
 
-Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`) against what that user may use before passing it to `Agent.from_spec`.
+Load specs only from sources you trust. If your application accepts specs from its users, pass a [capability policy](#limiting-what-a-spec-may-load) that says which capabilities, with which arguments, that user may use. A policy covers capabilities; the model, instructions and other fields of the spec are still yours to check.
 
 ## Template strings
 
@@ -153,6 +153,57 @@ A namespace has four tiers. A name resolves in the first one that has it, in thi
 A higher tier overrides a lower one, including a built-in of the same name, while two different classes for one name within one tier raise an error. Installed packages fill the entry point tier, not you, so it can only add capability names: an entry point named like a built-in is ignored with a warning naming its package, and to use it anyway you list it under `names` or `types`. A clash within that tier, or an entry point that fails to load (say, one whose package needs an extra you didn't install), raises only when a spec uses that name and is left out of the generated JSON schema. A `names` or `types` entry for the name settles it. A `names` or entry point target must be a capability whose own name matches the name it is listed under. Pass the same namespace to [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] or [`model_json_schema_with_capabilities`][pydantic_ai.agent.AgentSpec.model_json_schema_with_capabilities] to include its capabilities in the generated JSON schema; that imports every class the namespace names.
 
 A namespace decides which classes a spec can name, not which arguments it can give them. [Where specs come from](#where-specs-come-from) still applies to every capability it makes available.
+
+### Limiting what a spec may load
+
+A namespace says what each name means; a [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy] in `capability_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `CapabilityPolicy.strict()` allows only the built-in capabilities, and an `MCP` server only at an `https` URL that isn't `localhost` or a private, loopback or cloud metadata IP address:
+
+```python {title="capability_policy_strict.py"}
+from pydantic_ai import Agent, CapabilityPolicy
+
+agent = Agent.from_spec(
+    {
+        'model': '{{ openai:medium }}',
+        'capabilities': [{'MCP': {'url': 'https://mcp.example.com/mcp'}}],
+    },
+    capability_policy=CapabilityPolicy.strict(),
+)
+```
+
+To write your own, `allow` lists patterns for the `module:attribute` targets that names may resolve to, and `config` checks each capability's arguments by name:
+
+```python {title="capability_policy.py"}
+from typing import Any
+
+from pydantic_ai import Agent, CapabilityNamespace, CapabilityPolicy
+
+
+def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
+    if not arguments['url'].startswith('https://mcp.corp.example/'):
+        raise ValueError('only the corporate MCP servers are allowed')
+    return arguments
+
+
+policy = CapabilityPolicy(
+    allow=['pydantic_ai.capabilities:*', 'pydantic_ai_harness.**:*'],
+    config={'MCP': corporate_mcp_only},
+)
+
+agent = Agent.from_spec(
+    {
+        'model': '{{ openai:medium }}',
+        'capabilities': [{'MCP': {'url': 'https://mcp.corp.example/search'}}],
+    },
+    capability_namespace=CapabilityNamespace(entry_points='pydantic_ai.capabilities'),
+    capability_policy=policy,
+)
+```
+
+In a pattern, `*` matches within one part of a target, not across a `.` or `:`, and `**` matches across them. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
+
+A `config` check can be a function, which gets the arguments as a dict and returns the ones to use or raises a `ValueError`, or a Pydantic model, which validates them. A positional argument reaches the check under its parameter name. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
+
+A policy applies to every capability in the spec, including one nested inside another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] wraps. The nested capability has to be loaded on the thread loading the spec: a capability whose `from_spec` loads one on another thread loads it unchecked.
 
 See [Publishing capabilities](capabilities/custom.md#publishing-capabilities) for how to make custom capabilities work with agent specs.
 

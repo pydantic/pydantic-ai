@@ -193,6 +193,8 @@ Agent specs can select configured capabilities and providers. Capability argumen
 
 A `CapabilityNamespace` decides which code a spec's capability names import. Its `types`, `names` and `modules` are the application's own choices. Its `entry_points` group hands part of that choice to the installed environment: every distribution that publishes into the group can add capability names, and a spec that uses one imports and runs that package's code. Entry points cannot replace a built-in capability; one named like a built-in is ignored with a warning naming its package. An application that enables `entry_points` trusts every package installed in its environment that publishes into that group.
 
+A `CapabilityPolicy` is how an application limits what a spec from a less trusted source may load. It allows capabilities by their `module:attribute` target, before importing a `names` or `entry_points` target, and checks each capability's arguments, nested capabilities included. Its `strict()` preset refuses an `MCP` URL that isn't `https` or whose host is `localhost` or a private or metadata IP literal; a hostname that resolves to a private address is not caught. The policy applies only on the thread that loads the spec: a capability whose `from_spec` loads a nested capability on another thread loads it unchecked. Without a policy, any capability the namespace resolves can be loaded with any arguments.
+
 Canonical guidance: [MCP capability](docs/capabilities/mcp.md), [MCP clients](docs/mcp/client.md), [agent specs](docs/agent-spec.md#where-specs-come-from), and [custom capabilities in specs](docs/agent-spec.md#custom-capabilities-in-specs).
 
 ### Persistent state and tenant identity
