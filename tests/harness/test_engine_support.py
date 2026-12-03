@@ -80,14 +80,14 @@ def test_measured_cells_only_go_up() -> None:
     reads test tables or source, with no provider exchange to record, so it isn't a VCR test.
     """
     with_calls = [name for name, case in CASES.items() if name in PUBLIC and case.calls is not None]
-    assert len(with_calls) == snapshot(46)
+    assert len(with_calls) == snapshot(47)
     measured = Counter(
         engine for name in with_calls for engine in ENGINES if engine_support(name, engine).level != 'untested'
     )
     assert {engine: measured[engine] for engine in ENGINES} == snapshot(
         {
-            'dbos': 46,
-            'temporal': 46,
+            'dbos': 47,
+            'temporal': 47,
             'prefect': 0,
             'aws_lambda': 0,
             'absurd': 0,
