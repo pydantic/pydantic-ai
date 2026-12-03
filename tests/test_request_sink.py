@@ -8,7 +8,7 @@ developer field (`instructions`, `system`, `system_instruction`, a `system` or `
 `'operator'` ones show up there.
 
 Not VCR tests: a cassette's matcher doesn't read the request body, and nothing is sent. Each provider is built by one of
-two paths, named in `CAPTURES`: `request` runs `Model.request` against a client that hands its keyword arguments back
+two paths, named in `CASES`: `request` runs `Model.request` against a client that hands its keyword arguments back
 instead of sending them, so the body is the one the SDK would get, tools included; `mapper` runs the model's private
 message mapper through the one `tests/test_history_properties.py` uses, which has no tools to look at.
 """
@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorText,
     TextPart,
     ToolCallPart,
     ToolResultSource,
@@ -119,7 +120,7 @@ def _capability(id: str, prefix: str, *, tool_name: str) -> Capability[_Deps]:
         source = ToolResultSource(tool_name=tool_name)
         ctx.enqueue(
             FetchedPagePart(content=f'{prefix}-datapart', source=source),
-            NudgePart(content=f'{prefix}-nudge', source=UserSource()),
+            NudgePart(content=OperatorText(f'{prefix}-nudge'), source=UserSource()),
             f'{prefix}-enqueued',
         )
         return ToolReturn('bumped', content=f'{prefix}-toolreturn')
@@ -233,7 +234,7 @@ class _Client:
 
 async def _openai_chat(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
     client = AsyncOpenAI(api_key='test-key')
-    client.chat.completions.create = _Client().create  # pyright: ignore[reportAttributeAccessIssue]
+    client.chat.completions.create = _Client().create
     model = OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(openai_client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     return _sent(body, body.get('tools'))
@@ -243,7 +244,7 @@ async def _openai_responses(
     history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None
 ) -> Sent:
     client = AsyncOpenAI(api_key='test-key')
-    client.responses.create = _Client().create  # pyright: ignore[reportAttributeAccessIssue]
+    client.responses.create = _Client().create
     model = OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     return _sent(body, body.get('tools'))
@@ -264,7 +265,7 @@ async def _google(history: list[ModelMessage], parameters: ModelRequestParameter
     async def generate_content(**kwargs: Any) -> Any:
         raise _Captured(kwargs)
 
-    client.aio.models.generate_content = generate_content  # pyright: ignore[reportAttributeAccessIssue]
+    client.aio.models.generate_content = generate_content
     model = GoogleModel('gemini-3.5-flash', provider=GoogleProvider(client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     config = pydantic_core.to_jsonable_python(body['config'], fallback=str)
@@ -273,7 +274,11 @@ async def _google(history: list[ModelMessage], parameters: ModelRequestParameter
 
 async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
     """xAI's messages are protobuf, so the system voice is read off each message's `role`, not off a key."""
-    client = type('Chat', (), {'create': lambda *_args, **kwargs: (_ for _ in ()).throw(_Captured(kwargs))})
+
+    def create(*_args: object, **kwargs: object) -> object:
+        raise _Captured(cast('dict[str, Any]', kwargs))
+
+    client = type('Chat', (), {'create': create})
     provider = XaiProvider(xai_client=cast(Any, type('Client', (), {'chat': client()})()))
     model = XaiModel('grok-5', provider=provider, profile=_profile(inline))
     kwargs = await _through_request(model, history, parameters)
@@ -285,7 +290,10 @@ async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, 
         for item in message.content
         if item.text
     ]
-    dump = lambda items: [MessageToDict(item, preserving_proto_field_name=True) for item in items or []]  # noqa: E731
+
+    def dump(items: object) -> list[dict[str, Any]]:
+        return [MessageToDict(item, preserving_proto_field_name=True) for item in cast('list[Any]', items or [])]
+
     return Sent({'messages': dump(messages), 'tools': dump(kwargs['tools'])}, system, dump(kwargs['tools']))
 
 
