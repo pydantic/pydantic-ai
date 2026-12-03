@@ -1,20 +1,20 @@
-"""Ephemeral side-turn scope, tool-policy helpers, and host-note builder for `AbstractAgent.run_ephemeral`."""
+"""Ephemeral side-turn scope, input preparation, and host-note builder for `AbstractAgent.run_ephemeral`."""
 
 from __future__ import annotations as _annotations
 
 import dataclasses
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
 from pydantic_core import to_json
 
 from . import messages as _messages
 from ._utils import now_utc
 from .exceptions import UserError
-from .tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
+from .tools import AgentDepsT, ToolSelector
 
 if TYPE_CHECKING:
     from .conversation import Conversation
@@ -31,23 +31,19 @@ __all__ = (
     'ephemeral_run',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
-    'is_read_only_tool',
-    'matches_ephemeral_tools',
     'prepare_ephemeral_inputs',
     'restricts_ephemeral_tools',
     'validate_ephemeral_tools',
 )
 
-EphemeralTools: TypeAlias = Literal['none', 'read_only'] | ToolSelector[AgentDepsT]
+EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
 """Which tools [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] exposes to the side turn.
 
-- `'none'` (default): no function tools and no native tools. Output tools for structured `output_type` still run.
-- `'read_only'`: wraps an attached workspace in [`ReadOnlyWorkspace`][pydantic_ai.workspaces.ReadOnlyWorkspace],
-  disables native tools, and keeps only function tools marked read-only (`metadata={'read_only': True}` or MCP
-  `annotations.readOnlyHint=True`).
-- `'all'`: all function and native tools configured on the agent.
+- `'none'` (default): no function tools, wrapper tools, deferred loaders, or native tools. Output tools for structured
+  `output_type` still run.
+- `'all'`: all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
-  callable): disables native tools and keeps only matching function tools.
+  callable): disables native tools and deferred loaders, and keeps only matching function tools.
 """
 
 EphemeralSummary: TypeAlias = bool | str | Callable[[Any], str]
@@ -66,9 +62,9 @@ def filter_ephemeral_native_tools(native_tools: list[_T], ephemeral_tools: Ephem
 
 def validate_ephemeral_tools(tools: EphemeralTools[Any]) -> None:
     """Reject a bare string that is not one of the named ephemeral tool modes."""
-    if isinstance(tools, str) and tools not in ('none', 'read_only', 'all'):
+    if isinstance(tools, str) and tools not in ('none', 'all'):
         raise UserError(
-            f"Unknown `tools` mode {tools!r}. Expected `'none'`, `'read_only'`, `'all'`, "
+            f"Unknown `tools` mode {tools!r}. Expected `'none'`, `'all'`, "
             'a sequence of tool names, a metadata dict, or a selector callable.'
         )
 
@@ -143,24 +139,6 @@ def prepare_ephemeral_inputs(
     )
 
 
-def is_read_only_tool(_ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
-    """Whether `tool_def` explicitly declares read-only semantics in its metadata."""
-    metadata = tool_def.metadata
-    if not metadata:
-        return False
-    if metadata.get('read_only') is True:
-        return True
-    annotations = metadata.get('annotations')
-    return isinstance(annotations, Mapping) and cast(Mapping[Any, Any], annotations).get('readOnlyHint') is True
-
-
-async def matches_ephemeral_tools(tools: EphemeralTools[Any], ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
-    """Whether `tool_def` is allowed under the active ephemeral `tools` policy."""
-    if tools == 'read_only':
-        return is_read_only_tool(ctx, tool_def)
-    return await matches_tool_selector(tools, ctx, tool_def)
-
-
 def _prompt_text(user_prompt: str | Sequence[_messages.UserContent]) -> str | None:
     if isinstance(user_prompt, str):
         return user_prompt
@@ -176,7 +154,12 @@ def build_ephemeral_note(
     run_id: str,
     conversation_id: str | None,
 ) -> _messages.ModelRequest | None:
-    """Build the single opt-in `EphemeralTurnSummaryPart` host note, or `None` when disabled."""
+    """Build the single opt-in `EphemeralTurnSummaryPart` host note, or `None` when disabled.
+
+    `EphemeralTurnSummaryPart` is a `DataCapabilityPart` (data voice, `'none'` authority): literal host strings are
+    attributed to `OperatorSource()`, while `True` and formatter callables embed model-produced `output` so their
+    provenance stays `ModelSource('ephemeral side turn')`.
+    """
     if record_summary is False:
         return None
     if isinstance(record_summary, str):

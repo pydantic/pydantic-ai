@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,11 +24,13 @@ from pydantic_ai import (
     DeferredToolRequests,
     EphemeralRunResult,
     EphemeralTurnSummaryPart,
+    FunctionToolCallEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     OperatorSource,
+    PartDeltaEvent,
     RunContext,
     RunUsage,
     TextPart,
@@ -45,7 +46,6 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
     CompactionResult,
-    LocalWorkspace,
     WebSearch,
     WrapRunHandler,
 )
@@ -56,7 +56,6 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai.workspaces import WorkspaceReadOnlyError
 
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 
@@ -458,11 +457,9 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_ephemeral_tools_read_only_filters_tools_and_wraps_workspace(tmp_path: Path):
-    """`tools='read_only'` keeps only read-only metadata tools, drops native tools, and wraps workspace in `ReadOnlyWorkspace`."""
+async def test_ephemeral_tools_selector_drops_native_and_wrapper_tools():
+    """A `ToolSelector` filters outside `get_wrapper_toolset` (blocking wrapper-added tools) and drops native tools."""
     seen_tools: list[tuple[list[str], list[str]]] = []
-    workspace_read_only_states: list[bool] = []
-    write_refused = False
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen_tools.append(
@@ -474,7 +471,7 @@ async def test_ephemeral_tools_read_only_filters_tools_and_wraps_workspace(tmp_p
 
     @dataclass
     class WrapperInjectCap(AbstractCapability[Any]):
-        """Simulates a wrapper toolset (like CodeMode) adding an unannotated tool outside inner toolsets."""
+        """Simulates a wrapper toolset (like CodeMode) adding an extra tool outside inner toolsets."""
 
         def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
             extra: FunctionToolset[Any] = FunctionToolset()
@@ -487,49 +484,20 @@ async def test_ephemeral_tools_read_only_filters_tools_and_wraps_workspace(tmp_p
 
     agent = Agent(
         FunctionModel(model_fn),
-        capabilities=[LocalWorkspace(tmp_path), WebSearch(), WrapperInjectCap()],
+        capabilities=[WebSearch(), WrapperInjectCap()],
     )
-
-    @agent.tool(metadata={'read_only': True})
-    async def read_item(ctx: RunContext[Any]) -> str:
-        nonlocal write_refused
-        workspace_read_only_states.append(ctx.workspace.read_only)
-        try:
-            await ctx.workspace.write_text('should_fail.txt', 'nope')
-        except WorkspaceReadOnlyError:
-            write_refused = True
-        return 'read-ok'
-
-    @agent.tool_plain(metadata={'annotations': {'readOnlyHint': True}})
-    def mcp_read() -> str:
-        return 'mcp-ok'  # pragma: no cover
 
     @agent.tool_plain
-    def unannotated_tool() -> str:
+    def read_item() -> str:
+        return 'read-ok'
+
+    @agent.tool_plain
+    def write_item() -> str:
         return 'nope'  # pragma: no cover
 
-    @agent.tool_plain(metadata={'annotations': 'not-a-mapping'})
-    def bad_annotations() -> str:
-        return 'nope'  # pragma: no cover
-
-    @agent.tool_plain(metadata={'read_only': False})
-    def explicit_write() -> str:
-        return 'nope'  # pragma: no cover
-
-    result = await agent.run_ephemeral('Inspect workspace', tools='read_only')
+    result = await agent.run_ephemeral('Inspect state', tools=['read_item'])
     assert result.output == 'done'
-    assert seen_tools[0] == (['read_item', 'mcp_read'], [])
-    assert workspace_read_only_states == [True]
-    assert write_refused is True
-    assert not (tmp_path / 'should_fail.txt').exists()
-
-    # Already read-only workspace is left as-is (not double-wrapped) and works cleanly.
-    ro_agent = Agent(
-        TestModel(call_tools=[], custom_output_text='ro-ok'),
-        capabilities=[LocalWorkspace(tmp_path, read_only=True)],
-    )
-    ro_res = await ro_agent.run_ephemeral('Check ro', tools='read_only')
-    assert ro_res.output == 'ro-ok'
+    assert seen_tools[0] == (['read_item'], [])
 
 
 async def test_ephemeral_tools_all_and_selectors():
@@ -621,14 +589,27 @@ async def test_ephemeral_validation_and_error_cases():
         async def run(self, *args: Any, **kwargs: Any) -> AgentRunResult[Any]:
             return AgentRunResult(output='bypassed')
 
+        async def run_ephemeral(self, *args: Any, **kwargs: Any) -> EphemeralRunResult[Any]:
+            return await super(WrapperAgent, self).run_ephemeral(*args, **kwargs)
+
     with pytest.raises(UserError, match=r'`run_ephemeral\(\)` needs the `run\(\)` of BypassWrapper'):
         await BypassWrapper(agent).run_ephemeral('q')
 
 
-async def test_ephemeral_context_flag_nested_run_wrapper_streaming_and_sync():
-    """`ctx.ephemeral` is True during the ephemeral run and nested runs, False afterwards; WrapperAgent/streaming/sync work."""
+async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
+    """`ctx.ephemeral` is True in the side turn and nested runs (without leaking `tools` policy), False after."""
     seen_ephemeral: list[tuple[str, bool]] = []
-    sub_agent = Agent(TestModel(custom_output_text='sub-answer'))
+    sub_agent_seen_tools: list[list[str]] = []
+
+    def sub_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sub_agent_seen_tools.append([t.name for t in info.function_tools])
+        return ModelResponse(parts=[TextPart('sub-answer')])
+
+    sub_agent = Agent(FunctionModel(sub_model))
+
+    @sub_agent.tool_plain
+    def sub_tool() -> str:
+        return 'sub-tool-ok'  # pragma: no cover
 
     @dataclass
     class EphemeralObserver(AbstractCapability[Any]):
@@ -654,7 +635,8 @@ async def test_ephemeral_context_flag_nested_run_wrapper_streaming_and_sync():
         if len(messages) == 1:
             yield {0: DeltaToolCall(name='ask_sub', json_args='{}', tool_call_id='sub1')}
         else:
-            yield 'parent-done'
+            yield 'parent-'
+            yield 'done'
 
     agent = Agent(FunctionModel(call_sub, stream_function=stream_sub), capabilities=[EphemeralObserver()])
 
@@ -664,17 +646,25 @@ async def test_ephemeral_context_flag_nested_run_wrapper_streaming_and_sync():
         res = await sub_agent.run('nested check')
         return res.output
 
-    streamed_events: list[str] = []
+    @agent.tool_plain
+    def excluded_parent_tool() -> str:
+        return 'excluded'  # pragma: no cover
+
+    streamed_events: list[AgentStreamEvent] = []
 
     async def on_events(_ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for event in events:
-            streamed_events.append(type(event).__name__)
+            streamed_events.append(event)
 
+    # Outer ephemeral turn restricts tools to ['ask_sub'], while the nested `sub_agent.run()` inherits
+    # `ctx.ephemeral == True` without inheriting the outer `tools` restriction.
     wrapper = WrapperAgent(agent)
-    side = await wrapper.run_ephemeral('check nested', tools='all', event_stream_handler=on_events)
+    side = await wrapper.run_ephemeral('check nested', tools=['ask_sub'], event_stream_handler=on_events)
     assert side.output == 'parent-done'
     assert wrapper.name == 'wrapper'
-    assert streamed_events
+    assert any(isinstance(e, PartDeltaEvent) for e in streamed_events)
+    assert any(isinstance(e, FunctionToolCallEvent) for e in streamed_events)
+    assert sub_agent_seen_tools == [['sub_tool']]
     assert seen_ephemeral == [
         ('for_run', True),
         ('wrap_run', True),
@@ -682,9 +672,13 @@ async def test_ephemeral_context_flag_nested_run_wrapper_streaming_and_sync():
         ('sub_agent', True),
     ]
 
+    # A second call on the already-named wrapper covers the non-inferring branch.
+    side2 = await wrapper.run_ephemeral('quick follow-up', model=TestModel(call_tools=[], custom_output_text='w2'))
+    assert side2.output == 'w2'
+
     # A subsequent normal run (including nested tool + sub-agent) is NOT ephemeral.
     seen_ephemeral.clear()
-    normal = await agent.run('normal', model=TestModel(custom_output_text='normal-done'))
+    normal = await agent.run('normal', model=TestModel(call_tools=['ask_sub'], custom_output_text='normal-done'))
     assert normal.output == 'normal-done'
     assert seen_ephemeral == [('for_run', False), ('wrap_run', False), ('tool', False), ('sub_agent', False)]
 

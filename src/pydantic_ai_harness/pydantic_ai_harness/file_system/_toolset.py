@@ -657,7 +657,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     # Approval must run in the workflow before the durable workspace write.
                     metadata={'temporal': False, 'azure_durable_task': False, 'render_workflows': False}
                     if changes
-                    else {'read_only': True},
+                    else None,
                     tool_kind=FILE_SYSTEM_TOOL_KINDS[name],
                     # A change can depend on an earlier call in the same response, like a write into a new directory.
                     sequential=changes,

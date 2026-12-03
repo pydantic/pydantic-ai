@@ -8,7 +8,6 @@ tool policies against real workspace files.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -56,7 +55,7 @@ async def test_step_persistence_ignores_ephemeral_turns_and_nested_runs():
     )
 
     @agent.tool
-    async def call_nested(ctx: RunContext[Any]) -> str:
+    async def call_nested(ctx: RunContext[object]) -> str:
         res = await nested_agent.run('sub check')
         return res.output
 
@@ -113,19 +112,19 @@ async def test_work_log_ignores_ephemeral_turns(tmp_path: Path):
     assert await mem_store.read('conv-wl') == entries_before
     assert await mem_store.read(side.conversation_id) == []
 
-    # WorkspaceWorkLogStore also does not attempt to write into a ReadOnlyWorkspace under `tools='read_only'`.
+    # WorkspaceWorkLogStore also does not attempt to write into a read-only workspace during ephemeral runs.
     ws_agent = Agent(
         TestModel(call_tools=[], custom_output_text='ws-ok'),
-        capabilities=[LocalWorkspace(tmp_path), WorkLog(WorkspaceWorkLogStore())],
+        capabilities=[LocalWorkspace(tmp_path, read_only=True), WorkLog(WorkspaceWorkLogStore())],
     )
-    side_ro = await ws_agent.run_ephemeral('Read-only side check', tools='read_only')
+    side_ro = await ws_agent.run_ephemeral('Read-only side check')
     assert side_ro.output == 'ws-ok'
     assert not (tmp_path / '.pydantic-ai-harness').exists()
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_coder_ephemeral_read_only_reads_files_and_blocks_writes_and_shell(tmp_path: Path):
-    """On a `Coder` agent, `tools='read_only'` exposes read-only file tools, blocks writes/shell/delegation, and keeps history/persistence clean."""
+async def test_coder_ephemeral_tool_selector_reads_files_and_blocks_writes_and_shell(tmp_path: Path):
+    """On a `Coder` agent, a read-only `ToolSelector` exposes selected file tools, blocks writes/shell/delegation, and keeps history/persistence clean."""
     target = tmp_path / 'config.py'
     target.write_text('class Settings:\n    extra = "forbid"\n')
 
@@ -157,17 +156,15 @@ async def test_coder_ephemeral_read_only_reads_files_and_blocks_writes_and_shell
     runs_after_turn1 = await step_store.list_runs()
     assert len(runs_after_turn1) == 1
 
-    # Ephemeral turn with `tools='read_only'` reads config.py, cannot see write_file / edit_file / shell / delegate_task.
+    # Ephemeral turn selecting read-only file tools reads config.py, cannot see write_file / edit_file / shell / delegate_task.
     side = await agent.run_ephemeral(
         'What does extra="forbid" do in config.py?',
         conversation=turn1.conversation,
-        tools='read_only',
+        tools=['read_file', 'list_files', 'grep'],
     )
     assert side.output == 'ConfigDict extra="forbid" rejects unknown keys.'
     assert len(seen_tool_names) == 2
-    exposed = set(seen_tool_names[0])
-    assert {'read_file', 'list_files', 'grep'}.issubset(exposed)
-    assert exposed.isdisjoint({'write_file', 'edit_file', 'create_directory', 'shell', 'delegate_task'})
+    assert set(seen_tool_names[0]) == {'read_file', 'list_files', 'grep'}
 
     # Ephemeral exchange includes the read_file tool call + result reading config.py, while durable history has none.
     ephemeral_msgs = side.ephemeral_messages()

@@ -89,7 +89,6 @@ from .._ephemeral import (
     claim_ephemeral_run,
     filter_ephemeral_native_tools,
     in_ephemeral_run,
-    matches_ephemeral_tools,
     restricts_ephemeral_tools,
 )
 from .._instructions import AgentInstructions, lowered_block_id
@@ -167,6 +166,7 @@ from ..tools import (
     ToolParams,
     ToolPrepareFunc,
     ToolsPrepareFunc,
+    matches_tool_selector,
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
@@ -181,7 +181,7 @@ from ..toolsets.combined import CombinedToolset
 from ..toolsets.filtered import FilteredToolset
 from ..toolsets.function import FunctionToolset
 from ..toolsets.prepared import PreparedToolset
-from ..workspaces import ReadOnlyWorkspace, UnavailableWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
+from ..workspaces import UnavailableWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
 from ..workspaces.unavailable import HOST_WORKSPACE, NO_WORKSPACE
 from ..workspaces.workspace import workspace_layers
 from .abstract import (
@@ -793,12 +793,6 @@ def _select_pre_run_workspace(
             )
         initial_ctx.root_capability = pre_run_root
     return selected, pre_run_root
-
-
-def _apply_read_only_workspace(ctx: RunContext[Any], ephemeral_tools: EphemeralTools[Any] | None) -> None:
-    """Wrap an attached writable workspace in `ReadOnlyWorkspace` when an ephemeral run requests `tools='read_only'`."""
-    if ephemeral_tools == 'read_only' and ctx.workspace.attached and not ctx.workspace.read_only:
-        ctx.workspace = ReadOnlyWorkspace(ctx.workspace)
 
 
 def _select_post_for_run_workspace(
@@ -2310,7 +2304,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         selected_workspace, called = await _select_capability_function_workspace(
             initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
-        _apply_read_only_workspace(initial_ctx, ephemeral_tools)
         with called_factories(called):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
@@ -2352,7 +2345,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             history_ref=historical_workspace_ref,
             model_layers_unchanged=model_layers_unchanged,
         )
-        _apply_read_only_workspace(initial_ctx, ephemeral_tools)
 
         # Build model settings resolver using per-run capability, via `_resolve_layered_model_settings`
         # (agent -> capability -> run order, on the step model's own settings). Resolved per model-request step.
@@ -4413,8 +4405,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if restricts_ephemeral_tools(ephemeral_tools):
             # Applied outside `get_wrapper_toolset` so wrapper-provided tools (such as `run_code`)
             # cannot bypass the ephemeral tool policy.
-            assert ephemeral_tools is not None
-            toolset = FilteredToolset(toolset, functools.partial(matches_ephemeral_tools, ephemeral_tools))
+            assert ephemeral_tools is not None and ephemeral_tools != 'none'
+            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, ephemeral_tools))
 
         return toolset
 

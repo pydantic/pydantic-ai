@@ -24,7 +24,7 @@ The deprecated durable wrapper agents also check their agent's capabilities here
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from ..capabilities.abstract import AbstractCapability, leaf_capabilities
 from ..exceptions import UserError
@@ -59,6 +59,14 @@ def reject_run_timeout(timeout: float | None, *, wrapper: str, capability: str) 
             f'`timeout` is not supported by the deprecated `{wrapper}`. Use the `{capability}` capability, '
             "which keeps the run's deadline when the durable execution is replayed or recovered."
         )
+
+
+def reject_ephemeral_run(*, wrapper: str, capability: str) -> NoReturn:
+    """Reject `run_ephemeral` / `run_ephemeral_sync` on a deprecated durable wrapper agent."""
+    raise UserError(
+        f'`run_ephemeral()` is not supported by the deprecated `{wrapper}`. Use the `{capability}` capability '
+        'on `Agent` instead.'
+    )
 
 
 def realtime_in_container_error(*, engine: str, container_noun: str, unit_noun: str) -> UserError:

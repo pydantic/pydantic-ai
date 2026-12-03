@@ -87,6 +87,7 @@ Not logged:
 - a call whose arguments failed validation, since nothing ran and the model already got the retry
   prompt;
 - calls to `search_work_log` and `read_work_log` themselves;
+- ephemeral side turns (`agent.run_ephemeral()`, where `RunContext.ephemeral` is `True`);
 - user prompts;
 - anything in the history a run is given that this log didn't record: history from another store
   or another process's in-memory store, history built by hand, and calls made before `WorkLog` was

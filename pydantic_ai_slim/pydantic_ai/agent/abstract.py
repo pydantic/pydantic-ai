@@ -1182,12 +1182,15 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 `deferred_tool_requests`. Unlike `run()`, `usage=` may be passed alongside `conversation=` to
                 accumulate side-turn usage into a dedicated bucket.
             message_history: Optional message history to ground the side turn on (read-only; never mutated).
-            tools: Tool policy for this side turn: `'none'` (default), `'read_only'` (wraps any attached workspace in
-                `ReadOnlyWorkspace` and keeps only tools with `metadata={'read_only': True}` or MCP
-                `annotations.readOnlyHint=True`), `'all'`, or a [`ToolSelector`][pydantic_ai.tools.ToolSelector].
+            tools: Tool policy for this side turn: `'none'` (default; hides function, wrapper, deferred, and native
+                tools while keeping structured `output_type` working), `'all'` (keeps all tools and preserves the
+                prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
+                metadata `dict`, or predicate callable, which disables native/deferred tools and keeps only matching
+                function tools).
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
-                host note to `result.all_messages()`, `result.new_messages()`, and `result.conversation`: `True`
-                records the prompt and answer, a `str` records that exact note, or a callable formats `result.output`.
+                (`DataCapabilityPart`, data voice / `'none'` authority) host note to `result.all_messages()`,
+                `result.new_messages()`, and `result.conversation`: `True` records the prompt and answer, a `str`
+                records that exact note (`OperatorSource`), or a callable formats `result.output` (`ModelSource`).
             conversation_id: Optional explicit conversation ID for the side turn itself; defaults to a fresh ID
                 (`'new'`) so capabilities keyed by `conversation_id` stay isolated from the parent conversation.
             run_id: Optional run ID for the side turn.

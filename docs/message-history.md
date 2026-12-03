@@ -979,27 +979,29 @@ As an alternative to holding the history yourself, some providers keep conversat
 Use [`agent.run_ephemeral()`][pydantic_ai.agent.AbstractAgent.run_ephemeral] (or [`run_ephemeral_sync()`][pydantic_ai.agent.AbstractAgent.run_ephemeral_sync]) when a host needs to ask a quick clarifying or `/btw`-style side question using the live agent, model, instructions, and a read-only snapshot of the current conversation without polluting durable history:
 
 - Side-turn messages are not appended to `result.all_messages()` or `result.conversation`, and are available separately via [`result.ephemeral_messages()`][pydantic_ai.agent.EphemeralRunResult.ephemeral_messages].
-- Persistence capabilities such as `StepPersistence` and `WorkLog` observe `ctx.ephemeral == True` and skip recording the side turn (including nested sub-agent runs started inside it).
+- Persistence capabilities such as `StepPersistence` and `WorkLog` observe [`ctx.ephemeral`][pydantic_ai.tools.RunContext.ephemeral] (`True` during the side turn and any nested runs) and skip recording. Custom capabilities that persist run state outside message history should check `ctx.ephemeral` as well.
 - `result.usage` and `usage_limits` account solely for the side turn without inflating the parent conversation's usage. Pass `usage=` to accumulate side-turn spend in a dedicated bucket.
-- `tools` defaults to `'none'` (no function or native tools; structured `output_type` still works). Pass `tools='read_only'` to wrap any attached workspace in [`ReadOnlyWorkspace`][pydantic_ai.workspaces.ReadOnlyWorkspace] and expose only read-only tools (`metadata={'read_only': True}` or MCP `annotations.readOnlyHint=True`), `tools='all'` to keep all tools and preserve the prompt-cache prefix, or any [`ToolSelector`][pydantic_ai.tools.ToolSelector].
-- Pass `record_summary=True`, a custom `str`, or a formatter callable to append a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart] host note to `result.all_messages()` and `result.conversation` without storing the raw side exchange.
+- `tools` defaults to `'none'` (no function, wrapper, deferred, or native tools; structured `output_type` still works). Pass `tools='all'` to keep all tools and preserve the prompt-cache prefix, or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (such as a list of read-only tool names like `['read_file', 'grep']` or a predicate callable) to expose only matching function tools.
+- Pass `record_summary=True`, a custom `str`, or a formatter callable to append a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart] host note (`DataCapabilityPart`, data voice) to `result.all_messages()` and `result.conversation` without storing the raw side exchange.
 
-```python {title="ephemeral_side_turn.py" test="skip"}
-from pydantic_ai import Agent, Conversation, UsageLimits
+```python {title="ephemeral_side_turn.py"}
+from pydantic_ai import Agent, UsageLimits
 
 agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
 
-
-async def handle_btw(question: str, conversation: Conversation) -> str:
-    side = await agent.run_ephemeral(
-        question,
-        conversation=conversation,
-        tools='read_only',
-        usage_limits=UsageLimits(request_limit=3),
-    )
-    # `conversation` and `side.conversation` remain free of the side exchange.
-    return side.output
+first = agent.run_sync('Tell me a joke.')
+side = agent.run_ephemeral_sync(
+    'Explain?',
+    conversation=first.conversation,
+    usage_limits=UsageLimits(request_limit=2),
+)
+print(side.all_messages() == first.all_messages())
+#> True
+print(side.usage.requests)
+#> 1
 ```
+
+_(This example is complete, it can be run "as is")_
 
 ## Trust boundary for client-supplied history
 

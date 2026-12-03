@@ -188,6 +188,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # Ephemeral side turns must not share cached task results with durable runs (or vice versa).
+        # Projected only when True, so the keys of normal runs are unchanged.
+        **({'ephemeral': True} if value.ephemeral else {}),
     }
 
 

@@ -219,6 +219,8 @@ Gotchas:
   reverse order.
 - The default `id` is `'step_persistence'`, and store writes are durable operations, so it works
   alongside a durability capability. Pass `id=` only for a second instance.
+- Ephemeral side turns (`agent.run_ephemeral()`, where `ctx.ephemeral` is `True`, including nested runs)
+  are skipped automatically and write nothing to the step store.
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
   ..., 'max_snapshots_per_run': ...}}`. Any other `backend` raises `ValueError`. Mongo is Python-only.
 

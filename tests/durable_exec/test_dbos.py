@@ -9249,3 +9249,9 @@ async def test_dbos_failed_attempt_timing_survives_a_replay(
     handle = await DBOS.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
     assert await handle.get_result() == recorded
     assert len(calls) == (1 if capability == 'fallback' else 2)
+
+
+async def test_dbos_agent_rejects_run_ephemeral() -> None:
+    """The deprecated wrapper agent rejects `run_ephemeral` up front and points to `DBOSDurability`."""
+    with pytest.raises(UserError, match=r'`run_ephemeral\(\)` is not supported by the deprecated `DBOSAgent`'):
+        await stalled_first_event_dbos_agent.run_ephemeral('hello')

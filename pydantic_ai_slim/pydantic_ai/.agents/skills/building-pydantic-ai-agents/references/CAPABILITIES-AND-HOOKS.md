@@ -281,7 +281,7 @@ class RequestCounter(AbstractCapability[Any]):
         return result
 ```
 
-`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation.
+`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation. Capabilities that persist run or conversation state outside message history should check `ctx.ephemeral` (for example returning a no-op `Capability(id=self.id)` in `for_run()`) so `agent.run_ephemeral()` side turns do not write to durable stores.
 
 For every capability, consider whether `defer_loading=True` would improve the system by keeping instructions and tool schemas out of the eager context. Keep it eager only when the model benefits from that capability on most turns, when its hooks/settings must always apply, or when deferral would make capability selection unreliable.
 

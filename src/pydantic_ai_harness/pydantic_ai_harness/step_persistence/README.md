@@ -68,6 +68,8 @@ flowchart TB
    (hierarchy) are independent axes; see
    [Three-level identity](#three-level-identity).
 
+Ephemeral side turns started with `agent.run_ephemeral()` (including nested runs, where `RunContext.ephemeral` is `True`) are skipped automatically and write no runs, events, snapshots, or tool-effect records to the store.
+
 ## Quick start
 
 ```python
