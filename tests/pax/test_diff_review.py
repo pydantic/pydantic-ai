@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai_pax.runtime import diff_review as module
+from pydantic_ai_pax.builtin_plugins.web.changes import session_changes
+from pydantic_ai_pax.runtime import diff_review as module, git_diff
 from pydantic_ai_pax.runtime.diff_review import (
     DiffEntry,
     NoteAnchor,
@@ -27,7 +28,9 @@ from pydantic_ai_pax.runtime.diff_review import (
     load_review_bundle,
     parse_unified_diff,
     save_checkpoint,
+    write_checkpoint_ref,
 )
+from pydantic_ai_pax.runtime.git_diff import split_patches
 
 
 def git(repo: Path, *args: str) -> str:
@@ -169,6 +172,83 @@ async def test_mode_only_change_reports_note(repo: Path) -> None:
     assert by_path['keep.py'].note == 'Mode changed.'
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX filename characters')
+async def test_git_quoted_filenames_keep_their_diffs(repo: Path) -> None:
+    """Filenames containing quotes, backslashes, or tabs are C-quoted by Git and still map to their diffs."""
+    names = ('quote"name.py', 'back\\slash.py', 'tab\tname.py', 'space "quote".py')
+    for name in names:
+        (repo / name).write_text('value = 1\n')
+    bundle = await load_review_bundle(repo, conversation_id='quoted-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    for name in names:
+        assert by_path[name].note is None
+        assert any(entry.kind == 'add' and entry.text == 'value = 1' for entry in by_path[name].lines)
+
+
+def test_split_patches_decodes_git_quoted_paths() -> None:
+    """`split_patches` decodes Git C-quoted headers (escapes, octal UTF-8, trailing tab) on every platform."""
+    patch = (
+        'diff --git "a/quote\\"name.py" "b/quote\\"name.py"\n'
+        '--- /dev/null\n'
+        '+++ "b/quote\\"name.py"\n'
+        '@@ -0,0 +1 @@\n'
+        '+a = 1\n'
+        'diff --git "a/space \\"q\\".py" "b/space \\"q\\".py"\n'
+        '--- /dev/null\n'
+        '+++ "b/space \\"q\\".py"\t\n'
+        '@@ -0,0 +1 @@\n'
+        '+b = 2\n'
+        'diff --git "a/item_\\303\\251\\t\\\\x.py" "b/item_\\303\\251\\t\\\\x.py"\n'
+        '--- "a/item_\\303\\251\\t\\\\x.py"\n'
+        '+++ /dev/null\n'
+        '@@ -1 +0,0 @@\n'
+        '-c = 3\n'
+        'diff --git a/unmatched.py b/unmatched.py\n'
+        '--- /dev/null\n'
+        '+++ b/unmatched.py\n'
+        '@@ -0,0 +1 @@\n'
+        '+d = 4\n'
+    )
+    known = {'quote"name.py', 'space "q".py', 'item_é\t\\x.py'}
+    bodies = split_patches(patch, known)
+    assert '+a = 1' in bodies['quote"name.py']
+    assert '+b = 2' in bodies['space "q".py']
+    assert '-c = 3' in bodies['item_é\t\\x.py']
+    assert '+d = 4' in bodies['unmatched.py']
+
+
+async def test_mnemonic_and_custom_diff_prefixes_keep_diffs_intact(repo: Path) -> None:
+    """User `diff.mnemonicPrefix` / `diff.srcPrefix` config does not break `/diffs` or web Changes."""
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    git(repo, 'config', 'diff.srcPrefix', 'old/')
+    git(repo, 'config', 'diff.dstPrefix', 'new/')
+    (repo / 'a.py').write_text('def a():\n    return 99\n')
+
+    bundle = await load_review_bundle(repo, conversation_id='prefix-1', persistent=True)
+    [changed] = bundle.uncommitted.files
+    assert changed.path == 'a.py' and changed.note is None
+    assert any(entry.kind == 'add' and '99' in entry.text for entry in changed.lines)
+
+    web = await session_changes([], repo, scope='uncommitted')
+    assert len(web.files) == 1 and '+    return 99' in web.files[0].diff.diff
+
+
+async def test_write_checkpoint_ref_handles_missing_and_invalid_targets(repo: Path, tmp_path: Path) -> None:
+    """`write_checkpoint_ref` persists valid tree OIDs and ignores missing folders, non-repos, or invalid OIDs."""
+    oid = await save_checkpoint(repo, conversation_id='promo-1', persistent=False)
+    assert git(repo, 'for-each-ref', 'refs/pax/') == ''
+
+    await write_checkpoint_ref(tmp_path / 'missing', conversation_id='promo-1', tree_oid=oid)
+    plain = tmp_path / 'non-git'
+    plain.mkdir()
+    await write_checkpoint_ref(plain, conversation_id='promo-1', tree_oid=oid)
+    await write_checkpoint_ref(repo, conversation_id='promo-1', tree_oid='0' * 40)
+    assert git(repo, 'for-each-ref', 'refs/pax/') == ''
+
+    await write_checkpoint_ref(repo, conversation_id='promo-1', tree_oid=oid)
+    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('promo-1')).strip() == oid
+
+
 async def test_no_commits_repo_and_origin_head_base(tmp_path: Path) -> None:
     """Fresh repos without commits diff against Git's empty tree, and `origin/HEAD` overrides local `main`."""
     fresh = tmp_path / 'fresh'
@@ -243,6 +323,14 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
     assert bundle.uncommitted.omitted == 2
     assert bundle.uncommitted.files[0].truncated
 
+    # Per-file line cap (`MAX_DIFF_LINES`) is also read at call time through `load_review_bundle`.
+    monkeypatch.setattr(module, 'MAX_DIFF_CHARS', 100_000)
+    monkeypatch.setattr(module, 'MAX_DIFF_LINES', 4)
+    line_capped = await load_review_bundle(repo, conversation_id='cap', persistent=True)
+    assert line_capped.uncommitted.files[0].truncated
+    assert len(line_capped.uncommitted.files[0].lines) == 4
+    monkeypatch.setattr(module, 'MAX_DIFF_LINES', 2_000)
+
     # Non-git directory and deleted directory.
     non_git = tmp_path / 'plain'
     non_git.mkdir()
@@ -269,8 +357,8 @@ async def test_limits_and_error_conditions(repo: Path, tmp_path: Path, monkeypat
     async def broken_process(*args: object, **kwargs: object) -> object:
         raise PermissionError('denied')
 
-    monkeypatch.setattr(module, 'run_process', broken_process)
-    with pytest.raises(ReviewError, match='git rev-parse failed: denied'):
+    monkeypatch.setattr(git_diff, 'run_process', broken_process)
+    with pytest.raises(ReviewError, match='denied'):
         await load_review_bundle(repo, conversation_id='x', persistent=True)
 
 
@@ -307,6 +395,17 @@ def test_parse_unified_diff_anchors_context_and_prompt_formatting() -> None:
     # Line clipping.
     clipped, was_clipped = parse_unified_diff(raw, max_lines=3)
     assert was_clipped and len(clipped) == 3
+
+    # Form feeds, vertical tabs, and Unicode line separators stay inside their source lines; CRLF strips cleanly.
+    special_raw = '--- a/s.py\n+++ b/s.py\n@@ -1,2 +1,2 @@\n keep\x0cpage\x0btab\r\n-old\u2028sep\r\n+new\u2029sep\r\n'
+    special_entries, special_truncated = parse_unified_diff(special_raw)
+    assert not special_truncated
+    assert [(e.kind, e.old_line, e.new_line, e.text) for e in special_entries] == [
+        ('hunk', 1, 1, '@@ -1,2 +1,2 @@'),
+        ('context', 1, 1, 'keep\x0cpage\x0btab'),
+        ('remove', 2, None, 'old\u2028sep'),
+        ('add', None, 2, 'new\u2029sep'),
+    ]
 
     # Anchors and hunk-bounded context.
     assert anchor_for_entry('app.py', entries, 0) == NoteAnchor(path='app.py', side='hunk', line=10)

@@ -567,6 +567,13 @@ run through `menu_worker`. Metadata refreshes must preserve selection by ID.
 streams beside an input needs a frame loop. Its actions are Ctrl chords, since
 letters type the message. Keep `TaskView` free of the terminal and the event loop:
 `snapshot`, `act` and `size` are injected, and tests pass `open_tasks` a scripted `run`.
+`/diffs` (`ui/menus/diff_browser.py`) is a third exception: a split-pane diff browser
+with a file sidebar, dual-gutter syntax-highlighted diff rows rendered through
+`theme.diff_renderer()`, and inline line-anchored note editing cannot be built from
+`MenuBuilder` or `FieldMenu`. It keeps the resume browser's rules: keep `DiffBrowser.frame`
+pure, inject keys/size/IO/editor callbacks, use Termflow's `terminal_session` and
+`split_frame` with no idle repaint timer, run through `menu_worker.run_worker`, and
+pass a scripted `run` in tests.
 History-changing plugins use `await conversation.commit_messages`, not the legacy
 in-memory `replace_messages`, so exiting immediately after `/compact` is durable.
 

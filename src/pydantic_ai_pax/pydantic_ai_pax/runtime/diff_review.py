@@ -1,31 +1,36 @@
-"""Git diff loading, persistent review checkpoints, and note formatting for `/diffs`.
+"""Git diff review views, persistent review checkpoints, and note formatting for `/diffs`.
 
 Review checkpoints are stored as Git tree objects under `refs/pax/reviews/<id>` for saved
-conversations (never polluting `git log --all` or the repository index), and kept in memory for
-unsaved sessions. Untracked non-ignored files are included through a temporary index copy so the
-user's staging area stays untouched.
+conversations (never polluting `git log --all` or the repository index), and kept in memory until
+a conversation is saved (or for `--no-save` sessions). Shared Git diffing and temporary-index
+mechanics live in `runtime/git_diff.py`.
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import shutil
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from pathlib import Path
-from subprocess import DEVNULL
 from typing import Literal
 
-from anyio import fail_after, run_process, to_thread
+from anyio import to_thread
 
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
-from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
+from pydantic_ai_pax.runtime.git_diff import (
+    FileStatus,
+    GitDiffFile,
+    GitError,
+    base_branch,
+    clip_diff_chars,
+    diff_against,
+    git as run_git_text,
+    temp_index,
+    try_git,
+)
 
 DiffScope = Literal['all', 'uncommitted', 'since_review']
-FileStatus = Literal['A', 'M', 'D']
 DiffLineKind = Literal['hunk', 'add', 'remove', 'context', 'meta']
 NoteSide = Literal['file', 'new', 'old', 'hunk']
 
@@ -39,8 +44,6 @@ MAX_DIFF_CHARS = 100_000
 """Raw diff characters kept per file before clipping."""
 REF_PREFIX = 'refs/pax/reviews/'
 """Private Git ref namespace for saved conversation review checkpoints."""
-_BASES = ('main', 'master', 'origin/main', 'origin/master')
-"""Branches tried, in order, as the base when `origin/HEAD` names none."""
 _HUNK_RE = re.compile(r'^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
 _SAFE_REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
 _BACKTICK_RUN_RE = re.compile(r'`+')
@@ -159,14 +162,17 @@ def initial_scope(bundle: ReviewBundle, *, requested: DiffScope | None = None) -
     return 'uncommitted'
 
 
-def parse_unified_diff(diff: str, *, max_lines: int = MAX_DIFF_LINES) -> tuple[tuple[DiffEntry, ...], bool]:
+def parse_unified_diff(diff: str, *, max_lines: int | None = None) -> tuple[tuple[DiffEntry, ...], bool]:
     """Parse one file's unified diff into numbered `DiffEntry` rows, clipping at `max_lines`."""
+    limit = MAX_DIFF_LINES if max_lines is None else max_lines
     entries: list[DiffEntry] = []
     old_line = 0
     new_line = 0
     in_hunk = False
     truncated = False
-    for raw in diff.splitlines():
+    # Split strictly on LF so form feeds, vertical tabs, and Unicode line separators stay inside their source lines.
+    for raw in diff.removesuffix('\n').split('\n'):
+        raw = raw.removesuffix('\r')
         if not in_hunk and not raw.startswith('@@'):
             continue
         if raw.startswith('@@'):
@@ -179,7 +185,7 @@ def parse_unified_diff(diff: str, *, max_lines: int = MAX_DIFF_LINES) -> tuple[t
             entry = DiffEntry(kind='hunk', text=raw, raw=raw, old_line=old_line, new_line=new_line)
         else:
             entry, old_line, new_line = _parse_hunk_line(raw, old_line, new_line)
-        if len(entries) >= max_lines:
+        if len(entries) >= limit:
             truncated = True
             break
         entries.append(entry)
@@ -241,18 +247,24 @@ def diff_context_lines(entries: Sequence[DiffEntry], entry_index: int, *, radius
     return tuple(e.raw for e in entries[start:end])
 
 
+def sort_notes(notes: Iterable[ReviewNote]) -> tuple[ReviewNote, ...]:
+    """Return review notes in deterministic path, file-before-line, and line order."""
+    return tuple(
+        sorted(
+            notes,
+            key=lambda note: (
+                note.anchor.path,
+                0 if note.anchor.side == 'file' else 1,
+                note.anchor.line,
+                note.anchor.side,
+            ),
+        )
+    )
+
+
 def format_notes_for_prompt(notes: Sequence[ReviewNote]) -> str:
     """Format review notes as Markdown blocks with `path:line`, diff context, and comment text."""
-    ordered = sorted(
-        notes,
-        key=lambda note: (
-            note.anchor.path,
-            0 if note.anchor.side == 'file' else 1,
-            note.anchor.line,
-            note.anchor.side,
-        ),
-    )
-    blocks = [_format_note_block(note) for note in ordered if note.text.strip()]
+    blocks = [_format_note_block(note) for note in sort_notes(notes) if note.text.strip()]
     return '\n\n'.join(blocks)
 
 
@@ -296,20 +308,21 @@ async def load_review_bundle(
     memory_checkpoint: str | None = None,
 ) -> ReviewBundle:
     """Load `all`, `uncommitted`, and `since_review` diffs for `workspace` in one Git index pass."""
-    root = await _repo_root(workspace)
-    head = await _try_git(root, 'rev-parse', '--verify', '--quiet', 'HEAD')
-    uncommitted_target = head or await _empty_tree(root)
-    base, all_target = await _resolve_all_target(root, head=head, fallback=uncommitted_target)
-    checkpoint_oid = await _read_checkpoint(
-        root, conversation_id=conversation_id, persistent=persistent, memory_checkpoint=memory_checkpoint
-    )
-    return await _load_views(
-        root,
-        base=base,
-        all_target=all_target,
-        uncommitted_target=uncommitted_target,
-        checkpoint_oid=checkpoint_oid,
-    )
+    async with _review_errors():
+        root = await _repo_root(workspace)
+        head = await try_git(root, 'rev-parse', '--verify', '--quiet', 'HEAD', timeout=GIT_TIMEOUT)
+        uncommitted_target = head or await _empty_tree(root)
+        base, all_target = await _resolve_all_target(root, head=head, fallback=uncommitted_target)
+        checkpoint_oid = await _read_checkpoint(
+            root, conversation_id=conversation_id, persistent=persistent, memory_checkpoint=memory_checkpoint
+        )
+        return await _load_views(
+            root,
+            base=base,
+            all_target=all_target,
+            uncommitted_target=uncommitted_target,
+            checkpoint_oid=checkpoint_oid,
+        )
 
 
 async def save_checkpoint(workspace: Path, *, conversation_id: str, persistent: bool) -> str:
@@ -318,27 +331,39 @@ async def save_checkpoint(workspace: Path, *, conversation_id: str, persistent: 
     When `persistent` is true, stores the tree OID under `refs/pax/reviews/<id>`.
     Leaves the repository's real index untouched.
     """
-    root = await _repo_root(workspace)
-    own_index = root / (await _git(root, 'rev-parse', '--git-path', 'index')).strip()
-    async with temporary_directory() as folder:
-        index = folder / 'index'
-        if await to_thread.run_sync(own_index.exists):
-            await to_thread.run_sync(shutil.copyfile, own_index, index)
-        await _git(root, 'add', '-A', '--', ':/', index=index)
-        tree_oid = (await _git(root, 'write-tree', index=index)).strip()
-    if persistent:
-        await _git(root, 'update-ref', checkpoint_ref(conversation_id), tree_oid)
-    return tree_oid
+    async with _review_errors():
+        root = await _repo_root(workspace)
+        async with temp_index(root, intent_to_add=False, timeout=GIT_TIMEOUT) as index:
+            await run_git_text(root, 'add', '-A', '--', ':/', index=index, timeout=GIT_TIMEOUT)
+            tree_oid = (await run_git_text(root, 'write-tree', index=index, timeout=GIT_TIMEOUT)).strip()
+        if persistent:
+            await run_git_text(root, 'update-ref', checkpoint_ref(conversation_id), tree_oid, timeout=GIT_TIMEOUT)
+        return tree_oid
+
+
+async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oid: str) -> None:
+    """Persist an existing tree OID under `refs/pax/reviews/<id>`, ignoring missing repos or trees."""
+    root = await _try_repo_root(workspace)
+    if root is None:
+        return
+    if await try_git(root, 'rev-parse', '--verify', '--quiet', f'{tree_oid}^{{tree}}', timeout=GIT_TIMEOUT) is None:
+        return
+    await try_git(root, 'update-ref', checkpoint_ref(conversation_id), tree_oid, timeout=GIT_TIMEOUT)
 
 
 async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
     """Delete `conversation_id`'s saved review checkpoint ref, ignoring missing repos or refs."""
+    root = await _try_repo_root(workspace)
+    if root is None:
+        return
+    await try_git(root, 'update-ref', '-d', checkpoint_ref(conversation_id), timeout=GIT_TIMEOUT)
+
+
+async def _try_repo_root(workspace: Path) -> Path | None:
     if not await to_thread.run_sync(workspace.is_dir):
-        return
-    root_text = await _try_git(workspace, 'rev-parse', '--show-toplevel')
-    if not root_text:
-        return
-    await _try_git(Path(root_text), 'update-ref', '-d', checkpoint_ref(conversation_id))
+        return None
+    root_text = await try_git(workspace, 'rev-parse', '--show-toplevel', timeout=GIT_TIMEOUT)
+    return Path(root_text) if root_text else None
 
 
 async def _load_views(
@@ -349,19 +374,14 @@ async def _load_views(
     uncommitted_target: str,
     checkpoint_oid: str | None,
 ) -> ReviewBundle:
-    own_index = root / (await _git(root, 'rev-parse', '--git-path', 'index')).strip()
-    async with temporary_directory() as folder:
-        index = folder / 'index'
-        if await to_thread.run_sync(own_index.exists):
-            await to_thread.run_sync(shutil.copyfile, own_index, index)
-        await _git(root, 'add', '--intent-to-add', '--', ':/', index=index)
-        uncommitted_files, uncommitted_omitted = await _diff_against(root, uncommitted_target, index=index)
+    async with temp_index(root, intent_to_add=True, timeout=GIT_TIMEOUT) as index:
+        uncommitted_files, uncommitted_omitted = await _diff_view(root, uncommitted_target, index=index)
         uncommitted_paths = frozenset(file.path for file in uncommitted_files)
         uncommitted_marked = tuple(_mark_uncommitted(uncommitted_files, uncommitted_paths))
         if all_target == uncommitted_target:
             all_files, all_omitted = uncommitted_marked, uncommitted_omitted
         else:
-            raw_all, all_omitted = await _diff_against(root, all_target, index=index)
+            raw_all, all_omitted = await _diff_view(root, all_target, index=index)
             all_files = tuple(_mark_uncommitted(raw_all, uncommitted_paths))
         since_snapshot = await _since_review_snapshot(
             root, checkpoint_oid=checkpoint_oid, index=index, uncommitted_paths=uncommitted_paths
@@ -386,7 +406,7 @@ async def _since_review_snapshot(
             note='No review checkpoint yet. Press Ctrl+A to mark the current state as reviewed.',
             has_checkpoint=False,
         )
-    raw_since, since_omitted = await _diff_against(root, checkpoint_oid, index=index)
+    raw_since, since_omitted = await _diff_view(root, checkpoint_oid, index=index)
     return DiffSnapshot(
         scope='since_review',
         files=tuple(_mark_uncommitted(raw_since, uncommitted_paths)),
@@ -415,183 +435,70 @@ async def _resolve_all_target(root: Path, *, head: str | None, fallback: str) ->
     """Return `(base_label, target_oid)` for the `All` view."""
     if head is None:
         return None, fallback
-    base = await _base_branch(root)
+    base = await base_branch(root, timeout=GIT_TIMEOUT)
     if base is None:
         return 'HEAD', head
-    merge_base = await _try_git(root, 'merge-base', 'HEAD', base)
+    merge_base = await try_git(root, 'merge-base', 'HEAD', base, timeout=GIT_TIMEOUT)
     if not merge_base:
         return 'HEAD', head
     return (base if merge_base != head else 'HEAD'), merge_base
-
-
-async def _base_branch(root: Path) -> str | None:
-    """Find the repository's default base branch: `origin/HEAD`, else main/master."""
-    names: list[str] = []
-    if head_ref := await _try_git(root, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'):
-        names.append(head_ref)
-    for name in (*names, *_BASES):
-        if await _try_git(root, 'rev-parse', '--verify', '--quiet', f'{name}^{{commit}}') is not None:
-            return name
-    return None
 
 
 async def _read_checkpoint(
     root: Path, *, conversation_id: str, persistent: bool, memory_checkpoint: str | None
 ) -> str | None:
     if persistent:
-        return await _try_git(root, 'rev-parse', '--verify', '--quiet', f'{checkpoint_ref(conversation_id)}^{{tree}}')
+        return await try_git(
+            root, 'rev-parse', '--verify', '--quiet', f'{checkpoint_ref(conversation_id)}^{{tree}}', timeout=GIT_TIMEOUT
+        )
     if memory_checkpoint is None:
         return None
-    return await _try_git(root, 'rev-parse', '--verify', '--quiet', f'{memory_checkpoint}^{{tree}}')
+    return await try_git(root, 'rev-parse', '--verify', '--quiet', f'{memory_checkpoint}^{{tree}}', timeout=GIT_TIMEOUT)
 
 
 async def _empty_tree(root: Path) -> str:
     """Git's canonical empty tree OID for this repository's hash algorithm."""
-    return (await _git(root, 'hash-object', '-t', 'tree', '--stdin', input=b'')).strip()
+    return (await run_git_text(root, 'hash-object', '-t', 'tree', '--stdin', input=b'', timeout=GIT_TIMEOUT)).strip()
 
 
 async def _repo_root(workspace: Path) -> Path:
     if not await to_thread.run_sync(workspace.is_dir):
         raise ReviewError(f'{workspace} no longer exists.')
-    try:
-        top = (await _git(workspace, 'rev-parse', '--show-toplevel')).strip()
-    except ReviewError as exc:
-        if 'not a git repository' in str(exc).lower():
-            raise ReviewError('This workspace is not in a Git repository.') from None
-        raise
-    return Path(top)
+    return Path((await run_git_text(workspace, 'rev-parse', '--show-toplevel', timeout=GIT_TIMEOUT)).strip())
 
 
-async def _diff_against(root: Path, target: str, *, index: Path) -> tuple[list[ReviewedFile], int]:
-    options = ('--no-color', '--no-ext-diff', '--no-renames')
-    listing = await _git(root, 'diff', '--raw', '--numstat', '-z', *options, target, index=index)
-    statuses, counts = _parse_listing(listing)
-    sorted_counts = sorted(counts, key=lambda item: item[2])
-    omitted = max(0, len(sorted_counts) - MAX_FILES)
-    selected = sorted_counts[:MAX_FILES]
-    if not selected:
-        return [], omitted
-    patch = await _git(root, 'diff', *options, target, index=index)
-    known_paths = {path for _, _, path in selected}
-    bodies = _split_patches(patch, known_paths)
-    files = [
-        _build_reviewed_file(path, statuses.get(path), added, removed, bodies.get(path, ''))
-        for added, removed, path in selected
-    ]
-    return files, omitted
+async def _diff_view(root: Path, target: str, *, index: Path) -> tuple[list[ReviewedFile], int]:
+    entries, omitted = await diff_against(root, target, index=index, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
+    return [_build_reviewed_file(entry) for entry in entries], omitted
 
 
-def _parse_listing(listing: str) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
-    fields = listing.split('\0')
-    statuses: dict[str, str] = {}
-    counts: list[tuple[str, str, str]] = []
-    at = 0
-    while at < len(fields) - 1:
-        if fields[at].startswith(':'):
-            statuses[fields[at + 1]] = fields[at].split()[-1]
-            at += 2
-        else:
-            added, removed, path = fields[at].split('\t', 2)
-            counts.append((added, removed, path))
-            at += 1
-    return statuses, counts
-
-
-def _split_patches(patch: str, known_paths: set[str]) -> dict[str, str]:
-    """Map each repo-relative path to its unified diff body from `--- ` onward."""
-    found: dict[str, str] = {}
-    for block in patch.split('\ndiff --git '):
-        body = block.partition('\n--- ')[2]
-        if not body:
-            continue
-        old, _, rest = body.partition('\n+++ ')
-        new = rest.partition('\n')[0]
-        prefix, raw_name = ('a/', old) if new == '/dev/null' else ('b/', new)
-        path = _normalize_patch_path(raw_name, prefix, known_paths)
-        found[path] = f'--- {body}'
-    return found
-
-
-def _normalize_patch_path(raw_name: str, prefix: str, known_paths: set[str]) -> str:
-    candidate = raw_name.removeprefix(prefix)
-    if candidate in known_paths:
-        return candidate
-    stripped = candidate.removesuffix('\t')
-    return stripped if stripped in known_paths else candidate
-
-
-def _build_reviewed_file(path: str, letter: str | None, added: str, removed: str, raw_diff: str) -> ReviewedFile:
-    status: FileStatus = 'A' if letter == 'A' else 'D' if letter == 'D' else 'M'
-    if added == '-':
-        return ReviewedFile(path=path, status=status, note='Binary file.')
-    added_count, removed_count = int(added), int(removed)
-    if not raw_diff:
-        note = 'Empty file.' if status in ('A', 'D') else 'Mode changed.'
-        return ReviewedFile(path=path, status=status, added=added_count, removed=removed_count, note=note)
-    clipped, char_truncated = _clip_chars(raw_diff)
+def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
+    if entry.binary:
+        return ReviewedFile(path=entry.path, status=entry.status, note='Binary file.')
+    if not entry.diff:
+        note = 'Empty file.' if entry.status in ('A', 'D') else 'Mode changed.'
+        return ReviewedFile(path=entry.path, status=entry.status, added=entry.added, removed=entry.removed, note=note)
+    clipped, char_truncated = clip_diff_chars(entry.diff, max_chars=MAX_DIFF_CHARS)
     entries, line_truncated = parse_unified_diff(clipped)
     return ReviewedFile(
-        path=path,
-        status=status,
-        added=added_count,
-        removed=removed_count,
+        path=entry.path,
+        status=entry.status,
+        added=entry.added,
+        removed=entry.removed,
         lines=entries,
         truncated=char_truncated or line_truncated,
     )
 
 
-def _clip_chars(diff: str) -> tuple[str, bool]:
-    if len(diff) <= MAX_DIFF_CHARS:
-        return diff, False
-    cut = diff.rfind('\n', 0, MAX_DIFF_CHARS + 1)
-    return diff[: cut if cut >= 0 else MAX_DIFF_CHARS], True
-
-
-def _git_environment(index: Path | None = None) -> dict[str, str]:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not any(fnmatchcase(key, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
-    env.update({'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'})
-    if index is not None:
-        env['GIT_INDEX_FILE'] = str(index)
-    return env
-
-
-async def _run_git(
-    cwd: Path, *args: str, input: bytes | None = None, index: Path | None = None
-) -> tuple[int, bytes, bytes]:
-    command = ['git', '--no-optional-locks', '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', *args]
+@asynccontextmanager
+async def _review_errors() -> AsyncGenerator[None]:
     try:
-        with fail_after(GIT_TIMEOUT):
-            result = await run_process(
-                command,
-                input=input,
-                stdin=DEVNULL if input is None else None,
-                cwd=cwd,
-                env=_git_environment(index),
-                check=False,
-            )
-    except TimeoutError:
-        raise ReviewError(f'git {args[0]} took longer than {GIT_TIMEOUT:g} seconds.') from None
+        yield
     except FileNotFoundError:
         raise ReviewError('Git is not installed.') from None
+    except GitError as exc:
+        if 'not a git repository' in str(exc).lower():
+            raise ReviewError('This workspace is not in a Git repository.') from None
+        raise ReviewError(str(exc)) from None
     except OSError as exc:
-        raise ReviewError(f'git {args[0]} failed: {exc}') from None
-    return result.returncode, result.stdout, result.stderr
-
-
-async def _git(cwd: Path, *args: str, input: bytes | None = None, index: Path | None = None) -> str:
-    code, stdout, stderr = await _run_git(cwd, *args, input=input, index=index)
-    if code != 0:
-        raise ReviewError(stderr.decode(errors='replace').strip() or f'git {args[0]} failed.')
-    return stdout.decode(errors='replace')
-
-
-async def _try_git(cwd: Path, *args: str) -> str | None:
-    try:
-        code, stdout, _ = await _run_git(cwd, *args)
-    except ReviewError:
-        return None
-    return stdout.decode(errors='replace').strip() if code == 0 else None
+        raise ReviewError(str(exc)) from None

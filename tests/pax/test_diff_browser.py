@@ -12,6 +12,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi.utils import visible_length
+from termflow.diff import DiffLine
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
 
@@ -201,6 +202,15 @@ def test_theme_and_light_background_rendering(tmp_path: Path, palette: str, back
     browser, _ = make_browser(tmp_path)
     with theme.use(lambda: palette, background=background):
         frame = browser.frame(width=110, height=26)
+        renderer = theme.diff_renderer()
+        expected_removed = renderer.render_line(
+            DiffLine(kind='remove', content='    return SAMPLE.get(city, [])', raw='-    return SAMPLE.get(city, [])'),
+            language='python',
+        )
+        expected_added = renderer.render_line(
+            DiffLine(kind='add', content='    if city not in SAMPLE:', raw='+    if city not in SAMPLE:'),
+            language='python',
+        )
     text = plain_frame(frame)
     assert 'Pax > Diffs' in text
     assert '[All (4)]' in text
@@ -209,6 +219,56 @@ def test_theme_and_light_background_rendering(tmp_path: Path, palette: str, back
     assert 'src/weather/forecast.py' in text
     assert 'Binary file.' in text
     assert '[Diff truncated]' in text
+    joined = '\n'.join(frame)
+    assert expected_removed and expected_removed in joined
+    assert expected_added and expected_added in joined
+
+
+def test_theme_palettes_and_light_background_produce_distinct_styled_frames(tmp_path: Path) -> None:
+    """Switching palettes or dark/light background changes the ANSI styling emitted for diff rows."""
+    browser, _ = make_browser(tmp_path)
+    with theme.use(lambda: 'default', background=None):
+        default_dark = '\n'.join(browser.frame(width=110, height=26))
+    with theme.use(lambda: 'default', background='#FFFFFF'):
+        default_light = '\n'.join(browser.frame(width=110, height=26))
+    with theme.use(lambda: 'tokyo_night', background=None):
+        tokyo_dark = '\n'.join(browser.frame(width=110, height=26))
+    assert default_dark != default_light
+    assert default_dark != tokyo_dark
+
+
+def test_cycle_scope_clears_render_cache_for_same_path_with_different_lines(tmp_path: Path) -> None:
+    """Switching scopes via Ctrl+V never shows cached diff text from the previous scope."""
+    all_lines, _ = parse_unified_diff('--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-base = 0\n+all_only_value = 1\n')
+    uncommitted_lines, _ = parse_unified_diff(
+        '--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-committed = 1\n+uncommitted_only_value = 2\n'
+    )
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(
+            scope='all',
+            files=(ReviewedFile(path='a.py', status='M', added=1, removed=1, lines=all_lines, uncommitted=True),),
+            base='main',
+        ),
+        uncommitted=DiffSnapshot(
+            scope='uncommitted',
+            files=(
+                ReviewedFile(path='a.py', status='M', added=1, removed=1, lines=uncommitted_lines, uncommitted=True),
+            ),
+            base='HEAD',
+        ),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    first_text = plain_frame(browser.frame(width=100, height=20))
+    assert 'all_only_value = 1' in first_text
+    assert 'uncommitted_only_value = 2' not in first_text
+
+    browser.handle_key('ctrl-v')
+    assert browser.scope == 'uncommitted'
+    second_text = plain_frame(browser.frame(width=100, height=20))
+    assert 'uncommitted_only_value = 2' in second_text
+    assert 'all_only_value = 1' not in second_text
 
 
 def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
@@ -258,7 +318,9 @@ def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
     browser.handle_key('v')
     assert browser.scope == 'all'
 
-    # Mark reviewed with Ctrl+A reloads views and updates Since review to (0).
+    # Bare `a` does not silently overwrite the checkpoint; Ctrl+A marks reviewed and updates Since review to (0).
+    browser.handle_key('a')
+    assert events == []
     browser.handle_key('ctrl-a')
     assert events == ['mark_reviewed']
     assert browser.notice == 'Marked reviewed.'
@@ -543,6 +605,8 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     browser.handle_key('ctrl-w')  # deletes trailing spaces + "note"
     browser.handle_key('x')
     browser.handle_key(Key.ENTER)
+    # Note on a line followed by `\ No newline at end of file` renders once, never duplicated on the meta row.
+    assert plain_frame(browser.frame(width=90, height=18)).count('Note: check   x') == 1
     browser.handle_key(Key.DOWN)  # onto inline note row
     req_note = browser.handle_key('ctrl-e')
     assert isinstance(req_note, OpenInEditor) and req_note.line == 1
@@ -724,12 +788,50 @@ async def test_open_diff_browser_and_session_runtime_integration(
             live.insert_draft('')  # no-op for empty string
             shell.editor = None
 
-        # Saved checkpoint exists for the active session, and deleting a saved session removes its ref.
-        saved_id = shell.session.summary.id
-        await shell.session.prompt('save me')
-        await save_checkpoint(repo, conversation_id=saved_id, persistent=True)
-        assert git(repo, 'rev-parse', '--verify', checkpoint_ref(saved_id)).strip()
+        # Before the first prompt saves a conversation, Ctrl+A stays in memory and writes no Git ref,
+        # so `/clear` or exiting before prompting never leaks `refs/pax/reviews/...` entries.
+        unsaved_id = shell.session.summary.id
+        assert shell.session.summary.revision == 0
+        await shell.diffs_command([])
+        assert git(repo, 'for-each-ref', checkpoint_ref(unsaved_id)) == ''
 
+        seen_checkpoints: list[str | None] = []
+
+        def inspect_checkpoint(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+            seen_checkpoints.append(browser.bundle.checkpoint_oid)
+            return ()
+
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            partial(open_diff_browser, run=inspect_checkpoint),
+        )
+        await shell.diffs_command([])
+        assert seen_checkpoints[-1] is not None
+        # `/clear` drops the unsaved in-memory checkpoint without ever creating a ref.
+        await shell.commands.execute_async('/clear')
+        await shell.diffs_command([])
+        assert seen_checkpoints[-1] is None
+        assert git(repo, 'for-each-ref', checkpoint_ref(unsaved_id)) == ''
+
+        # Marking reviewed before the first prompt promotes the checkpoint to a Git ref once the conversation saves.
+        saved_id = shell.session.summary.id
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            partial(open_diff_browser, run=script_review),
+        )
+        await shell.diffs_command([])
+        assert git(repo, 'for-each-ref', checkpoint_ref(saved_id)) == ''
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            partial(open_diff_browser, run=inspect_checkpoint),
+        )
+        await shell.diffs_command([])
+        pending_oid = seen_checkpoints[-1]
+        assert pending_oid is not None
+        await shell.session.prompt('save me')
+        assert git(repo, 'rev-parse', '--verify', checkpoint_ref(saved_id)).strip() == pending_oid
+
+        # Deleting the saved session removes its persisted checkpoint ref.
         await shell.session.clear()
         await shell.sessions.delete(saved_id)
         bundle_after = await load_review_bundle(repo, conversation_id=saved_id, persistent=True)
@@ -740,9 +842,6 @@ async def test_open_diff_browser_and_session_runtime_integration(
         await shell.session.clear(conversation_id='reused-id')
         reused = await load_review_bundle(repo, conversation_id='reused-id', persistent=True)
         assert not reused.since_review.has_checkpoint
-
-        # `/clear` also resets any in-memory checkpoints.
-        await shell.commands.execute_async('/clear')
 
         # Closing with no notes returns empty string.
         def close_empty(browser: DiffBrowser) -> tuple[ReviewNote, ...]:

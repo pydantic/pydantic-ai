@@ -327,6 +327,11 @@ async def test_uncommitted_matches_git_diff_head(repo: Path, monkeypatch: pytest
     capped = await session_changes([], repo, scope='uncommitted')
     assert ([change.path for change in capped.files], capped.omitted) == (['a.py', 'b.py', 'c.py'], 1)
 
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    monkeypatch.setattr(changes_module, 'MAX_FILES', 300)
+    mnemonic = await session_changes([], repo, scope='uncommitted')
+    assert mnemonic.files[0].diff.diff.startswith('--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@')
+
 
 async def test_uncommitted_lists_untracked_files_as_git_status_does(repo: Path) -> None:
     """New files Git does not track yet are added, as the git chip counts them; ignored ones stay out."""

@@ -36,6 +36,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     initial_scope,
     load_review_bundle,
     save_checkpoint,
+    sort_notes,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
 from pydantic_ai_pax.ui.menus.text_editor import editor_command
@@ -186,7 +187,7 @@ class DiffBrowser:
         self._last_body_height = 16
         self._last_diff_width = 72
         self._rows: list[_DiffRow] = []
-        self._render_cache: dict[tuple[str, str | None, str, int], str] = {}
+        self._render_cache: dict[tuple[str, str | None, DiffScope, str, int], str] = {}
         self._renderer_key: tuple[str, str | None] | None = None
         self._renderer: DiffRenderer | None = None
 
@@ -207,17 +208,7 @@ class DiffBrowser:
 
     def ordered_notes(self) -> tuple[ReviewNote, ...]:
         """All recorded notes in deterministic path/line order."""
-        return tuple(
-            sorted(
-                self.notes.values(),
-                key=lambda note: (
-                    note.anchor.path,
-                    0 if note.anchor.side == 'file' else 1,
-                    note.anchor.line,
-                    note.anchor.side,
-                ),
-            )
-        )
+        return sort_notes(self.notes.values())
 
     def _omitted_notice(self) -> str:
         omitted = self.snapshot.omitted
@@ -259,6 +250,7 @@ class DiffBrowser:
         self._restore_position(prev_row=prev_row, prev_path=prev_path, files=files)
 
     def _append_entry_rows(self, rows: list[_DiffRow], file: ReviewedFile, wrap_width: int) -> None:
+        seen_anchors: set[NoteAnchor] = {NoteAnchor(path=file.path, side='file')}
         for entry_index, entry in enumerate(file.lines):
             anchor = anchor_for_entry(file.path, file.lines, entry_index)
             rows.append(
@@ -271,7 +263,9 @@ class DiffBrowser:
                     anchor=anchor,
                 )
             )
-            self._append_note_rows(rows, anchor, wrap_width)
+            if anchor not in seen_anchors:
+                self._append_note_rows(rows, anchor, wrap_width)
+                seen_anchors.add(anchor)
 
     def _append_note_rows(self, rows: list[_DiffRow], anchor: NoteAnchor, wrap_width: int) -> None:
         note = self.notes.get(anchor)
@@ -606,7 +600,7 @@ class DiffBrowser:
         entry_index: int,
         entry: DiffEntry,
     ) -> str:
-        cache_key = (theme_key[0], theme_key[1], path, entry_index)
+        cache_key = (theme_key[0], theme_key[1], self.scope, path, entry_index)
         if (cached := self._render_cache.get(cache_key)) is not None:
             return cached
         safe_text = _safe(entry.text)
@@ -700,7 +694,7 @@ class DiffBrowser:
                 return self._escape_browse()
             case 'ctrl-v' | 'v':
                 self._cycle_scope()
-            case 'ctrl-a' | 'a':
+            case 'ctrl-a':
                 self._mark_reviewed()
             case 'ctrl-n' | 'n':
                 self._start_note()
@@ -833,6 +827,7 @@ class DiffBrowser:
     def _cycle_scope(self) -> None:
         next_index = (_SCOPES.index(self.scope) + 1) % len(_SCOPES)
         self.scope = _SCOPES[next_index]
+        self._render_cache.clear()
         self._rebuild_rows(keep_position=True)
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 

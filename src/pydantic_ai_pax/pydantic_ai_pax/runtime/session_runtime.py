@@ -95,7 +95,7 @@ from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
-from pydantic_ai_pax.runtime.diff_review import DiffScope, format_notes_for_prompt
+from pydantic_ai_pax.runtime.diff_review import DiffScope, format_notes_for_prompt, write_checkpoint_ref
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
@@ -566,7 +566,6 @@ def create_shell(
 
     async def clear(_: list[str]) -> str:
         await session.clear()
-        shell.clear_review_checkpoints()
         reset_screen()
         return ''
 
@@ -664,6 +663,7 @@ def create_shell(
         shown=session.conversation_id,
         history=lambda: session.messages,
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
+        on_changed=lambda event: shell.sync_review_checkpoint(event),
     ).changed
     session.on_delete = loader.fire
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
@@ -855,6 +855,7 @@ class _ConversationFooter:
     fire: Callable[[ConversationChanged], Awaitable[None]]
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
+    on_changed: Callable[[ConversationChanged], Awaitable[None]]
     refresh_cost: Callable[[], None] = lambda: None
 
     async def changed(self, event: ConversationChanged) -> None:
@@ -864,6 +865,7 @@ class _ConversationFooter:
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
+        await self.on_changed(event)
         await self.fire(event)
 
 
@@ -944,7 +946,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _review_checkpoints: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False)
-    """In-memory `/diffs` review checkpoint tree OIDs for unsaved (`--no-save`) conversations."""
+    """In-memory `/diffs` review checkpoint tree OIDs for unsaved or `--no-save` conversations."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
@@ -1265,9 +1267,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.editor.submit(resume_prompt(record))
         return f'Resume requested for task {record.id[:8]}.'
 
-    def clear_review_checkpoints(self) -> None:
-        """Drop in-memory `/diffs` checkpoints when starting a new conversation."""
-        self._review_checkpoints.clear()
+    async def sync_review_checkpoint(self, event: ConversationChanged) -> None:
+        """Persist a pending in-memory `/diffs` checkpoint once its conversation is saved, dropping stale IDs."""
+        for stale in [cid for cid in self._review_checkpoints if cid != event.conversation_id]:
+            del self._review_checkpoints[stale]
+        if (
+            self.session.conversations is not None
+            and _saved_id(self.session) == event.conversation_id
+            and (oid := self._review_checkpoints.pop(event.conversation_id, None)) is not None
+        ):
+            await write_checkpoint_ref(
+                Path(self.session.workspace), conversation_id=event.conversation_id, tree_oid=oid
+            )
 
     async def diffs_command(self, args: list[str]) -> str:
         """`/diffs [all|uncommitted|since-review]`: browse Git diffs with checkpoints and draft notes."""
@@ -1277,7 +1288,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         notes = await open_diff_browser(
             Path(self.session.workspace),
             conversation_id=self.session.summary.id,
-            persistent=self.session.conversations is not None,
+            persistent=self.session.conversations is not None and _saved_id(self.session) is not None,
             memory_checkpoints=self._review_checkpoints,
             scope=requested,
         )
