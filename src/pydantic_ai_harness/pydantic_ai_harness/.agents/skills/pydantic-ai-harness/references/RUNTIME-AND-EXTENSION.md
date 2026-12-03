@@ -632,14 +632,16 @@ agent = Agent(
 Gotchas: layers on tool output mode only via `placeholder_output_type()` (`NativeOutput` and `PromptedOutput`
 have no output tools to rewrite). Only the placeholder slot is hidden (while inactive) or rewritten (once
 active, with `by_alias=False`, clearing `outer_typed_dict_key` and `strict`); any other output types on the
-agent stay untouched, and validation runs in `after_output_validate` (`position='innermost'`) so other
-capabilities' output hooks remain intact. Re-authoring under the same name creates `v2`, `v3`, ... without
-overwriting prior files; hand-edits on disk are picked up via a `(resolved_path, mtime_ns, size)` cache.
-Trust boundary matches `CapabilityCreation`: runs, authoring tools, `prepare_output_tools`,
-`after_output_validate`, and `await dynamic_output.active_output_type(workspace)` require a writable
-`LocalWorkspace` giving `directory` and each selected `.py` module (and its symlink target) `'operator'`
-authority (`store.active_output_type()` checks no workspace and needs no extra deps; `path_authority` does
-not restrict `FileSystem`/`Shell` tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
+agent stay untouched, and `wrap_output_validate` binds the authored model around core's placeholder validator
+before calling `handler` so other capabilities' `before_output_validate`, `on_output_validate_error`,
+`after_output_validate`, and output-process hooks remain intact. Re-authoring under the same name creates
+`v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up via a
+`(resolved_path, mtime_ns, size)` cache. Trust boundary matches `CapabilityCreation`: runs, authoring tools,
+`prepare_output_tools`, `wrap_output_validate`, and `await dynamic_output.active_output_type(workspace)`
+require a writable `LocalWorkspace` giving `directory` and each selected `.py` module (and its symlink target)
+`'operator'` authority (`store.active_output_type()` checks no workspace and needs no extra deps;
+`path_authority` does not restrict `FileSystem`/`Shell` tools). `guidance=''` omits the built-in guidance.
+Not spec-serializable.
 
 ## Harness capabilities in agent specs
 

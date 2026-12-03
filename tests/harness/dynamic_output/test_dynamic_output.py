@@ -10,10 +10,10 @@ from pathlib import Path
 
 import anyio.to_thread
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import Authority, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -904,6 +904,47 @@ class TestDynamicOutput:
         assert result.output.model_dump() == {'student_name': 'Fay', 'grade': 8}
         assert events == ['before_validate', 'after_validate:3', 'before_validate', 'after_validate:8', 'after_process']
 
+    async def test_companion_on_output_validate_error_can_repair_authored_model_error(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        cap = DynamicOutput[object](directory=store_dir)
+        authored_cls = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
+        assert authored_cls is not None
+        events: list[str] = []
+
+        class _RepairInvalidGrade(AbstractCapability[object]):
+            async def on_output_validate_error(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: str | dict[str, object],
+                error: ValidationError | ModelRetry,
+            ) -> object:
+                assert isinstance(error, ValidationError)
+                events.append('repaired')
+                return authored_cls.model_validate({'student_name': 'Fay', 'grade': 10})
+
+            async def after_output_validate(
+                self, ctx: RunContext[object], *, output_context: OutputContext, output: object
+            ) -> object:
+                assert isinstance(output, authored_cls)
+                events.append(f'after_validate:{output.model_dump()["grade"]}')
+                return output
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'student_name': 'Fay', 'grade': 99})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), cap, _RepairInvalidGrade()],
+            output_type=DynamicOutput.placeholder_output_type(),
+        )
+        result = await agent.run('Grade Fay')
+        assert isinstance(result.output, authored_cls)
+        assert result.output.model_dump() == {'student_name': 'Fay', 'grade': 10}
+        assert events == ['repaired', 'after_validate:10']
+
     async def test_native_and_prompted_output_have_no_output_tools_to_rewrite(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
@@ -1206,11 +1247,8 @@ class TestDynamicOutput:
         result = await agent.run('submit fixed model')
         assert result.output == _FixedModel(old_field='ok')
 
-        # A placeholder whose dynamic_output_target metadata was replaced by a non-dict passes through after_output_validate.
+        # A placeholder whose dynamic_output_target metadata was replaced by a non-dict passes through wrap_output_validate.
         class _CorruptDynamicTarget(AbstractCapability[object]):
-            def get_ordering(self) -> CapabilityOrdering:
-                return CapabilityOrdering(position='innermost')
-
             async def prepare_output_tools(
                 self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
             ) -> list[ToolDefinition]:

@@ -83,7 +83,7 @@ agent = Agent(
 - `DynamicOutput` only touches placeholder output tools created by `placeholder_output_type()`; any other output types on the agent (fixed models, text, deferred tools) are left unchanged.
 - While no authored model is active, `prepare_output_tools` hides the placeholder tool so it cannot be submitted prematurely.
 - Once a model is active, `prepare_output_tools` rewrites the placeholder tool using `model_json_schema(by_alias=False)` (clearing `outer_typed_dict_key` and `strict`) so the model sees the exact `snake_case` field names from the generated module.
-- When the model calls the rewritten placeholder tool, `DynamicOutput` validates the parsed fields into an instance of the active authored `BaseModel` inside `after_output_validate` (running at `position='innermost'`). Because it stays inside core's standard output-validation lifecycle, validation errors turn into normal core output retries and every other capability's `before_output_validate`, `on_output_validate_error`, `after_output_validate`, and output-process hooks continue to run.
+- When the model calls the rewritten placeholder tool, `DynamicOutput.wrap_output_validate` binds the active authored `BaseModel` for the placeholder's validator and delegates to `handler`. Validation therefore runs inside core's recoverable validation stage, so validation errors turn into normal core output retries and every other capability's `before_output_validate`, `on_output_validate_error`, `after_output_validate`, and output-process hooks continue to run.
 - `DynamicOutput` layers on tool output mode via `placeholder_output_type()`. It does not rewrite `NativeOutput` or `PromptedOutput`, which have no output tools.
 
 ## Persistence and hand-edits
@@ -126,7 +126,7 @@ Under [durable execution](https://pydantic.dev/docs/ai/durable_execution/overvie
 - A workspace with `authority='user'` or `authority='none'` is refused unless `path_authority` gives `directory` (and the module file) `'operator'`.
 - A directory outside the workspace's working directory has `'none'` authority and must be named explicitly in `path_authority`.
 
-With `defer_loading=True`, the same checks run before each authoring tool call, in `prepare_output_tools`, and in `after_output_validate`.
+With `defer_loading=True`, the same checks run before each authoring tool call, in `prepare_output_tools`, and in `wrap_output_validate`.
 
 `await dynamic_output.active_output_type(workspace)` enforces the same directory and module-file workspace checks before importing anything. `dynamic_output.store.active_output_type()` has no workspace to check and imports directly; call it only on a directory you trust.
 

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio.to_thread
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, GetCoreSchemaHandler
+from pydantic_core import core_schema
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.output import OutputContext, ToolOutput
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -30,7 +32,7 @@ from pydantic_ai_harness.dynamic_output._toolset import (
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities.abstract import ValidatedToolArgs
+    from pydantic_ai.capabilities.abstract import RawOutput, ValidatedToolArgs, WrapOutputValidateHandler
     from pydantic_ai.messages import ToolCallPart
 
 _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
@@ -38,6 +40,11 @@ _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
 
 _REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
 """Metadata key placed on rewritten placeholder tool definitions, pinning `(module_file, class_name)`."""
+
+_ACTIVE_OUTPUT_MODEL: ContextVar[tuple[type[BaseModel], bool] | None] = ContextVar(
+    '_dynamic_output_active_model', default=None
+)
+"""Task-local `(model_cls, partial)` bound by `wrap_output_validate` for `DynamicOutputPlaceholder` validation."""
 
 _DEFAULT_GUIDANCE = (
     'You can author and evolve your structured output schema at runtime with '
@@ -58,6 +65,32 @@ class DynamicOutputPlaceholder(BaseModel):
         extra='allow',
         json_schema_extra={_PLACEHOLDER_SCHEMA_MARKER: True},
     )
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        source_type: object,
+        handler: GetCoreSchemaHandler,
+    ) -> core_schema.CoreSchema:
+        def _validate(
+            value: object,
+            inner: core_schema.ValidatorFunctionWrapHandler,
+            info: core_schema.ValidationInfo,
+        ) -> object:
+            active = _ACTIVE_OUTPUT_MODEL.get()
+            if active is None:
+                return inner(value)
+            model_cls, partial = active
+            allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if partial else 'off'
+            return model_cls.__pydantic_validator__.validate_python(
+                value,
+                allow_partial=allow_partial,
+                context=info.context,
+                by_name=True,
+                by_alias=True,
+            )
+
+        return core_schema.with_info_wrap_validator_function(_validate, handler(source_type))
 
 
 class _ActiveOutputToolSpec(BaseModel):
@@ -131,9 +164,11 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     Only the placeholder slot is touched by `DynamicOutput`; any other output types on the agent
     are left unchanged. While no authored model is active, `prepare_output_tools` hides the
     placeholder slot so it cannot be submitted prematurely. Once active, the placeholder tool is
-    rewritten to the active model's schema (`by_alias=False`) and `after_output_validate` returns
-    an instance of that authored `BaseModel`, matching the `BaseModel` static type while keeping
-    every other capability's output-validation hooks intact.
+    rewritten to the active model's schema (`by_alias=False`) and `wrap_output_validate` binds
+    the active authored `BaseModel` for core's placeholder validator before calling `handler`, so
+    validation runs inside the recoverable validation stage and every other capability's
+    `before_output_validate`, `on_output_validate_error`, `after_output_validate`, and
+    output-process hooks stay intact.
 
     Because generated and hand-edited `.py` modules in `directory` are imported into the agent's
     own process, runs, authoring tools, `prepare_output_tools`, output validation, and
@@ -177,10 +212,6 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
 
-    def get_ordering(self) -> CapabilityOrdering:
-        """Run innermost so `after_output_validate` turns placeholder dicts into authored models before other hooks."""
-        return CapabilityOrdering(position='innermost')
-
     @property
     def store(self) -> OutputModelStore:
         """The disk-backed store. Its `active_output_type()` imports modules without checking workspace authority."""
@@ -194,11 +225,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if record is None:
             return None
         await self._check_module_path(ws, record.module_file)
-        return await anyio.to_thread.run_sync(
-            self.store._load_record,  # pyright: ignore[reportPrivateUsage]
-            record,
-            abandon_on_cancel=True,
-        )
+        return await anyio.to_thread.run_sync(self.store.load_record, record, abandon_on_cancel=True)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Check optional dependencies and workspace trust boundary before the run starts."""
@@ -299,47 +326,28 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             metadata=metadata,
         )
 
-    async def after_output_validate(
+    async def wrap_output_validate(
         self,
         ctx: RunContext[AgentDepsT],
         *,
         output_context: OutputContext,
-        output: Any,
+        output: RawOutput,
+        handler: WrapOutputValidateHandler,
     ) -> Any:
-        """Validate parsed placeholder output into an instance of the active authored `BaseModel`."""
+        """Bind the active authored `BaseModel` around core's placeholder validation so all hooks stay intact."""
         target = _target_from_output_context(output_context)
-        if target is None or not isinstance(output, DynamicOutputPlaceholder):
-            return output
+        if target is None:
+            return await handler(output)
         await self._check_workspace(ctx.workspace)
         await self._check_module_path(ctx.workspace, target[0])
-        raw_fields = dict(output.model_extra or {})
-        return await anyio.to_thread.run_sync(
-            self._validate_python_output,
-            target,
-            raw_fields,
-            ctx.partial_output,
-            ctx.validation_context,
-            abandon_on_cancel=True,
+        model_cls = await anyio.to_thread.run_sync(
+            self.store.load_model_type, target[0], target[1], abandon_on_cancel=True
         )
-
-    def _validate_python_output(
-        self,
-        target: tuple[str, str],
-        value: dict[str, Any],
-        partial: bool,
-        validation_context: object,
-    ) -> BaseModel:
-        model_cls = self.store.load_model_type(target[0], target[1])
-        allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if partial else 'off'
-        validated: object = model_cls.__pydantic_validator__.validate_python(
-            value,
-            allow_partial=allow_partial,
-            context=validation_context,
-            by_name=True,
-            by_alias=True,
-        )
-        assert isinstance(validated, BaseModel)
-        return validated
+        token = _ACTIVE_OUTPUT_MODEL.set((model_cls, ctx.partial_output))
+        try:
+            return await handler(output)
+        finally:
+            _ACTIVE_OUTPUT_MODEL.reset(token)
 
     @durable_operation('absolute_directory')
     async def _absolute_directory(self) -> str:
@@ -347,7 +355,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
 
     @durable_operation('absolute_module_path')
     async def _absolute_module_path(self, module_file: str) -> str:
-        path = self.store._module_path(module_file)  # pyright: ignore[reportPrivateUsage]
+        path = self.store.module_path(module_file)
         return str(await anyio.to_thread.run_sync(path.absolute))
 
     @durable_operation('author')
@@ -374,7 +382,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return await anyio.to_thread.run_sync(self._read_output_schema, record, abandon_on_cancel=True)
 
     def _read_output_schema(self, record: OutputModelRecord) -> _ActiveOutputToolSpec:
-        model_cls = self.store._load_record(record)  # pyright: ignore[reportPrivateUsage]
+        model_cls = self.store.load_record(record)
         schema: dict[str, object] = dict(model_cls.model_json_schema(by_alias=False))
         raw_description = schema.pop('description', None)
         description = raw_description.strip() if isinstance(raw_description, str) and raw_description.strip() else None

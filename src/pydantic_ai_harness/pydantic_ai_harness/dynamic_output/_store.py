@@ -176,7 +176,7 @@ class OutputModelStore:
     def _manifest_path(self) -> Path:
         return self.directory / 'manifest.json'
 
-    def _module_path(self, module_file: str) -> Path:
+    def module_path(self, module_file: str) -> Path:
         """Resolve `module_file` directly under `directory`, rejecting path traversal and non-`.py` names."""
         path = self.directory / module_file
         if path.parent != self.directory or path.suffix != '.py':
@@ -339,7 +339,7 @@ class OutputModelStore:
         Runs the module code in this process without checking workspace authority; call only on a
         directory whose contents you trust.
         """
-        path = self._module_path(module_file)
+        path = self.module_path(module_file)
         try:
             resolved = path.resolve()
             stat = resolved.stat()
@@ -358,21 +358,12 @@ class OutputModelStore:
             _MODEL_CACHE[cache_key] = (stamp, model_cls)
         return model_cls
 
-    def active_output_type(self) -> type[BaseModel] | None:
-        """Load and return the currently active `type[BaseModel]`, or `None` if none is active.
+    def load_record(self, record: OutputModelRecord) -> type[BaseModel]:
+        """Load the model for `record`, recording or clearing `last_error` in `manifest.json`.
 
-        Picks up hand-edits on disk automatically via the `(path, mtime_ns, size)` cache.
-        When loading fails, records `last_error` in `manifest.json` and raises `OutputModelError`;
-        when a previously broken file is fixed and loads again, clears `last_error`.
-
-        Runs the module code in this process without checking workspace authority; use
-        `DynamicOutput.active_output_type(workspace)` when checking a workspace trust boundary.
+        Runs the module code in this process without checking workspace authority; call only after
+        checking authority on `directory` and `record.module_file`.
         """
-        loaded = self._load_active()
-        return loaded[1] if loaded is not None else None
-
-    def _load_record(self, record: OutputModelRecord) -> type[BaseModel]:
-        """Load the model for `record`, recording or clearing `last_error` in `manifest.json`."""
         digest = self._source_digest(record)
         try:
             model_cls = self.load_model_type(record.module_file, record.class_name)
@@ -384,12 +375,18 @@ class OutputModelStore:
             self._record_load_error(record, digest, None)
         return model_cls
 
-    def _load_active(self) -> tuple[OutputModelRecord, type[BaseModel]] | None:
-        """Return the active manifest record together with its loaded `BaseModel` subclass."""
+    def active_output_type(self) -> type[BaseModel] | None:
+        """Load and return the currently active `type[BaseModel]`, or `None` if none is active.
+
+        Picks up hand-edits on disk automatically via the `(path, mtime_ns, size)` cache.
+        When loading fails, records `last_error` in `manifest.json` and raises `OutputModelError`;
+        when a previously broken file is fixed and loads again, clears `last_error`.
+
+        Runs the module code in this process without checking workspace authority; use
+        `DynamicOutput.active_output_type(workspace)` when checking a workspace trust boundary.
+        """
         record = self.active_record()
-        if record is None:
-            return None
-        return record, self._load_record(record)
+        return self.load_record(record) if record is not None else None
 
     @staticmethod
     def _find_record(manifest: _Manifest, slug: str, version: int | None) -> OutputModelRecord | None:
@@ -400,7 +397,7 @@ class OutputModelStore:
 
     def _source_digest(self, record: OutputModelRecord) -> str | None:
         try:
-            return hashlib.sha256(self._module_path(record.module_file).read_bytes()).hexdigest()
+            return hashlib.sha256(self.module_path(record.module_file).read_bytes()).hexdigest()
         except (OutputModelError, OSError):
             return None
 
