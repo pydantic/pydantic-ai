@@ -27,7 +27,7 @@ from inline_snapshot import snapshot
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidStatus
 
-from pydantic_ai_harness.cdp_browser import _relay as relay_module
+from pydantic_ai_harness.cdp_browser import _cdp_relay as relay_module
 from pydantic_ai_harness.cdp_browser.__main__ import main as cli
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -170,7 +170,7 @@ Then click the extension's toolbar button to check that it is connected.
 @pytest.fixture
 def blockbuster_excluded_modules() -> tuple[str, ...]:
     """The relay is a program of its own with an event loop to itself, which it blocks to log and to write to Chrome."""
-    return ('pydantic_ai_harness.cdp_browser._relay',)
+    return ('pydantic_ai_harness.cdp_browser._cdp_relay',)
 
 
 def write_message(pipe: BinaryIO, message: object) -> None:

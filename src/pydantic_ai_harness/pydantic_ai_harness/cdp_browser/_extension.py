@@ -2,7 +2,7 @@
 
 The extension, in the `extension` directory next to this module, serves the tabs of the browser it is loaded in
 over CDP. It can only reach a program that a manifest outside the browser names, so `install` copies the relay
-(`_relay.py`, the extension's native messaging host) and the extension to the state directory, writes a wrapper
+(`_cdp_relay.py`, the extension's native messaging host) and the extension to the state directory, writes a wrapper
 that runs the relay with a Python outside any virtual environment, and points each browser's manifest at the
 wrapper: a file in its `NativeMessagingHosts` directory on macOS and Linux, a registry key on Windows. No admin
 rights are needed.
@@ -43,8 +43,8 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness.cdp_browser._cdp_relay import state_dir
 from pydantic_ai_harness.cdp_browser._client import CONNECT_TIMEOUT_SECONDS, MAX_MESSAGE_SIZE, CDPClient
-from pydantic_ai_harness.cdp_browser._relay import state_dir
 
 HOST = 'dev.pydantic.browser_cdp'
 """The native messaging host name, which the extension's `service-worker.js` connects to."""
@@ -52,7 +52,7 @@ HOST = 'dev.pydantic.browser_cdp'
 INSTALL_COMMAND = 'python -m pydantic_ai_harness.cdp_browser install-extension'
 
 EXTENSION_SOURCE = Path(__file__).parent / 'extension'
-RELAY_SOURCE = Path(__file__).parent / '_relay.py'
+RELAY_SOURCE = Path(__file__).parent / '_cdp_relay.py'
 
 MAC_BROWSERS = {
     'Chrome': 'Google/Chrome',
