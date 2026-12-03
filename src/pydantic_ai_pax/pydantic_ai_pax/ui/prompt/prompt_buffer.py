@@ -313,7 +313,8 @@ def _wrap_row(
     The last word moves to the new row whole when it fits there with the character, otherwise it is
     split at the cell edge. `break_at` is where the last space or tab ended, as (row length, cells).
     """
-    if break_at is None or break_at[1] + size > width:
+    # The moved word plus the character must fit the new row: a tab can be wider than what moved.
+    if break_at is None or cells - break_at[1] + size > width:
         rows.append('')
         return 0, cursor_pos
     cut, moved = break_at
