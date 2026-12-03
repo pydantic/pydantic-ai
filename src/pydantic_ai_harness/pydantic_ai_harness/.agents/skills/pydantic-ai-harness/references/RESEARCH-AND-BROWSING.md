@@ -479,7 +479,8 @@ such as 100 images on Claude models with a 200k-token context.
 Reading a run: each call is a `ComputerCallPart`, with its `actions`. Each result is a `ComputerReturnPart`, with
 `result` (a `ComputerResult`) and `screenshot`. Both come from `pydantic_ai.computer_use`. Find them with `isinstance`,
 not by the tool name. Each call that finishes with a screenshot sends an `ActionsPerformedEvent` in the `computer_use`
-namespace. Its `result` is the call's `ComputerResult`.
+namespace. Its `result` is the call's `ComputerResult`. When the display restarted, losing its windows, a
+`DisplayRestartedEvent` comes just before it, and the `result` has `display_restarted`. The model isn't told.
 
 A workspace backend with a screen implements `SupportsDisplay`: a `display` property that returns a `Display`, or
 `None` without a screen. `Display` and the optional `SupportsZoom` and `SupportsCursorPosition` are in

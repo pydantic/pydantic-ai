@@ -1,15 +1,15 @@
 """The terminal app: `chat`, its stock agent, and `open_stock_agent` for runs from code."""
 
-import os
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Thread
 from typing import TypeVar
 
-from anyio import CancelScope, create_task_group, to_thread
+from anyio import create_task_group, to_thread
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -17,38 +17,23 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
-from pydantic_ai_pax.commands import (
-    Commands,
-)
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
-from pydantic_ai_pax.plugins import (
-    SessionEndReason,
-    SessionStart,
-)
+from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
-from pydantic_ai_pax.runtime.session import (
-    ModelDefaults,
-    SessionModels,
-    StockAgent,
-    local_workspace,
-    resolve_model_name,
-)
+from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
-from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import describe
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
@@ -104,77 +89,23 @@ async def open_stock_agent(
     each run must pass one.
 
     `plugin_settings` maps a built-in's id to settings merged over its stock ones, such as
-    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` is off: pass
-    `{'coder': {'task_control': True}}` to give the model the task tools and background delegation.
-    Nothing saved for the `pax` CLI applies: no saved or drop-in
+    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` and `repo_context`'s
+    `global_files` are off: pass `{'coder': {'task_control': True}}` to give the model the task tools and
+    background delegation, or `{'repo_context': {'global_files': True}}` to also load user-global
+    instruction files. Nothing saved for the `pax` CLI applies: no saved or drop-in
     plugins, no project `.clai/settings.json`, no saved model settings or `chain:` fallback chains.
     Raises `UserError` when `plugin_settings` names another plugin, and `PluginSettingsError` when a
     built-in rejects its merged settings.
 
     The agent and its plugins close when the context exits.
     """
-    from pydantic_ai_pax.models.model_settings import default_model_settings
-
-    stock = {plugin.id: plugin for plugin in STOCK_PLUGINS if plugin.id in ('coder', 'repo_context', 'compaction')}
-    # Task control is opt-in for an application's agent, unlike in the CLI.
-    defaults: Mapping[str, Mapping[str, JsonValue]] = {'coder': {'task_control': False}}
-    overrides = plugin_settings or {}
-    if unknown := sorted(overrides.keys() - stock.keys()):
-        raise UserError(
-            f'`plugin_settings` configures only {", ".join(map(repr, stock))}, not {", ".join(map(repr, unknown))}.'
-        )
-    declarations = [
-        plugin.model_copy(
-            update={'settings': {**plugin.settings, **defaults.get(plugin.id, {}), **overrides.get(plugin.id, {})}}
-        )
-        for plugin in stock.values()
-    ]
-    # Unlike `create_stock_agent`, no guide to customizing the terminal app, whose plugins never load here.
-    template = StockAgent(
-        model if isinstance(model, Model) else None, deps_type=type(None), output_type=str, capabilities=[]
-    )
-    reason: SessionEndReason = 'error'
-    # A private settings store keeps the user's saved and drop-in plugins out; plugin output goes nowhere.
-    root = Path(workspace).resolve()
-    async with temporary_directory(prefix='pax-') as config:
-        with open(os.devnull, 'w', encoding='utf-8') as sink:
-            console = Console(file=sink, force_terminal=False)
-            store = SettingsStore(config / 'config.db')
-            models = ModelResolver(console=console, store=store)
-            model_defaults = ModelDefaults[None](lambda name: default_model_settings(model=name, saved={}))
-            loader = SessionPlugins[None](
-                store=store,
-                console=console,
-                commands=Commands(workspace=lambda: root),
-                session_start=lambda: SessionStart(
-                    agent=template, settings=Settings(model=model if isinstance(model, str) else None)
-                ),
-                builtin=declarations,
-                workspace=lambda: root,
-                resolve_model=models.resolve,
-                model_settings=model_defaults.defaults,
-            )
-            models.plugins = loader.model_providers
-            try:
-                for declaration in declarations:
-                    await loader.load(declaration.id)
-                bound: list[AgentCapability[None]] = [*loader.run_capabilities(), *capabilities, NON_STRICT_SCHEMAS]
-                if (local := local_workspace(bound, root)) is not None:
-                    bound.append(local)
-                agent = template.with_plugins(
-                    [
-                        *bound,
-                        SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
-                        model_defaults,
-                    ],
-                    model=model if isinstance(model, str) else None,
-                )
-                async with agent:
-                    yield agent
-                reason = 'exit'
-            finally:
-                with CancelScope(shield=True):
-                    await loader.close(reason)
+    async with open_configured_stock_agent(
+        workspace=workspace,
+        model=model,
+        capabilities=capabilities,
+        plugin_settings=plugin_settings,
+    ) as agent:
+        yield agent
 
 
 async def chat(
@@ -196,6 +127,7 @@ async def chat(
     worktree: Worktree | None = None,
     web: WebHandoff | None = None,
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
+    only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
@@ -216,8 +148,11 @@ async def chat(
     `web` is the web UI Pax served before `/update` restarted it: the `web` plugin serves it again, with no
     browser opening, so its open pages reconnect.
     `settings_for` gives the settings of a session the web UI opens in another directory, beside that one's
-    project file; without it, such a session starts with `settings`. The terminal shows one session at a
+    project file; without it, such a session starts with `settings`. `/reload` also takes from it each setting
+    saved since the session applied it; without it, the session keeps its own. The terminal shows one session at a
     time: `/resume` of one the web UI has open shows that one, and the other stays live.
+    `only_plugins` loads only those plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
+    `/plugins add` load more. Nothing is saved for the plugins it leaves off.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -243,6 +178,7 @@ async def chat(
         settings_for=settings_for,
         worktree=worktree,
         background=background,
+        only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
     with (
@@ -338,6 +274,7 @@ async def chat(
                         use_stock_defaults=use_stock_defaults,
                         transcript=transcript,
                         load_plugins=load_plugins,
+                        settings_for=settings_for,
                     )
                 except Exception as exc:  # noqa: BLE001 -- development edits must not discard the conversation.
                     with transcript.capture(console):
@@ -373,6 +310,7 @@ def _create_home_shell(
     settings_for: Callable[[ProjectSettings], Settings] | None,
     worktree: Worktree | None,
     background: TerminalBackground,
+    only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
@@ -399,6 +337,7 @@ def _create_home_shell(
             transcript=transcript,
             load_plugins=load_plugins,
             settings_for=settings_for,
+            only_plugins=only_plugins,
             launch_plugins=launch_plugins,
         )
 
@@ -457,14 +396,17 @@ async def _start_session(
     restored = bool(resume)
     notice = ''
     if not browse and (resume is not None or session_id is not None):
-        notice = await shell.sessions.start(resume=resume, resume_from=resume_from, session_id=session_id, fork=fork)
+        notice = await shell.sessions.start(
+            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
+        )
     with shell.defer_identity() if browse else nullcontext():
         await shell.loader.load_all(fresh=fresh)
         _report_project_plugins(shell.loader, console)
+        _report_own_plugins(shell.loader, console)
         await _serve_again(shell.loader, web, console=console)
+        # Now that observability has subscribed, renderers have loaded, and plugins can hear startup events.
+        await shell.sessions.finish_start()
         if restored:
-            # Now that observability has subscribed and renderers have loaded.
-            shell.session.record_resumed()
             await shell.sessions.show_resumed()
         if browse:
             notice = await shell.sessions.start(resume='', resume_from=resume_from, session_id=session_id, fork=fork)
@@ -503,21 +445,43 @@ def _reload_shell(
     use_stock_defaults: bool,
     transcript: TranscriptBuffer,
     load_plugins: bool,
+    settings_for: Callable[[ProjectSettings], Settings] | None,
 ) -> SessionRuntime[DepsT, OutputT]:
-    """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last."""
+    """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
+
+    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
+    """
+    settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
+    if settings_for is not None:
+        # The project keys are checked again against what is approved and saved now; the file is not read again.
+        project = with_current_approvals(project, store=last.context.store)
+        held = settings.model_dump(exclude_unset=True)
+        saved = last.context.store.load().model_dump(exclude_unset=True)
+        starting = settings_for(project).model_dump(exclude_unset=True)
+        updated: dict[str, object] = {}
+        for field in SETTING_FIELDS.values():
+            # A key the session holds as saved keeps its value, also one `/set` chose over a launch flag.
+            values = held if held.get(field, ...) == saved.get(field, ...) else starting
+            if field in values:
+                updated[field] = values[field]
+        settings = Settings.model_validate(updated)
+        # A caller's own cap stays unless the reload changes the limit.
+        if settings.request_limit != last.context.settings.request_limit:
+            usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
     return reload_clai(
         lambda shell=last: create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
-            usage_limits=shell.session.usage_limits,
+            usage_limits=usage_limits,
             console=console,
-            settings=shell.context.settings,
+            settings=settings,
             store=SettingsStore(shell.context.store.path),
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),
-            project=shell.context.project,
+            project=project,
             message_history=shell.session.messages,
             summary=shell.session.summary,
             launched=shell.sessions.launched,
@@ -525,6 +489,8 @@ def _reload_shell(
             load_plugins=load_plugins,
             workspace=Path(shell.session.workspace),
             settings_for=shell.context.settings_for,
+            # The launch's limit, with what `/plugins enable` and `/plugins add` allowed since.
+            only_plugins=shell.process.plugins.only,
             launch_plugins=tuple(shell.process.plugins.launch),
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
@@ -599,6 +565,17 @@ def _opener(
         )
 
     return build
+
+
+def _report_own_plugins(loader: SessionPlugins[DepsT], console: Console) -> None:
+    """One line for each loaded plugin Pax does not ship, naming the tools it gives the model."""
+    shipped = {declaration.factory for declaration in loader.process.builtin.values()}
+    for entry in loader.entries():
+        if entry.loaded is None or entry.declaration.factory in shipped:
+            continue
+        tools = entry.loaded.tool_names()
+        offers = f'tools {", ".join(tools)}' if tools else entry.loaded.summary()
+        console.print(f'Plugin {entry.name}: {offers}', style=theme.color(theme.INFO), markup=False, highlight=False)
 
 
 def _report_project_plugins(loader: SessionPlugins[DepsT], console: Console) -> None:

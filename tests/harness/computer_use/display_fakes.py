@@ -6,12 +6,13 @@ harness display protocols to its backends.
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Protocol, Self, runtime_checkable
 
 from pydantic_ai.computer_use import ComputerReturnPart, MouseMove, Point, Region
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.computer_use import (
     Display,
@@ -138,3 +139,26 @@ def look_click_then_finish(messages: list[ModelMessage], info: AgentInfo) -> Mod
     if done == len(steps):
         return ModelResponse(parts=[TextPart('done')])
     return ModelResponse(parts=[ToolCallPart('computer', {'actions': steps[done]})])
+
+
+def scripted_computer_model(
+    *calls: list[dict[str, object]], profile: ModelProfile | None = None, tool: str = 'computer'
+) -> FunctionModel:
+    """A model that calls `computer` once per action list (for unary and streamed runs), then answers `done`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        done = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if done < len(calls):
+            return ModelResponse(parts=[ToolCallPart(tool, {'actions': calls[done]})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        (part,) = respond(messages, info).parts
+        if isinstance(part, ToolCallPart):
+            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+        else:
+            assert isinstance(part, TextPart)
+            yield part.content
+
+    return FunctionModel(respond, stream_function=stream, profile=profile)

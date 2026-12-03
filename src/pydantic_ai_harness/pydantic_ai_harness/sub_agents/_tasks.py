@@ -37,6 +37,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.output import OutputContext
@@ -150,6 +151,12 @@ class DelegationTask:
     owner_pid: int | None = None
     """The process that saved the task while it was running, so an owner opening the same directory in another
     process leaves it to that process while it runs. `None` once settled, and in a task saved by an older version."""
+    usage: RunUsage | None = None
+    """What the task's runs used, saved when it settled so reading it doesn't need the saved history.
+
+    `None` while it runs, on a task not saved to a directory, and in a task saved by an older version;
+    `DelegationTasks.usage` reads it from `messages` or the saved history in those cases.
+    """
 
     def report(self) -> TaskOutputPart:
         """The settled task's report: the child's output, as `<task_output>` data on the user channel.
@@ -166,6 +173,21 @@ class DelegationTask:
             outcome=self.outcome or 'ok',
             generation=self.generation,
         )
+
+
+def _history_usage(messages: Sequence[ModelMessage]) -> RunUsage:
+    """What the runs in `messages` used, counting tool calls as a run counts them."""
+    usage = RunUsage()
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            usage.incr(message.usage)
+            usage.requests += 1
+        else:
+            # As a run counts them: the calls that returned, not those retried or still waiting.
+            usage.tool_calls += sum(
+                isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in message.parts
+            )
+    return usage
 
 
 def _run_responses(record: DelegationTask) -> list[ModelResponse]:
@@ -625,6 +647,7 @@ class DelegationTasks:
         )
         record.pending_question = None
         record.finished_at = time.time()
+        record.usage = _history_usage(record.messages)
 
     def persistence_capabilities(self) -> list[AbstractCapability[object]]:
         """Capture child steps using the application's existing persistence store."""
@@ -716,6 +739,7 @@ class DelegationTasks:
                     record.messages = (await _read(anyio.Path(saved))).messages
                 self._history_on_disk.pop(record.id, None)
                 record.owner_pid = os.getpid() if record.status == 'running' else None
+                record.usage = _history_usage(record.messages) if record.status == 'finished' else None
                 await temporary.write_bytes(_ADAPTER.dump_json(record))
                 # Taken before the replace, so it is this content's even if another process replaces it next.
                 stat = await temporary.stat()
@@ -1043,6 +1067,20 @@ class DelegationTasks:
         if (path := self._saved_history(record)) is not None:
             return _ADAPTER.validate_json(path.read_bytes(), context=STORED_HISTORY_CONTEXT).messages
         return copy.deepcopy(record.messages)
+
+    def usage(self, task_id: str) -> RunUsage:
+        """What the task's runs used, counting tool calls as a run counts them.
+
+        A settled task saved by this version carries it, so reading it takes no history. For one saved by an older
+        version, whose history is in its file only, this parses that file, so async code should call it in a worker
+        thread, as `anyio.to_thread.run_sync(owner.usage, task_id)`.
+        """
+        record = self.records[task_id]
+        if record.messages:
+            return _history_usage(record.messages)
+        if record.status == 'finished' and record.usage is not None:
+            return copy.deepcopy(record.usage)
+        return _history_usage(self.history(task_id))
 
     def _saved_history(self, record: DelegationTask) -> Path | None:
         """The file holding `record`'s history when the owner doesn't hold it, as after a settled task was saved.
