@@ -27,12 +27,18 @@ from pydantic_ai.exceptions import (
     UserError,
     _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models.cohere import CohereModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.cohere import CohereProvider
-from pydantic_ai.providers.openai import OpenAIProvider
+
+from .conftest import try_import
+
+with try_import() as imports_successful:
+    from pydantic_ai.models.cohere import CohereModel
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.cohere import CohereProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai or cohere not installed')
 
 
 def _answer_after(seen: list[ModelMessage]):
