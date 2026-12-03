@@ -320,7 +320,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         # source's cancel scopes are always entered and exited by the same task. This assumes the source wasn't
         # started before it was passed here. A cancelled `Queue.get()` leaves its item queued, so a timeout racing a
         # new event doesn't lose it.
-        queue: asyncio.Queue[EventT | None] = asyncio.Queue()  # noqa: TID251  (asyncio-only path; needs `join()`)
+        queue: asyncio.Queue[EventT | _utils.Unset] = asyncio.Queue()  # noqa: TID251  (asyncio-only path; needs `join()`)
 
         async def pump() -> None:
             try:
@@ -332,20 +332,20 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                     # A cancel can land in `join()`, outside `stream`, so close it here to run its cleanup.
                     await _utils.aclose_if_supported(stream)
                 finally:
-                    queue.put_nowait(None)  # end of stream
+                    queue.put_nowait(_utils.UNSET)  # end of stream; `None` can be an event
 
         pump_task = _utils.ScopedTask(pump())
         pump_task.task.set_name('pydantic-ai-ui-keepalive-pump')
         try:
             while True:
-                event: EventT | None = None
+                event: EventT | _utils.Unset = _utils.UNSET
                 with anyio.move_on_after(interval) as idle:
                     event = await queue.get()
                 # Yield outside the cancel scope, which must not span a `yield`.
                 if idle.cancelled_caught:
                     yield ': keepalive\n\n'
                     continue
-                if event is None:
+                if isinstance(event, _utils.Unset):
                     break
                 yield self.encode_event(event)
                 queue.task_done()

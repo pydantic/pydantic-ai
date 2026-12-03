@@ -4156,6 +4156,22 @@ async def test_encode_stream_keepalive_surfaces_source_error(anyio_backend: str)
 
 
 @pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_encode_stream_keepalive_passes_none_events_on(anyio_backend: str):
+    """`None` is an event like any other, not the end of the stream."""
+
+    class OptionalEventStream(UIEventStream[DummyUIRunInput, str | None, None, str]):
+        def encode_event(self, event: str | None) -> str:
+            return repr(event)
+
+    async def events() -> AsyncIterator[str | None]:
+        yield None
+        yield 'after'
+
+    stream = OptionalEventStream(keepalive_interval=READINESS_WAIT_TIMEOUT)
+    assert [chunk async for chunk in stream.encode_stream(events())] == ['None', "'after'"]
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
 @pytest.mark.parametrize('method', ['encode_stream', 'streaming_response'])
 async def test_adapter_keepalive_interval_reaches_the_event_stream(anyio_backend: str, method: str):
     keepalive_seen = anyio.Event()
