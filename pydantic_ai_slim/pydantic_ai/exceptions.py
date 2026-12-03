@@ -1335,7 +1335,8 @@ def _categorized_http_error(
     return _HTTP_CATEGORY_CLASSES[category](status_code, model_name, body)
 
 
-class _FeatureUnsupportedNotImplementedError(  # pyright: ignore[reportUnusedClass] -- raised by the model adapters
+# Only the model adapters raise it, so nothing in this module reads it.
+class _FeatureUnsupportedNotImplementedError(  # pyright: ignore[reportUnusedClass]
     ModelFeatureUnsupportedError, NotImplementedError
 ):
     """A `ModelFeatureUnsupportedError` that's also a `NotImplementedError`, for sites that raised one before."""
