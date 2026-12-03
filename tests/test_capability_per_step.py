@@ -1,8 +1,13 @@
-"""Tests for on-demand capabilities that a `DynamicCapability(per_run_step=True)` returns per run step."""
+"""Tests for on-demand capabilities that a `DynamicCapability(per_run_step=True)` returns per run step.
+
+Not VCR tests: what they pin is which tools, instruction deltas and load records each request carries as the
+capabilities change between steps, which a cassette's request matcher doesn't check, and the model's side of each
+step is scripted to load, use or leave a capability at a given step, which no provider can be made to do reliably.
+"""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
 
 import pytest
@@ -28,6 +33,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     FunctionToolResultEvent,
     InstructionDeltaPart,
@@ -39,6 +45,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     RetryInfo,
     TextPart,
+    ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
@@ -756,6 +763,51 @@ The following capabilities are deferred and can be loaded using the `load_capabi
     )
 
 
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_unload_is_streamed_like_a_load() -> None:
+    """A UI that rebuilds history from the event stream gets the unload as well as the loads and reveals around it."""
+    refunds = make_refunds()
+
+    def capability_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        return None if ctx.run_step == 3 else refunds
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        step = responses(messages)
+        if step in (0, 3):
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "refunds"}', tool_call_id=f'load-{step}')}
+        elif step in (1, 2):
+            yield {0: DeltaToolCall(name='ping', json_args='{}', tool_call_id=f'ping-{step}')}
+        else:
+            yield 'done'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn),
+        capabilities=[DynamicCapability(capability_for_step, per_run_step=True)],
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    events: list[AgentStreamEvent] = []
+
+    async def event_stream_handler(_: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    await agent.run('Refund order A1', event_stream_handler=event_stream_handler)
+
+    assert [
+        event.part for event in events if isinstance(event, CapabilityLoadDeltaEvent | ToolAvailabilityDeltaEvent)
+    ] == snapshot(
+        [
+            ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-0'),
+            CapabilityLoadDeltaPart(unloaded=['refunds']),
+            ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-3'),
+        ]
+    )
+
+
 @pytest.mark.moves_cache_prefix(
     reason='a loaded capability that leaves mid-run takes its tools and its reveal out of the request'
 )
@@ -1206,6 +1258,51 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             (InstructionId(source=CapabilityInstructionSource(id='policy')), None),
         ]
     )
+
+
+async def test_capability_moving_between_factories_keeps_its_id() -> None:
+    """An `id` one factory stops returning on the step another starts returning it doesn't clash with its old entry."""
+    owners: list[str | None] = []
+
+    def docs_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        return (
+            Capability[object](id='search', description='Doc search.', defer_loading=True) if ctx.run_step < 3 else None
+        )
+
+    def web_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        return (
+            Capability[object](id='search', description='Web search.', defer_loading=True)
+            if ctx.run_step >= 3
+            else None
+        )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = responses(messages)
+        if step < 3:
+            return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id=f'ping-{step}')])
+        return make_text_response('done')
+
+    # The factory that starts returning it comes first, so it's refreshed while the other's entry is still there.
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            DynamicCapability(web_for_step, per_run_step=True),
+            DynamicCapability(docs_for_step, per_run_step=True),
+        ],
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    @agent.instructions
+    def record_owner(ctx: RunContext[object]) -> None:
+        owners.append(ctx.capabilities['search'].description)
+
+    result = await agent.run('Search')
+
+    assert result.output == 'done'
+    assert owners == snapshot(['Doc search.', 'Doc search.', 'Web search.', 'Web search.'])
 
 
 @dataclass

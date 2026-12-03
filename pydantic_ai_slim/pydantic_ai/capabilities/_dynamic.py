@@ -192,32 +192,31 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
     _toolset_of: AbstractCapability[AgentDepsT] | None = field(default=None, init=False, repr=False)
     _step_toolset: AbstractToolset[AgentDepsT] | None = field(default=None, init=False, repr=False)
 
-    async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Call the factory for the step `ctx` is on, once per step, and register what it returned in `ctx.capabilities`.
+    async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Call the factory for the step `ctx` is on, once per step, and return whether what it returned changed.
 
         The first call comes from `DynamicCapability.for_run`, before the run builds its registry from the tree.
+        Later ones come from `refresh_per_step_capabilities`, which updates the registry for all of them at once.
         """
         step = (ctx.run_id, ctx.run_step)
         if step == self._step:
-            return
+            return False
         first_step = self._step is None
         self._step = step
         returned = await self.source._call_factory(ctx)  # pyright: ignore[reportPrivateUsage]
         if not first_step and returned is self._returned:
             # The same instance as on the previous step: keep it as resolved, with its state and connections.
-            return
+            return False
         self._returned = returned
         resolved = await _resolve_returned(returned, ctx)
         if resolved is not None:
             _check_per_step_capability(resolved)
-        previous = registered_beneath(self)
         # Registered on their own, so they carry the source's authority themselves, as the factory's one capability
         # does through the wrapper that stands in for it once per run.
-        self.wrapped = self.source._keep_authority(  # pyright: ignore[reportPrivateUsage]
+        self.wrapped = self.source._keep_authority(
             CombinedCapability[AgentDepsT]([resolved] if resolved is not None else [])
         )
-        if not first_step:
-            _register_beneath(ctx.capabilities, self, previous)
+        return True
 
     async def step_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """The toolset of the current step's capabilities, the same instance until they change."""
@@ -267,13 +266,13 @@ def _check_per_step_capability(capability: AbstractCapability[Any]) -> None:
 
 def _register_beneath(
     registry: dict[str, AbstractCapability[Any]],
-    capability: AbstractCapability[Any],
-    previous: list[AbstractCapability[Any]],
+    refreshed: list[tuple[PerStepDynamicCapability[Any], list[AbstractCapability[Any]]]],
 ) -> None:
-    """Replace what `capability` registered beneath itself, `previous`, with what it registers now, in place.
+    """Replace what each refreshed capability registered beneath itself before with what it registers now, in place.
 
-    The new entries take the place of the old ones, right after `capability` itself, so the catalog keeps its order
-    when nothing changed.
+    All of them at once, so the ids are checked against what every capability registers on this step, not against
+    what another factory returned on the previous one. The new entries take the place of the old ones, right after
+    the capability that registers them, so the catalog keeps its order when nothing changed.
     """
     # Imported here: the agent module imports this one.
     from pydantic_ai.agent import (
@@ -281,23 +280,37 @@ def _register_beneath(
         _validate_capability_ids,  # pyright: ignore[reportPrivateUsage]
     )
 
-    others = {key: cap for key, cap in registry.items() if not any(cap is old for old in previous)}
-    current = registered_beneath(capability)
-    taken = others.keys() | _validate_capability_ids([*others.values(), *current])
-    entries: dict[str, AbstractCapability[Any]] = {}
-    for cap in current:
-        entries[cap.id or _synthetic_capability_id(type(cap), taken=taken | entries.keys())] = cap
+    stale = [old for _, previous in refreshed for old in previous]
+    others = {key: cap for key, cap in registry.items() if not any(cap is old for old in stale)}
+    current = [(capability, registered_beneath(capability)) for capability, _ in refreshed]
+    taken = others.keys() | _validate_capability_ids([*others.values(), *(cap for _, caps in current for cap in caps)])
+    entries: list[tuple[PerStepDynamicCapability[Any], dict[str, AbstractCapability[Any]]]] = []
+    for capability, caps in current:
+        beneath: dict[str, AbstractCapability[Any]] = {}
+        for cap in caps:
+            key = cap.id or _synthetic_capability_id(type(cap), taken=taken)
+            taken.add(key)
+            beneath[key] = cap
+        entries.append((capability, beneath))
     registry.clear()
     for key, cap in others.items():
         registry[key] = cap
-        if cap is capability:
-            registry.update(entries)
+        for capability, beneath in entries:
+            if cap is capability:
+                registry.update(beneath)
 
 
 async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
     """Call the factory of each `DynamicCapability(per_run_step=True)` in the run for the step `ctx` is on."""
-    for capability in [cap for cap in ctx.capabilities.values() if isinstance(cap, PerStepDynamicCapability)]:
-        await capability.for_run_step(ctx)
+    per_step = [cap for cap in ctx.capabilities.values() if isinstance(cap, PerStepDynamicCapability)]
+    previous = [registered_beneath(capability) for capability in per_step]
+    refreshed = [
+        (capability, registered)
+        for capability, registered in zip(per_step, previous)
+        if await capability.for_run_step(ctx)
+    ]
+    if refreshed:
+        _register_beneath(ctx.capabilities, refreshed)
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:
