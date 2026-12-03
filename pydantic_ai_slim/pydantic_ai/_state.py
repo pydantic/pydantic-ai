@@ -11,6 +11,9 @@ instructions, a capability's instructions lowered below `'operator'` authority, 
   shorter, and only when the earlier statement it was computed against is the one the model has. A JSON value's change
   is a JSON Patch, [`json_patch`][pydantic_ai._state.json_patch].
 
+The prefix's append-mode blocks keep their own text-only fold (`InstructionValues` in `_instructions`): they're seeded
+from their window's [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart] and carry no authority.
+
 This module is a leaf: the message types depend on it, so it must not import them at runtime.
 """
 

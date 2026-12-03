@@ -701,8 +701,7 @@ def _loaded_instruction_changes(
     loaded = LoadedInstructionValues.of(messages)
     changes: list[InstructionDeltaPart] = []
     restored: dict[int, list[InstructionDeltaPart]] = {}
-    for capability_id, statement in loaded._fold.statements.items():  # pyright: ignore[reportPrivateUsage]
-        previous = statement.text
+    for capability_id, previous in loaded.values.items():
         index = loaded.unstated_load_index(capability_id)
         on_target = index is not None and any(messages[index] is target for target in targets)
         if capability_id not in current and capability_id in keep_without_parts:
@@ -761,7 +760,8 @@ class LoweredInstructions:
     block, and the next request states it again.
     """
 
-    _fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId], repr=False)
+    fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId], repr=False)
+    """Each lowered block's last statement in the window, keyed by its id."""
 
     @classmethod
     def of(cls, messages: Sequence[ModelMessage]) -> LoweredInstructions:
@@ -775,9 +775,9 @@ class LoweredInstructions:
     def apply(self, change: InstructionDeltaPart) -> bool:
         """Fold in a statement `is_lowered_statement` accepted, returning whether an earlier one was in effect."""
         assert change.id is not None
-        restated = self._fold.forget(change.id) is not None
+        restated = self.fold.forget(change.id) is not None
         if change.content is not None:
-            self._fold.apply(change.id, change.content, change.authority)
+            self.fold.apply(change.id, change.content, change.authority)
         return restated
 
 
@@ -836,7 +836,7 @@ def update_lowered_instruction_history(
     }
     recorded = {
         instruction_id: statement
-        for instruction_id, statement in LoweredInstructions.of(messages)._fold.statements.items()  # pyright: ignore[reportPrivateUsage]
+        for instruction_id, statement in LoweredInstructions.of(messages).fold.statements.items()
         if _loaded_block_capability_id(instruction_id) not in loaded
     }
     changes = [
