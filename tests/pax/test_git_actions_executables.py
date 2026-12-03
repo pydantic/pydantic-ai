@@ -232,7 +232,6 @@ async def test_git_lookup_obeys_its_configured_deadline(tmp_path: Path, monkeypa
             worker_finished.set()
 
     monkeypatch.setattr(git_actions, 'native_executable', resolve)
-    monkeypatch.setattr(git_actions, 'GIT_TIMEOUT', 2 * READINESS_WAIT_TIMEOUT)
     run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
     clock = Clock()
@@ -320,3 +319,48 @@ async def test_git_status_resolves_its_command_once(tmp_path: Path, monkeypatch:
     assert await git_actions.git_status(tmp_path) is None
     assert run.call_args.args[0] == ['git', 'rev-parse', '--show-toplevel']
     resolver.assert_called_once_with('git')
+
+
+async def test_pull_request_precheck_cancellation_abandons_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_repository: list[subprocess.CompletedProcess[bytes]]
+) -> None:
+    started = anyio.Event()
+    release = Event()
+    worker_finished = Event()
+    action_finished = anyio.Event()
+    scopes: list[anyio.CancelScope] = []
+
+    def command() -> list[str]:
+        anyio.from_thread.run_sync(started.set)
+        try:
+            release.wait(READINESS_WAIT_TIMEOUT)
+            return ['gh']
+        finally:
+            worker_finished.set()
+
+    async def create_pull_request() -> None:
+        with anyio.CancelScope() as scope:
+            scopes.append(scope)
+            await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
+        action_finished.set()
+
+    monkeypatch.setattr(git_actions.gh_cli, 'gh_command', command)
+    run = AsyncMock(side_effect=[*github_repository, AssertionError('GH must not start.')])
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    try:
+        async with anyio.create_task_group() as group:
+            try:
+                group.start_soon(create_pull_request)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await started.wait()
+                scopes[0].cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert action_finished.is_set()
+                assert not worker_finished.is_set()
+                assert all(entry.args[0][0] == 'git' for entry in run.call_args_list)
+            finally:
+                release.set()
+    finally:
+        release.set()
+        with anyio.CancelScope(shield=True):
+            assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)

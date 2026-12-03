@@ -182,7 +182,7 @@ async def _git(
 
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
-    ran = await _run(workspace, 'git', *args, timeout=GIT_TIMEOUT, env=_git_environment())
+    ran = await _run(workspace, 'git', *args, env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 
@@ -330,7 +330,7 @@ async def _pull_request_problem(remote: str | None, *, branch: str | None, on_de
         return 'origin is not a GitHub remote.'
     if on_default:
         return f'{branch} is the default branch: open a pull request from another branch.'
-    if await to_thread.run_sync(gh_cli.gh_command) is None:
+    if await to_thread.run_sync(gh_cli.gh_command, abandon_on_cancel=True) is None:
         return f'The GitHub CLI (gh) is not installed. {gh_cli.INSTALL}'
     try:
         token = await to_thread.run_sync(gh_cli.gh_token, host)
