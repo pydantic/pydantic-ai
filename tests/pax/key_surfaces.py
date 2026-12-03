@@ -34,7 +34,7 @@ from pydantic_ai_pax.models import openrouter, vllm
 from pydantic_ai_pax.plugins import PluginLogin
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.sessions import ConversationSummary
-from pydantic_ai_pax.ui.menus import chain_menu, worktree_cleanup
+from pydantic_ai_pax.ui.menus import chain_menu, trust_prompt, worktree_cleanup
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, choose_account
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, build_pager
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
@@ -125,6 +125,12 @@ async def _removal_question(path: Path) -> object:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(worktree_cleanup, 'question_input', lambda: nullcontext(lambda: 'x'))
         return await worktree_cleanup.ask_removal('uncommitted changes')
+
+
+async def _trust_question(path: Path) -> object:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(trust_prompt, 'question_input', lambda: nullcontext(lambda: 'x'))
+        return await trust_prompt.ask_trust(str(path), console=Console(file=StringIO()))
 
 
 async def _asked_question(path: Path) -> object:
@@ -384,9 +390,17 @@ KEY_SURFACES: dict[Site, Surface | Exempt] = {
         reason='`/theme`',
         cases=(widget_case('pick', lambda path: build_theme_picker(make_context(path)[0]).run(), PICK),),
     ),
+    ('ui.menus.trust_prompt', 'ask_trust', 'QuestionMenu'): Surface(
+        reason='whether to trust a new folder',
+        cases=(reader_case('pick', QuestionMenu, _trust_question, _question, PICK),),
+    ),
     ('ui.menus.worktree_cleanup', 'ask_removal', 'QuestionMenu'): Surface(
         reason='whether to remove a `--worktree` checkout on exit',
         cases=(reader_case('pick', QuestionMenu, _removal_question, _question, PICK),),
+    ),
+    ('ui.prompt.prompt_questions', 'PromptQuestions.ask', 'QuestionMenu'): Exempt(
+        "a question in the composer: it reads no keys of its own, and the live editor's reader routes keys to it "
+        'only once the user focuses it; `tests/pax/test_input_ergonomics.py` drives that routing'
     ),
     ('ui.prompt.line_input', 'read_line', 'LineInput'): Surface(
         reason='a sign-in code or other line a command asks for in the live editor',

@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -40,6 +40,7 @@ from pydantic_ai import (
     CapabilityEvent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CompactionPart,
     CustomEvent,
     ExternalToolset,
     FinalResultEvent,
@@ -52,6 +53,8 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
+    ModelResponseRejectedEvent,
     ModelSettings,
     PartDeltaEvent,
     PartEndEvent,
@@ -73,6 +76,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     Capability,
+    CompactionRequest,
+    CompactionResult,
     DynamicCapability,
     Hooks,
     Instrumentation,
@@ -106,23 +111,30 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ModelAPIError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRequestTimeout,
     ModelRetry,
     RunCancelled,
+    SuspendedResponseExpired,
     ToolFailed,
     UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
 from pydantic_ai.messages import (
+    AgentInstructionSource,
     CapabilitySource,
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
     OperatorSource,
     OperatorText,
+    RunInstructionSource,
     ToolResultSource,
+    ToolsetInstructionSource,
 )
 from pydantic_ai.models import (
     Model,
@@ -132,7 +144,7 @@ from pydantic_ai.models import (
     ModelSelectionContext,
 )
 from pydantic_ai.models._batch_model import BatchPool
-from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -158,11 +170,13 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
     from prefect import flow, task
-    from prefect.cache_policies import INPUTS
+    from prefect.cache_policies import INPUTS, NO_CACHE
     from prefect.context import FlowRunContext, TaskRunContext
     from prefect.utilities.hashing import hash_objects
 
@@ -194,11 +208,12 @@ except ImportError:  # pragma: lax no cover
 
 try:
     from fastmcp import FastMCP
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport, StdioTransport
     from fastmcp.server.dependencies import get_http_request
 
     from pydantic_ai._mcp_compat import MCP_SDK_V2
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
     from tests.mcp_task_server import TASK_SERVER_UNAVAILABLE
 except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
@@ -219,10 +234,18 @@ from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..realtime_connections import InferredConnection
+from ..rejected_response_utils import (
+    ANNOUNCEMENT,
+    ANSWER,
+    RejectAnnouncements,
+    announce_then_answer,
+    reject_announcements,
+)
 from ..workspace_fakes import ref_workspace
 from ..wrapped_retry_toolsets import failing_toolset
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
 from .override_rebind_cases import REBIND_CASES, RebindCase
+from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .preamble_text import RunAndStreamResult, plain_run_and_stream, preamble_text_agents, run_and_stream
 from .span_utils import drop_fastmcp_client_spans
 
@@ -535,6 +558,43 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         await run_agent()
 
 
+async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await run_agent()
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello')
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with simple_prefect_agent.override(
+            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+        ):
+            await run_agent()
+
+
 async def test_prefect_agent_rejects_cancellation_token() -> None:
     """A same-process `cancellation_token` can't cross the Prefect durable boundary, so the deprecated
     wrapper rejects it up front."""
@@ -555,6 +615,50 @@ async def test_prefect_agent_rejects_model_wrappers() -> None:
     )
     with pytest.raises(UserError, match='`PrefectAgent` does not support capabilities that wrap the model'):
         await agent.run('hello')
+
+
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+@pytest.mark.parametrize('flow_retries', [0, 1], ids=['first-attempt', 'retried'])
+async def test_prefect_agent_compact_history_compacts_in_its_flow(blockbuster_enabled: bool, flow_retries: int) -> None:
+    """`PrefectAgent.compact_history()` runs through the wrapper's run flow and ends after compacting, also when retried.
+
+    Prefect retries a flow in the context it ran in, so the run claims the compaction-only flag only until it ends:
+    the retry's run is compaction-only too. Blockbuster is off as for the other tests that start a `PrefectAgent`
+    flow from async code: `@flow` inspects the decorated function's source file.
+    """
+    from prefect.settings import PREFECT_FLOWS_DEFAULT_RETRIES, temporary_settings
+
+    assert blockbuster_enabled is False
+    calls: list[str] = []
+
+    class Summarize(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            flow_run = FlowRunContext.get()
+            calls.append(f'compact in {flow_run.flow.name if flow_run is not None and flow_run.flow else None}')
+            if len(calls) <= flow_retries:
+                raise RuntimeError('compaction failed')
+            part = CompactionPart(content='a summary')
+            return CompactionResult(messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='s')
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model request')  # pragma: no cover
+        return ModelResponse(parts=[TextPart('answered')])  # pragma: no cover
+
+    agent = PrefectAgent(  # pyright: ignore[reportDeprecated]
+        Agent(
+            FunctionModel(answer),
+            name='prefect_compact_history',
+            instructions='Be brief.',
+            deps_type=type(None),
+            capabilities=[Summarize()],
+        )
+    )
+    with temporary_settings({PREFECT_FLOWS_DEFAULT_RETRIES: flow_retries}):
+        result = await agent.compact_history(
+            [ModelRequest(parts=[UserPromptPart('Hello')]), ModelResponse(parts=[TextPart('Hello!')])]
+        )
+    assert calls == ['compact in prefect_compact_history Run'] * (flow_retries + 1)
+    assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='a summary')])]
 
 
 async def test_simple_agent_run_in_flow(allow_model_requests: None) -> None:
@@ -593,6 +697,91 @@ async def test_prefect_durability_model_error_reaches_flow_with_its_type() -> No
         return (await agent.run('Hello Prefect')).output
 
     assert await run_durable_agent() == 'ModelHTTPError 503 7.0'
+
+
+async def test_prefect_durability_retried_model_task_streams_a_later_execution() -> None:
+    """A model task that fails after it streamed runs again as a later execution of the same response."""
+    executions = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal executions
+        executions += 1
+        if executions == 1:
+            yield 'Hel'
+            raise RuntimeError('connection lost')
+        yield 'Hello'
+
+    origins: list[ModelResponseOrigin | None] = []
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, PartStartEvent):
+                origins.append(event.origin)
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        name='prefect_durability_retried_stream',
+        deps_type=type(None),
+        capabilities=[
+            PrefectDurability(
+                event_stream_handler=handler, model_task_config=TaskConfig(retries=1, retry_delay_seconds=0)
+            )
+        ],
+    )
+
+    @flow(name='test_prefect_durability_retried_model_task_streams_a_later_execution')
+    async def run_durable_agent() -> str:
+        return (await agent.run('Hello Prefect')).output
+
+    assert await run_durable_agent() == 'Hello'
+
+    first, second = origins
+    assert first is not None and second is not None
+    assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+    assert first.response_id == second.response_id
+    assert second.supersedes(first)
+
+
+@pytest.mark.parametrize('where', ['tool-task', 'user-task', 'flow-code'])
+async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(where: str) -> None:
+    """`submit_output()` is refused in a task, whose recorded result a retry replays, and works in flow code.
+
+    That includes a task the tool's own code runs, not only the one the agent runs the tool in.
+    """
+
+    @task(cache_policy=NO_CACHE)
+    async def submit_in_a_task(ctx: RunContext[None]) -> None:
+        await ctx.submit_output('final_result', {'response': 'submitted'})
+
+    async def finish(ctx: RunContext[None]) -> str:
+        if where == 'user-task':
+            await submit_in_a_task(ctx)
+        else:
+            await ctx.submit_output('final_result', {'response': 'submitted'})
+        return 'done'
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('finish', {})])
+
+    toolset = FunctionToolset[None](id='submit-tools')
+    toolset.add_function(finish, metadata=None if where == 'tool-task' else {'prefect': False})
+    agent = Agent(
+        FunctionModel(model),
+        name=f'prefect_durability_submit_output_{where}',
+        deps_type=type(None),
+        toolsets=[toolset],
+        capabilities=[PrefectDurability()],
+    )
+
+    @flow(name=f'test_prefect_durability_submit_output_{where}')
+    async def run_durable_agent() -> str:
+        return (await agent.run('Finish')).output
+
+    if where == 'flow-code':
+        assert await run_durable_agent() == 'submitted'
+    else:
+        with pytest.raises(UserError, match='cannot be called from a tool that runs as a durable step or task'):
+            await run_durable_agent()
 
 
 class Deps(BaseModel):
@@ -754,13 +943,13 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                             children=[
                                                 BasicSpan(content='ctx.run_step=1'),
                                                 BasicSpan(
-                                                    content='{"index":0,"part":{"tool_name":"get_country","args":"","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
+                                                    content='{"index":0,"part":{"tool_name":"get_country","args":"","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"index":0,"delta":{"tool_name_delta":null,"args_delta":"{}","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","provider_name":null,"provider_details":null,"part_delta_kind":"tool_call"},"event_kind":"part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index":0,"part":{"tool_name":"get_country","args":"{}","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":null,"canonical_system":null,"event_kind":"part_end"}'
+                                                    content='{"index":0,"part":{"tool_name":"get_country","args":"{}","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":null,"canonical_system":null,"event_kind":"part_end"}'
                                                 ),
                                             ],
                                         )
@@ -771,7 +960,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                     children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
-                                            content='{"part":{"tool_name":"get_country","args":"{}","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"function_tool_call"}'
+                                            content='{"part":{"tool_name":"get_country","args":"{}","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"function_tool_call"}'
                                         ),
                                     ],
                                 ),
@@ -785,7 +974,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -798,7 +987,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                             children=[
                                                 BasicSpan(content='ctx.run_step=2'),
                                                 BasicSpan(
-                                                    content='{"index":0,"part":{"tool_name":"get_weather","args":"","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
+                                                    content='{"index":0,"part":{"tool_name":"get_weather","args":"","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"index":0,"delta":{"tool_name_delta":null,"args_delta":"{\\"ci","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","provider_name":null,"provider_details":null,"part_delta_kind":"tool_call"},"event_kind":"part_delta"}'
@@ -816,16 +1005,16 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                                     content='{"index":0,"delta":{"tool_name_delta":null,"args_delta":"ty\\"}","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","provider_name":null,"provider_details":null,"part_delta_kind":"tool_call"},"event_kind":"part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index":0,"part":{"tool_name":"get_weather","args":"{\\"city\\": \\"Mexico City\\"}","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":"tool-call","canonical_system":null,"event_kind":"part_end"}'
+                                                    content='{"index":0,"part":{"tool_name":"get_weather","args":"{\\"city\\": \\"Mexico City\\"}","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":"tool-call","canonical_system":null,"event_kind":"part_end"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index":1,"part":{"tool_name":"get_product_name","args":"","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":"tool-call","canonical_system":null,"event_kind":"part_start"}'
+                                                    content='{"index":1,"part":{"tool_name":"get_product_name","args":"","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":"tool-call","canonical_system":null,"event_kind":"part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"index":1,"delta":{"tool_name_delta":null,"args_delta":"{}","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","provider_name":null,"provider_details":null,"part_delta_kind":"tool_call"},"event_kind":"part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index":1,"part":{"tool_name":"get_product_name","args":"{}","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":null,"canonical_system":null,"event_kind":"part_end"}'
+                                                    content='{"index":1,"part":{"tool_name":"get_product_name","args":"{}","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":null,"canonical_system":null,"event_kind":"part_end"}'
                                                 ),
                                             ],
                                         )
@@ -836,7 +1025,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                     children=[
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
-                                            content='{"part":{"tool_name":"get_weather","args":"{\\"city\\": \\"Mexico City\\"}","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"function_tool_call"}'
+                                            content='{"part":{"tool_name":"get_weather","args":"{\\"city\\": \\"Mexico City\\"}","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"function_tool_call"}'
                                         ),
                                     ],
                                 ),
@@ -845,7 +1034,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                     children=[
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
-                                            content='{"part":{"tool_name":"get_product_name","args":"{}","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"function_tool_call"}'
+                                            content='{"part":{"tool_name":"get_product_name","args":"{}","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"function_tool_call"}'
                                         ),
                                     ],
                                 ),
@@ -864,7 +1053,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -884,7 +1073,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -897,7 +1086,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                             children=[
                                                 BasicSpan(content='ctx.run_step=3'),
                                                 BasicSpan(
-                                                    content='{"index":0,"part":{"tool_name":"final_result","args":"","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
+                                                    content='{"index":0,"part":{"tool_name":"final_result","args":"","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"tool_name":"final_result","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","event_kind":"final_result"}'
@@ -1023,7 +1212,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                                     content='{"index":0,"delta":{"tool_name_delta":null,"args_delta":"]}","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","provider_name":null,"provider_details":null,"part_delta_kind":"tool_call"},"event_kind":"part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index":0,"part":{"tool_name":"final_result","args":"{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product name\\",\\"answer\\":\\"Pydantic AI\\"}]}","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":null,"canonical_system":null,"event_kind":"part_end"}'
+                                                    content='{"index":0,"part":{"tool_name":"final_result","args":"{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product name\\",\\"answer\\":\\"Pydantic AI\\"}]}","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"next_part_kind":null,"canonical_system":null,"event_kind":"part_end"}'
                                                 ),
                                             ],
                                         )
@@ -1034,7 +1223,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part":{"tool_name":"final_result","args":"{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product name\\",\\"answer\\":\\"Pydantic AI\\"}]}","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"output_tool_call"}'
+                                            content='{"part":{"tool_name":"final_result","args":"{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product name\\",\\"answer\\":\\"Pydantic AI\\"}]}","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"id":null,"provider_name":null,"provider_details":null,"part_kind":"tool-call"},"args_valid":true,"event_kind":"output_tool_call"}'
                                         ),
                                     ],
                                 ),
@@ -1044,7 +1233,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1132,6 +1321,107 @@ async def test_prefect_agent_iter_in_flow_fires_event_stream_handler(
         if (attributes := span.get('attributes')) and attributes.get('logfire.msg') == 'runtime_event'
     ]
     assert exported_messages != []
+
+
+_rejection_events: list[AgentStreamEvent] = []
+
+
+async def _collect_rejection_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _rejection_events.append(event)
+
+
+@pytest.mark.parametrize('source', ['output validator', 'after_model_request'])
+async def test_prefect_reports_a_rejected_streamed_response_between_the_attempts(
+    allow_model_requests: None, source: str
+) -> None:
+    """In a Prefect flow, the rejected response's events, then `ModelResponseRejectedEvent`, then the retry's events.
+
+    Each event reaches the handler in a task of its own, so the order is the order the flow dispatches them in. An
+    `after_model_request` verdict is waited for in the step's stream, so it holds the same order.
+    """
+    _rejection_events.clear()
+    durability = PrefectDurability(event_stream_handler=_collect_rejection_events)
+    agent = Agent(
+        FunctionModel(stream_function=announce_then_answer),
+        name='rejection_stream_agent',
+        capabilities=[durability, RejectAnnouncements()] if source == 'after_model_request' else [durability],
+    )
+    if source == 'output validator':
+        agent.output_validator(reject_announcements)
+
+    @flow(name='test_prefect_reports_a_rejected_streamed_response_between_the_attempts')
+    async def run_flow() -> str:
+        return (await agent.run('When does the store open?')).output
+
+    assert await run_flow() == ANSWER
+    assert [event.event_kind for event in _rejection_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+
+
+async def _announce_then_look_up(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    """Announce a lookup, look it up once asked again, then answer."""
+    if len(messages) == 1:
+        yield ANNOUNCEMENT
+    elif any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        yield ANSWER
+    else:
+        yield {0: DeltaToolCall(name='look_up_opening_hours', json_args='{}', tool_call_id='look_up')}
+
+
+async def test_prefect_flow_retry_after_the_rejection_dispatch_appears_replays_the_later_event_handlers(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flow first run by a release that didn't dispatch `ModelResponseRejectedEvent` replays its later events.
+
+    The rejection's dispatch counts on its own sequence key, so it doesn't shift the shared event counter that the
+    later events' task keys carry. On the retry the rejection reaches the handler for the first time, and the tool
+    events after it replay their recorded handler runs instead of running the handler again.
+    """
+    handled: list[str] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            handled.append(event.event_kind)
+
+    agent = Agent(
+        FunctionModel(stream_function=_announce_then_look_up),
+        name='rejection_upgrade_replay_agent',
+        capabilities=[PrefectDurability[object](event_stream_handler=handler)],
+    )
+    agent.output_validator(reject_announcements)
+
+    @agent.tool_plain
+    def look_up_opening_hours() -> str:
+        return '9 am'
+
+    dispatch = PrefectDurability._dispatch_event_stream_event  # pyright: ignore[reportPrivateUsage]
+    attempts = 0
+
+    async def dispatch_as_released_before_the_event(
+        self: PrefectDurability[object], ctx: RunContext[object], event: AgentStreamEvent
+    ) -> None:
+        if attempts == 1 and isinstance(event, ModelResponseRejectedEvent):
+            return
+        await dispatch(self, ctx, event)
+
+    monkeypatch.setattr(PrefectDurability, '_dispatch_event_stream_event', dispatch_as_released_before_the_event)
+
+    @flow(retries=1, name='test_prefect_flow_retry_after_the_rejection_dispatch_appears')
+    async def upgraded_between_attempts() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('When does the store open?')
+        if attempts == 1:
+            raise RuntimeError('retried by the upgraded release')
+        return result.output
+
+    assert await upgraded_between_attempts() == ANSWER
+    assert attempts == 2
+    assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == snapshot(
+        ['function_tool_call', 'function_tool_result', 'model_response_rejected']
+    )
 
 
 async def test_event_stream_handler_property_outside_flow() -> None:
@@ -1455,7 +1745,7 @@ async def test_run_stream_events_in_flow(allow_model_requests: None) -> None:
 async def test_realtime_session_in_flow() -> None:
     """Realtime sessions open a long-lived, non-deterministic connection, so they can't run in a flow."""
     with patch.object(FlowRunContext, 'get', return_value=object()):
-        with pytest.raises(UserError, match='cannot be used inside a Prefect flow'):
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
             async with simple_prefect_agent.realtime(cast('Any', object())).session():
                 pass  # pragma: no cover
 
@@ -1464,11 +1754,11 @@ async def test_realtime_signaling_in_flow() -> None:
     """Browser-call signaling issues a live provider request, so it is guarded like a session."""
     with patch.object(FlowRunContext, 'get', return_value=object()):
         realtime = simple_prefect_agent.realtime(cast('Any', object()))
-        with pytest.raises(UserError, match='cannot be used inside a Prefect flow'):
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
             await realtime.answer_webrtc_offer('v=0')
-        with pytest.raises(UserError, match='cannot be used inside a Prefect flow'):
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
             await realtime.create_client_secret()
-        with pytest.raises(UserError, match='cannot be used inside a Prefect flow'):
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
             await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
 
 
@@ -1523,6 +1813,105 @@ async def test_realtime_session_with_durability_capability_outside_flow() -> Non
     agent = Agent(TestModel(), name='realtime_durability', capabilities=[PrefectDurability()])
     async with agent.realtime(_FakeRealtimeModel()).session() as session:
         assert [event async for event in session] == []
+
+
+async def test_realtime_signaling_in_task() -> None:
+    """Inside a task, where Prefect records the result, signaling is delegated to the wrapped agent."""
+    with (
+        patch.object(FlowRunContext, 'get', return_value=object()),
+        patch.object(TaskRunContext, 'get', return_value=object()),
+    ):
+        realtime = simple_prefect_agent.realtime(_FakeRealtimeModel())
+        # The fake model has no WebRTC support, so reaching its own refusal shows the flow guard let the call through.
+        with pytest.raises(UserError, match='does not support WebRTC'):
+            await realtime.create_client_secret()
+        with pytest.raises(UserError, match='cannot end a call from the server'):
+            await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
+
+
+async def test_realtime_session_in_task() -> None:
+    """Inside a task, where Prefect records the result, a session is delegated to the wrapped agent."""
+    with (
+        patch.object(FlowRunContext, 'get', return_value=object()),
+        patch.object(TaskRunContext, 'get', return_value=object()),
+    ):
+        async with simple_prefect_agent.realtime(_FakeRealtimeModel()).session() as session:
+            assert [event async for event in session] == []
+
+
+async def test_realtime_session_with_durability_capability_in_task() -> None:
+    """Inside a task, where Prefect records the result, `PrefectDurability` lets a session open."""
+    agent = Agent(TestModel(), name='realtime_durability_in_task', capabilities=[PrefectDurability()])
+
+    @task(cache_policy=NO_CACHE)
+    async def open_session() -> int:
+        async with agent.realtime(_FakeRealtimeModel()).session() as session:
+            return len([event async for event in session])
+
+    @flow(name='test_realtime_session_with_durability_capability_in_task')
+    async def run_session_task() -> int:
+        return await open_session()
+
+    assert await run_session_task() == 0
+
+
+async def test_realtime_session_with_durability_capability_in_flow() -> None:
+    """`PrefectDurability` refuses a session in flow code, before the provider is contacted."""
+    agent = Agent(TestModel(), name='realtime_durability_in_flow', capabilities=[PrefectDurability()])
+
+    @flow(name='test_realtime_session_with_durability_capability_in_flow')
+    async def open_session() -> None:
+        async with agent.realtime(_FakeRealtimeModel()).session():
+            pass  # pragma: no cover
+
+    with pytest.raises(UserError) as exc_info:
+        await open_session()
+    assert str(exc_info.value) == snapshot(
+        'Realtime sessions cannot run in Prefect flow code: a live provider connection cannot be recorded or replayed. That includes `answer_webrtc_offer()`, `create_client_secret()` and `hang_up()`, which send provider requests. Use them outside the flow, or inside a durable task. See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution'
+    )
+
+
+async def test_realtime_with_per_call_durability_capability_in_flow() -> None:
+    """A durability capability passed for one call refuses in flow code too, though the agent has none."""
+    agent = Agent(TestModel(), name='realtime_per_call_durability')
+    realtime = agent.realtime(_FakeRealtimeModel(), capabilities=[PrefectDurability()])
+
+    @flow(name='test_realtime_with_per_call_durability_capability_in_flow')
+    async def call() -> None:
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
+            async with realtime.session():
+                pass  # pragma: no cover
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
+            await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
+
+    await call()
+
+
+async def test_realtime_signaling_with_durability_capability_in_flow_and_task() -> None:
+    """Signaling is refused in flow code but runs inside a task, where Prefect records its result."""
+    agent = Agent(TestModel(), name='realtime_signaling_in_flow', capabilities=[PrefectDurability()])
+    realtime = agent.realtime(_FakeRealtimeModel())
+    call = WebRTCSession(provider_name='openai', session_id='rtc_x')
+
+    @task(cache_policy=NO_CACHE)
+    async def signal_in_task() -> None:
+        # The fake model has no WebRTC support, so reaching its own refusal shows the durability check let the call through.
+        with pytest.raises(UserError, match='does not support WebRTC'):
+            await realtime.create_client_secret()
+        with pytest.raises(UserError, match='cannot end a call from the server'):
+            await realtime.hang_up(call)
+
+    @flow(name='test_realtime_signaling_with_durability_capability_in_flow_and_task')
+    async def signal() -> None:
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
+            await realtime.answer_webrtc_offer('v=0')
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
+            await realtime.create_client_secret()
+        with pytest.raises(UserError, match='cannot run in Prefect flow code'):
+            await realtime.hang_up(call)
+        await signal_in_task()
+
+    await signal()
 
 
 async def test_iter_in_flow(allow_model_requests: None) -> None:
@@ -2041,6 +2430,42 @@ async def test_deprecated_agent_executes_identified_dynamic_toolset_task(blockbu
     assert calls[0] is not None
 
 
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+async def test_deprecated_agent_holds_per_run_step_false_dynamic_toolset_for_the_run(blockbuster_enabled: bool) -> None:
+    """The deprecated wrapper resolves and enters an identified `per_run_step=False` dynamic toolset once per run.
+
+    Its tasks run in the flow's process, so they reuse the toolset the run holds, as under `PrefectDurability`,
+    instead of each building and entering their own.
+    """
+    assert blockbuster_enabled is False
+    counts = {'factory': 0, 'enter': 0}
+
+    class CountingToolset(FunctionToolset[None]):
+        async def __aenter__(self) -> Self:
+            counts['enter'] += 1
+            return await super().__aenter__()
+
+    async def get_price() -> str:
+        return '42'
+
+    def build(ctx: RunContext[None]) -> FunctionToolset[None]:
+        counts['factory'] += 1
+        return CountingToolset([get_price])
+
+    agent = Agent(
+        TestModel(),
+        name='deprecated_run_held_dynamic',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(build, per_run_step=False, id='deprecated_held')],
+    )
+    prefect_agent = PrefectAgent(agent)  # pyright: ignore[reportDeprecated]
+
+    result = await prefect_agent.run('Get the price')
+
+    assert '42' in str(result.output)
+    assert counts == {'factory': 1, 'enter': 1}
+
+
 # Test cache policies
 async def test_cache_policy_default():
     """Test that the default cache policy is set correctly."""
@@ -2311,6 +2736,90 @@ def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():
 
     assert key_for('<fetcher:abc123>') == key_for('<fetcher:def456>')
     assert key_for('fetcher') != key_for('crawler')
+
+
+def test_cache_policy_keys_for_instruction_ids_are_pinned():
+    """Instruction sources' `kind` tag stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digests were computed before the tag existed; a model request's parameters carry its instruction parts' ids.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    ids = [
+        InstructionId(AgentInstructionSource(), name='persona'),
+        InstructionId(RunInstructionSource(), name='task'),
+        InstructionId(ToolsetInstructionSource('memory')),
+        InstructionId(CapabilityInstructionSource('memory'), name='usage'),
+    ]
+    part = InstructionPart(content='Keep notes short.', id=InstructionId(CapabilityInstructionSource('memory')))
+    parameters = ModelRequestParameters(instruction_parts=[part])
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(part) == snapshot('371a510820fa52497114a702b5fe1bcf')
+    assert key_for(parameters) == snapshot('a7303d336722ed24df27df4bca54d50f')
+    assert [key_for(id) for id in ids] == snapshot(
+        [
+            '5006ff5014df6944343041dd24711207',
+            'c71eb5db3f64fbc25e31531a0433cd26',
+            '0888bba0476c0180b3f2a7766bd379b7',
+            'd080d54547ecfe63be80e0edb1942c8c',
+        ]
+    )
+
+
+def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
+    """An unset `ui_visibility` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digests were computed before the field existed. A set stamp stays in the key: the model task's cached response
+    carries it.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_weather', content='sunny', tool_call_id='call_1')]),
+    ]
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(tool_def) == snapshot('cc5bcf7fd396f7c465b0f76f152dd958')
+    assert key_for(ModelRequestParameters(function_tools=[tool_def])) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(history) == snapshot('b738f0514ffcdc82afbe3d15062093a1')
+    assert key_for(replace(tool_def, ui_visibility='private')) != key_for(tool_def)
+    stamped_history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1', ui_visibility='private')]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='get_weather', content='sunny', tool_call_id='call_1', ui_visibility='private')
+            ]
+        ),
+    ]
+    assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keys_leave_out_a_responses_request_timing():
+    """A response's `request_timestamp` and `duration` vary per run like its `timestamp`, so they stay out of the key.
+
+    Its key is the one pinned before the fields existed, so a flow retried across the upgrade still hits.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1')],
+            request_timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+            duration=timedelta(seconds=1.5),
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_weather', content='sunny', tool_call_id='call_1')]),
+    ]
+    key = cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': history}, flow_parameters={})
+    assert key == snapshot('b738f0514ffcdc82afbe3d15062093a1')
 
 
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
@@ -2900,6 +3409,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'capabilities',  # live capability objects, not hashable run state
         'root_capability',  # live capability tree (static config); run-varying loaded state is projected via loaded_capability_ids/discovered_tool_names
         'pending_messages',  # live run queue, not hashable run state
+        '_compaction_requests',  # live run state; a request made inside a task raises, so it's never a task input
         'trace_include_content',  # tracing config, fixed for the agent rather than varying per run
         'instrumentation_version',  # tracing config, fixed for the agent rather than varying per run
         'partial_output',  # only set for output validators, which run in flow code, never inside a task
@@ -2907,6 +3417,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'conversation_id',  # per-conversation id; same rationale as run_id
         'capability_active',  # derived from loaded_capability_ids plus the static capability set, which are projected
         '_mcp_tool_defs_cache',  # live per-run memo of MCP tool defs, reconstructed from messages
+        '_appended_messages',  # live record of the history, which `messages` already projects
         '_event_stream_buffer',  # live per-run event buffer drained in flow code, not a task input
         '_pending_immediate_dispatches',  # live stream-deduplication state, not a task input
         '_event_stream_replacements',  # live legacy-replacement state applied at stream position, not a task input
@@ -2915,6 +3426,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_cancellation',  # runtime-only cancellation controller; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
+        '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
@@ -3232,6 +3744,53 @@ async def test_flow_retry_replays_tool_result() -> None:
         name='retry_replay_agent',
         toolsets=[toolset],
         capabilities=[PrefectDurability[object]()],
+    )
+
+    attempts = 0
+
+    @flow(retries=1)
+    async def flaky() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('go')
+        # Fail after the agent run, so the retry has both tasks' results to replay.
+        if attempts == 1:
+            raise RuntimeError('boom')
+        return result.output
+
+    assert await flaky() == 'done'
+    assert attempts == 2
+    assert tool_runs == ['record_side_effect']
+    assert model_runs == 2
+
+
+async def test_flow_retry_replays_tools_of_a_capability_without_an_id() -> None:
+    """A flow retry replays the model requests and tool calls of a tool contributed by a capability with no `id`.
+
+    Each run stamps such a tool's definition with a new synthetic `capability_id`, which used to fork the key of every
+    model request and tool call that carries the definition.
+    """
+    tool_runs: list[str] = []
+    model_runs = 0
+
+    def model_fn(messages: list[ModelMessage], _agent_info: AgentInfo) -> ModelResponse:
+        nonlocal model_runs
+        model_runs += 1
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('record_side_effect')])
+
+    toolset = FunctionToolset[object](id='unnamed_capability_toolset')
+
+    @toolset.tool
+    async def record_side_effect(ctx: RunContext[object]) -> str:
+        tool_runs.append(ctx.tool_name or '')
+        return 'ok'
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name='unnamed_capability_retry_agent',
+        capabilities=[Toolset(toolset), PrefectDurability[object]()],
     )
 
     attempts = 0
@@ -4299,6 +4858,28 @@ async def test_prefect_durability_dynamic_capability_tool_runs_as_task() -> None
     assert task_run_names[0].startswith('Call Tool: dynamic_tool')
 
 
+@pytest.mark.parametrize('variant', VARIANTS)
+async def test_prefect_durability_parallel_calls_use_their_own_step_of_run_held_dynamic_toolset(
+    variant: Variant,
+) -> None:
+    """Parallel tool-call tasks list and call their tools through the toolset prepared once for the step.
+
+    `FunctionModel` drives it rather than a cassette: the race is between the tool-call tasks, after the model
+    response that requests both calls.
+    """
+    state = StepState()
+    agent = parallel_calls_agent(f'prefect_parallel_run_held_dynamic_{variant}', variant, state, PrefectDurability())
+
+    @flow(name=f'prefect_parallel_run_held_dynamic_{variant}')
+    async def run_agent() -> str:
+        return (await agent.run('go')).output
+
+    assert await run_agent() == 'done'
+    assert state.listed.keys() == {'call-a', 'call-b'}
+    assert state.called == state.listed
+    assert len(set(state.listed.values())) == 1
+
+
 async def test_prefect_durability_task_name_assembly_sequence() -> None:
     task_names: list[str] = []
 
@@ -4339,7 +4920,6 @@ async def test_prefect_durability_task_name_assembly_sequence() -> None:
     ]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 @pytest.mark.parametrize('blockbuster_enabled', [False])
 async def test_prefect_durability_journals_mcp_discovery(blockbuster_enabled: bool) -> None:
     assert blockbuster_enabled is False
@@ -4359,8 +4939,10 @@ async def test_prefect_durability_journals_mcp_discovery(blockbuster_enabled: bo
             task_names.append(task_run_context.task.name)
             return InstructionPart(content='Server instructions', dynamic=False)
 
+    # The default 5 s init_timeout is shorter than a stalled CI worker can take to finish the initialize handshake.
     toolset = RecordingMCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        FastMCPTransport(test_mcp_server),
+        init_timeout=READINESS_WAIT_TIMEOUT,
         id='recording_mcp',
         include_instructions=True,
     )
@@ -4595,6 +5177,30 @@ async def test_prefect_durability_runtime_registered_model() -> None:
 
     assert await run_by_key() == 'alt-response'
     assert await run_by_instance() == 'alt-response'
+
+
+class _IgnoresStopSequences(FunctionModel):
+    unsupported_settings = frozenset({'stop_sequences'})
+
+
+async def test_prefect_durability_fallback_on_unsupported_setting_warning() -> None:
+    """A model that would ignore a setting the request relies on is moved on from inside a Prefect flow too."""
+    agent = Agent(
+        _IgnoresStopSequences(_prefect_alt_model_fn, model_name='primary'),
+        name='durability_unsupported_setting_fallback',
+        model_settings={'stop_sequences': ['STOP']},
+        capabilities=[
+            ModelFallback('alt', fallback_on=(ModelAPIError, UnsupportedSettingWarning)),
+            PrefectDurability(models={'alt': _prefect_alt_model}),
+        ],
+    )
+
+    @flow
+    async def run_agent() -> tuple[str | None, list[str]]:
+        result = await agent.run('hello')
+        return result.response.model_id, [f'{a.model_name} {a.outcome}' for a in result.response.failed_attempts or []]
+
+    assert await run_agent() == ('alt', ['primary error'])
 
 
 class _BehaviorChangingWrapper(WrapperModel):
@@ -4967,6 +5573,21 @@ async def test_prefect_durability_structured_output_after_preamble_text_in_flow(
         return [await run_and_stream(agent) for agent in agents]
 
     assert await structured_output_after_preamble_text_flow() == await plain_run_and_stream()
+
+
+async def test_prefect_durability_fallback_model_structured_output_after_preamble_text_in_flow() -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the flow leaves `'auto'` to the candidate, so the task returns the mode the
+    candidate that answered resolved it to with the response, and the flow prepares the replay's parameters with it.
+    """
+    agents = preamble_text_agents(PrefectDurability, fallback=True)
+
+    @flow
+    async def fallback_structured_output_after_preamble_text_flow() -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in agents]
+
+    assert await fallback_structured_output_after_preamble_text_flow() == await plain_run_and_stream()
 
 
 async def test_prefect_durability_event_stream_handler() -> None:
@@ -5797,8 +6418,13 @@ async def test_prefect_with_non_retryable_errors_condition() -> None:
     condition = condition_of(TaskConfig())
     # The same types Temporal marks non-retryable on every activity config.
     assert await condition(None, None, _State(UserError('bad config'))) is False
+    # A model that can't serve the request refuses it again on every attempt; the model task's config has this condition.
+    unsupported = ModelFeatureUnsupportedError('m', 'tool_output', 'Tool output is not supported by this model.')
+    assert await condition(None, None, _State(unsupported)) is False
     assert await condition(None, None, _State(PydanticUserError('bad schema', code=None))) is False
     assert await condition(None, None, _State(UnexpectedModelBehavior('bad response'))) is False
+    assert await condition(None, None, _State(UsageLimitExceeded('over the limit'))) is False
+    assert await condition(None, None, _State(SuspendedResponseExpired('expired'))) is False
     for error in (
         WorkspaceTimeoutError('slow'),
         WorkspaceOutputLimitError('loud', limit=1),

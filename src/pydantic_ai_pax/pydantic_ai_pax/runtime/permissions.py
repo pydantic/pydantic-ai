@@ -2,14 +2,15 @@
 
 A held call is put to the user as an `ask_user` question with three choices, so the terminal picker and
 the browser's question card both answer it; a typed answer denies the call with that reason. Whichever
-plugin answers questions binds `approval_handler` with its answerer. A call no handler answered, as in a
-session no one can be asked in, is denied by `DenyUnanswered`. A `SubAgents` delegation that the session's
-`Permissions` would not reach is refused outside `full` by `KeepDelegatesChecked`.
+plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` whose handler is
+harness `approval_ask`. A call no handler answered, as in a session no one can be asked in, is denied by
+`DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
+`full` by `KeepDelegatesChecked`.
 """
 
 import difflib
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,9 +21,11 @@ from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
+    DeferredToolApprovalResult,
     DeferredToolRequests,
     DeferredToolResults,
     RunContext,
+    ToolApproved,
     ToolDefinition,
     ToolDenied,
 )
@@ -34,7 +37,7 @@ from pydantic_ai_harness.permissions import (
     PermissionMode,
     PermissionRequest,
     Permissions,
-    ask_permissions,
+    approval_ask,
     permission_requests,
 )
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
@@ -141,11 +144,7 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
 
 def approval_handler(approve: Approver) -> ApprovalHandler[AgentDepsT]:
     """Answer the calls `Permissions` holds with `approve`, leaving other deferred calls to later handlers."""
-
-    async def handle(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests) -> DeferredToolResults | None:
-        return await ask_permissions(requests, approve)
-
-    return ApprovalHandler[AgentDepsT](handler=handle)
+    return ApprovalHandler[AgentDepsT](approval_ask(approve))
 
 
 def unattended_only(
@@ -193,6 +192,53 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
             ),
         ),
     )
+
+
+def call_approval_question(call: ToolCallPart) -> AskUserRequest:
+    """A held call `Permissions` does not hold, as a question: approve it once, or deny it; a typed answer denies."""
+    text = _printable(f'Run {call.tool_name}({call.args_as_json_str()})?')
+    if len(text) > _QUESTION_LENGTH:
+        text = text[: _QUESTION_LENGTH - 2] + '…?'
+    return AskUserRequest(
+        id=call.tool_call_id,
+        questions=(
+            Question(
+                header=HEADER,
+                question=text,
+                options=(
+                    QuestionOption(label=APPROVE, description='Run it this once.'),
+                    QuestionOption(
+                        label=DENY, description='Do not run it. Type a reason instead to send it to the model.'
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+async def ask_call_approvals(
+    requests: DeferredToolRequests, approve: Callable[[ToolCallPart], Awaitable[PermissionDecision]]
+) -> DeferredToolResults | None:
+    """Put each approval in `requests` that `Permissions` does not hold to `approve`, one at a time.
+
+    Those are calls such as a `requires_approval=True` tool's; the ones `Permissions` holds are left to its handler.
+    `None` when there is none.
+    """
+    held = {request.call.tool_call_id for request in permission_requests(requests)}
+    calls = [call for call in requests.approvals if call.tool_call_id not in held]
+    if not calls:
+        return None
+    approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+    for call in calls:
+        answer = await approve(call)
+        if answer.approved:
+            approvals[call.tool_call_id] = ToolApproved()
+            continue
+        message = 'The user denied this tool call, so it did not run.'
+        approvals[call.tool_call_id] = ToolDenied(
+            f'{message} Their reason: {answer.reason}' if answer.reason else message
+        )
+    return DeferredToolResults(approvals=approvals)
 
 
 def shown_in_full(request: PermissionRequest) -> bool:

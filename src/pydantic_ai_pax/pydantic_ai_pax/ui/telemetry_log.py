@@ -1,8 +1,9 @@
-"""Keep telemetry SDK log records, and on a terminal everything written to standard error, out of the session's display.
+"""Keep telemetry SDK and event loop log records, and on a terminal all of standard error, off the display.
 
-Logfire and OpenTelemetry report export problems, such as a request to Logfire timing out, through `logging`.
-With no handler configured, Python's last-resort handler writes them to stderr, over the editor. While the
-interactive session runs they go to a small rotating file instead, and on a POSIX terminal so does standard error.
+Logfire and OpenTelemetry report export problems, such as a request to Logfire timing out, through `logging`, as
+`asyncio` reports its warnings and errors, such as a loop callback's. With no handler configured, Python's
+last-resort handler writes them to stderr, over the editor. While the interactive session runs they go to small
+rotating files instead, and on a POSIX terminal so does everything else written to standard error.
 """
 
 import logging
@@ -18,7 +19,6 @@ from rich.console import Console
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.stderr_relay import capture_stderr
 
-_LOGGERS = ('logfire', 'opentelemetry')
 _MAX_BYTES = 1_000_000
 
 
@@ -101,11 +101,33 @@ def _unhandled_below(record: logging.LogRecord) -> bool:
 def telemetry_log(path: Path, *, console: Console) -> Generator[None]:
     """Send warnings and errors from the Logfire and OpenTelemetry loggers to `path`, and name it on exit if written.
 
+    When `console` is the terminal, everything written to standard error goes to `path` too (`capture_stderr`),
+    including what a handler the embedding application configured writes there.
+    """
+    with _log_file(
+        path,
+        ('logfire', 'opentelemetry'),
+        notice='Logfire or OpenTelemetry reported problems, such as failed exports',
+        console=console,
+        stderr=True,
+    ):
+        yield
+
+
+@contextmanager
+def unhandled_log(path: Path, names: tuple[str, ...], *, notice: str, console: Console) -> Generator[None]:
+    """Send warnings and errors from the `names` loggers to `path`, and print `notice` naming it on exit if written.
+
     A logger that already reaches a handler, one the embedding application configured on it, an ancestor, or a
     descendant, is left alone: only records no handler would write out are redirected, whether they would fall
-    through to `logging.lastResort` or be discarded by a `NullHandler`. When `console` is the terminal, everything
-    written to standard error goes to `path` too (`capture_stderr`), including what such a handler writes there.
+    through to `logging.lastResort` or be discarded by a `NullHandler`.
     """
+    with _log_file(path, names, notice=notice, console=console, stderr=False):
+        yield
+
+
+@contextmanager
+def _log_file(path: Path, names: tuple[str, ...], *, notice: str, console: Console, stderr: bool) -> Generator[None]:
     # `delay` opens the file on the first record, so a session without problems creates nothing.
     handler = _LogFile(path, maxBytes=_MAX_BYTES, backupCount=1, encoding='utf-8', errors='surrogateescape', delay=True)
     handler.setLevel(logging.WARNING)
@@ -113,21 +135,19 @@ def telemetry_log(path: Path, *, console: Console) -> Generator[None]:
     handler.addFilter(_unhandled_below)
     # `lastResort` only fires when no handler at all is on a record's path, so a handler on these loggers is enough;
     # records still propagate, so a handler the application adds to the root later sees them too.
-    loggers = [logger for name in _LOGGERS if not _shown(logger := logging.getLogger(name))]
+    loggers = [logger for name in names if not _shown(logger := logging.getLogger(name))]
     for logger in loggers:
         logger.addHandler(handler)
     try:
-        with capture_stderr(handler.append) if console.is_terminal else nullcontext():
+        with capture_stderr(handler.append) if stderr and console.is_terminal else nullcontext():
             yield
     finally:
         for logger in loggers:
             logger.removeHandler(handler)
         handler.close()
         if handler.appended:
-            notice = f'Warnings and errors from this session are in {path}.'
+            console.print(
+                f'Warnings and errors from this session are in {path}.', style=theme.color(theme.MUTED), markup=False
+            )
         elif handler.wrote:
-            notice = f'Logfire or OpenTelemetry reported problems, such as failed exports. See {path}.'
-        else:
-            notice = None
-        if notice is not None:
-            console.print(notice, style=theme.color(theme.MUTED), markup=False)
+            console.print(f'{notice}. See {path}.', style=theme.color(theme.MUTED), markup=False)

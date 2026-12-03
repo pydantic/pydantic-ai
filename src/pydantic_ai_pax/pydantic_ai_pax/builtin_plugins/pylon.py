@@ -37,7 +37,6 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import SUBCOMMANDS, run_subcommand, sign_in_now, status, warn_if_signed_out
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
@@ -201,7 +200,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         self.config = PylonSource(settings, host.save_settings)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (WorkspacelessCapability[DepsT](self._for_run),)
+        return (self._for_run,)
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -225,8 +224,6 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
             await warn_if_signed_out(SIGN_IN, self.host.console)
 
     async def _for_run(self, _: RunContext[DepsT]) -> Pylon[DepsT] | None:
-        # The token is resolved here, not passed as a callable `auth`: Pylon would answer with a
-        # `DynamicToolset`, and pydantic-ai 2.49 drops a dynamic toolset returned from a `CapabilityFunc`.
         settings = self.config.settings
         if settings.auth == 'browser':
             # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.

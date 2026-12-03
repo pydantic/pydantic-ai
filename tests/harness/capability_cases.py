@@ -26,20 +26,26 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import tempfile
+import warnings
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs
+from pydantic_ai import Agent, BinaryContent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs, Toolset
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     Advisor,
+    AnnounceCurrentTime,
+    AnnounceWorkingDirectory,
     ApprovalReviewer,
     AskUser,
     BackgroundTools,
@@ -51,7 +57,6 @@ from pydantic_ai_harness import (
     Coder,
     CompactOnRequest,
     ComputerUse,
-    CurrentTime,
     DayAI,
     DeduplicateFileReads,
     FallbackCompaction,
@@ -75,8 +80,10 @@ from pydantic_ai_harness import (
     Pylon,
     RelevanceCompaction,
     RepoContext,
+    ReportToolErrors,
     RequireVerification,
     Researcher,
+    ResetCompaction,
     Shell,
     SlidingWindowCompaction,
     SmartSearch,
@@ -91,10 +98,14 @@ from pydantic_ai_harness import (
     SystemReminders,
     TieredCompaction,
     ToolBridge,
+    ToolBudgets,
     ToolCallJudge,
+    ToolGuardrail,
     ToolOutputLimits,
     TrajectoryJudge,
     WarnNearLimits,
+    WorkLog,
+    WrapUpAtLimits,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
@@ -105,23 +116,30 @@ from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
+from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
 from ..append_only import CLOCK, Fixture, discover_capabilities
 from ..capability_cases import (
+    ECHO,
+    ECHO_STEPS,
     Anonymous,
     Calls,
     CapabilityCase,
     Collides,
     Combines,
     Contract,
+    DurableSteps,
     Narrows,
     Rejected,
     Unbuildable,
+    with_echo,
 )
 from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
@@ -137,6 +155,7 @@ from ._mcp_server import MCPServer
 from .computer_use.display_fakes import ScreenProvider
 
 if TYPE_CHECKING:
+    from pydantic_ai_harness.convert_files import ConvertFiles
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandbox
 
 
@@ -150,7 +169,7 @@ def hosted_server() -> MCPServer:
 
     @server.tool()
     def search() -> str:
-        return 'found'  # pragma: no cover
+        return 'found'
 
     return server
 
@@ -160,9 +179,55 @@ def _hosted(cls: Callable[..., AbstractCapability[None]]) -> Fixture:
     return lambda _: cls(client=hosted_server())
 
 
+def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
+    """What one call to a tool of the MCP server `toolset_id` records: its tools, listed once per run and cached, the
+    call, and, when the server's instructions are included, a read of them for each of the run's two requests."""
+    reads = ('get_instructions',) if instructions else ()
+    operations = ('get_tools', *reads, 'call_tool', *reads)
+    return DurableSteps(
+        dbos=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        temporal=tuple(f'mcp_server__{toolset_id}__{operation}' for operation in operations),
+    )
+
+
+def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str, toolset_id: str) -> Calls:
+    """A call to the hosted stand-in's one tool, under the name `cls` gives it, through the toolset `toolset_id`."""
+    return Calls(((tool, {}),), _hosted(cls), durable_steps=_mcp_steps(toolset_id))
+
+
+def _workspace_steps(calls: int) -> tuple[str, ...]:
+    """The DBOS steps of `calls` workspace calls, the run's `ensure` included."""
+    return ('capability__workspace.call',) * calls
+
+
 def _workspace(build: Callable[[], AbstractCapability[None]]) -> Fixture:
     """The capability plus a local workspace in the test's directory, for capabilities that need one."""
     return lambda tmp_path: [build(), LocalWorkspace(tmp_path)]
+
+
+def _convert_files_pair() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return ConvertFiles[None](max_cached=1), ConvertFiles[None](max_cached=2)
+
+
+def _check_convert_files(merged: ConvertFiles[None]) -> None:
+    assert merged.max_cached == 2
+
+
+def snapshot() -> BinaryContent:
+    """A BMP, an image type the case's model profile leaves out."""
+    from PIL import Image
+
+    output = io.BytesIO()
+    Image.new('RGB', (8, 8), (200, 30, 30)).save(output, format='BMP')
+    return BinaryContent(output.getvalue(), media_type='image/bmp')
+
+
+def _convert_files(_: Path) -> list[AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return [ConvertFiles[None](), Toolset(FunctionToolset([snapshot], id='snapshot'))]
 
 
 def _repo_context(tmp_path: Path) -> list[AbstractCapability[None]]:
@@ -177,6 +242,12 @@ def _skills(tmp_path: Path) -> list[AbstractCapability[None]]:
     return [Skills(tmp_path / 'skills'), LocalWorkspace(tmp_path)]
 
 
+def _lowered_skills(tmp_path: Path) -> list[AbstractCapability[None]]:
+    # Below `'operator'`, so the skill is held back from the instructions and `list_skills` and `load_skill` offer it.
+    capabilities = _skills(tmp_path)
+    return [capabilities[0], LocalWorkspace(tmp_path, authority='none')]
+
+
 def _read_file_key(call: ToolCallPart) -> str | None:
     args = call.args_as_dict()
     return str(args['path']) if call.tool_name == 'read_file' else None
@@ -185,6 +256,20 @@ def _read_file_key(call: ToolCallPart) -> str | None:
 def _deduplicate_file_reads(tmp_path: Path) -> list[AbstractCapability[None]]:
     (tmp_path / 'notes.md').write_text('Sunny.\n')
     return [DeduplicateFileReads(file_key=_read_file_key), FileSystem(), LocalWorkspace(tmp_path)]
+
+
+def _pydantic_ai_docs(tmp_path: Path) -> list[AbstractCapability[None]]:
+    (tmp_path / 'docs').mkdir()
+    (tmp_path / 'docs' / 'hooks.md').write_text('# Hooks\n')
+    return [PydanticAIDocs(local_docs_path=tmp_path / 'docs', cache=False), LocalWorkspace(tmp_path)]
+
+
+def _macroscope(tmp_path: Path) -> list[AbstractCapability[None]]:
+    """`Macroscope` running a stand-in CLI that reports a finished review with no issues, on stderr as it does."""
+    command = tmp_path / 'macroscope'
+    command.write_text("#!/bin/sh\nprintf 'review_id=review\\nissue_status=completed\\n' >&2\n")
+    command.chmod(0o755)
+    return [Macroscope(command=str(command), base='main'), LocalWorkspace(tmp_path)]
 
 
 def _capability_creation(tmp_path: Path) -> list[AbstractCapability[None]]:
@@ -291,6 +376,11 @@ def _check_step_persistence(merged: StepPersistence[None]) -> None:
     assert merged.agent_name == 'second'
 
 
+def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
+    assert (merged.prompt, merged.timeout_margin) == ('second', 30.0)
+    assert merged._authority_ceiling == 'none'  # pyright: ignore[reportPrivateUsage]
+
+
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
@@ -310,6 +400,16 @@ def _check_compact_on_request(merged: CompactOnRequest[None]) -> None:
 
 def _check_prune_tool_results(merged: PruneToolResults[None]) -> None:
     assert merged.placeholder == '[second]'
+
+
+def _check_reset(merged: ResetCompaction[None]) -> None:
+    assert merged.keep_messages == 7
+
+
+def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
+    # The reset requires the `WorkLog` it points the model at to be registered on the agent.
+    work_log = WorkLog[None](InMemoryWorkLogStore())
+    return [work_log, ResetCompaction[None](work_log, max_messages=6, keep_messages=2)]
 
 
 def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
@@ -332,8 +432,24 @@ def _check_benchmark_instructions(merged: BenchmarkInstructions[None]) -> None:
     assert merged.id == 'benchmark_instructions'
 
 
-def _check_current_time(merged: CurrentTime[None]) -> None:
+def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
+    assert merged.id == 'announce_working_directory'
+
+
+def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
     assert (merged.timezone, merged.precision) == ('Asia/Tokyo', 'hour')
+
+
+def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    """The deprecated `CurrentTime`, built quietly: its own tests assert the warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        from pydantic_ai_harness.current_time import CurrentTime  # pyright: ignore[reportDeprecated]
+
+        return (
+            CurrentTime[None](timezone='Europe/Amsterdam'),  # pyright: ignore[reportDeprecated]
+            CurrentTime[None](timezone='Asia/Tokyo', precision='hour'),  # pyright: ignore[reportDeprecated]
+        )
 
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
@@ -376,6 +492,15 @@ CASES: dict[str, CapabilityCase] = {
             _check_skills,
         ),
         build=_skills,
+        calls=Calls(
+            (('list_skills', {}), ('load_skill', {'name': 'weather'})),
+            _lowered_skills,
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(22),
+                # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
+                temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
+            ),
+        ),
     ),
     'Memory': CapabilityCase(
         Narrows(
@@ -391,7 +516,17 @@ CASES: dict[str, CapabilityCase] = {
                 ('delete_memory', {'file': 'missing.md'}),
             ),
             lambda _: Memory(store=InMemoryMemoryStore()),
-            durable_steps=('memory.write_memory', 'memory.read_memory', 'memory.search_memory', 'memory.delete_memory'),
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__memory.load_snapshot',
+                    'capability__memory.write_memory',
+                    'capability__memory.read_memory',
+                    'capability__memory.search_memory',
+                    'capability__memory.delete_memory',
+                ),
+                temporal=('capability__memory__load_snapshot', *('toolset__memory__call_tool',) * 4),
+                requests=('memory.write',),
+            ),
         ),
     ),
     'ModelRouter': CapabilityCase(
@@ -428,7 +563,21 @@ CASES: dict[str, CapabilityCase] = {
                 ('add_task', {'content': 'Run the tests'}),
             ),
             lambda tmp_path: Planning(store=SqlitePlanStore(database=str(tmp_path / 'plan.db'))),
-            durable_steps=('planning.set_items', 'planning.add_item'),
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__planning.read_plan',
+                    'capability__planning.read_plan',
+                    'capability__planning.set_items',
+                    'capability__planning.read_plan',
+                    'capability__planning.read_plan',
+                    'capability__planning.read_plan',
+                    'capability__planning.add_item',
+                    'capability__planning.read_plan',
+                    'capability__planning.read_plan',
+                ),
+                requests=('plan.set_items', 'plan.add_item'),
+                # Its run fails under Temporal (`DURABLE_TEMPORAL` exempts it, #7971), so nothing is recorded there.
+            ),
         ),
     ),
     'SpendLimits': CapabilityCase(
@@ -438,12 +587,62 @@ CASES: dict[str, CapabilityCase] = {
             _check_spend_limits,
         )
     ),
+    'WrapUpAtLimits': CapabilityCase(
+        Combines(
+            'one wrap-up prompt per final request; two would each add their own',
+            lambda: (
+                WrapUpAtLimits[None](prompt='first', timeout_margin=30.0).with_authority('none'),
+                WrapUpAtLimits[None](prompt='second', timeout_margin=10.0),
+            ),
+            _check_wrap_up_at_limits,
+        ),
+    ),
     'StepPersistence': CapabilityCase(
         Combines(
             'one run identity per agent',
             lambda: (StepPersistence[None](agent_name='first'), StepPersistence[None](agent_name='second')),
             _check_step_persistence,
-        )
+        ),
+        calls=Calls(
+            ECHO,
+            with_echo(StepPersistence),
+            # Every hook that records the run is a `durable_operation` that workflow code calls.
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__step_persistence.registration_id',
+                    'capability__step_persistence.register_run',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.record_tool_effect',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.finish_tool_effect',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.save_snapshot',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.append_event',
+                    'capability__step_persistence.save_snapshot',
+                    'capability__step_persistence.append_event',
+                ),
+                temporal=(
+                    'capability__step_persistence__registration_id',
+                    'capability__step_persistence__register_run',
+                    'capability__step_persistence__append_event',
+                    'capability__step_persistence__append_event',
+                    'capability__step_persistence__append_event',
+                    'capability__step_persistence__record_tool_effect',
+                    'capability__step_persistence__append_event',
+                    'toolset__echo__call_tool',
+                    'capability__step_persistence__finish_tool_effect',
+                    'capability__step_persistence__append_event',
+                    'capability__step_persistence__save_snapshot',
+                    'capability__step_persistence__append_event',
+                    'capability__step_persistence__append_event',
+                    'capability__step_persistence__save_snapshot',
+                    'capability__step_persistence__append_event',
+                ),
+            ),
+        ),
     ),
     'RelevanceCompaction': CapabilityCase(
         Combines(
@@ -498,6 +697,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_compact_on_request,
         ),
         build=lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
+        calls=Calls(
+            (('compact_context', {}),),
+            lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
+            # Temporal refuses its per-run toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+            durable_steps=DurableSteps(dbos=('capability__compact_on_request.compact',)),
+            moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
+        ),
     ),
     'PruneToolResults': CapabilityCase(
         Combines(
@@ -514,6 +720,7 @@ CASES: dict[str, CapabilityCase] = {
                 ('prune_tool_result', {'tool_call_id': 'call_0', 'summary': 'Quiet.'}),
             ),
             lambda _: PruneToolResults(),
+            durable_steps=DurableSteps(temporal=('toolset__prune_tool_results__call_tool',) * 2),
             moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         ),
     ),
@@ -557,7 +764,11 @@ CASES: dict[str, CapabilityCase] = {
             lambda _: Advisor(
                 counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])), native=False
             ),
-            durable_steps=('advisor.consult',),
+            durable_steps=DurableSteps(
+                dbos=('capability__advisor.consult',),
+                temporal=('toolset__advisor__call_tool',),
+                requests=('advisor.model',),
+            ),
         ),
     ),
     'SSHWorkspace': CapabilityCase(
@@ -585,12 +796,19 @@ CASES: dict[str, CapabilityCase] = {
             _check_benchmark_instructions,
         )
     ),
-    'CurrentTime': CapabilityCase(
+    'AnnounceWorkingDirectory': CapabilityCase(
+        Combines(
+            'one fixed line; `Shell` and `FileSystem` each bring a copy, which must state it once',
+            lambda: (AnnounceWorkingDirectory[None](), AnnounceWorkingDirectory[None]()),
+            _check_working_directory,
+        )
+    ),
+    'AnnounceCurrentTime': CapabilityCase(
         Combines(
             'one statement of the time per id; the later configuration wins',
             lambda: (
-                CurrentTime[None](timezone='Europe/Amsterdam'),
-                CurrentTime[None](timezone='Asia/Tokyo', precision='hour'),
+                AnnounceCurrentTime[None](timezone='Europe/Amsterdam'),
+                AnnounceCurrentTime[None](timezone='Asia/Tokyo', precision='hour'),
             ),
             _check_current_time,
         )
@@ -602,8 +820,30 @@ CASES: dict[str, CapabilityCase] = {
             _check_label_cross_model_history,
         )
     ),
+    'ConvertFiles': CapabilityCase(
+        Combines(
+            'one conversion policy per agent; two would convert the same image twice',
+            _convert_files_pair,
+            _check_convert_files,
+        ),
+        requires='pillow_heif',
+        calls=Calls(
+            (('snapshot', {}),),
+            _convert_files,
+            durable_steps=DurableSteps(
+                dbos=('capability__convert_files.convert',),
+                temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
+            ),
+            model_profile=ModelProfile(
+                supported_image_media_types=frozenset({'image/jpeg', 'image/png'}), supports_image_input=True
+            ),
+        ),
+    ),
     # -- Several of these is the normal case, so they stay anonymous. --
-    'RepairToolArguments': CapabilityCase(Anonymous('repairing valid arguments again is a no-op')),
+    'RepairToolArguments': CapabilityCase(
+        Anonymous('repairing valid arguments again is a no-op'),
+        calls=Calls(ECHO, with_echo(RepairToolArguments), durable_steps=ECHO_STEPS),
+    ),
     'ServingModelRecorder': CapabilityCase(Anonymous('one per sub-agent run, added by the delegating toolset')),
     '_Skill': CapabilityCase(
         Anonymous('one per skill, with the skill name as its id; `Skills` rejects two with one name')
@@ -632,6 +872,13 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
+    'CurrentTime': CapabilityCase(
+        Combines(
+            'deprecated alias of `AnnounceCurrentTime`, and combines the same way',
+            _old_current_times,
+            _check_current_time,
+        )
+    ),
     'DockerSandbox': CapabilityCase(Anonymous('deprecated alias of `DockerContainer`, and combines the same way')),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
@@ -685,6 +932,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_file', {'path': 'notes.md'}), ('read_file', {'path': 'notes.md'})),
             _deduplicate_file_reads,
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(8),
+                temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
+            ),
             moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         ),
     ),
@@ -707,12 +958,22 @@ CASES: dict[str, CapabilityCase] = {
     'PromptInjectionDefender': CapabilityCase(
         Anonymous('one per `tool_filter`; several scopes compose'),
         requires='stackone_defender',
+        # It declares durable operations and no default id, so a durable agent needs one given.
+        calls=Calls(
+            ECHO,
+            with_echo(lambda: pydantic_ai_harness.PromptInjectionDefender(id='prompt_injection_defender')),
+            durable_steps=ECHO_STEPS,
+        ),
     ),
     'StreamGuardrail': CapabilityCase(
         Anonymous('several guards is the design'),
         build=lambda _: StreamGuardrail(guard=lambda part: True),
     ),
-    'ToolGuardrail': CapabilityCase(Anonymous('several guards is the design')),
+    'ToolGuardrail': CapabilityCase(
+        Anonymous('several guards is the design'),
+        # It declares durable operations and no default id, so a durable agent needs one given.
+        calls=Calls(ECHO, with_echo(lambda: ToolGuardrail(id='tool_guardrail')), durable_steps=ECHO_STEPS),
+    ),
     'ToolCallJudge': CapabilityCase(
         Anonymous('one per risk question; stacked judges must all allow a call'),
         build=lambda _: ToolCallJudge(TestModel(), question='Is this call safe?'),
@@ -736,6 +997,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(LogfireMCP),
+        calls=_hosted_calls(LogfireMCP, 'logfire_search', 'logfire-mcp'),
     ),
     'RepoContext': CapabilityCase(Anonymous('one per workspace root'), build=_repo_context),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
@@ -743,6 +1005,19 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
+    'ResetCompaction': CapabilityCase(
+        Combines(
+            'two would each clear the history, the second clearing what the first just kept',
+            lambda: (
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=3),
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=7),
+            ),
+            _check_reset,
+            # The reset requires the `WorkLog` it names to be registered beside it.
+            companions=lambda reset: [reset.work_log] if isinstance(reset, ResetCompaction) else [],
+        ),
+        build=_reset_compaction,
+    ),
     'SlidingWindowCompaction': CapabilityCase(
         Anonymous('composes as a tier under `TieredCompaction`'),
         build=lambda _: SlidingWindowCompaction(max_messages=6, keep_messages=2),
@@ -754,6 +1029,11 @@ CASES: dict[str, CapabilityCase] = {
     'StackOne': CapabilityCase(
         Anonymous('one per linked account, and `account_id` is what names it'),
         build=lambda _: StackOne('account', client=hosted_server()),
+        calls=Calls(
+            (('search', {}),),
+            lambda _: StackOne('account', client=hosted_server()),
+            durable_steps=_mcp_steps('stackone-account', instructions=False),
+        ),
     ),
     'TieredCompaction': CapabilityCase(
         Anonymous('drives other strategies; one per tier list'),
@@ -772,10 +1052,12 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('only hooks; several detectors with their own thresholds and actions compose')
     ),
     'ReportToolErrors': CapabilityCase(
-        Anonymous('a wrapper toolset; the innermost (last listed) formats the error and outer ones see a ToolFailed')
+        Anonymous('a wrapper toolset; the innermost (last listed) formats the error and outer ones see a ToolFailed'),
+        calls=Calls(ECHO, with_echo(ReportToolErrors), durable_steps=ECHO_STEPS),
     ),
     'ToolBudgets': CapabilityCase(
-        Anonymous('only a hook; each counts the calls it lets run, so stacked budgets all apply')
+        Anonymous('only a hook; each counts the calls it lets run, so stacked budgets all apply'),
+        calls=Calls(ECHO, with_echo(ToolBudgets), durable_steps=ECHO_STEPS),
     ),
     'RefineOutput': CapabilityCase(
         Anonymous('only a hook; each counts its own rounds and adds its instructions to a round')
@@ -788,9 +1070,6 @@ CASES: dict[str, CapabilityCase] = {
             Shell(denied_commands=[]),
             LocalWorkspace(tmp_path),
         ],
-    ),
-    'WrapUpAtLimits': CapabilityCase(
-        Anonymous('only hooks; several on one agent each add their prompt to the final request')
     ),
     'RenderWorkflows': CapabilityCase(
         Rejected('Only one durability capability can be attached to an agent.'),
@@ -826,6 +1105,11 @@ CASES: dict[str, CapabilityCase] = {
                 ('read_file', {'path': 'notes.md'}),
             ),
             _workspace(FileSystem),
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(17),
+                # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
+                temporal=(*('capability__workspace__call',) * 14, 'toolset__file_system__call_tool'),
+            ),
         ),
     ),
     'Goal': CapabilityCase(
@@ -858,6 +1142,13 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(default_timeout=10.0), cls(default_timeout=20.0)),
         ),
         build=_workspace(Shell),
+        calls=Calls(
+            (('run_command', {'command': 'echo hi'}),),
+            _workspace(Shell),
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(2), temporal=('capability__workspace__call', 'toolset__shell__call_tool')
+            ),
+        ),
     ),
     'CapabilityCreation': CapabilityCase(
         Narrows(
@@ -872,14 +1163,59 @@ CASES: dict[str, CapabilityCase] = {
                 ('disable_authored_capability', {'name': 'marker'}),
             ),
             _capability_creation,
-            durable_steps=('capability_creation.write', 'capability_creation.list_all', 'capability_creation.disable'),
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__workspace.call',
+                    'capability__capability_creation.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__capability_creation.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__capability_creation.write',
+                    'capability__capability_creation.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__capability_creation.list_all',
+                    'capability__capability_creation.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__capability_creation.disable',
+                ),
+                # Its tools resolve the store directory and check it through the workspace in workflow code first.
+                temporal=(
+                    'capability__workspace__call',
+                    'capability__capability_creation__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'capability__capability_creation__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'toolset__capability_creation__call_tool',
+                    'capability__capability_creation__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'toolset__capability_creation__call_tool',
+                    'capability__capability_creation__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'toolset__capability_creation__call_tool',
+                ),
+                requests=('store.write', 'store.list_all', 'store.disable'),
+            ),
         ),
     ),
     'PydanticAIDocs': CapabilityCase(
         Narrows(
             'one `read_pyai_docs` tool per id; two that differ need their own ids and PrefixTools',
             lambda cls: (cls(), cls(cache=False)),
-        )
+        ),
+        calls=Calls(
+            (('read_pyai_docs', {'topic': 'hooks'}),),
+            _pydantic_ai_docs,
+            # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+            durable_steps=DurableSteps(dbos=_workspace_steps(2)),
+        ),
     ),
     'Notion': CapabilityCase(
         Narrows(
@@ -887,6 +1223,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(Notion),
+        calls=_hosted_calls(Notion, 'search', 'notion'),
     ),
     'PyaiDocs': CapabilityCase(
         Narrows(
@@ -900,6 +1237,13 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(timeout=10.0), cls(timeout=20.0)),
         ),
         build=_workspace(Macroscope),
+        calls=Calls(
+            (('run_macroscope_review', {}),),
+            _macroscope,
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(2), temporal=('capability__workspace__call', 'toolset__macroscope__call_tool')
+            ),
+        ),
     ),
     'LocalStack': CapabilityCase(
         Narrows(
@@ -909,7 +1253,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('aws_cli', {'command': 's3 ls'}),),
             lambda tmp_path: LocalStack(aws_cli_path=counting_aws_cli(tmp_path), include_instructions=False),
-            durable_steps=('localstack.aws_cli',),
+            durable_steps=DurableSteps(
+                dbos=('capability__localstack.aws_cli',),
+                temporal=('toolset__localstack__call_tool',),
+                requests=('aws_cli',),
+            ),
         ),
     ),
     'Linear': CapabilityCase(
@@ -918,6 +1266,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(Linear),
+        calls=_hosted_calls(Linear, 'linear_search', 'linear'),
     ),
     'Ordinal': CapabilityCase(
         Narrows(
@@ -925,6 +1274,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(Ordinal),
+        calls=_hosted_calls(Ordinal, 'search', 'ordinal'),
     ),
     'Grain': CapabilityCase(
         Narrows(
@@ -932,6 +1282,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(Grain),
+        calls=_hosted_calls(Grain, 'grain_search', 'grain'),
     ),
     'DayAI': CapabilityCase(
         Narrows(
@@ -939,6 +1290,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(DayAI),
+        calls=_hosted_calls(DayAI, 'day_ai_search', 'day_ai'),
     ),
     'PostHog': CapabilityCase(
         Narrows(
@@ -946,6 +1298,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(PostHog),
+        calls=_hosted_calls(PostHog, 'posthog_search', 'posthog'),
     ),
     'Pylon': CapabilityCase(
         Narrows(
@@ -953,6 +1306,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(Pylon),
+        calls=_hosted_calls(Pylon, 'pylon_search', 'pylon'),
     ),
     'CodeMode': CapabilityCase(
         Narrows(
@@ -970,7 +1324,14 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), _browser_use),
+        # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it). Only the browser-use CI job installs
+        # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
+        calls=Calls(
+            (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
+            _browser_use,
+            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
+            durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+        ),
     ),
     'SmartSearch': CapabilityCase(
         Narrows(
@@ -979,7 +1340,13 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=_workspace(lambda: SmartSearch(model=TestModel())),
         calls=Calls(
-            (('smart_search', {'query': 'parse the config'}),), _smart_search, durable_steps=('smart_search.judge',)
+            (('smart_search', {'query': 'parse the config'}),),
+            _smart_search,
+            durable_steps=DurableSteps(
+                dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
+                temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
+                requests=('smart_search.judge',),
+            ),
         ),
     ),
     'PlaywrightBrowser': CapabilityCase(
@@ -997,6 +1364,27 @@ CASES: dict[str, CapabilityCase] = {
         build=Unbuildable('Launches Chrome when a run starts, which the offline suites have no binary for.'),
         requires='websockets',
     ),
+    'WorkLog': CapabilityCase(
+        Narrows(
+            'one log per id under fixed tool names, and its store decides where raw tool results are kept',
+            lambda cls: (cls(InMemoryWorkLogStore()), cls(InMemoryWorkLogStore(), record_thinking=True)),
+        ),
+        build=lambda _: WorkLog[None](InMemoryWorkLogStore()),
+        calls=Calls(
+            (
+                ('search_work_log', {'query': 'tabs'}),
+                # An unknown entry asks the model to retry, which the operation records as data.
+                ('read_work_log', {'seq': 1}),
+            ),
+            lambda _: WorkLog[None](InMemoryWorkLogStore()),
+            # The answer's text is recorded after the last request, from workflow code.
+            durable_steps=DurableSteps(
+                dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
+                temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
+                requests=('work_log.read.1', 'work_log.read.2'),
+            ),
+        ),
+    ),
     'ConversationSearch': CapabilityCase(
         Narrows(
             'one `search_conversation_history` tool per id, and its source and scope bound what it can read',
@@ -1011,7 +1399,11 @@ CASES: dict[str, CapabilityCase] = {
             lambda _: ConversationSearch(
                 SnapshotHistorySource(InMemoryStepStore()), scope='all', add_instructions=False
             ),
-            durable_steps=('conversation_search.search',),
+            durable_steps=DurableSteps(
+                dbos=('capability__conversation_search.search',),
+                temporal=('toolset__conversation-search__call_tool',),
+                requests=('history.list_runs',),
+            ),
         ),
     ),
     'ExaAgent': CapabilityCase(
@@ -1024,7 +1416,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('exa_agent', {'query': 'q'}),),
             lambda _: pydantic_ai_harness.ExaAgent(runs=ExaAgentRuns()),
-            durable_steps=('exa_agent.create_run', 'exa_agent.resolve_run'),
+            durable_steps=DurableSteps(
+                dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
+                temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
+                requests=('exa_agent.create', 'exa_agent.poll'),
+            ),
         ),
     ),
     'Pixeltable': CapabilityCase(
@@ -1049,7 +1445,15 @@ CASES: dict[str, CapabilityCase] = {
                 ('deep_search', {'question': 'q'}),
             ),
             lambda _: pydantic_ai_harness.ExaSearch(client=ExaClient(), include_deep_search=True),
-            durable_steps=('exa_search.web_search', 'exa_search.get_page', 'exa_search.deep_search'),
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__exa_search.web_search',
+                    'capability__exa_search.get_page',
+                    'capability__exa_search.deep_search',
+                ),
+                temporal=('toolset__exa_search__call_tool',) * 3,
+                requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),
+            ),
         ),
     ),
     'GitHub': CapabilityCase(
@@ -1058,6 +1462,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(GitHub),
+        calls=_hosted_calls(GitHub, 'github_search', 'github'),
     ),
     'YouResearch': CapabilityCase(
         Narrows(
@@ -1069,7 +1474,15 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('answer', {'query': 'q'}), ('research', {'input': 'q'}), ('finance_research', {'input': 'q'})),
             lambda _: pydantic_ai_harness.YouResearch(client=YouClient()),
-            durable_steps=('you_research.answer', 'you_research.research', 'you_research.finance_research'),
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__you_research.answer',
+                    'capability__you_research.research',
+                    'capability__you_research.finance_research',
+                ),
+                temporal=('toolset__you_research__call_tool',) * 3,
+                requests=('you.answer', 'you.research', 'you.finance_research'),
+            ),
         ),
     ),
     'YouSearch': CapabilityCase(
@@ -1082,7 +1495,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
             lambda _: pydantic_ai_harness.YouSearch(client=YouClient()),
-            durable_steps=('you_search.web_search', 'you_search.get_page'),
+            durable_steps=DurableSteps(
+                dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
+                temporal=('toolset__you_search__call_tool',) * 2,
+                requests=('you.search', 'you.contents'),
+            ),
         ),
     ),
     'KeenableSearch': CapabilityCase(
@@ -1093,7 +1510,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
             lambda _: KeenableSearch(client=KeenableClient()),
-            durable_steps=('keenable_search.web_search', 'keenable_search.get_page'),
+            durable_steps=DurableSteps(
+                dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
+                temporal=('toolset__keenable_search__call_tool',) * 2,
+                requests=('keenable.search', 'keenable.fetch'),
+            ),
         ),
     ),
     'Slack': CapabilityCase(
@@ -1102,6 +1523,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(auth='first-key'), cls(auth='second-key')),
         ),
         build=_hosted(Slack),
+        calls=_hosted_calls(Slack, 'search', 'slack'),
     ),
 }
 """Every Pydantic AI Harness capability, public or not, keyed by class name."""

@@ -41,6 +41,9 @@ from pydantic_ai_pax.runtime.live_registry import (
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_plugin_flag import PROBE
 
 
 class Recorder(Plugin):
@@ -75,7 +78,7 @@ class _Output(io.StringIO):
         self.ready = anyio.Event()
 
     def write(self, s: str) -> int:
-        if 'Press Ctrl-C to quit.' in s:
+        if 'Press Ctrl+C to quit.' in s:
             self.ready.set()
         return super().write(s)
 
@@ -580,6 +583,8 @@ async def test_each_session_works_in_its_own_folder(tmp_path: Path) -> None:
     for name in ('alpha', 'beta'):
         (fleet.folder(name) / 'AGENTS.md').write_text(f'Rules of {name}.')
         fleet.agents[name] = reader(name)
+    # Only a folder you trust has its `AGENTS.md` in the instructions; an untrusted one's is named, for the file tools.
+    WorkspaceTrust.saved(fleet.process.store, fleet.folder('alpha')).decide(fleet.process.store, trusted=True)
     launched_in = Path.cwd()
     with anyio.fail_after(20):
         async with fleet.live.serving():
@@ -589,7 +594,8 @@ async def test_each_session_works_in_its_own_folder(tmp_path: Path) -> None:
             await until(fleet.live, lambda: len(seen) == 2 and all(fleet.runtimes[s.id].idle for s in sessions))
             assert Path.cwd() == launched_in
     assert 'Rules of alpha.' in seen['alpha'] and 'Rules of beta.' not in seen['alpha']
-    assert 'Rules of beta.' in seen['beta'] and 'Rules of alpha.' not in seen['beta']
+    assert 'Rules of beta.' not in seen['beta'] and 'Rules of alpha.' not in seen['beta']
+    assert 'The working directory has an instruction file that is not loaded here' in seen['beta']
     assert Path.cwd() == launched_in
 
 
@@ -890,3 +896,43 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             assert Path.cwd() == launch
             group.cancel_scope.cancel()
     assert Path.cwd() == launch
+
+
+async def test_run_web_loads_launched_plugins_in_every_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax --web -x NAME` loads `NAME` in the sessions the browser opens too, and saves it as disabled as it was."""
+    opened: list[str] = []
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
+    monkeypatch.setattr(web_module, 'STOCK_PLUGINS', [*web_module.STOCK_PLUGINS, PROBE])
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[None, object]] = []
+    build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
+
+    def recorded(**kwargs: object) -> SessionRuntime[None, object]:
+        shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
+        shells.append(shell)
+        return shell
+
+    monkeypatch.setattr(web_module, '_web_session', recorded)
+    store = SettingsStore(tmp_path / 'config.db')
+    output = _Output()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=lambda project: Settings(model='test'),
+                    store=store,
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    token='secret',
+                    port=0,
+                    launch_plugins=['probe'],
+                )
+            )
+            await output.ready.wait()
+            await shells[0].process.live.new()
+            assert [
+                [entry.name for entry in shell.loader.entries() if entry.name == 'probe' and entry.loaded is not None]
+                for shell in shells
+            ] == [['probe'], ['probe']]
+            group.cancel_scope.cancel()
+    assert [plugin.enabled for plugin in store.plugins() if plugin.id == 'probe'] == [False]

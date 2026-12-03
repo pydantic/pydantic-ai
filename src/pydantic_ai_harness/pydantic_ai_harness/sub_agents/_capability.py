@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,7 +23,11 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
     RUN_OWNER,
@@ -111,6 +115,22 @@ def _durably_unsupported(capability: SubAgents[Any], spec: DurabilityEngineSpec)
     return [name for name, is_set in found.items() if is_set]
 
 
+@positional_args_deprecated(
+    'agents',
+    'models',
+    'agent_folders',
+    'agent_overrides',
+    'tool_resolver',
+    'forward_usage',
+    'inherit_tools',
+    'shared_capabilities',
+    'event_stream_handler',
+    'tool_name',
+    'tool_retries',
+    'contain_errors',
+    'include_self',
+    'max_depth',
+)
 @dataclass
 class SubAgents(AbstractCapability[AgentDepsT]):
     """Let an agent delegate self-contained tasks to named sub-agents.
@@ -144,6 +164,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     per-delegate run controls. See `SubAgent`. These take precedence over any
     disk-loaded agents of the same name."""
 
+    _: KW_ONLY
     models: Mapping[str, Model | KnownModelName | str | ModelOption] = field(
         default_factory=dict[str, 'Model | KnownModelName | str | ModelOption']
     )
@@ -168,7 +189,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """Where to load Markdown and standalone Codex TOML definitions from, in addition to `agents`.
     Off by default: only `agents` are exposed unless this is set. Every folder is
     read at the start of each run through the run's workspace (`ctx.workspace`),
-    or through `workspace` when set.
+    or through `workspace` when set. A definition file below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of] in that workspace is skipped with a warning.
 
     - a folder-name `str` (`'agents'` is the conventional layout): load
       from `.agents/<name>/`, `.claude/<name>/`, and `.codex/<name>/` under the workspace's working
@@ -218,9 +240,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     tool_name: str = 'delegate_task'
     """Name of the delegate tool exposed to the model."""
 
-    # Keyword-only on the field rather than through a `KW_ONLY` marker: a marker applies to every
-    # field after it, which would take `tool_retries` and `contain_errors` off the positional
-    # contract they already have.
     id: str | None = field(default='sub_agents', kw_only=True)
     """Fixed, since an agent exposes a single delegate tool. Durable execution requires one.
 
@@ -259,8 +278,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     Return the child's `Workspace`; the caller owns
     its resources, including keeping it alive for background tasks. Omission keeps the parent workspace.
     The callback validates paths and decides which delegates and backends may change directory.
-    Parent and delegate read-only restrictions still apply. Tools that bypass the workspace API need
-    their own restrictions. Remote and durable delegations cannot request another directory.
+    Parent and delegate read-only restrictions still apply, and the child's workspace gets the lowest
+    authority the parent gives anything in or above its directory: `'none'` for a directory outside the parent's
+    working directory, unless one of the parent's `path_authority` entries contains it. Tools that bypass the
+    workspace API need their own restrictions. Remote and durable delegations cannot request another directory.
     Resuming a task keeps its saved directory; the resolver is called again for that directory.
     This does not change where `agent_folders` are discovered (see `workspace`)."""
 
@@ -388,7 +409,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'explicit sub-agents, use `include_self=True` to delegate to a fresh run of the agent with all '
                 'of its tools and capabilities, or use `tool_resolver` to give disk-loaded agents tools.',
                 category=HarnessDeprecationWarning,
-                stacklevel=3,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
@@ -535,9 +556,16 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             if isinstance(folders, str) and str(home) != await workspace.working_dir():
                 # Earlier releases also read the home folder, which the run's workspace does not reach.
                 await self._warn_host_folder_ignored(folders, [home])
-        definitions = await load_definitions(
+        definitions, lowered = await load_definitions(
             workspace, folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders]
         )
+        if lowered:
+            warnings.warn(
+                f"`SubAgents` did not load the agent definitions {lowered!r}: they're below `'operator'` authority "
+                "in their workspace, and a definition becomes a delegate's instructions. Define the delegates in "
+                'code, or pass `SubAgents(workspace=...)` to read the folders from a workspace the operator controls.',
+                stacklevel=2,
+            )
         if not definitions:
             return
         self._build_roster(self._disk_agents(definitions))

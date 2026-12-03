@@ -26,7 +26,8 @@ from tests.pax.key_surfaces import KEY_SURFACES, Site
 
 @pytest.mark.parametrize('name', theme.names())
 @pytest.mark.parametrize('width', [46, 86])
-def test_conversation_preview_uses_candidate_colours(name: str, width: int) -> None:
+def test_conversation_preview_uses_candidate_colours(name: str, width: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
     console = Console()
     with theme.use(lambda: 'tokyo_night'):
         rendered = theme_preview(name, width=width)
@@ -52,6 +53,7 @@ def test_conversation_preview_uses_candidate_colours(name: str, width: int) -> N
     assert header.bgcolor == (Color.parse(palette.bg) if palette is not None else None)
     with theme.use(lambda: name):
         keyword = theme.syntax_theme().get_style_for_token(Keyword).color
+        tint = theme.prompt_background()
     assert text.get_style_at_offset(console, text.plain.index('return')).color == (
         keyword if palette is not None else Color.parse('color(4)')
     )
@@ -61,6 +63,11 @@ def test_conversation_preview_uses_candidate_colours(name: str, width: int) -> N
     assert text.get_style_at_offset(console, text.plain.index('Summarize')).color == (
         Color.parse(palette.fg) if palette is not None else None
     )
+    # The sample prompt has the palette's prompt tint, as the transcript does; `default` has none without a reported background.
+    assert text.get_style_at_offset(console, text.plain.index('Summarize')).bgcolor == (
+        Color.parse(tint) if tint is not None else None
+    )
+    assert (tint is None) == (palette is None)
 
 
 @pytest.mark.parametrize('name', theme.names())
@@ -355,3 +362,69 @@ async def test_every_registered_menu_reads_on_a_light_background(
     assert painted, 'the menu painted no colour: check that its case paints on `sys.stdout`'
     logo = theme.LOGO.removeprefix('bold ') if site in SHOWS_LOGO else None
     assert {(fg, bg) for fg, bg in painted if fg != logo and _contrast(fg, bg or background) < 4.5} == set()
+
+
+def test_default_preview_over_a_light_palette_paints_the_reported_dark_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browsing `/theme` on a reported dark terminal with a light palette previews `default` on its own background."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'github_light', background='#000000', reported=True):
+        preview = theme_preview('default', width=60)
+    painted = _hex_colours(preview)
+    assert {bg for _, bg in painted} == {'#000000', '#1F1F1F'}
+    text, console = Text.from_ansi(preview), Console()
+    prompt = text.get_style_at_offset(console, text.plain.index('Summarize'))
+    assert prompt.color == Color.parse('#FFFFFF')
+    assert prompt.bgcolor == Color.parse('#1F1F1F')
+    body = text.get_style_at_offset(console, text.plain.index('Adds'))
+    assert body.color == Color.parse('#FFFFFF')
+    assert body.bgcolor == Color.parse('#000000')
+
+
+@pytest.mark.parametrize(
+    ('background', 'tint'),
+    [('#000000', '#1F1F1F'), ('#1E1E2E', '#393947'), ('#FFFFFF', '#F5F5F5'), ('#FDF6E3', '#F3ECDA')],
+    ids=['black', 'dark', 'white', 'cream'],
+)
+def test_the_default_theme_tints_prompts_from_the_reported_background(
+    background: str, tint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Towards white on a dark terminal, a little towards black on a light one."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'default', background=background, reported=True):
+        assert theme.prompt_background() == tint
+
+
+@pytest.mark.parametrize(('colorterm', 'reported'), [('truecolor', False), ('', True)], ids=['guessed', 'no-truecolor'])
+def test_the_default_theme_keeps_bold_prompts_without_a_reported_truecolor_background(
+    colorterm: str, reported: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `COLORFGBG` guess, an unanswering terminal, and 256 colours (where a tint is rarely grey) all keep bold only."""
+    monkeypatch.setenv('COLORTERM', colorterm)
+    with theme.use(lambda: 'default', background='#FFFFFF', reported=reported):
+        assert theme.prompt_background() is None
+    with theme.use(lambda: 'default'):
+        assert theme.prompt_background() is None
+
+
+def test_nested_unreported_background_clears_outer_reported_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A nested scope with a guessed background resets both light and reported background together."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'default', background='#000000', reported=True):
+        assert theme.reported_background() == '#000000'
+        with theme.use(lambda: 'default', background='#FFFFFF'):
+            assert theme.light_background() == '#FFFFFF'
+            assert theme.reported_background() is None
+            assert theme.prompt_background() is None
+        assert theme.light_background() is None
+        assert theme.reported_background() == '#000000'
+
+
+def test_an_explicit_palette_keeps_its_own_prompt_tint_on_any_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's `/theme` choice wins over the terminal's background."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'tokyo_night'):
+        chosen = theme.prompt_background()
+    with theme.use(lambda: 'tokyo_night', background='#FFFFFF', reported=True):
+        assert theme.prompt_background() == chosen

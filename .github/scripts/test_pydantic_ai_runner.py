@@ -639,21 +639,20 @@ def test_read_file_offset_and_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
     f = tmp_path / 'n.txt'
     f.write_text('l1\nl2\nl3\nl4\n', encoding='utf-8')
-    # Claude's 1-based offset=2 maps to the harness 0-based offset; limit=2.
+    # Claude's 1-based offset=2 is the harness's offset=2; limit=2.
     out = asyncio.run(pkg.read_file(_ctx(), str(f), offset=2, limit=2))
     assert 'l2' in out and 'l3' in out
     assert 'l1' not in out and 'l4' not in out
 
 
 def test_read_continuation_hint_uses_one_based_offset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # The harness's truncation hint carries its own 0-based offset; this tool's
-    # `offset` is 1-based, so the hint must be bumped by one. Otherwise a model
-    # that follows the hint literally re-reads the last line of the prior chunk.
+    # The harness's truncation hint names the next 1-based line, which this tool's
+    # `offset` takes as is; following it must not re-read the last line of the prior chunk.
     monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
     f = tmp_path / 'big.txt'
     f.write_text('\n'.join(f'L{i}' for i in range(1, 4)) + '\n', encoding='utf-8')  # L1..L3
     first = asyncio.run(pkg.read_file(_ctx(), str(f), limit=2))  # reads L1,L2 + a continuation hint
-    assert 'Use offset=3 to continue reading.' in first  # harness emits 2 (0-based); bumped to 3
+    assert 'Use offset=3 to continue reading.' in first
     assert 'Use offset=2 to continue reading.' not in first
     # Following the (1-based) hint continues at L3 with no duplicated boundary line.
     nxt = asyncio.run(pkg.read_file(_ctx(), str(f), offset=3, limit=2))
@@ -719,19 +718,6 @@ def test_read_large_chunk_keeps_accurate_continuation_offset(tmp_path: Path, mon
     # Following the offset continues exactly at line nxt.
     cont = asyncio.run(pkg.read_file(_ctx(), str(f), offset=nxt))
     assert f'{nxt:06d}x' in cont
-
-
-def test_read_does_not_rewrite_hint_text_in_file_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # The offset bump must target only the harness's own continuation hint, not file
-    # content -- even a line reproducing the *full* hint verbatim. The harness writes
-    # the real hint at column 0; content lines are line-number-prefixed, so anchoring
-    # to `^` leaves the content untouched.
-    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
-    f = tmp_path / 'doc.txt'
-    f.write_text('... (4 more lines. Use offset=7 to continue reading.)\n', encoding='utf-8')
-    out = asyncio.run(pkg.read_file(_ctx(), str(f)))  # short file: not truncated, no real hint added
-    assert 'Use offset=7 to continue reading.' in out  # content preserved verbatim
-    assert 'Use offset=8' not in out
 
 
 def test_edit_file_replace_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -3393,8 +3379,9 @@ def test_a_subagents_own_timeout_error_is_not_marked_as_timed_out(
             )
         )
     assert rc == 0
+    # pydantic-ai records the delegate's failed stream on its request span, with no `timeout` mark.
     assert _span_outcomes(agent_spans) == [
-        ('chat', 'UNSET', None),
+        ('chat', 'ERROR', None),
         ('chat', 'UNSET', None),
         ('chat', 'UNSET', None),
         ('execute_tool', 'UNSET', None),
@@ -3448,7 +3435,10 @@ def test_run_timeout_marks_the_spans_it_cuts_off(
 
 
 def test_a_failed_stream_is_not_marked_as_timed_out(agent_spans: InMemorySpanExporter):
-    """pydantic-ai cancels a request whose stream failed, under a run cap that has not expired."""
+    """pydantic-ai cancels a request whose stream failed, under a run cap that has not expired.
+
+    It records the stream's error on the request span itself, which the shim leaves without a `timeout` mark.
+    """
 
     async def _stream(_messages: list[ModelMessage], _info: AgentInfo):
         yield 'partial'
@@ -3461,7 +3451,7 @@ def test_a_failed_stream_is_not_marked_as_timed_out(agent_spans: InMemorySpanExp
             )
         )
     assert rc == 1
-    assert _span_outcomes(agent_spans) == [('chat', 'UNSET', None), ('invoke_agent', 'ERROR', None)]
+    assert _span_outcomes(agent_spans) == [('chat', 'ERROR', None), ('invoke_agent', 'ERROR', None)]
 
 
 def test_run_with_timeout_emits_error_on_global_timeout(monkeypatch: pytest.MonkeyPatch):

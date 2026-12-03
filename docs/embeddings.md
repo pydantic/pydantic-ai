@@ -155,6 +155,13 @@ Use [Pydantic Evals](evals.md) to track retrieval quality across a dataset of re
 
 ## Providers
 
+### Cloudflare Workers AI
+
+Use [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel]
+or the `cloudflare:` prefix through `Embedder`. The adapter uses Cloudflare's OpenAI-compatible
+embedding endpoint. See [Cloudflare](models/cloudflare.md#embeddings) for account authentication
+and model selection.
+
 ### OpenAI
 
 [`OpenAIEmbeddingModel`][pydantic_ai.embeddings.openai.OpenAIEmbeddingModel] works with OpenAI's embeddings API and any [OpenAI-compatible provider](models/overview.md#openai-compatible-providers).
@@ -620,7 +627,7 @@ embedder = Embedder(
 
 #### Concurrency Settings
 
-Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. By default, these requests run concurrently with a maximum of 5 parallel requests.
+Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. Cohere models accept up to 96 texts per request, so a longer input is split into requests of 96 texts. The embeddings are returned in input order, and a split call has no [`provider_response_id`][pydantic_ai.embeddings.EmbeddingResult.provider_response_id]. By default, Titan and Nova requests, and the requests of a split Cohere call, run concurrently with a maximum of 5 parallel requests. Each request runs in an AnyIO worker thread, from the pool that [Bedrock chat requests share](models/bedrock.md#concurrent-requests), which allows 40 at a time per event loop by default.
 
 You can adjust this with the `bedrock_max_concurrency` setting:
 
