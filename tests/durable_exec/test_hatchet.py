@@ -1200,19 +1200,26 @@ async def _durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1
     return await anyio.to_thread.run_sync(list_entries)
 
 
+async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
+    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `_durable_event_log` can find it.
+
+    `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
+    through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
+    ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
+    status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
+    finalize the run, the stream ends at once on their status.
+    """
+    async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
+        pass
+
+
 async def test_replayed_durable_task_reuses_child_results(app: App):
     """A durable task reset to after its child tasks replays their results instead of running them again.
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
     ref = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'), wait_for_result=False)
-    # `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
-    # through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
-    # ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
-    # status. Open it now, while the run still has its child tasks to go: opened after the core tables finalize the
-    # run, it ends at once on their status.
-    async for _ in RunEventListener(app.hatchet.runs.client_config, workflow_run_id=ref.workflow_run_id):
-        pass
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
 
@@ -1820,6 +1827,7 @@ async def test_tools_of_capability_without_id_replay(app: App):
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await _finished_in_olap(app.hatchet, ref.workflow_run_id)
         first = await ref.aio_result()
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
