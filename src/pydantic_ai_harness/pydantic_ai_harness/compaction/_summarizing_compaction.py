@@ -10,8 +10,11 @@ from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import cache
 from string import Formatter
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypeGuard, cast
+
+from pydantic import ConfigDict, TypeAdapter, with_config
 
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
@@ -1192,35 +1195,43 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         )
 
 
+@with_config(ConfigDict(arbitrary_types_allowed=True))
+class _InheritedSummarySettings(ModelSettings, total=False):
+    """`ModelSettings` extended with the allowlisted provider-specific keys for `model=None` summaries."""
+
+    # Storage opt-outs, retention limits, and provider data-handling policy.
+    openai_store: object
+    openai_prompt_cache_retention: object
+    xai_store_messages: object
+    openrouter_provider: object
+    # User/safety identifiers, moderation, and audit metadata/labels.
+    openai_user: object
+    openai_safety_identifier: object
+    openai_moderation: object
+    xai_user: object
+    anthropic_metadata: object
+    google_labels: object
+    bedrock_request_metadata: object
+    # Data residency, safety settings, guardrails, and regional routing.
+    anthropic_inference_geo: object
+    bedrock_guardrail_config: object
+    bedrock_inference_profile: object
+    google_safety_settings: object
+    google_model_armor_config: object
+    google_interactions_safety_settings: object
+
+
 # Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
 # attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
 # reasoning, tool, and server-side conversation settings stay scoped to the outer run.
-_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
-    {
-        # Storage opt-outs, retention limits, and provider data-handling policy.
-        'openai_store',
-        'openai_prompt_cache_retention',
-        'xai_store_messages',
-        'openrouter_provider',
-        # User/safety identifiers, moderation, and audit metadata/labels.
-        'openai_user',
-        'openai_safety_identifier',
-        'openai_moderation',
-        'xai_user',
-        'anthropic_metadata',
-        'google_labels',
-        'bedrock_request_metadata',
-        # Data residency, safety settings, guardrails, and regional routing.
-        'anthropic_inference_geo',
-        'bedrock_guardrail_config',
-        'bedrock_inference_profile',
-        'google_safety_settings',
-        'google_model_armor_config',
-        'google_interactions_safety_settings',
-        # Tenant, routing, and gateway governance headers.
-        'extra_headers',
-    }
-)
+_INHERITED_SUMMARY_SETTINGS: frozenset[str] = (
+    _InheritedSummarySettings.__optional_keys__ - ModelSettings.__optional_keys__
+) | {'extra_headers'}
+
+
+@cache
+def _inherited_summary_settings_adapter() -> TypeAdapter[_InheritedSummarySettings]:
+    return TypeAdapter(_InheritedSummarySettings)
 
 
 def _unwrap_model(model: AbstractModel) -> AbstractModel:
@@ -1271,7 +1282,7 @@ async def write_summary(
     ctx: RunContext[AgentDepsT],
     *,
     previous_summary: str | None = None,
-    inherited_settings: Mapping[str, Any] | None = None,
+    inherited_settings: Mapping[str, object] | None = None,
 ) -> WrittenSummary:
     """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
 
@@ -1306,7 +1317,9 @@ async def write_summary(
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
     if summarizer.model is None and inherited_settings:
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
-            ctx.model, ModelSettings(**inherited_settings), summarizer.model_settings
+            ctx.model,
+            _inherited_summary_settings_adapter().validate_python(inherited_settings),
+            summarizer.model_settings,
         )
     else:
         model_settings = summarizer.model_settings
