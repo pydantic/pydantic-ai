@@ -340,5 +340,8 @@ async def test_keyed_clients_are_reused_and_evicted(
     gc.collect()
     a, b, c = (ref() for ref in clients.built)
     assert b is None
-    assert a is not None and a.chat._stub.client_metadata == ((CONV_ID, 'a'),)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    assert a is not None
+    stub = a.chat._stub  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(stub, RecordingStub)
+    assert stub.client_metadata == ((CONV_ID, 'a'),)
     assert c is not None
