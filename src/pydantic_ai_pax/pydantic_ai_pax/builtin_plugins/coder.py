@@ -53,6 +53,7 @@ from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, Warn
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
+from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -98,6 +99,9 @@ REVIEW_AGENT_FEATURE = 'coder-review-agent'
 
 REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 """Builds without required verification ignore its saved opt-in."""
+
+SESSION_RECALL_FEATURE = 'coder-session-recall'
+"""Builds without session recall ignore its saved opt-out."""
 
 CACHE_NOTICES_FEATURE = 'coder-cache-notices'
 """Builds without prompt-cache notices ignore its saved preference."""
@@ -203,6 +207,14 @@ class CoderSettings(BaseModel):
     require_verification: bool = Field(
         default=False,
         description='Send the model back to run tests, lint, type checks, or a build when it finishes after editing code.',
+    )
+    session_recall: bool = Field(
+        default=True,
+        description=(
+            'Let the model search this conversation and earlier saved sessions in this repository. By default only '
+            'sessions held with the current model are searched; once saved, even as true, every unarchived session '
+            'in this repository is.'
+        ),
     )
     cache_notices: bool = Field(
         default=True,
@@ -353,6 +365,14 @@ class CoderSource(Generic[DepsT]):
                 allow_custom=False,
             ),
             FieldRow(
+                key='session_recall',
+                label='Session recall',
+                description=CoderSettings.model_fields['session_recall'].description or '',
+                default='true',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
+            FieldRow(
                 key='cache_notices',
                 label='Cache notices',
                 description=CoderSettings.model_fields['cache_notices'].description or '',
@@ -369,6 +389,7 @@ class CoderSource(Generic[DepsT]):
             'sub_agents': settings.sub_agents,
             'review_agent': settings.review_agent,
             'require_verification': settings.require_verification,
+            'session_recall': settings.session_recall,
             'cache_notices': settings.cache_notices,
             'agent_folders': list[JsonValue](settings.agent_folders),
             'skill_folders': list[JsonValue](settings.skill_folders),
@@ -479,6 +500,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             'delegate_models': [DELEGATE_MODELS_FEATURE],
             'review_agent': [REVIEW_AGENT_FEATURE],
             'require_verification': [REQUIRE_VERIFICATION_FEATURE],
+            'session_recall': [SESSION_RECALL_FEATURE],
             'cache_notices': [CACHE_NOTICES_FEATURE],
         }
         return cls(host, host.settings(CoderSettings, requires=requires))
@@ -636,6 +658,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
+            )
+        if settings.session_recall:
+            capabilities.extend(
+                recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
             )
         return capabilities
 
