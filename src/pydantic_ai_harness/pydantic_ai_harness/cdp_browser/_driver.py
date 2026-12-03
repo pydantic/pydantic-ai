@@ -71,6 +71,7 @@ DIALOG_DECISION_SECONDS = 8.0
 MAX_DIALOG_DECISIONS = 5
 SETTLE_TIMEOUT_SECONDS = 2.5
 SETTLE_POLL_SECONDS = 0.15
+STOP_LOADING_SECONDS = 2.0
 NAV_LOAD_TIMEOUT_SECONDS = 10.0
 CONSENT_PAUSE_SECONDS = 0.25
 REPEAT_LIMIT = 3
@@ -286,7 +287,7 @@ class PageDriver:
             await anyio.sleep(SETTLE_POLL_SECONDS)
             snap = await self._call_js('snapshot', Snapshot)
         if snap.still_loading:
-            with suppress(CDPError, *CLOSED_ERRORS):
+            with anyio.move_on_after(STOP_LOADING_SECONDS), suppress(CDPError, *CLOSED_ERRORS):
                 await self.tab.send('Page.stopLoading')
             snap = await self._call_js('snapshot', Snapshot)
         return snap

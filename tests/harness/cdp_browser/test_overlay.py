@@ -6,7 +6,6 @@ binding, so these cover what the overlay does with the page's answers, including
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import anyio
@@ -16,6 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _overlay as overlay_module
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.cdp_browser._fake_chrome import OVERLAY_BINDING, FakeChrome
 
 NAVIGATE: dict[str, object] = {'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}
@@ -92,25 +92,12 @@ class TestOverlay:
         await _run([CLICK], [CLICK])
         assert [m for _, m, _ in chrome.received].count('Input.dispatchMouseEvent') == 2
 
-    async def test_calls_still_in_flight_are_cancelled_when_the_run_ends(
-        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_calls_still_in_flight_are_cancelled_when_the_run_ends(self, chrome: FakeChrome) -> None:
         chrome.hanging_overlay_ops = {'show'}
-        cancelled: list[str] = []
-        evaluate = overlay_module.OverlaySession._evaluate  # pyright: ignore[reportPrivateUsage]
-
-        async def recording(self: overlay_module.OverlaySession, op: str, *args: object) -> object:
-            try:
-                return await evaluate(self, op, *args)
-            except asyncio.CancelledError:
-                cancelled.append(op)
-                raise
-
-        monkeypatch.setattr(overlay_module.OverlaySession, '_evaluate', recording)
-        await _run([SCREENSHOT])
-        # The page never answered `show`, so the run's teardown cancelled the call rather than leaving it to the
-        # connection closing under it.
-        assert cancelled == ['show']
+        # Teardown waits for every overlay call it started; one the page never answers ends only if it is cancelled.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await _run([SCREENSHOT])
+        assert chrome.overlay_ops.count('show') == 1
 
     @pytest.fixture
     def pauses(self, monkeypatch: pytest.MonkeyPatch) -> list[float]:

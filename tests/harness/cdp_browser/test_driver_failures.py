@@ -185,6 +185,15 @@ class TestDriveFailures:
         )
         assert 'Runtime.terminateExecution' in [m for _, m, _ in chrome.received]
 
+    async def test_a_page_that_never_stops_loading_is_driven_anyway(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(driver_module, 'SETTLE_TIMEOUT_SECONDS', 0)
+        monkeypatch.setattr(driver_module, 'STOP_LOADING_SECONDS', 0)
+        chrome.unanswered_methods.add('Page.stopLoading')
+        chrome.driver_op_handler = lambda op, element_id, value: {**base_snapshot(), 'readyState': 'loading'}
+        assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
+
     async def test_long_page_text_is_truncated(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']), max_page_chars=4)))
