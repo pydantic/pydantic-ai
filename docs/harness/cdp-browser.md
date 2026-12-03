@@ -129,7 +129,10 @@ same tab, under the same egress policy, as `browser_cdp`, and a `browser_cdp` ca
 `Input.insertText`) whatever `allowed_methods` lists, and its models choose only among the actions those
 implement. A `url` passed to `drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
 A language model is asked only to write the text for a field, and to choose between close candidates when the
-decision model reports it is unsure; `text_model` and `tiebreak_model` default to the run's own model. While `drive`
+decision model reports it is unsure; `text_model` and `tiebreak_model` default to the run's own model.
+Unsure means the top choice's probability is under `tiebreak_below` (0.5) or leads the runner-up by less than
+`tiebreak_margin` (0.2); calibrate both for the decision model you use. A model reused from the run gets the
+run's model settings. While `drive`
 runs, an `alert` is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog
 is dismissed.
 

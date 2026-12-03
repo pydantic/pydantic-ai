@@ -11,6 +11,7 @@ collect_ignore = (
     [
         'test_cdp_browser.py',
         'test_driver.py',
+        'test_driver_decision_model.py',
         'test_driver_failures.py',
         'test_overlay.py',
         '_driver_helpers.py',

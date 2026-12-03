@@ -71,8 +71,21 @@ class CDPDriver:
     max_page_chars: int = DEFAULT_MAX_PAGE_CHARS
     """Maximum characters of visible page text returned at the end of a `drive` call."""
 
+    tiebreak_below: float = 0.5
+    """Ask the tiebreak model when the decision model's top choice has a probability under this.
+
+    Only used when the decision model reports probabilities. Calibrate it per decision model: a backend that is
+    rarely unsure gains little from a tiebreak, and one that often splits its vote gains more.
+    """
+
+    tiebreak_margin: float = 0.2
+    """Ask the tiebreak model when the top choice leads the runner-up by less than this probability."""
+
     def __post_init__(self) -> None:
         if not MIN_STEPS <= self.max_steps <= MAX_STEPS:
             raise UserError(f'CDPDriver max_steps must be from {MIN_STEPS} to {MAX_STEPS}, got {self.max_steps}')
         if self.max_page_chars < 0:
             raise UserError(f'CDPDriver max_page_chars must be 0 or more, got {self.max_page_chars}')
+        for name, value in (('tiebreak_below', self.tiebreak_below), ('tiebreak_margin', self.tiebreak_margin)):
+            if not 0 <= value <= 1:
+                raise UserError(f'CDPDriver {name} must be from 0 to 1, got {value}')

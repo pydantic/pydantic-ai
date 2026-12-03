@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent
@@ -108,6 +109,36 @@ class TestOverlay:
         # The page never answered `show`, so the run's teardown cancelled the call rather than leaving it to the
         # connection closing under it.
         assert cancelled == ['show']
+
+    @pytest.fixture
+    def pauses(self, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+        """Record the pauses the overlay asks for, at its usual delay, without waiting them out."""
+        monkeypatch.setattr(overlay_module, 'OVERLAY_DELAY', 0.4)
+        recorded: list[float] = []
+        sleep = anyio.sleep
+
+        async def record(delay: float) -> None:
+            if delay:
+                recorded.append(delay)
+            await sleep(0)
+
+        monkeypatch.setattr(anyio, 'sleep', record)
+        return recorded
+
+    async def test_a_click_waits_while_the_page_shows_where_it_lands(
+        self, chrome: FakeChrome, pauses: list[float]
+    ) -> None:
+        chrome.overlay_at_answer = True
+        await _run([CLICK])
+        assert pauses == [0.4]
+
+    async def test_a_script_command_waits_out_the_rest_of_the_delay(
+        self, chrome: FakeChrome, pauses: list[float]
+    ) -> None:
+        await _run([EVALUATE])
+        # Shown when the page reported it, just before the command ran, so most of the delay is left to wait.
+        assert len(pauses) == 1
+        assert 0.3 < pauses[0] <= 0.4
 
     async def test_the_binding_is_added_once(self, chrome: FakeChrome) -> None:
         await _run([CLICK], [EVALUATE], [CLICK])

@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 from contextlib import suppress
-from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
 
@@ -20,12 +19,13 @@ from opentelemetry import context as otel_context
 from opentelemetry.trace import NoOpTracer
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, Choices, RunContext, StructuredContent, UsageLimits
+from pydantic_ai import Agent, AgentRunResult, Choices, RunContext, StructuredContent
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness._models import is_request_response_model, is_request_settings
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness._usage import has_request_room, reserved_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
 from pydantic_ai_harness.cdp_browser._driver_actions import (
     ClickAction,
@@ -85,21 +85,6 @@ BROWSER_ERRORS = (CDPError, TimeoutError, *CLOSED_ERRORS)
 """What talking to the tab can fail with; the drive reports it instead of failing the outer run."""
 
 
-def _has_request_room(ctx: RunContext[object]) -> bool:
-    limits = ctx.usage_limits
-    return limits is None or limits.request_limit is None or ctx.usage.requests + 1 < limits.request_limit
-
-
-def _nested_limits(ctx: RunContext[object]) -> UsageLimits:
-    """The outer run's limits, less the request the outer model still needs to read the report.
-
-    `_has_request_room` checks before each nested run, so the drive stops with a partial report instead of
-    a nested `UsageLimitExceeded` aborting it.
-    """
-    limits = ctx.usage_limits or UsageLimits(request_limit=None)
-    return replace(limits, request_limit=None if limits.request_limit is None else limits.request_limit - 1)
-
-
 def _nested_instrumentation(ctx: RunContext[object]) -> InstrumentationSettings | bool:
     """Trace the nested model runs when the outer run is traced, and with its content setting.
 
@@ -116,6 +101,7 @@ def _default_settings(model: DriverModel) -> ModelSettings | None:
 
 
 _AnswerT = TypeVar('_AnswerT', bound=BaseModel)
+_OutputT = TypeVar('_OutputT')
 
 
 class _StepFailed(Exception):
@@ -163,6 +149,21 @@ class PageDriver:
             return self.config.tiebreak_model
         return self._text_model()
 
+    async def _run_nested(
+        self, agent: Agent[None, _OutputT], prompt: str | list[StructuredContent]
+    ) -> AgentRunResult[_OutputT]:
+        """Run a nested model on the run's usage, keeping the request the outer model needs to read the report.
+
+        `has_request_room` is checked before each nested run, so the drive stops with a partial report instead of
+        a nested `UsageLimitExceeded` aborting it. A model that can't count tokens runs without
+        `count_tokens_before_request`, as other harness nested runs do.
+        """
+        return await run_with_count_tokens_fallback(
+            lambda limits: agent.run(prompt, usage=self.ctx.usage, usage_limits=limits),
+            reserved_usage_limits(self.ctx.usage_limits),
+            self.ctx.usage,
+        )
+
     def _settings_for(self, model: DriverModel) -> ModelSettings | None:
         """The run's own resolved settings when reusing its model, so its choices (such as not storing) carry over."""
         settings = self.ctx.model_settings
@@ -198,7 +199,7 @@ class PageDriver:
         drive asks about at most `MAX_DIALOG_DECISIONS` dialogs, so a page opening them in a loop cannot hold the tab.
         """
         fallback = dialog_type == 'beforeunload'
-        if self._dialog_decisions >= MAX_DIALOG_DECISIONS or not _has_request_room(self.ctx):
+        if self._dialog_decisions >= MAX_DIALOG_DECISIONS or not has_request_room(self.ctx):
             return fallback
         self._dialog_decisions += 1
         agent: Agent[None, bool] = Agent(
@@ -217,7 +218,7 @@ class PageDriver:
         self._input_scope.deadline = math.inf
         try:
             with anyio.move_on_after(DIALOG_DECISION_SECONDS):
-                return (await agent.run([state], usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))).output
+                return (await self._run_nested(agent, [state])).output
         except MODEL_ERRORS:
             pass
         finally:
@@ -357,11 +358,16 @@ class PageDriver:
                 'history': self._history[-10:],
             }
         )
-        result = await agent.run([state], usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))
+        result = await self._run_nested(agent, [state])
         picked = result.output
-        candidates = tiebreak_candidates(picked, extract_probabilities(result.response.provider_details))
+        candidates = tiebreak_candidates(
+            picked,
+            extract_probabilities(result.response.provider_details),
+            below=self.config.tiebreak_below,
+            margin=self.config.tiebreak_margin,
+        )
         tiebreak_model = self._tiebreak_model()
-        if candidates and tiebreak_model is not None and _has_request_room(self.ctx):
+        if candidates and tiebreak_model is not None and has_request_room(self.ctx):
             tiebroken = await self._tiebreak(tiebreak_model, snapshot, descriptions, candidates)
             if tiebroken in actions:
                 return actions[tiebroken], 'tiebreak'
@@ -397,7 +403,7 @@ class PageDriver:
             ensure_ascii=False,
         )
         try:
-            result = await agent.run(payload, usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))
+            result = await self._run_nested(agent, payload)
         except MODEL_ERRORS:
             # Fall back to the decision model's top choice instead of aborting the whole drive.
             return None
@@ -408,7 +414,7 @@ class PageDriver:
         # Only a run whose own model is not request-response, such as a realtime session, has none to fall back on.
         if model is None:  # pragma: no cover
             raise _StepFailed(failed, 'no language model available to compose text')
-        if not _has_request_room(self.ctx):
+        if not has_request_room(self.ctx):
             raise _StepFailed(failed, 'the run has no request budget left to compose text')
         agent: Agent[None, TextEntry] = Agent(
             model,
@@ -430,7 +436,7 @@ class PageDriver:
             },
             ensure_ascii=False,
         )
-        result = await agent.run(payload, usage=self.ctx.usage, usage_limits=_nested_limits(self.ctx))
+        result = await self._run_nested(agent, payload)
         return result.output
 
     async def _type(self, el: Element, snapshot: Snapshot) -> str:
@@ -494,7 +500,7 @@ class PageDriver:
 
     async def _step(self) -> tuple[ReportStatus, str] | None:
         """Run one decide-and-act step. Returns the final status and report when finished, or `None` to continue."""
-        if not _has_request_room(self.ctx):
+        if not has_request_room(self.ctx):
             return await self._finish('stuck', 'Stopped: the run has no request budget left for another driver step.')
         try:
             snap = await self._settle()

@@ -443,7 +443,7 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").
 - Durable execution is rejected with `UserError` at agent construction.
 - `driver='<provider>:<model>'` (or `CDPDriver(model, text_model=..., tiebreak_model=..., max_steps=15,
-  max_page_chars=20_000)`) adds `drive(goal, url=None, max_steps=None)`: a decision model picks one click, type,
+  max_page_chars=20_000, tiebreak_below=0.5, tiebreak_margin=0.2)`) adds `drive(goal, url=None, max_steps=None)`: a decision model picks one click, type,
   select, scroll or Enter per step until done, stuck or out of steps, and the tool returns a text report. Field text
   and close-call tiebreaks use `text_model`/`tiebreak_model`, defaulting to the run's model. Failures become an
   `error` report, not a failed run. Each call is a `cdp_browser.drive` span.

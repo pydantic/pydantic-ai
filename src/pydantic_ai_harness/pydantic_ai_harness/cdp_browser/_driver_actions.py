@@ -13,8 +13,6 @@ from pydantic import BaseModel, Field, TypeAdapter
 
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 
-TIEBREAK_MARGIN = 0.20
-LOW_CONFIDENCE = 0.50
 TIEBREAK_MIN_PROB = 0.10
 TIEBREAK_MAX_CANDIDATES = 6
 SETTLE_QUIET_MS = 300.0
@@ -237,14 +235,17 @@ def extract_probabilities(provider_details: Mapping[str, object] | None) -> dict
     return _PROBABILITIES.validate_python(raw) if is_str_keyed_dict(raw) else None
 
 
-def tiebreak_candidates(picked: str, probs: dict[str, float] | None) -> list[str]:
-    """The choices worth a second opinion when the decision model is unsure, or `[]` when it is not."""
+def tiebreak_candidates(picked: str, probs: dict[str, float] | None, *, below: float, margin: float) -> list[str]:
+    """The choices worth a second opinion when the decision model is unsure, or `[]` when it is not.
+
+    It is unsure when its top choice's probability is under `below`, or leads the runner-up by less than `margin`.
+    """
     ranked = sorted((probs or {}).items(), key=lambda kv: kv[1], reverse=True)
     if len(ranked) < 2:
         return []
     top1_prob = ranked[0][1]
     top2_prob = ranked[1][1]
-    if top1_prob >= LOW_CONFIDENCE and (top1_prob - top2_prob) >= TIEBREAK_MARGIN:
+    if top1_prob >= below and (top1_prob - top2_prob) >= margin:
         return []
     candidates = [key for key, prob in ranked if prob >= TIEBREAK_MIN_PROB][:TIEBREAK_MAX_CANDIDATES]
     if picked not in candidates:

@@ -134,11 +134,11 @@ class OverlaySession(CDPSession):
             *(self._cursor or ()),
         )
         try:
+            # Awaited, so the page's report of what it showed is in before the command runs and the pause below is
+            # measured from this command's interaction rather than an earlier one.
+            await self._call(*arm)
             if real_input:
-                await self._call(*arm)
                 await self._announce(method, params)
-            else:
-                await self._post(*arm)
             result = await super().send(method, params)
         finally:
             self._armed -= 1
@@ -153,8 +153,7 @@ class OverlaySession(CDPSession):
             if self._cursor:
                 await self._post('place', *self._cursor)
         elif self._shown_at >= started and (wait := self._delay - (now - self._shown_at)) > 0:
-            # Pacing for a person watching, as in `_announce`; testing it would only add a real wait.
-            await anyio.sleep(wait)  # pragma: no cover
+            await anyio.sleep(wait)
         return result
 
     async def _on_binding(self, session_id: str | None, params: dict[str, object]) -> None:
@@ -187,8 +186,7 @@ class OverlaySession(CDPSession):
             label = 'focus'
         wait = params.get('type') != 'mouseMoved'
         if point and await self._call('at', *point, wait, label, self._delay * 1000) and wait and self._delay > 0:
-            # Pacing for a person watching: the fake page never animates, so it never asks for the pause.
-            await anyio.sleep(self._delay)  # pragma: no cover
+            await anyio.sleep(self._delay)
 
     async def _centre(self, node: dict[str, object]) -> tuple[float, float] | None:
         """The middle of a node in the viewport, taking the same node parameters as `DOM.focus`."""

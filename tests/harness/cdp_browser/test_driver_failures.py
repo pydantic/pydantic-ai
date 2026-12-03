@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _driver as driver_module
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
@@ -31,7 +32,7 @@ from tests.harness.cdp_browser._driver_helpers import (
     text_entry_model,
 )
 from tests.harness.cdp_browser._fake_chrome import FakeChrome
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import CountingModel, agent_run_names
 
 BUTTON: dict[str, object] = {'id': 1, 'role': 'button', 'label': 'Go'}
 FIELD: dict[str, object] = {'id': 2, 'role': 'textbox', 'label': 'Search', 'editable': True}
@@ -287,6 +288,36 @@ class TestDriveModels:
     def test_out_of_range_limits_are_refused(self, max_steps: int, max_page_chars: int, message: str) -> None:
         with pytest.raises(UserError, match=message):
             CDPDriver('test', max_steps=max_steps, max_page_chars=max_page_chars)
+
+    @pytest.mark.parametrize(
+        ('below', 'margin', 'message'),
+        [
+            (1.5, 0.2, 'tiebreak_below must be from 0 to 1, got 1.5'),
+            (0.5, -0.1, 'tiebreak_margin must be from 0 to 1, got -0.1'),
+        ],
+    )
+    def test_out_of_range_tiebreak_bars_are_refused(self, below: float, margin: float, message: str) -> None:
+        with pytest.raises(UserError, match=message):
+            CDPDriver('test', tiebreak_below=below, tiebreak_margin=margin)
+
+    async def test_a_decision_model_that_cannot_count_tokens_still_drives(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        # The outer model counts tokens; the decision model, like the decision backends, does not.
+        agent = Agent(
+            CountingModel(outer_agent_model('Look')),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))],
+        )
+        result = await agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True))
+        assert 'status: done' in drive_report(result)
+
+    async def test_a_zero_bar_never_asks_for_a_tiebreak(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        unsure = choice_model(['done'], probabilities=[{'click_1': 0.4, 'done': 0.35}])
+        driver = CDPDriver(unsure, tiebreak_model=TestModel(), tiebreak_below=0, tiebreak_margin=0)
+        result = await Agent(outer_agent_model('Look'), capabilities=[CDPBrowser(driver=driver)]).run('go')
+        assert 'status: done' in drive_report(result)
+        # The outer model's two turns and the one pick: no tiebreak request.
+        assert result.usage.requests == 3
 
     async def test_nested_runs_keep_every_usage_limit(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
