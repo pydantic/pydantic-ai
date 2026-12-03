@@ -15,6 +15,9 @@ from rich.console import Console
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, PrefixTools
 from pydantic_ai.messages import (
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -54,6 +57,7 @@ from pydantic_ai_pax.runtime.permissions import (
 )
 from pydantic_ai_pax.runtime.plan_mode import (
     APPROVE,
+    EXTERNALLY_MANAGED,
     REVISE,
     SUBCOMMANDS,
     USAGE,
@@ -129,12 +133,10 @@ def _plan_request(summary: str = '1. Inspect code\n2. Write tests') -> PlanAppro
 
 async def test_plan_mode_off_by_default_and_command_toggles(tmp_path: Path) -> None:
     seen_tools: list[list[str]] = []
-    seen_instructions: list[str | None] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages
         seen_tools.append([tool.name for tool in info.function_tools])
-        seen_instructions.append(info.instructions)
         return ModelResponse(parts=[TextPart('hi')])
 
     shell, _ = _shell(tmp_path, Agent(_streamed(respond)))
@@ -144,10 +146,27 @@ async def test_plan_mode_off_by_default_and_command_toggles(tmp_path: Path) -> N
 
     # Running with plan mode off adds zero plan-mode or planning tools/instructions.
     shell.session.plugins = shell.run_plugins()
-    await shell.session.prompt('hello')
+    result = await shell.session.prompt('hello')
     assert EXIT_PLAN_MODE_TOOL_NAME not in seen_tools[0]
     assert 'write_plan' not in seen_tools[0]
-    assert DEFAULT_PLAN_MODE_INSTRUCTIONS not in (seen_instructions[0] or '')
+    requests = [msg for msg in result.all_messages() if isinstance(msg, ModelRequest)]
+    assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (req.instructions or '') for req in requests)
+    plan_baselines = [
+        ip
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionBaselinePart)
+        for ip in part.instructions
+        if str(ip.id) == 'capability:plan_mode:mode'
+    ]
+    plan_deltas = [
+        part
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode:mode'
+    ]
+    assert plan_baselines == []
+    assert plan_deltas == []
 
     # `/plan` subcommands, toggling, completions, and invalid args.
     cmd = shell.commands.get('plan')
@@ -601,7 +620,6 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
     )
     active = True
     seen_tools: list[set[str]] = []
-    seen_instructions: list[str] = []
 
     async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
         del request
@@ -617,7 +635,6 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages
         seen_tools.append({tool.name for tool in info.function_tools})
-        seen_instructions.append(info.instructions or '')
         if calls:
             return ModelResponse(parts=[calls.pop(0)])
         return ModelResponse(parts=[TextPart('done')])
@@ -662,8 +679,25 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
         if isinstance(part, ToolReturnPart)
     ]
     assert 'blocked' in str(returns[0].content)
-    # `exit_plan_mode` stayed native outside `run_code`.
+    # `exit_plan_mode` stayed native outside `run_code`, and prefixed `PlanMode` stated then withdrew its guidance.
     assert f'pm_{EXIT_PLAN_MODE_TOOL_NAME}' in seen_tools[0]
+    requests = [msg for msg in result.all_messages() if isinstance(msg, ModelRequest)]
+    baselines = [
+        ip.content
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionBaselinePart)
+        for ip in part.instructions
+        if isinstance(ip, InstructionPart) and str(ip.id) == 'capability:plan_mode:mode'
+    ]
+    deltas = [
+        part.content
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode:mode'
+    ]
+    assert baselines == [DEFAULT_PLAN_MODE_INSTRUCTIONS]
+    assert deltas == [None]
     # Both native `write_file` and `run_code` `pathlib` writes succeed immediately after plan approval in the same run.
     assert (tmp_path / 'after.txt').read_text() == 'ok'
     assert 'wrote' in str(returns[3].content)
@@ -726,3 +760,43 @@ async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path:
     assert has_plan_mode_guard([_cap_fn]) is False
     assert has_planning_capability([_cap_fn, PrefixTools(Planning[None](), prefix='p')]) is True
     assert has_planning_capability([_cap_fn]) is False
+
+
+async def test_external_agent_plan_mode_cannot_be_overridden_by_slash_plan(tmp_path: Path) -> None:
+    calls = [ToolCallPart('write_file', {'path': 'blocked.txt', 'content': 'nope'})]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        if calls:
+            return ModelResponse(parts=[calls.pop(0)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    own_plan_agent = Agent(
+        _streamed(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False)],
+    )
+    shell, _ = _shell(tmp_path, own_plan_agent)
+
+    assert await shell.commands.execute_async('/plan status') == EXTERNALLY_MANAGED
+    assert await shell.commands.execute_async('/plan on') == EXTERNALLY_MANAGED
+    assert await shell.commands.execute_async('/plan off') == EXTERNALLY_MANAGED
+    assert shell.plan_mode.toggle() == EXTERNALLY_MANAGED
+    assert shell.plan_mode.active is False
+    assert shell.plan_mode.bound_for_conversation is False
+    assert not has_plan_mode_guard(shell.run_plugins())
+
+    # Even if a caller queries `capabilities(has_plan_mode=True)` directly, Pax never binds a shadowing `PlanMode`.
+    assert shell.plan_mode.capabilities(has_plan_mode=True, has_planning=False, has_panels=False) == ()
+
+    shell.session.plugins = shell.run_plugins()
+    result = await shell.session.prompt('try to write')
+    returns = [
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert [part.outcome for part in returns] == ['denied']
+    assert not (tmp_path / 'blocked.txt').exists()

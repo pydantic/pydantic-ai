@@ -31,7 +31,6 @@ import pickle
 import re
 import subprocess
 import sys
-import tempfile
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import timedelta
@@ -768,7 +767,7 @@ approval_code_mode_agent = Agent(
     ],
 )
 
-_PLAN_MODE_DIR = Path(tempfile.gettempdir())
+_PLAN_MODE_DIR = Path(__file__).parent
 
 
 async def _approve_temporal_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
@@ -797,7 +796,7 @@ def _plan_mode_model(messages: list[ModelRequest | ModelResponse], info: AgentIn
         code = (
             'import pathlib\n'
             'saved = 41\n'
-            f'p = pathlib.Path("/work/{prompt}.txt")\n'
+            f'p = pathlib.Path("/work/.plan_mode_probe_{prompt}.txt")\n'
             'try:\n'
             '    p.write_text("early")\n'
             '    out = "wrote"\n'
@@ -809,7 +808,12 @@ def _plan_mode_model(messages: list[ModelRequest | ModelResponse], info: AgentIn
     if len(returns) == 1:
         return ModelResponse(parts=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}, tool_call_id='pm_2')])
     if len(returns) == 2:
-        code = f'import pathlib\np = pathlib.Path("/work/{prompt}.txt")\np.write_text(str(saved + 1))\np.read_text()\n'
+        code = (
+            'import pathlib\n'
+            f'p = pathlib.Path("/work/.plan_mode_probe_{prompt}.txt")\n'
+            'p.write_text(str(saved + 1))\n'
+            'p.read_text()\n'
+        )
         return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='pm_3')])
     return ModelResponse(parts=[TextPart(f'done: {returns[0].content} -> {returns[2].content}')])
 
@@ -1422,15 +1426,15 @@ async def test_remote_turns_stay_in_the_workflow(
     assert 'monty_turn' not in _activity_types(history)
 
 
-async def test_plan_mode_approved_mid_run_keeps_workflow_turns_and_replays(client: Client, workflow_id: str) -> None:
-    """A `read-write` mount alongside `PlanMode` stays on workflow-side turns across mid-run approval and replays cleanly."""
-    probe = _PLAN_MODE_DIR / f'{workflow_id}.txt'
+async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client: Client, workflow_id: str) -> None:
+    """A `read-write` mount alongside `PlanMode` stays on durable activity turns across mid-run approval and replays cleanly."""
+    probe = _PLAN_MODE_DIR / f'.plan_mode_probe_{workflow_id}.txt'
     try:
         output = await _run(client, workflow_id, plan_mode_code_mode_agent, prompt=workflow_id)
         assert output == 'done: blocked -> 42'
         assert probe.read_text() == '42'
         history = await _history(client, workflow_id)
-        assert 'monty_turn' not in _activity_types(history)
+        assert _activity_types(history).count('monty_turn') == 2
         replay = await Replayer(
             workflows=[AgentWorkflow],
             plugins=[PydanticAIPlugin()],

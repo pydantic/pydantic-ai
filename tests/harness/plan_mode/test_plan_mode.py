@@ -20,7 +20,9 @@ from pydantic_ai.capabilities import (
     PrefixTools,
 )
 from pydantic_ai.messages import (
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -222,24 +224,14 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
 
 
 async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path: Path) -> None:
-    seen_instructions: list[str | None] = []
     ran_commands: list[str] = []
 
-    calls = [
-        ToolCallPart('write_file', {'path': 'a.txt', 'content': 'ok'}),
-        ToolCallPart('shell', {'command': 'echo ok'}),
-        ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'unused'}),
-    ]
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages
-        seen_instructions.append(info.instructions)
-        if calls:
-            return ModelResponse(parts=[calls.pop(0)])
-        return ModelResponse(parts=[TextPart('done')])
-
     agent = Agent(
-        FunctionModel(respond),
+        _calls(
+            ('write_file', {'path': 'a.txt', 'content': 'ok'}),
+            ('shell', {'command': 'echo ok'}),
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'unused'}),
+        ),
         deps_type=type(None),
         tools=[_shell_tool(ran_commands)],
         capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(False, planning=False)],
@@ -250,7 +242,24 @@ async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path:
     assert 'already off' in str(returns[2].content)
     assert (tmp_path / 'a.txt').read_text() == 'ok'
     assert ran_commands == ['echo ok']
-    assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (text or '') for text in seen_instructions)
+    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+    assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (req.instructions or '') for req in requests)
+    baselines = [
+        ip.content
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionBaselinePart)
+        for ip in part.instructions
+        if isinstance(ip, InstructionPart) and str(ip.id) == 'capability:plan_mode:mode'
+    ]
+    deltas = [
+        part
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode:mode'
+    ]
+    assert baselines == ['']
+    assert deltas == []
 
 
 async def test_exit_plan_mode_pauses_without_handler_and_resumes_in_same_flow(tmp_path: Path) -> None:
@@ -473,11 +482,13 @@ async def test_on_approve_sync_async_observer_and_reenter_mid_run(tmp_path: Path
     result = await agent.run('go')
     returns = _returns(result.all_messages())
     assert [part.outcome for part in returns] == ['success', 'success', 'denied']
+    assert returns[0].metadata is None
     assert events == ['approved:True']
     assert (tmp_path / 'a.txt').read_text() == 'ok'
     assert not (tmp_path / 'b.txt').exists()
 
-    # 2. Sync observer callback that leaves `active` unchanged still lets PlanMode exit for the rest of the run.
+    # 2. Sync observer callback that leaves `active` unchanged still lets PlanMode exit for the rest of the run
+    # and records a run-scoped approval marker for durable replay within that run.
     observed: list[str] = []
     observer_agent = Agent(
         _calls(
@@ -493,7 +504,9 @@ async def test_on_approve_sync_async_observer_and_reenter_mid_run(tmp_path: Path
         ],
     )
     result2 = await observer_agent.run('go')
-    assert [part.outcome for part in _returns(result2.all_messages())] == ['success', 'success']
+    returns2 = _returns(result2.all_messages())
+    assert [part.outcome for part in returns2] == ['success', 'success']
+    assert returns2[0].metadata == {'plan_mode_approved': {'run_id': result2.run_id}}
     assert observed == ['seen']
     assert (tmp_path / 'c.txt').read_text() == 'allowed'
 

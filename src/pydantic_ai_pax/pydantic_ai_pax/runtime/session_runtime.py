@@ -1160,11 +1160,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             conversation_id=lambda: self.session.summary.id,
             database=plan_database,
             on_change=self.live_session.changed,
+            managed_externally=self._has_external_plan_mode,
         )
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
         )
+
+    def _has_external_plan_mode(self) -> bool:
+        """Whether the supplied agent or a plugin already binds its own `PlanModeGuard`."""
+        supplied = (*self.plugins, *self.loader.run_capabilities())
+        own = agent_capabilities(self.agent)
+        return has_plan_mode_guard((*supplied, *(own or ())))
 
     def _plan_approval_handler(self) -> HandleDeferredToolCalls[DepsT]:
         """Terminal fallback answering `exit_plan_mode` when plugins (such as `ask_user`) are off, e.g. `pax --agent`."""
@@ -1189,15 +1196,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         supplied = (*self.plugins, *self.loader.run_capabilities())
         own = agent_capabilities(self.agent)
         existing = (*supplied, *(own or ()))
+        has_own_plan = has_plan_mode_guard(existing)
         plan_caps = self.plan_mode.capabilities(
+            has_plan_mode=has_own_plan,
             has_planning=has_planning_capability(existing),
             has_panels=has_plan_panels(existing),
         )
         plan_approvals: tuple[AgentCapability[DepsT], ...] = (
             (self._plan_approval_handler(),)
-            if (plan_caps or has_plan_mode_guard(existing))
-            and not has_approval_handler(supplied)
-            and self.console.is_terminal
+            if (plan_caps or has_own_plan) and not has_approval_handler(supplied) and self.console.is_terminal
             else ()
         )
         permissions = unattended_only(self.permissions, supplied)

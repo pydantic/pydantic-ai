@@ -29,6 +29,7 @@ SUBCOMMANDS = ('on', 'off', 'status')
 HEADER = 'Approve plan?'
 APPROVE = 'Approve and start implementing'
 REVISE = 'Keep planning'
+EXTERNALLY_MANAGED = 'This agent manages plan mode itself; /plan cannot override it.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer plan summary is printed in full before the picker."""
 
@@ -120,10 +121,12 @@ class SessionPlanMode(Generic[DepsT]):
         conversation_id: Callable[[], str],
         database: Path | None = None,
         on_change: Callable[[], None] = lambda: None,
+        managed_externally: Callable[[], bool] = lambda: False,
     ) -> None:
         self._conversation_id = conversation_id
         self._database = database
         self._on_change = on_change
+        self._managed_externally = managed_externally
         self.active = False
         self._used_in: str | None = None
         self._in_turn = False
@@ -154,6 +157,8 @@ class SessionPlanMode(Generic[DepsT]):
 
     def set_active(self, enabled: bool) -> str:
         """Turn plan mode on or off for this session and return the notice to show the user."""
+        if self._managed_externally():
+            return EXTERNALLY_MANAGED
         self.active = enabled
         if enabled:
             self._used_in = self._conversation_id()
@@ -172,6 +177,8 @@ class SessionPlanMode(Generic[DepsT]):
 
     def status_text(self) -> str:
         """Describe whether plan mode is on or off."""
+        if self._managed_externally():
+            return EXTERNALLY_MANAGED
         if self.active:
             return 'Plan mode is on (read-only tools and planning). Use /plan off or Shift+Tab to exit.'
         return 'Plan mode is off. Use /plan on or Shift+Tab to enter.'
@@ -194,9 +201,11 @@ class SessionPlanMode(Generic[DepsT]):
         self._used_in = None
         self._on_change()
 
-    def capabilities(self, *, has_planning: bool, has_panels: bool) -> tuple[AgentCapability[DepsT], ...]:
+    def capabilities(
+        self, *, has_plan_mode: bool = False, has_planning: bool, has_panels: bool
+    ) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities to bind on the next run; empty until plan mode is activated in this conversation."""
-        if not self.bound_for_conversation:
+        if has_plan_mode or not self.bound_for_conversation:
             return ()
         plan_mode = self._without_planning if has_planning else self._with_planning
         return (plan_mode,) if has_panels else (plan_mode, self._panels)

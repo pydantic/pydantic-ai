@@ -93,7 +93,7 @@ from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NA
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
-from pydantic_ai_harness.plan_mode import is_plan_mode_active, plan_mode_guards
+from pydantic_ai_harness.plan_mode import is_plan_mode_active
 
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
@@ -208,10 +208,8 @@ def _downgrade_mount(mount: MountDir) -> MountDir:
     )
 
 
-def _effective_mount(mount: CodeModeMount | None, ctx: RunContext[Any]) -> CodeModeMount | None:
-    """`mount`, with `'read-write'` mounts downgraded to `'read-only'` while any `PlanMode` guard is active."""
-    if mount is None or not is_plan_mode_active(tuple(ctx.capabilities.values()), ctx):
-        return mount
+def downgrade_read_write_mounts(mount: CodeModeMount) -> CodeModeMount:
+    """`mount`, with `'read-write'` mounts downgraded to `'read-only'` (`'overlay'` and `'read-only'` stay as-is)."""
     if isinstance(mount, list):
         return [_downgrade_mount(item) for item in mount]
     return _downgrade_mount(mount)
@@ -1523,13 +1521,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if self.monty_sandbox is None or self.os_access is not None:
             return None
         mounts = self.mount if isinstance(self.mount, list) else [self.mount] if self.mount is not None else []
-        has_plan_mode = bool(plan_mode_guards(tuple(ctx.capabilities.values())))
-        if any(
-            mount.mode == 'overlay'
-            or mount.write_bytes_limit is not None
-            or (mount.mode == 'read-write' and has_plan_mode)
-            for mount in mounts
-        ):
+        if any(mount.mode == 'overlay' or mount.write_bytes_limit is not None for mount in mounts):
             return None
         from temporalio import workflow  # only once a workflow is known to be running
 
@@ -1549,10 +1541,17 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         in_workflow: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
+        read_only_mounts = is_plan_mode_active(tuple(ctx.capabilities.values()), ctx)
         if in_workflow and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since Temporal's timeout does not stop a running activity.
-            feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
+            feed = TurnFeed(
+                run_turn,
+                run_state,
+                capture,
+                _resolve_resource_limits(self.resource_limits),
+                read_only_mounts=read_only_mounts,
+            )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
         session = await run_state.get_session(
@@ -1564,7 +1563,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             print_callback=capture.callback,
             # Already converted in `__post_init__`; this narrows the field's type.
             os=as_os_handler(self.os_access),
-            mount=_effective_mount(self.mount, ctx),
+            mount=downgrade_read_write_mounts(self.mount)
+            if read_only_mounts and self.mount is not None
+            else self.mount,
             skip_type_check=not type_check,
         )
         return start, run_state.portal
