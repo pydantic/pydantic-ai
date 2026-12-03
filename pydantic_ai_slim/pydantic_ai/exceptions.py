@@ -63,6 +63,8 @@ __all__ = (
     'ModelAuthenticationError',
     'ModelNotFoundError',
     'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
@@ -72,6 +74,8 @@ __all__ = (
     'MessageHistoryMutatedWarning',
     'UnsupportedSettingWarning',
     'DeprecatedModelWarning',
+    'PartialRubricWarning',
+    'EnumDocstringsUnavailableWarning',
     'CostCalculationFailedWarning',
     'CostNotFoundWarning',
     'UsageExtractionFailedWarning',
@@ -634,7 +638,27 @@ class UnexpectedModelBehavior(AgentRunError):
 
 
 class ContentFilterError(UnexpectedModelBehavior):
-    """Raised when content filtering is triggered by the model provider."""
+    """Raised when a model provider triggers content filtering or refuses a request.
+
+    During an agent run, the agent loop raises `ContentFilterError` when a response has `finish_reason='content_filter'`
+    and no actionable output (no parts, empty text, or thinking-only). A `content_filter` response that still includes
+    text is returned as output, unless [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] moves on from it or you
+    add [`RaiseContentFilterError`][pydantic_ai.capabilities.RaiseContentFilterError].
+
+    When raised by the agent loop or `RaiseContentFilterError`, `message` includes the finish or block reason and,
+    when the provider sends one, its refusal text (`provider_details['refusal']`); `body` holds a one-element JSON
+    list containing the serialized [`ModelResponse`][pydantic_ai.messages.ModelResponse] (loadable via
+    [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter], including `provider_details` such as
+    `refusal` and `refusal_category`). Image generation and decision models may also raise `ContentFilterError` with
+    provider-specific `message` and `body`.
+
+    Because the agent loop raises this only after the model request returns, fallback can't catch it as a normal
+    exception. Instead, naming `ContentFilterError` in `fallback_on` makes fallback reject any `'content_filter'`
+    response and try the next model; if every model refuses, the run raises
+    [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]. `ModelFallback` names it in its default
+    `fallback_on`; [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] has to be given it. See
+    [Falling back when a model refuses](../capabilities/model-fallback.md#refusals).
+    """
 
 
 class ModelAPIError(AgentRunError):
@@ -810,8 +834,9 @@ class ModelConnectionError(ModelAPIError):
     - `'read'`: receiving the response, including a stream that broke off. The request was sent, so the provider
       may have acted on it.
 
-    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, and for a timeout the
-    provider reports, which is not a transport error.
+    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, when retrieving
+    credentials fails before the request is sent, and for a timeout the provider reports, which is not a transport
+    error.
     """
 
     def __init__(
@@ -875,7 +900,10 @@ class ModelContextWindowExceededError(ModelRequestRejectedError):
     """Raised when the provider rejected the request because the input exceeds the model's context window.
 
     Catch it to compact or truncate the message history and try again; see
-    [Compaction](../capabilities/compaction.md). An overflow reported as an HTTP 400 is also a
+    [Compaction](../capabilities/compaction.md). When a capability has a
+    [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook, an agent run first
+    compacts a request the model rejected this way before any output, and sends it to the same model once more.
+    An overflow reported as an HTTP 400 is also a
     [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] with status 400, as before. A subclass of
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError].
 
@@ -928,6 +956,47 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
     It's not the [`UserError`][pydantic_ai.exceptions.UserError] Pydantic AI raises before sending a schema whose
     `$ref`s expand too far when inlined: this is the provider rejecting a request that was sent.
     """
+
+
+ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice']
+"""A feature a request can ask of a model, which the model may not support; see
+[`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
+
+- `'tool_output'`: [Tool Output](../output.md#tool-output).
+- `'native_output'`: [Native Output](../output.md#native-output), which needs JSON schema output.
+- `'text_output'`: plain text output.
+- `'image_output'`: image output.
+- `'tool_choice'`: a `tool_choice` setting that forces tool use.
+"""
+
+
+class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
+    """Raised by Pydantic AI before sending a request that asks for something this model can't do, but another model might.
+
+    The model's profile or class says it doesn't support the
+    [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like Native
+    Output on a model without JSON schema output, so the request is never sent. As a
+    [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError],
+    [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] fall back on it by default, to a model that may
+    support the feature. It's also a [`UserError`][pydantic_ai.exceptions.UserError], as it was before it had a
+    class of its own, so an existing `except UserError` keeps catching it.
+
+    A request no model could serve, like one with an invalid setting, raises a plain `UserError` instead.
+    """
+
+    feature: ModelFeature | str
+    """The feature the request asks for that this model doesn't support.
+
+    One of the [`ModelFeature`][pydantic_ai.exceptions.ModelFeature] values, or one specific to a model class.
+    """
+
+    def __init__(self, model_name: str, feature: ModelFeature | str, message: str):
+        self.feature = feature
+        super().__init__(model_name, message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return self.__class__, (self.model_name, self.feature, self.message), self.__getstate__()
 
 
 class ModelRequestTimeout(ModelAPIError):
@@ -1501,6 +1570,9 @@ class UnsupportedSettingWarning(UserWarning):
 
     It's emitted wherever the setting comes from: the run, the agent, a capability or the model's own `settings`. The
     `stop_sequences` of an MCP server's sampling request don't warn, since the server chose them, not you.
+    Named in the `fallback_on` of [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], it's raised instead, as the attempt's error, so the
+    request moves on to the next model rather than being sent without the setting.
     To turn it into an error, use a warnings filter:
 
     ```python {test="skip"}
@@ -1535,5 +1607,46 @@ class DeprecatedModelWarning(UserWarning):
     from pydantic_ai import DeprecatedModelWarning
 
     warnings.filterwarnings('error', category=DeprecatedModelWarning)
+    ```
+    """
+
+
+class PartialRubricWarning(UserWarning):
+    """Warning emitted when a [decision model](../models/decision.md) asks a field that was likely meant as a rubric as a pick-one.
+
+    A field whose options are the whole numbers from 0 upwards is scored as a rubric only when every level is
+    described. When some levels are described and others are not, such as an `IntEnum` mixing in
+    [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] with a docstring missing under one member, the
+    field is asked as a pick-one instead, and this warning names it. Describe every level to have it scored.
+
+    If the pick-one is what you want, silence it with a warnings filter:
+
+    ```python {test="skip"}
+    import warnings
+
+    from pydantic_ai import PartialRubricWarning
+
+    warnings.filterwarnings('ignore', category=PartialRubricWarning)
+    ```
+    """
+
+
+class EnumDocstringsUnavailableWarning(UserWarning):
+    """Warning emitted when an enum mixing in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] has no source to read its member docstrings from.
+
+    The docstrings are read from the enum's source, or from the notebook cell it was defined in. An enum with
+    neither, such as one built by calling an opted-in enum class (`Priority('Urgency', {...})`) or defined in a
+    plain `python` REPL, is described to the model by its values alone, and this warning names it. Define it with a
+    `class` statement in a module or notebook cell, or describe the options with
+    [`Choices()`][pydantic_ai.output.Choices].
+
+    If the plain values are what you want, silence it with a warnings filter:
+
+    ```python {test="skip"}
+    import warnings
+
+    from pydantic_ai import EnumDocstringsUnavailableWarning
+
+    warnings.filterwarnings('ignore', category=EnumDocstringsUnavailableWarning)
     ```
     """
