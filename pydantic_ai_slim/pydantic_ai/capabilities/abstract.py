@@ -992,7 +992,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         toolset it adds are recorded only when the toolset has an explicit, stable `id`, which names its durable units;
         any other tool it adds runs in the workflow or flow. The recorded tools are those of the toolset added at
         construction, so it can't depend on the toolset this wraps, and the toolset added for a run must match it:
-        a `FunctionToolset` with the same tools and functions, or otherwise the same instance. If it doesn't, the run
+        a `FunctionToolset` rebuilt with the same functions and the same settings (callables compared by identity),
+        or otherwise the same instance. If it doesn't, the run
         raises a [`UserError`][pydantic_ai.exceptions.UserError].
         """
         return None

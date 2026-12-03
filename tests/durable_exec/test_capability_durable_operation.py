@@ -86,7 +86,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext, Tool
+from pydantic_ai.tools import RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -3802,9 +3802,9 @@ def _rebuilt_wrapper_leaf_message(unit: str, container: str) -> str:
         "A toolset a capability's `get_wrapper_toolset` added under the `id` 'wrapper-tool' isn't the one it added "
         f"when the agent was constructed. The `id` identifies which registered toolset's {unit} a tool call is "
         f"dispatched to inside the {container}, so this run would have called the construction-time toolset's tools "
-        'instead. Under durable execution, a toolset a wrapper adds under an `id` must not be rebuilt per run: give a '
-        '`FunctionToolset` the same module-level functions each time, or return a toolset the capability holds. Or '
-        'give it no `id`.'
+        'instead. Under durable execution, a toolset a wrapper adds under an `id` must not change per run: rebuild a '
+        '`FunctionToolset` with the same functions and the same settings each time, or return a toolset the '
+        'capability holds. Or give it no `id`.'
     )
 
 
@@ -3901,3 +3901,54 @@ async def test_prefect_wrapper_toolset_leaf_rebuilt_per_run_is_refused(
         await run()
 
     assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('task', 'flow')
+
+
+async def _hide_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return None  # pragma: no cover
+
+
+class AddsConfiguredTool(AbstractCapability[None]):
+    """Adds a configured toolset anew each call, changing `per_run_change` from the one built at construction."""
+
+    def __init__(self, per_run_change: str | None = None) -> None:
+        self.per_run_change = per_run_change
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        change = self.per_run_change if self.wrapper_calls > 1 else None
+        tool = Tool(
+            _where_tool_ran,
+            name='wrapper_tool',
+            metadata={'tenant': 'a'},
+            prepare=_hide_tool if change == 'prepare' else None,
+        )
+        added = FunctionToolset(
+            [tool],
+            id='wrapper-tool',
+            max_retries=3,
+            metadata={'source': 'wrapper'},
+            instructions='Use the wrapper tool.',
+            requires_approval=change == 'requires_approval',
+        )
+        return CombinedToolset([toolset, added])
+
+
+async def test_wrapper_toolset_leaf_rebuilt_with_the_same_functions_and_settings_runs_in_a_durable_unit() -> None:
+    """The option-A case: a new `FunctionToolset` each call, with the same module-level functions and settings."""
+    agent = _wrapper_tool_agent(AddsConfiguredTool(), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+@pytest.mark.parametrize('per_run_change', ['requires_approval', 'prepare'])
+async def test_wrapper_toolset_leaf_rebuilt_with_different_settings_is_refused(per_run_change: str) -> None:
+    """A setting the run changes, like turning on approval for a tenant, would be lost in the swap."""
+    agent = _wrapper_tool_agent(AddsConfiguredTool(per_run_change), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')

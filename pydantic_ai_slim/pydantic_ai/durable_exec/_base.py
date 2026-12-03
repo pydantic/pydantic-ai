@@ -23,7 +23,7 @@ from contextlib import (
     suppress,
 )
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from typing import Any, ClassVar, Literal, NamedTuple, Protocol, Self, TypeVar, cast, runtime_checkable
 from weakref import ReferenceType, ref
@@ -78,7 +78,7 @@ from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
@@ -245,19 +245,57 @@ def _added_leaves(branch: AbstractCapability[AgentDepsT]) -> list[AbstractToolse
 
 
 def _same_wrapper_leaf(run_leaf: AbstractToolset[Any], registered: AbstractToolset[Any]) -> bool:
-    """Whether a leaf a wrapper added for a run calls what the one registered at construction calls.
+    """Whether a leaf a wrapper added for a run is equivalent to the one registered at construction.
 
-    A `FunctionToolset` does when it has the same tools with the same functions; any other toolset only when it is
-    the registered one.
+    A `FunctionToolset` is when it was rebuilt with the same functions and the same settings: every attribute of the
+    toolset and every field of each of its tools compares equal, callables by identity. Attributes are compared
+    unless excluded, so one added later counts by default. Any other toolset is only when it is the registered one.
     """
     if run_leaf is registered:
         return True
-    if not isinstance(run_leaf, FunctionToolset) or not isinstance(registered, FunctionToolset):
+    if type(run_leaf) is not type(registered) or not isinstance(run_leaf, FunctionToolset):
         return False
-    run_tools, registered_tools = run_leaf.tools, registered.tools
-    return run_tools.keys() == registered_tools.keys() and all(
-        tool.function is registered_tools[name].function for name, tool in run_tools.items()
+    registered_function_toolset = cast(FunctionToolset[Any], registered)
+    run_tools, registered_tools = run_leaf.tools, registered_function_toolset.tools
+    return (
+        _same_attributes(vars(run_leaf), vars(registered_function_toolset), _COMPARED_SEPARATELY)
+        and run_tools.keys() == registered_tools.keys()
+        and all(_same_tool(tool, registered_tools[name]) for name, tool in run_tools.items())
     )
+
+
+_COMPARED_SEPARATELY = frozenset({'tools'})
+"""`FunctionToolset` attributes `_same_wrapper_leaf` compares itself, tool by tool."""
+
+_DERIVED_TOOL_FIELDS = frozenset({'function_schema'})
+"""`Tool` fields derived from other fields, so equal whenever those are."""
+
+
+def _same_tool(tool: Tool[Any], registered: Tool[Any]) -> bool:
+    return type(tool) is type(registered) and _same_attributes(
+        {field.name: getattr(tool, field.name) for field in fields(tool)},
+        {field.name: getattr(registered, field.name) for field in fields(registered)},
+        _DERIVED_TOOL_FIELDS,
+    )
+
+
+def _same_attributes(values: dict[str, Any], registered: dict[str, Any], exclude: frozenset[str]) -> bool:
+    names = values.keys() - exclude
+    return names == registered.keys() - exclude and all(_same_value(values[name], registered[name]) for name in names)
+
+
+def _same_value(value: object, registered: object) -> bool:
+    """Equal values, with callables, which `==` may not compare by what they do, compared by identity."""
+    if callable(value) or callable(registered):
+        return value is registered
+    if isinstance(value, (list, tuple)) and isinstance(registered, (list, tuple)):
+        values, registered_values = cast(Sequence[object], value), cast(Sequence[object], registered)
+        return (
+            type(values) is type(registered_values)
+            and len(values) == len(registered_values)
+            and all(map(_same_value, values, registered_values))
+        )
+    return value == registered
 
 
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
@@ -1242,8 +1280,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 f"added when the agent was constructed. The `id` identifies which registered toolset's "
                 f'{self.durable_unit_noun} a tool call is dispatched to inside the {self.durable_container_noun}, so '
                 "this run would have called the construction-time toolset's tools instead. Under durable execution, "
-                'a toolset a wrapper adds under an `id` must not be rebuilt per run: give a `FunctionToolset` the same '
-                'module-level functions each time, or return a toolset the capability holds. Or give it no `id`.'
+                'a toolset a wrapper adds under an `id` must not change per run: rebuild a `FunctionToolset` with the '
+                'same functions and the same settings each time, or return a toolset the capability holds. Or give it '
+                'no `id`.'
             )
         return registered
 
