@@ -1687,6 +1687,9 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                 except BaseException as e:
                     await cancel_and_drain(*tasks, msg=_cancel_message(e))
                     self._record_completed_results(tasks, results)
+                    # Drop task owners from the escaping traceback after preserving partial results.
+                    tasks.clear()
+                    item = None
                     raise
 
             self._settle_final_result(executable_indices, results)
