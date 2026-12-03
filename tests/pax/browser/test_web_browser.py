@@ -2111,27 +2111,64 @@ async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(pag
     assert await _saved_drafts(page) == {web_ui.beta: 'Beta recovered', web_ui.gamma: 'Gamma intact'}
 
 
-async def test_blocked_draft_storage_keeps_in_memory_editing_available(page: Page, web_ui: WebUI) -> None:
-    """Blocked `localStorage` writes fall back silently to in-memory editing across session switches."""
-    await page.add_init_script(
-        """
-        const setItem = Storage.prototype.setItem;
-        Storage.prototype.setItem = function(key, value) {
-            if (key.startsWith('clai-draft:')) throw new DOMException('Full', 'QuotaExceededError');
-            return setItem.call(this, key, value);
-        };
-        """
-    )
+@pytest.mark.parametrize('block_reads', [False, True])
+async def test_blocked_draft_storage_keeps_in_memory_editing_available(
+    page: Page, web_ui: WebUI, block_reads: bool
+) -> None:
+    """Blocked `localStorage` reads and writes fall back silently to in-memory editing across session switches."""
+    if block_reads:
+        await page.add_init_script(
+            """
+            const getItem = Storage.prototype.getItem;
+            const setItem = Storage.prototype.setItem;
+            const removeItem = Storage.prototype.removeItem;
+            window.__readDraft = (id) => getItem.call(localStorage, `clai-draft:${id}`);
+            Object.defineProperty(Storage.prototype, 'length', {
+                configurable: true,
+                get() { throw new DOMException('Blocked', 'SecurityError'); },
+            });
+            Storage.prototype.key = function() {
+                throw new DOMException('Blocked', 'SecurityError');
+            };
+            Storage.prototype.getItem = function(key) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                return getItem.call(this, key);
+            };
+            Storage.prototype.setItem = function(key, value) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                return setItem.call(this, key, value);
+            };
+            Storage.prototype.removeItem = function(key) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                return removeItem.call(this, key);
+            };
+            """
+        )
+    else:
+        await page.add_init_script(
+            """
+            const setItem = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(key, value) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Full', 'QuotaExceededError');
+                return setItem.call(this, key, value);
+            };
+            """
+        )
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await _open_draft_session(page, 'Browser Beta')
     composer = page.get_by_role('combobox', name='Message Pax')
     await expect(composer).to_have_value('')
     await composer.fill('in-memory only')
-    assert await _saved_drafts(page) == {}
+    if block_reads:
+        assert await page.evaluate('(id) => window.__readDraft(id)', web_ui.beta) is None
+    else:
+        assert await _saved_drafts(page) == {}
     await _open_draft_session(page, 'Browser Gamma')
     await expect(composer).to_have_value('')
     await _open_draft_session(page, 'Browser Beta')
     await expect(composer).to_have_value('in-memory only')
+    await composer.fill('')
+    await expect(composer).to_have_value('')
 
 
 async def test_text_drafts_respect_character_budget(page: Page, web_ui: WebUI) -> None:
@@ -2191,6 +2228,26 @@ async def test_concurrent_tabs_preserve_each_others_drafts(page: Page, web_ui: W
         await page.reload()
         await _open_draft_session(page, 'Browser Gamma')
         await expect(tab1_composer).to_have_value('Gamma concurrent draft')
+
+        # Growing an existing draft in tab 2 keeps `localStorage.length` unchanged, so tab 1 must invalidate its
+        # cached total via the `storage` event and prune overflow when its next edit exceeds the 200,000-char cap.
+        await _open_draft_session(second, 'Browser Beta')
+        await tab2_composer.fill('Beta baseline')
+        await page.reload()
+        await _open_draft_session(page, 'Browser Gamma')
+        await expect(tab1_composer).to_have_value('Gamma concurrent draft')
+        await page.evaluate(
+            """() => {
+                window.__sawStorage = new Promise(resolve => {
+                    window.addEventListener('storage', () => resolve(true), { once: true });
+                });
+            }"""
+        )
+        await tab2_composer.fill('b' * 180_000)
+        await page.evaluate('() => window.__sawStorage')
+        gamma_large = 'g' * 30_000
+        await tab1_composer.fill(gamma_large)
+        assert await _saved_drafts(page) == {web_ui.gamma: gamma_large}
     finally:
         await second.close()
 
