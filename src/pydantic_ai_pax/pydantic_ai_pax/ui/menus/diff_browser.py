@@ -178,25 +178,22 @@ def _find_windows_editor(exe: str, *, cwd: Path, repo_root: Path) -> str | None:
     return None
 
 
-def _resolve_editor_command(command: Sequence[str], *, repo_root: Path) -> tuple[tuple[str, ...] | None, str | None]:
-    """Resolve `command` safely; on Windows avoid cwd/checkout shadowing and reject `.cmd`/`.bat` wrappers."""
+def _resolve_editor_command(command: Sequence[str], *, repo_root: Path) -> tuple[str, ...] | str:
+    """Resolve `command` safely, returning the resolved command or an error notice string."""
     if sys.platform != 'win32':
-        return tuple(command), None
+        return tuple(command)
     exe = command[0]
     if Path(exe).is_absolute():
         resolved: str | None = exe
     elif any(sep in exe for sep in ('/', '\\', ':')):
-        return None, 'Set $VISUAL or $EDITOR to an absolute path or command on PATH on Windows.'
+        return 'Set $VISUAL or $EDITOR to an absolute path or command on PATH on Windows.'
     else:
         resolved = _find_windows_editor(exe, cwd=Path.cwd().resolve(), repo_root=repo_root.resolve())
         if resolved is None:
-            return None, f'Could not find editor {exe!r} on PATH outside the workspace.'
+            return f'Could not find editor {exe!r} on PATH outside the workspace.'
     if Path(resolved).suffix.lower() in ('.cmd', '.bat'):
-        return (
-            None,
-            'Windows batch editors (.cmd/.bat) are not supported; set $VISUAL or $EDITOR to a native executable.',
-        )
-    return (resolved, *command[1:]), None
+        return 'Windows batch editors (.cmd/.bat) are not supported; set $VISUAL or $EDITOR to a native executable.'
+    return (resolved, *command[1:])
 
 
 def _match_in_file(
@@ -1193,10 +1190,9 @@ class DiffBrowser:
         if command is None:
             self.notice = 'Set $VISUAL or $EDITOR to open files in an editor.'
             return None
-        resolved, error = _resolve_editor_command(command, repo_root=self.bundle.repo_root)
-        if resolved is None:
-            assert error is not None
-            self.notice = error
+        resolved = _resolve_editor_command(command, repo_root=self.bundle.repo_root)
+        if isinstance(resolved, str):
+            self.notice = resolved
             return None
         path = self._selected_file_path()
         if path is None:
@@ -1269,29 +1265,26 @@ async def open_diff_browser(
     workspace: Path,
     *,
     conversation_id: str,
-    persistent: bool | Callable[[], bool],
+    persistent: Callable[[], bool],
     memory_checkpoints: dict[str, str],
     scope: DiffScope | None = None,
     run: Callable[[DiffBrowser], tuple[ReviewNote, ...]] | None = None,
 ) -> tuple[ReviewNote, ...]:
     """Load Git diffs and open the `/diffs` browser until closed; returns all recorded notes.
 
-    `persistent` may be a callable so `/diffs` opened mid-turn notices if the conversation is
-    saved before the user presses `Ctrl+A`.
+    `persistent` is evaluated on load, refresh, and `Ctrl+A` so `/diffs` opened mid-turn notices
+    if the conversation is saved before the user records a checkpoint.
 
     Raises:
         ValueError: no terminal is available (under `without_terminal`), or `workspace` cannot be diffed.
     """
     require_terminal(instead='the Changes panel')
 
-    def is_persistent() -> bool:
-        return persistent() if callable(persistent) else persistent
-
     try:
         initial = await load_review_bundle(
             workspace,
             conversation_id=conversation_id,
-            persistent=is_persistent(),
+            persistent=persistent(),
             memory_checkpoint=memory_checkpoints.get(conversation_id),
         )
     except ReviewError as exc:
@@ -1304,14 +1297,14 @@ async def open_diff_browser(
         bundle = await load_review_bundle(
             workspace,
             conversation_id=conversation_id,
-            persistent=is_persistent(),
+            persistent=persistent(),
             memory_checkpoint=memory_checkpoints.get(conversation_id),
         )
         latest[0] = bundle
         return bundle
 
     async def mark_and_reload() -> ReviewBundle:
-        persisting = is_persistent()
+        persisting = persistent()
         oid = await save_checkpoint(
             workspace,
             conversation_id=conversation_id,

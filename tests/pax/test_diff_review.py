@@ -31,11 +31,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     write_checkpoint_ref,
 )
 from pydantic_ai_pax.runtime.git_diff import GitError, run_git_bounded, split_patches
-
-
-def git(repo: Path, *args: str) -> str:
-    command = ['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', *args]
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+from tests.pax.test_web_changes import git
 
 
 @pytest.fixture
@@ -385,7 +381,7 @@ async def test_vanished_untracked_file_between_listing_and_snapshot_does_not_fai
         *args: str,
         input: bytes | None = None,
         index: Path | None = None,
-        timeout: float = git_diff.GIT_TIMEOUT,
+        timeout: float | None = None,
         isolated: bool = False,
     ) -> str:
         result = await real_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
@@ -510,6 +506,50 @@ async def test_bounded_patch_streaming_and_literal_pathspec_omission(
     monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 8)
     tiny = await load_review_bundle(repo, conversation_id='bytes-2', persistent=True)
     assert all(f.truncated and f.note == 'Diff output exceeded size limit.' for f in tiny.uncommitted.files)
+
+    # Excessive stderr (e.g. CRLF warnings or trace output) is drained across chunks without killing a succeeding command.
+    monkeypatch.setattr(git_diff, '_MAX_STDERR_BYTES', 16)
+    monkeypatch.setenv('GIT_TRACE', '1')
+    noisy_out, noisy_truncated = await run_git_bounded(
+        repo, 'rev-parse', '--is-inside-work-tree', max_bytes=1024, isolated=True
+    )
+    assert noisy_out.strip() == b'true' and not noisy_truncated
+    monkeypatch.delenv('GIT_TRACE')
+
+    class _ChunkStream:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = iter(chunks)
+
+        def __aiter__(self) -> _ChunkStream:
+            return self
+
+        async def __anext__(self) -> bytes:
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+    class _NoisyProcess:
+        def __init__(self) -> None:
+            self.stdout = _ChunkStream([b'ok\n'])
+            self.stderr = _ChunkStream([b'warning chunk 1 exceeds cap\n', b'warning chunk 2 drained\n'])
+
+        async def __aenter__(self) -> _NoisyProcess:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def fake_open_process(*args: object, **kwargs: object) -> _NoisyProcess:
+        return _NoisyProcess()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_diff, 'open_process', fake_open_process)
+        drained_out, drained_truncated = await run_git_bounded(repo, 'status', max_bytes=1024, isolated=True)
+    assert drained_out == b'ok\n' and not drained_truncated
 
     # `run_git_bounded` surfaces non-zero exit status and timeouts as `GitError`.
     with pytest.raises(GitError):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
 import sys
 from collections.abc import Sequence
 from functools import partial
@@ -48,15 +47,11 @@ from pydantic_ai_pax.ui.menus.diff_browser import (
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.test_live_prompt import editor
+from tests.pax.test_web_changes import git
 
 
 def plain_frame(lines: list[str]) -> str:
     return '\n'.join(Text.from_ansi(line).plain for line in lines)
-
-
-def git(repo: Path, *args: str) -> str:
-    command = ['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', *args]
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
 
 
 def sample_bundle(tmp_path: Path, *, with_checkpoint: bool = False) -> ReviewBundle:
@@ -532,6 +527,11 @@ def test_note_input_clips_long_prefix_so_cursor_and_text_stay_visible(tmp_path: 
 
 
 def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
+    checkpointed, _ = make_browser(tmp_path, with_checkpoint=True)
+    assert checkpointed.scope == 'since_review'
+    cp_frame = plain_frame(checkpointed.frame(width=110, height=24))
+    assert '[Since review (1)]' in cp_frame and 'src/weather/forecast.py' in cp_frame
+
     browser, events = make_browser(tmp_path)
     assert browser.scope == 'all' and browser.focus == 'diff'
     assert browser.selected_path == 'src/weather/forecast.py'
@@ -1003,15 +1003,15 @@ async def test_open_diff_browser_and_session_runtime_integration(
     # Under `without_terminal`, `/diffs` fails with a helpful message pointing to the web Changes panel.
     with without_terminal('/diffs'):
         with pytest.raises(ValueError, match='Changes panel'):
-            await open_diff_browser(repo, conversation_id='c1', persistent=True, memory_checkpoints={})
+            await open_diff_browser(repo, conversation_id='c1', persistent=lambda: True, memory_checkpoints={})
 
     # Non-git directory raises ValueError before opening a browser.
     plain_dir = tmp_path / 'plain'
     plain_dir.mkdir()
     with pytest.raises(ValueError, match='not in a Git repository'):
-        await open_diff_browser(plain_dir, conversation_id='c1', persistent=True, memory_checkpoints={})
+        await open_diff_browser(plain_dir, conversation_id='c1', persistent=lambda: True, memory_checkpoints={})
 
-    # Unsaved session (`persistent=False`) records checkpoint in `memory_checkpoints` and refreshes cleanly.
+    # Unsaved session (`persistent=lambda: False`) records checkpoint in `memory_checkpoints` and refreshes cleanly.
     mem_checkpoints: dict[str, str] = {}
 
     def script_unsaved(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
@@ -1025,7 +1025,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
         await open_diff_browser(
             repo,
             conversation_id='mem-conv',
-            persistent=False,
+            persistent=lambda: False,
             memory_checkpoints=mem_checkpoints,
             run=script_unsaved,
         )
@@ -1050,7 +1050,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
     notes = await open_diff_browser(
         repo,
         conversation_id='saved-conv',
-        persistent=True,
+        persistent=lambda: True,
         memory_checkpoints={},
         run=script_review,
     )
@@ -1079,7 +1079,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
         await open_diff_browser(
             repo,
             conversation_id='concurrent-conv',
-            persistent=True,
+            persistent=lambda: True,
             memory_checkpoints={},
             run=script_concurrent_edit,
         )

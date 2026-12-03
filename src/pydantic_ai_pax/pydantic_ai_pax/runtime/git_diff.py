@@ -12,7 +12,6 @@ import shutil
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
 from subprocess import DEVNULL
@@ -21,8 +20,7 @@ from typing import Literal
 from anyio import create_task_group, fail_after, open_process, run_process, to_thread
 from anyio.abc import ByteReceiveStream
 
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
-from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.git_command import GitError as GitError, git_command, git_environment
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
 FileStatus = Literal['A', 'M', 'D']
@@ -63,10 +61,6 @@ _GIT_ESCAPES: dict[bytes, bytes] = {
 }
 
 
-class GitError(Exception):
-    """A Git command failed or timed out; its message is what Git printed."""
-
-
 @dataclass(frozen=True, kw_only=True)
 class GitDiffFile:
     """One changed file from Git: status, line counts, binary flag, and raw unified diff."""
@@ -94,16 +88,8 @@ def _git_command(args: Sequence[str]) -> list[str]:
 
 
 def _git_environment(index: Path | None = None, *, isolated: bool = False) -> dict[str, str]:
-    if isolated:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not any(fnmatchcase(key, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-        }
-        env.update({'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'})
-    else:
-        # Force English messages so callers can recognize "not a git repository" reliably.
-        env = {**os.environ, 'LC_ALL': 'C'}
+    # Force English messages so callers can recognize "not a git repository" reliably.
+    env = {**git_environment(), 'LC_ALL': 'C'} if isolated else {**os.environ, 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     return env
@@ -114,19 +100,20 @@ async def run_git(
     *args: str,
     input: bytes | None = None,
     index: Path | None = None,
-    timeout: float = GIT_TIMEOUT,
+    timeout: float | None = None,
     isolated: bool = False,
 ) -> bytes:
     """Return stdout from `git *args` in `workspace`, raising `GitError` on failure or timeout.
 
     `OSError` (such as a missing `git` binary) propagates so callers can report it directly.
     With `index`, Git uses that index file instead of the repository's own. When `isolated` is
-    true, API-key env vars are filtered, fsmonitor/prompts are disabled, and stdin is closed.
+    true, API-key env vars are filtered, prompts are disabled, and stdin is closed.
     """
+    cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     command = _git_command(args)
     stdin = DEVNULL if isolated and input is None else None
     try:
-        with fail_after(timeout):
+        with fail_after(cmd_timeout):
             result = await run_process(
                 command,
                 input=input,
@@ -136,7 +123,7 @@ async def run_git(
                 check=False,
             )
     except TimeoutError:
-        raise GitError(f'git {args[0]} took longer than {timeout:g} seconds') from None
+        raise GitError(f'git {args[0]} took longer than {cmd_timeout:g} seconds') from None
     if result.returncode != 0:
         raise GitError(result.stderr.decode(errors='replace').strip() or f'git {args[0]} failed')
     return result.stdout
@@ -145,20 +132,25 @@ async def run_git(
 async def _read_into(
     stream: ByteReceiveStream,
     limit: int,
-    on_overflow: Callable[[], None],
+    on_overflow: Callable[[], None] | None,
     out: list[tuple[bytes, bool]],
 ) -> None:
     chunks: list[bytes] = []
     total = 0
+    truncated = False
     async for chunk in stream:
+        if truncated:
+            continue
         if total + len(chunk) > limit:
             chunks.append(chunk[: limit - total])
-            on_overflow()
-            out.append((b''.join(chunks), True))
-            return
-        chunks.append(chunk)
-        total += len(chunk)
-    out.append((b''.join(chunks), False))
+            truncated = True
+            if on_overflow is not None:
+                on_overflow()
+                break
+        else:
+            chunks.append(chunk)
+            total += len(chunk)
+    out.append((b''.join(chunks), truncated))
 
 
 async def run_git_bounded(
@@ -166,18 +158,20 @@ async def run_git_bounded(
     *args: str,
     max_bytes: int,
     index: Path | None = None,
-    timeout: float = GIT_TIMEOUT,
+    timeout: float | None = None,
     isolated: bool = False,
 ) -> tuple[bytes, bool]:
     """Stream stdout from `git *args`, stopping and terminating Git once `max_bytes` have been read.
 
+    Stderr is drained to EOF without killing the subprocess, buffering up to `_MAX_STDERR_BYTES`.
     Returns `(stdout, truncated)`. When `truncated` is true, the subprocess was terminated early.
     """
+    cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     command = _git_command(args)
     stdout_result: list[tuple[bytes, bool]] = []
     stderr_result: list[tuple[bytes, bool]] = []
     try:
-        with fail_after(timeout):
+        with fail_after(cmd_timeout):
             async with await open_process(
                 command,
                 stdin=DEVNULL if isolated else None,
@@ -193,13 +187,13 @@ async def run_git_bounded(
                 try:
                     async with create_task_group() as tg:
                         tg.start_soon(_read_into, process.stdout, max_bytes, stop, stdout_result)
-                        tg.start_soon(_read_into, process.stderr, _MAX_STDERR_BYTES, stop, stderr_result)
+                        tg.start_soon(_read_into, process.stderr, _MAX_STDERR_BYTES, None, stderr_result)
                     returncode = await process.wait()
                 except BaseException:
                     stop()
                     raise
     except TimeoutError:
-        raise GitError(f'git {args[0]} took longer than {timeout:g} seconds') from None
+        raise GitError(f'git {args[0]} took longer than {cmd_timeout:g} seconds') from None
     stdout, truncated = stdout_result[0]
     if truncated:
         return stdout, True
@@ -214,7 +208,7 @@ async def git(
     *args: str,
     input: bytes | None = None,
     index: Path | None = None,
-    timeout: float = GIT_TIMEOUT,
+    timeout: float | None = None,
     isolated: bool = False,
 ) -> str:
     """UTF-8 decoded stdout from `run_git`."""
@@ -225,7 +219,7 @@ async def git(
 async def try_git(
     workspace: Path,
     *args: str,
-    timeout: float = GIT_TIMEOUT,
+    timeout: float | None = None,
     isolated: bool = False,
 ) -> str | None:
     """Trimmed stdout from `git`, or `None` when Git fails, times out, or is unavailable."""
@@ -235,7 +229,7 @@ async def try_git(
         return None
 
 
-async def base_branch(workspace: Path, *, timeout: float = GIT_TIMEOUT, isolated: bool = False) -> str | None:
+async def base_branch(workspace: Path, *, timeout: float | None = None, isolated: bool = False) -> str | None:
     """The branch this one is compared with: `origin/HEAD`'s target, else the first of `BASES` that exists."""
     names: list[str] = []
     if head_ref := await try_git(
@@ -266,7 +260,7 @@ async def temp_index(
     workspace: Path,
     *,
     intent_to_add: bool = False,
-    timeout: float = GIT_TIMEOUT,
+    timeout: float | None = None,
     isolated: bool = False,
 ) -> AsyncGenerator[Path]:
     """Yield a temporary copy of the repository's index, leaving the real index untouched.

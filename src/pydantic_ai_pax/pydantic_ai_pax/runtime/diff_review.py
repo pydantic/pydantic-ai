@@ -313,9 +313,7 @@ async def load_review_bundle(
     """Snapshot the working tree once and load `all`, `uncommitted`, and `since_review` diffs from it."""
     async with _review_errors():
         root = await _repo_root(workspace)
-        head = await git_diff.try_git(
-            root, 'rev-parse', '--verify', '--quiet', 'HEAD', timeout=git_diff.GIT_TIMEOUT, isolated=True
-        )
+        head = await git_diff.try_git(root, 'rev-parse', '--verify', '--quiet', 'HEAD', isolated=True)
         uncommitted_target = head or await _empty_tree(root)
         base, all_target = await _resolve_all_target(root, head=head, fallback=uncommitted_target)
         checkpoint_oid = await _read_checkpoint(
@@ -346,13 +344,7 @@ async def save_checkpoint(
         root = await _repo_root(workspace)
         if persistent:
             await git_diff.git(
-                root,
-                'update-ref',
-                '--no-deref',
-                checkpoint_ref(conversation_id),
-                tree_oid,
-                timeout=git_diff.GIT_TIMEOUT,
-                isolated=True,
+                root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, isolated=True
             )
         return tree_oid
 
@@ -373,13 +365,7 @@ def _oversized_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) ->
 async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[str]]:
     """Return `(-c flags disabling configured filter drivers, driver names with clean/process commands)`."""
     raw = await git_diff.try_git(
-        root,
-        'config',
-        '-z',
-        '--get-regexp',
-        r'^filter\..*\.(clean|process|smudge|required)$',
-        timeout=git_diff.GIT_TIMEOUT,
-        isolated=True,
+        root, 'config', '-z', '--get-regexp', r'^filter\..*\.(clean|process|smudge|required)$', isolated=True
     )
     if not raw:
         return (), frozenset()
@@ -400,16 +386,7 @@ async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[st
 
 async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dict[str, FileStatus]:
     """Return tracked paths whose working-tree state differs from the index, without running filters."""
-    raw = await git_diff.git(
-        root,
-        *filter_args,
-        'diff-files',
-        '--name-status',
-        '--no-renames',
-        '-z',
-        timeout=git_diff.GIT_TIMEOUT,
-        isolated=True,
-    )
+    raw = await git_diff.git(root, *filter_args, 'diff-files', '--name-status', '--no-renames', '-z', isolated=True)
     parts = raw.rstrip('\0').split('\0')
     return {parts[idx + 1]: ('D' if parts[idx] == 'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
 
@@ -423,7 +400,6 @@ async def _filtered_paths(root: Path, candidates: Sequence[str], clean_drivers: 
         '--stdin',
         'filter',
         input=('\0'.join(candidates) + '\0').encode('utf-8'),
-        timeout=git_diff.GIT_TIMEOUT,
         isolated=True,
     )
     parts = raw.rstrip('\0').split('\0')
@@ -431,10 +407,7 @@ async def _filtered_paths(root: Path, candidates: Sequence[str], clean_drivers: 
 
 
 async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, ...]]:
-    timeout = git_diff.GIT_TIMEOUT
-    raw_untracked = await git_diff.git(
-        root, 'ls-files', '-z', '--others', '--exclude-standard', timeout=timeout, isolated=True
-    )
+    raw_untracked = await git_diff.git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
     untracked = [path for path in raw_untracked.split('\0') if path]
     filter_args, clean_drivers = await _configured_filters(root)
     candidate_status: dict[str, FileStatus] = (
@@ -472,11 +445,9 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, .
         )
     )
     pathspecs = ('--', '.', *(f':(exclude,top,literal){item.path}' for item in skipped)) if skipped else ()
-    async with git_diff.temp_index(root, intent_to_add=False, timeout=timeout, isolated=True) as index:
-        await git_diff.git(root, *filter_args, 'add', '-A', *pathspecs, index=index, timeout=timeout, isolated=True)
-        tree_oid = (
-            await git_diff.git(root, *filter_args, 'write-tree', index=index, timeout=timeout, isolated=True)
-        ).strip()
+    async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
+        await git_diff.git(root, *filter_args, 'add', '-A', *pathspecs, index=index, isolated=True)
+        tree_oid = (await git_diff.git(root, *filter_args, 'write-tree', index=index, isolated=True)).strip()
     return tree_oid, skipped
 
 
@@ -485,17 +456,9 @@ async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oi
     root = await _try_repo_root(workspace)
     if root is None:
         return
-    timeout = git_diff.GIT_TIMEOUT
-    if (
-        await git_diff.try_git(
-            root, 'rev-parse', '--verify', '--quiet', f'{tree_oid}^{{tree}}', timeout=timeout, isolated=True
-        )
-        is None
-    ):
+    if await git_diff.try_git(root, 'rev-parse', '--verify', '--quiet', f'{tree_oid}^{{tree}}', isolated=True) is None:
         return
-    await git_diff.try_git(
-        root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, timeout=timeout, isolated=True
-    )
+    await git_diff.try_git(root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, isolated=True)
 
 
 async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
@@ -506,9 +469,7 @@ async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
     root = await _try_repo_root(workspace)
     if root is None:
         return
-    await git_diff.try_git(
-        root, 'update-ref', '--no-deref', '-d', ref_name, timeout=git_diff.GIT_TIMEOUT, isolated=True
-    )
+    await git_diff.try_git(root, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
 
 
 def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
@@ -530,9 +491,7 @@ def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
 async def _try_repo_root(workspace: Path) -> Path | None:
     if not await to_thread.run_sync(workspace.is_dir):
         return None
-    root_text = await git_diff.try_git(
-        workspace, 'rev-parse', '--show-toplevel', timeout=git_diff.GIT_TIMEOUT, isolated=True
-    )
+    root_text = await git_diff.try_git(workspace, 'rev-parse', '--show-toplevel', isolated=True)
     return Path(root_text) if root_text else None
 
 
@@ -654,10 +613,10 @@ async def _resolve_all_target(root: Path, *, head: str | None, fallback: str) ->
     """Return `(base_label, target_oid)` for the `All` view."""
     if head is None:
         return None, fallback
-    base = await git_diff.base_branch(root, timeout=git_diff.GIT_TIMEOUT, isolated=True)
+    base = await git_diff.base_branch(root, isolated=True)
     if base is None:
         return 'HEAD', head
-    merge_base = await git_diff.try_git(root, 'merge-base', 'HEAD', base, timeout=git_diff.GIT_TIMEOUT, isolated=True)
+    merge_base = await git_diff.try_git(root, 'merge-base', 'HEAD', base, isolated=True)
     if not merge_base:
         return 'HEAD', head
     return (base if merge_base != head else 'HEAD'), merge_base
@@ -666,53 +625,30 @@ async def _resolve_all_target(root: Path, *, head: str | None, fallback: str) ->
 async def _read_checkpoint(
     root: Path, *, conversation_id: str, persistent: bool, memory_checkpoint: str | None
 ) -> str | None:
-    timeout = git_diff.GIT_TIMEOUT
     if persistent:
         return await git_diff.try_git(
-            root,
-            'rev-parse',
-            '--verify',
-            '--quiet',
-            f'{checkpoint_ref(conversation_id)}^{{tree}}',
-            timeout=timeout,
-            isolated=True,
+            root, 'rev-parse', '--verify', '--quiet', f'{checkpoint_ref(conversation_id)}^{{tree}}', isolated=True
         )
     if memory_checkpoint is None:
         return None
     return await git_diff.try_git(
-        root, 'rev-parse', '--verify', '--quiet', f'{memory_checkpoint}^{{tree}}', timeout=timeout, isolated=True
+        root, 'rev-parse', '--verify', '--quiet', f'{memory_checkpoint}^{{tree}}', isolated=True
     )
 
 
 async def _empty_tree(root: Path) -> str:
     """Git's canonical empty tree OID for this repository's hash algorithm."""
-    return (
-        await git_diff.git(
-            root, 'hash-object', '-t', 'tree', '--stdin', input=b'', timeout=git_diff.GIT_TIMEOUT, isolated=True
-        )
-    ).strip()
+    return (await git_diff.git(root, 'hash-object', '-t', 'tree', '--stdin', input=b'', isolated=True)).strip()
 
 
 async def _repo_root(workspace: Path) -> Path:
     if not await to_thread.run_sync(workspace.is_dir):
         raise ReviewError(f'{workspace} no longer exists.')
-    return Path(
-        (
-            await git_diff.git(workspace, 'rev-parse', '--show-toplevel', timeout=git_diff.GIT_TIMEOUT, isolated=True)
-        ).strip()
-    )
+    return Path((await git_diff.git(workspace, 'rev-parse', '--show-toplevel', isolated=True)).strip())
 
 
 async def _diff_view(root: Path, target: str, *, right: str) -> tuple[list[ReviewedFile], int, frozenset[str]]:
-    result = await git_diff.diff_against(
-        root,
-        target,
-        right=right,
-        max_files=git_diff.MAX_FILES,
-        max_patch_bytes=git_diff.MAX_PATCH_BYTES,
-        timeout=git_diff.GIT_TIMEOUT,
-        isolated=True,
-    )
+    result = await git_diff.diff_against(root, target, right=right, isolated=True)
     return [_build_reviewed_file(entry) for entry in result.files], result.omitted, result.all_paths
 
 
