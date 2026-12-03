@@ -1098,7 +1098,9 @@ class XaiModel(Model[AsyncClient]):
         with _map_api_errors(self.model_name):
             response = await chat.sample()
         return with_history_digest(
-            self._process_response(response), self._history_to_record(messages, settings, model_request_parameters)
+            self._process_response(response),
+            self._history_to_record(messages, settings, model_request_parameters),
+            bind_response_id=True,
         )
 
     @asynccontextmanager
@@ -1318,7 +1320,7 @@ class XaiStreamedResponse(StreamedResponse):
     )
 
     def get(self) -> ModelResponse:
-        return with_history_digest(super().get(), self._history)
+        return with_history_digest(super().get(), self._history, bind_response_id=True)
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         return (grpc.RpcError,)
@@ -2069,7 +2071,9 @@ def _continuation(
         response = messages[index]
         if isinstance(response, ModelResponse) and response.provider_response_id == previous_response_id:
             if response.history_digest is not None and response.history_digest == continuation_digest(
-                _history_hasher(messages[:index], instruction_parts, history_digest_key), response.parts
+                _history_hasher(messages[:index], instruction_parts, history_digest_key),
+                response.parts,
+                previous_response_id,
             ):
                 return response, messages[index + 1 :], settings
             restarted = {key: value for key, value in settings.items() if key != 'xai_previous_response_id'}

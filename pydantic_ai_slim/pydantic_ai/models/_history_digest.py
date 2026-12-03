@@ -82,9 +82,15 @@ def history_hasher(
     return hasher
 
 
-def continuation_digest(history: Hasher, parts: Sequence[ModelResponsePart]) -> str:
-    """The digest of a response's parts after the history it was created from, both of which the server holds."""
+def continuation_digest(history: Hasher, parts: Sequence[ModelResponsePart], response_id: str | None = None) -> str:
+    """The digest of a response's parts after the history it was created from, both of which the server holds.
+
+    With `response_id`, the id the server stored the response under is bound in too, for a server that restores the
+    conversation by that id: otherwise a digest valid for one response could be paired with another one's id.
+    """
     hasher = history.copy()
+    if response_id is not None:
+        hasher.update(b'\nresponse_id:' + _LEADING_INSTRUCTIONS_ADAPTER.dump_json([response_id]))
     for part in parts:
         hasher.update(b'\n')
         hasher.update(
@@ -96,11 +102,17 @@ def continuation_digest(history: Hasher, parts: Sequence[ModelResponsePart]) -> 
     return hasher.hexdigest()
 
 
-def with_history_digest(response: ModelResponse, history: Hasher | None) -> ModelResponse:
-    """`response` with its digest recorded, when `history` says a later request may continue from it."""
+def with_history_digest(
+    response: ModelResponse, history: Hasher | None, *, bind_response_id: bool = False
+) -> ModelResponse:
+    """`response` with its digest recorded, when `history` says a later request may continue from it.
+
+    With `bind_response_id`, the response's `provider_response_id` is part of the digest.
+    """
     if history is None:
         return response
-    return replace(response, history_digest=continuation_digest(history, response.parts))
+    response_id = response.provider_response_id if bind_response_id else None
+    return replace(response, history_digest=continuation_digest(history, response.parts, response_id))
 
 
 def call_as_sent(part: ToolCallPart) -> ToolCallPart:

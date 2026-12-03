@@ -109,6 +109,42 @@ async def test_xai_previous_response_id_starts_over_without_a_stored_digest(allo
     )
 
 
+@pytest.mark.parametrize('stream', [False, True])
+async def test_xai_previous_response_id_starts_over_when_the_stored_responses_id_is_swapped(
+    allow_model_requests: None, stream: bool
+):
+    """The digest binds the response's id, so a valid digest paired with another response's id doesn't continue."""
+    if stream:
+        mock_client = MockXai.create_mock_stream([[get_grok_text_chunk('first')], [get_grok_text_chunk('second')]])
+    else:
+        mock_client = MockXai.create_mock([create_response(content='first'), create_response(content='second')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, instructions='Be brief.', model_settings=XaiModelSettings(xai_store_messages=True))
+    settings = XaiModelSettings(xai_previous_response_id='grok-older')
+
+    if stream:
+        async with agent.run_stream('hello') as first:
+            await first.get_output()
+        history = first.all_messages()
+    else:
+        history = (await agent.run('hello')).all_messages()
+    *rest, stored = history
+    assert isinstance(stored, ModelResponse) and stored.provider_response_id == 'grok-123'
+    history = [*rest, replace(stored, provider_response_id='grok-older')]
+
+    if stream:
+        async with agent.run_stream('again', message_history=history, model_settings=settings) as second:
+            await second.get_output()
+    else:
+        await agent.run('again', message_history=history, model_settings=settings)
+
+    second_kwargs = get_mock_chat_create_kwargs(mock_client)[1]
+    assert 'previous_response_id' not in second_kwargs
+    assert [message['role'] for message in second_kwargs['messages']] == snapshot(
+        ['ROLE_SYSTEM', 'ROLE_USER', 'ROLE_ASSISTANT', 'ROLE_USER']
+    )
+
+
 async def test_xai_previous_response_id_orders_tool_results_by_the_stored_responses_calls(allow_model_requests: None):
     """The stored response isn't sent, but its tool calls still set the order the results that follow it go out in.
 
