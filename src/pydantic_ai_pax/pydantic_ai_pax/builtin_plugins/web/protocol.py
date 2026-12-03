@@ -10,9 +10,9 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, assert_never
+from typing import Annotated, Literal, assert_never
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai import (
@@ -164,6 +164,8 @@ class Questions:
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
     """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    tool_approval: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """Server-set marker for a held tool call without `ApprovalInfo`. Omitted on the wire when false."""
 
 
 @dataclass(kw_only=True)
@@ -1303,12 +1305,19 @@ def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
         history.edits[part.tool_call_id] = part
 
 
-def questions_info(request: AskUserRequest, *, asker: str | None, approval: ApprovalInfo | None = None) -> Questions:
+def questions_info(
+    request: AskUserRequest,
+    *,
+    asker: str | None,
+    approval: ApprovalInfo | None = None,
+    tool_approval: bool = False,
+) -> Questions:
     """The browser's copy of an `ask_user_question` request, or of the question approving a held call."""
     return Questions(
         id=request.id,
         asker=asker,
         approval=approval,
+        tool_approval=tool_approval,
         questions=[
             QuestionInfo(
                 header=question.header,

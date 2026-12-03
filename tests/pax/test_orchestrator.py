@@ -698,14 +698,16 @@ async def test_ordinary_questions_still_work_beside_an_approval(
     tools, view = workspace_view
     answerer = tools.service.answerer
     held = Questions(
-        id='held', questions=[QuestionInfo(header=APPROVAL_HEADER, question='Private approval text', options=[])]
+        id='held',
+        questions=[QuestionInfo(header='Review', question='Private approval text', options=[])],
+        tool_approval=True,
     )
     view.apply(QuestionAsked(questions=held))
     request = AskUserRequest(
         id='ordinary',
         questions=(
             Question(
-                header='Colour',
+                header=APPROVAL_HEADER,
                 question='Which colour?',
                 options=(QuestionOption(label='Blue'), QuestionOption(label='Red')),
             ),
@@ -723,15 +725,28 @@ async def test_ordinary_questions_still_work_beside_an_approval(
         view.apply(QuestionAsked(questions=questions))
         for summary in (await tools.session_read('workspace'), await tools.session_wait('workspace')):
             assert 'Question request ordinary:' in summary
-            assert 'Colour: Which colour? Options: Blue' in summary
+            assert f'{APPROVAL_HEADER}: Which colour? Options: Blue' in summary
             assert 'Workspace workspace is waiting on a tool approval' in summary
             assert 'Private approval text' not in summary
         assert 'Answer with `session_answer`' in await tools.session_wait('workspace')
         assert await tools.session_answer(
-            'workspace', request.id, [SessionAnswer(header='Colour', selected=['Blue'])]
+            'workspace', request.id, [SessionAnswer(header=APPROVAL_HEADER, selected=['Blue'])]
         ) == ('Answered. Wait with `session_wait`.')
-    assert responses == [AskUserResponse(answers=(AskUserAnswer(header='Colour', selected=('Blue',)),))]
+    assert responses == [AskUserResponse(answers=(AskUserAnswer(header=APPROVAL_HEADER, selected=('Blue',)),))]
     assert view.questions == {'held': held}
+
+
+async def test_held_call_keeps_the_terminal_answer_path() -> None:
+    """Pin the human terminal fallback with inert metadata, which needs no model or represented tool."""
+
+    async def terminal(request: AskUserRequest) -> AskUserResponse:
+        assert request.questions[0].header == APPROVAL_HEADER
+        return AskUserResponse(answers=(AskUserAnswer(header=APPROVAL_HEADER, selected=(DENY,)),))
+
+    answerer = live_module.BrowserAnswerer(publish=lambda message, session: None, terminal=terminal)
+    call = ToolCallPart('example', {}, tool_call_id='inert-terminal-approval')
+    assert await answerer.approve_call(call) == PermissionDecision(approved=False)
+    assert answerer.questions == []
 
 
 async def test_workspace_approval_arrives_over_the_live_session_stream(

@@ -198,7 +198,9 @@ class BrowserAnswerer:
 
     async def approve_call(self, call: ToolCallPart) -> PermissionDecision:
         """Ask whether a held call `/permissions` does not hold may run, such as a `requires_approval=True` tool's."""
-        return decision(await self(call_approval_question(call)))
+        request = call_approval_question(call)
+        terminal = None if self._terminal is None else partial(self._terminal, request)
+        return decision(await self._ask(request, tool_approval=True, terminal=terminal))
 
     async def _ask(
         self,
@@ -206,9 +208,15 @@ class BrowserAnswerer:
         *,
         terminal: Callable[[], Awaitable[AskUserResponse]] | None,
         approval: ApprovalInfo | None = None,
+        tool_approval: bool = False,
     ) -> AskUserResponse:
         child = DelegationTasks.child_id()
-        questions = questions_info(request, asker=None if child is None else f'Task [{child[:8]}]', approval=approval)
+        questions = questions_info(
+            request,
+            asker=None if child is None else f'Task [{child[:8]}]',
+            approval=approval,
+            tool_approval=tool_approval,
+        )
         session = self._session()
         entry = _Open(
             questions=questions, request=request, answered=asyncio.get_running_loop().create_future(), session=session

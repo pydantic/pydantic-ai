@@ -100,6 +100,8 @@ export interface Questions {
   asker: string | null
   /** Set when the question asks to approve a held tool call: answer it with one of its labels, or a reason to deny. */
   approval: ApprovalInfo | null
+  /** Server-set marker for a held tool call without ApprovalInfo. Absent when false. */
+  tool_approval?: boolean
 }
 
 export interface SessionInfo {

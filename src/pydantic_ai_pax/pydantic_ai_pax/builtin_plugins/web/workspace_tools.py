@@ -25,7 +25,6 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import Item, Questions, Sessio
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import works_in
-from pydantic_ai_pax.runtime.permissions import HEADER as APPROVAL_HEADER
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.builtin_plugins.web.service import WebService
@@ -87,8 +86,7 @@ def _asked(view: SessionView) -> tuple[str, bool]:
 
 
 def _is_approval(request: Questions) -> bool:
-    # Held calls outside `Permissions` use the approval header without `ApprovalInfo`.
-    return request.approval is not None or any(question.header == APPROVAL_HEADER for question in request.questions)
+    return request.approval is not None or request.tool_approval
 
 
 _PICKED: TypeAdapter[dict[str, list[str]]] = TypeAdapter(dict[str, list[str]])
