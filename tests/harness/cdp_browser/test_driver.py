@@ -77,6 +77,17 @@ class TestCDPDriver:
         await Agent(FunctionModel(model), capabilities=[cap]).run('go')
         assert seen_tools == ['browser_cdp', 'drive']
 
+    async def test_from_spec_accepts_overlay(self, chrome: FakeChrome) -> None:
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        cap: CDPBrowser[None] = CDPBrowser.from_spec(overlay=True)
+        await Agent(FunctionModel(model), capabilities=[cap]).run('go')
+        assert any(
+            m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
+            for _, m, p in chrome.received
+        )
+
     async def test_drive_click_and_done(self, chrome: FakeChrome) -> None:
         clicked = False
 

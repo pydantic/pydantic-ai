@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from pydantic_ai import AgentRunResult
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+Respond = Callable[[list[ModelMessage], AgentInfo], ModelResponse]
 
 
 def choice_model(
@@ -13,6 +17,11 @@ def choice_model(
     probabilities: list[dict[str, float] | None] | None = None,
 ) -> FunctionModel:
     """Fake decision model returning scripted `Choices` picks with optional probability distributions."""
+    return FunctionModel(choice_responses(picks, probabilities=probabilities))
+
+
+def choice_responses(picks: list[str], *, probabilities: list[dict[str, float] | None] | None = None) -> Respond:
+    """The responses of `choice_model`, for a test that wraps them."""
     idx = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -27,7 +36,7 @@ def choice_model(
             provider_details=details,
         )
 
-    return FunctionModel(respond)
+    return respond
 
 
 def text_entry_model(text: str, *, press_enter: bool = False) -> FunctionModel:
@@ -42,6 +51,11 @@ def text_entry_model(text: str, *, press_enter: bool = False) -> FunctionModel:
 
 def outer_agent_model(goal: str, *, url: str | None = None, max_steps: int | None = None) -> FunctionModel:
     """Outer agent that calls `drive` once and echoes the returned report."""
+    return FunctionModel(outer_agent_responses(goal, url=url, max_steps=max_steps))
+
+
+def outer_agent_responses(goal: str, *, url: str | None = None, max_steps: int | None = None) -> Respond:
+    """The responses of `outer_agent_model`, for a test that wraps them."""
     called = False
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -56,7 +70,7 @@ def outer_agent_model(goal: str, *, url: str | None = None, max_steps: int | Non
             return ModelResponse(parts=[ToolCallPart(tool_name='drive', args=args)])
         return ModelResponse(parts=[TextPart(content='finished')])
 
-    return FunctionModel(respond)
+    return respond
 
 
 def base_snapshot(

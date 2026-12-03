@@ -23,7 +23,7 @@ from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, Usage
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._models import is_request_response_model, is_request_settings
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
 from pydantic_ai_harness.cdp_browser._driver_actions import (
@@ -215,6 +215,13 @@ class PageDriver:
         if self.config.tiebreak_model is not None:
             return self.config.tiebreak_model
         return self._text_model()
+
+    def _settings_for(self, model: DriverModel) -> ModelSettings | None:
+        """The run's own resolved settings when reusing its model, so its choices (such as not storing) carry over."""
+        settings = self.ctx.model_settings
+        if model is self.ctx.model and settings is not None and is_request_settings(settings):
+            return settings
+        return _default_settings(model)
 
     async def handle_dialog(self, session_id: str, params: dict[str, object]) -> None:
         """Answer a JS dialog opened during `drive`: accept an `alert`, ask the model about the rest."""
@@ -412,7 +419,7 @@ class PageDriver:
             output_type=choice_type,
             retries=2,
             instructions=TIEBREAK_INSTRUCTIONS,
-            model_settings=_default_settings(model),
+            model_settings=self._settings_for(model),
         )
         agent.instrument = self._instrument
         payload = json.dumps(
@@ -446,7 +453,7 @@ class PageDriver:
             output_type=TextEntry,
             retries=2,
             instructions=TEXT_INSTRUCTIONS,
-            model_settings=_default_settings(model),
+            model_settings=self._settings_for(model),
         )
         agent.instrument = self._instrument
         payload = json.dumps(

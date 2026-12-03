@@ -24,8 +24,10 @@ from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _driver as dr
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
     choice_model,
+    choice_responses,
     drive_report,
     outer_agent_model,
+    outer_agent_responses,
     text_entry_model,
 )
 from tests.harness.cdp_browser._fake_chrome import FakeChrome
@@ -205,9 +207,18 @@ class TestDriveBudget:
     async def test_an_alert_is_accepted_without_asking_the_model(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         chrome.mouse_dialog = 'alert'
-        driver = choice_model(['click_1', 'done'])
-        await _drive(CDPBrowser(driver=CDPDriver(driver)))
+        pick = choice_responses(['click_1', 'done'])
+        requests = 0
+
+        def counted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            return pick(messages, info)
+
+        await _drive(CDPBrowser(driver=CDPDriver(FunctionModel(counted))))
         assert chrome.dialog_answers == [True]
+        # One request per pick, and none for the alert.
+        assert requests == 2
 
     async def test_a_dialog_model_error_falls_back_to_staying_on_the_page(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
@@ -244,6 +255,28 @@ class TestDriveBudget:
         report = await _drive(cap)
         assert 'status: done' in report
         assert offered == [['done', 'click_1', 'type_2']]
+
+
+class TestDriveModels:
+    async def test_the_runs_own_model_writes_text_with_the_runs_settings(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        text_settings: list[object] = []
+        outer_turn = outer_agent_responses('Search')
+
+        def outer_or_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if 'filling a single form field' not in (info.instructions or ''):
+                return outer_turn(messages, info)
+            text_settings.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'text': 'shoes'})])
+
+        agent = Agent(
+            FunctionModel(outer_or_text),
+            model_settings={'temperature': 0.25},
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done'])))],
+        )
+        report = drive_report(await agent.run('go', model_settings={'max_tokens': 99}))
+        assert 'Typed \'shoes\' into "Search"' in report
+        assert text_settings == [{'temperature': 0.25, 'max_tokens': 99}]
 
 
 class TestDriveTelemetry:

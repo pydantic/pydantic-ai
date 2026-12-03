@@ -57,6 +57,10 @@ def is_object_dict(value: object) -> TypeGuard[dict[str, object]]:
     return isinstance(value, dict)
 
 
+def is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
 def pause_expression(
     url: str, *, resource_type: str = 'Document', frame_id: str = PAGE_TARGET_ID, session_id: str = PAGE_SESSION
 ) -> str:
@@ -312,8 +316,9 @@ class FakeChrome:
             )
             return
         raw_args = params['arguments']
-        assert isinstance(raw_args, list)
-        arguments: list[dict[str, object]] = raw_args  # pyright: ignore[reportUnknownVariableType]
+        assert is_object_list(raw_args)
+        arguments = [argument for argument in raw_args if is_object_dict(argument)]
+        assert len(arguments) == len(raw_args)
         op, element_id, value = (argument['value'] for argument in arguments)
         assert isinstance(op, str)
         assert element_id is None or isinstance(element_id, int)
