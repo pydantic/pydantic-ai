@@ -510,6 +510,22 @@ WebSearch(max_uses=5)
 WebFetch(allowed_domains=['example.com'], local=True)
 ```
 
+### Restrictions and `native=` {#restrictions-and-native}
+
+Some capability fields restrict what the native tool may do: `allowed_domains`, `blocked_domains` and `max_uses` on `WebSearch` and `WebFetch`, `external_web_access=False` on `WebSearch`, `allowed_x_handles` and `excluded_x_handles` on `XSearch`, and `allowed_tools` on `MCP`. A native tool you pass as `native=` carries its own configuration, so a restriction you set on the capability has to be set to the same value on that tool. Otherwise the capability raises a [`UserError`][pydantic_ai.exceptions.UserError]: at construction for an instance, and when it's resolved for a callable. Two capabilities merged into one are checked the same way, and also raise when a later one that leaves `native=True` replaces an instance whose restriction the merged capability doesn't set to the same value. So does a `dataclasses.replace` copy whose restriction you change: pass `native=True` to `replace` to rebuild the native tool.
+
+```python {title="restrictions_and_native.py"}
+from pydantic_ai.capabilities import WebFetch
+from pydantic_ai.native_tools import WebFetchTool
+
+# The native tool applies the filter, or is left out on models that can't; the bundled fetch tool applies it too
+WebFetch(
+    native=WebFetchTool(allowed_domains=['example.com'], optional=True),
+    allowed_domains=['example.com'],
+    local=True,
+)
+```
+
 ### Building your own
 
 All five capabilities are subclasses of [`NativeOrLocalTool`][pydantic_ai.capabilities.NativeOrLocalTool], which you can use directly or subclass to build your own provider-adaptive tools. For example, to pair [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool] with a local fallback:

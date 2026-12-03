@@ -15,9 +15,6 @@ from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
 from dbos._error import (
     DBOSPatchNondeterminismError,
-    DBOSUnexpectedStepError,
-    DBOSWorkflowCancelledError,
-    DBOSWorkflowConflictIDError,
 )
 from pydantic import TypeAdapter, ValidationError
 
@@ -35,15 +32,13 @@ from pydantic_ai.durable_exec._base import (
     selects_child_workflow,
     toolset_selects_child_workflow,
 )
-from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams, ToolsetCallToolId, ToolsetKind
 from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
     holds_tool_instance_defaults,
-    wrap_tool_call_result,
+    record_tool_call_result,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
@@ -60,6 +55,7 @@ from ._external_events import DBOSExternalEventWaiter
 from ._function_toolset import ToolInstanceDefaultsGateToolset
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
+from ._spec import DBOS_ENGINE_SPEC
 from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, sleep_in_workflow
 
 if TYPE_CHECKING:
@@ -110,26 +106,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         ```
     """
 
-    engine_spec = DurabilityEngineSpec(
-        engine_name='DBOS',
-        durable_unit_noun='step',
-        durable_unit_plural='steps',
-        durable_container_noun='workflow',
-        codec=IDENTITY_CODEC,
-        unsupported_runtime_toolset_kinds=frozenset({'mcp', 'dynamic'}),
-        wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
-        toolset_lifecycles={'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
-        tool_call_result_upgrade_lenient=True,
-        journal_discovery=True,
-        sequential_tools_in_durable_context=False,
-        tool_config_key=None,
-        # `DBOS.cancel_workflow()` aborts the run with one of these `BaseException`s rather than a
-        # `CancelledError`: `DBOSWorkflowCancelledError` when a step starts (or a preemptible step is
-        # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
-        # the workflow was cancelled tries to record its result after the cancel handed ownership off.
-        cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
-        nondeterminism_error_types=(DBOSUnexpectedStepError,),
-    )
+    engine_spec = DBOS_ENGINE_SPEC
     # No `tool_config_key`: DBOS takes no per-tool step config, and tool metadata other than
     # `{'dbos': {'child_workflow': ...}}` is ignored (as it was before this capability existed). It
     # can't be supported without changing durable history: a step is registered once per name, and
@@ -406,7 +383,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             payload = await _call_child_workflow(
                 call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
             )
-            return self._unwrap_tool_result(payload)
+            # The child workflow rebuilds its run context, so its tool delivered no events live here.
+            return await self._recorded_tool_result(payload, ctx, run_here=set())
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
             toolset,
@@ -438,7 +416,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             provide_run_deadline(ctx.deadline) if ctx.deadline is not None else nullcontext(),
             self._tool_run_context_scope(ctx) as durable_ctx,
         ):
-            return await wrap_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
+            return await record_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
 
     def _toolset_base_config(self, kind: ToolsetKind) -> StepConfig:
         return self._mcp_step_config

@@ -410,6 +410,20 @@ so the configured backoff applies. Temporal sets the result as the failed activi
 it with, should say in its documentation that it doesn't wait `retry_after`, rather than sleep in the
 process that runs the unit.
 
+## Errors a retry can't fix
+
+Some errors fail a durable unit the same way on every attempt: a misconfiguration (`UserError`), a
+usage limit checked against the usage the unit started with (`UsageLimitExceeded`), an expired
+suspended response, a workspace timeout.
+[`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS] lists them, and
+[`is_non_retryable(error)`][pydantic_ai.durable_exec.is_non_retryable] says whether the exception a
+unit failed with is one of them or a subclass of one, an `UnsupportedSettingWarning` a model raised
+for a `fallback_on` that names it, or a `FallbackExceptionGroup` whose every error is one of these.
+Check it where your engine decides whether to retry a failed unit, such as a step's retry predicate,
+and fail the unit once when it returns `True`. If the engine's retry policy can't be told to skip an
+error, have the unit return the failure as its result and raise it again outside the unit, so the
+engine records the unit as finished rather than retrying it.
+
 ## Replays and telemetry
 
 A replayed run executes the agent loop again, so its instrumentation runs again too. Tell it which

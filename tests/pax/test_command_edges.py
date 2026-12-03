@@ -69,7 +69,10 @@ def test_command_boundaries(tmp_path: Path) -> None:
     for args in (['get', 'missing'], ['bad']):
         with pytest.raises(ValueError):
             config_command(store, args)
-    config_command(store, ['set', 'display.thinking', 'false'])
+    assert (
+        config_command(store, ['set', 'display.thinking', 'false'])
+        == 'Saved. Applies when you restart Pax or run /reload.'
+    )
     config_command(store, ['reset', 'display.thinking'])
     assert store.load().thinking
     assert plugins_command(store, []) == 'No plugins.'

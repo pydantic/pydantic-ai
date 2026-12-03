@@ -132,12 +132,12 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ..conftest import IsDatetime, IsNow, IsStr
 from ..realtime_connections import InferredConnection
 from ..schema_too_complex_utils import CompilingModel
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .span_utils import drop_fastmcp_client_spans
@@ -165,6 +165,7 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
     _DBOS_DEFAULT_BACKOFF_RATE,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_INTERVAL_SECONDS,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_MAX_ATTEMPTS,  # pyright: ignore[reportPrivateUsage]
+    _should_retry,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 
@@ -425,34 +426,28 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
 
 
-async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:
-    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
-    dbos_agent = DBOSAgent(Agent(TestModel(), name='dbos_agent_run_capability'))  # pyright: ignore[reportDeprecated]
-
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+def test_dbos_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='dbos_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec, wrapper='DBOSAgent')
 
 
-async def test_dbos_agent_rejects_a_durable_unsupported_override_capability_in_its_workflow(dbos: DBOS) -> None:
-    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
-    agent = Agent(TestModel(), name='dbos_agent_override_capability')
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_dbos_agent_refuses_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS, case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
+    agent = Agent(TestModel(), name=f'dbos_agent_run_unsupported_{case}')
     dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
 
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        with dbos_agent.override(capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]):
-            await dbos_agent.run('Hello')
+    with pytest.raises(UserError) as exc_info:
+        if case == 'override':
+            with dbos_agent.override(
+                capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await dbos_agent.run('Hello')
+        else:
+            await dbos_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec)
 
 
 class Deps(BaseModel):
@@ -3903,7 +3898,11 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The MCP step path guards enqueue too: a `process_tool_call=` hook receives the run context."""
+    """The `DBOSAgent` wrapper's MCP step path guards enqueue: a `process_tool_call=` hook receives the run context.
+
+    Unlike the `DBOSDurability` capability's steps, the wrapper's step result doesn't carry what the
+    call enqueues, so the message would be dropped on recovery.
+    """
     mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
 
     async def enqueue_call_tool(
@@ -3935,12 +3934,23 @@ async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch
     assert len(outside_context.pending_messages or []) == 1
 
 
-async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None:
-    """`ctx.enqueue()` inside a step-wrapped dynamic tool raises instead of silently dropping.
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
-    Recovery replays the recorded step output without re-executing the tool, so in-step
-    enqueued messages would be lost. Outside a workflow the step degrades to a plain call
-    and enqueueing keeps working.
+
+async def test_dbos_dynamic_tool_enqueue_in_workflow_reaches_the_model(dbos: DBOS) -> None:
+    """`ctx.enqueue()` inside a step-wrapped dynamic tool is carried in the step's recorded result.
+
+    The workflow queues the message when the step returns. Recovery, which replays the recorded step
+    output without re-executing the tool, should deliver it too, but that isn't pinned here, since a
+    real DBOS recovery would need the process killed mid-workflow. Outside a workflow the step
+    degrades to a plain call and the message is queued directly.
     """
 
     async def enqueue(ctx: RunContext[object]) -> str:
@@ -3956,13 +3966,11 @@ async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None
     )
 
     @DBOS.workflow()
-    async def run_workflow() -> None:
-        await agent.run('run')
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
 
-    with pytest.raises(UserError, match='enqueued messages would be dropped'):
-        await run_workflow()
-
-    await agent.run('run')
+    assert await run_workflow() == ['run', 'later']
+    assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
 
 
 @dataclass(kw_only=True)
@@ -4531,14 +4539,13 @@ async def test_dbos_emission_handler_cleanup(dbos: DBOS, error_type: type[BaseEx
 
 @pytest.mark.parametrize('durable_handler', [False, True])
 async def test_dbos_step_emit_is_allowed(dbos: DBOS, durable_handler: bool) -> None:
-    """`ctx.emit()` from inside a step is allowed, unlike `ctx.enqueue()`.
+    """`ctx.emit()` from inside a step the tool opens itself reaches the stream as the step runs.
 
-    Enqueueing is rejected because a replayed step drops the message and changes what the model
-    sees; an emitted event only notifies observers, so it's a side effect of running the step, like
-    a log line. That costs re-delivery on recovery, which replays the step's recorded output without
-    re-running the body -- pinned for the equivalent Prefect cache hit in
-    `test_prefect_task_wrapped_tool_emit_is_not_replayed`, since a real DBOS recovery would need the
-    process killed mid-workflow.
+    Unlike a step the durability capability opens for a tool call, whose recorded result carries what
+    the tool emits so recovery emits it again, a step the user opens records only its own output. An
+    event emitted there is a side effect of running the step, like a log line, so recovery, which
+    replays the step's recorded output without re-running the body, doesn't deliver it again. That
+    isn't pinned here, since a real DBOS recovery would need the process killed mid-workflow.
     """
     observed: list[str] = []
     handled: list[str] = []
@@ -5089,6 +5096,22 @@ async def test_dbos_durability_structured_output_after_preamble_text_in_workflow
 
     with SetWorkflowID(str(uuid.uuid4())):
         assert await structured_output_after_preamble_text_workflow() == await plain_run_and_stream()
+
+
+async def test_dbos_durability_fallback_model_structured_output_after_preamble_text_in_workflow(dbos: DBOS) -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the workflow leaves `'auto'` to the candidate, so the step returns the mode the
+    candidate that answered resolved it to with the response, and the workflow prepares the replay's parameters with it.
+    """
+    agents = preamble_text_agents(DBOSDurability, fallback=True)
+
+    @DBOS.workflow()
+    async def fallback_structured_output_after_preamble_text_workflow() -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in agents]
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await fallback_structured_output_after_preamble_text_workflow() == await plain_run_and_stream()
 
 
 async def test_dbos_durability_run_stream_warns_once_about_an_ignored_setting(dbos: DBOS) -> None:
@@ -5838,7 +5861,8 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
         name='event_handler_config',
         capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
     )
-    assert ('event_handler_config__event_stream_handler', config) in registered_steps
+    # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable error.
+    assert ('event_handler_config__event_stream_handler', {**config, 'should_retry': _should_retry}) in registered_steps
 
 
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:

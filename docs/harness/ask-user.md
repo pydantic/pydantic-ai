@@ -208,9 +208,9 @@ makes the wait durable on an engine that supports it:
   response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
   resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
   worker-side context a tool gets, so `ctx.deps` is serialized for it, and `ctx.messages` and `ctx.prompt` aren't
-  on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, which
-  can't emit events yet ([#7971](https://github.com/pydantic/pydantic-ai/issues/7971)), so
-  `AskUserRequestedEvent` isn't emitted; `AskUserAnsweredEvent` is.
+  on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
+  result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
+  so that isn't emitted; `AskUserAnsweredEvent` is.
 - On [DBOS](../durable_execution/dbos.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
   recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
   token. The same rule applies: return quickly.

@@ -317,8 +317,10 @@ including idle sessions and those waiting for an answer. It shows unique session
 prefixes and folder names without opening a session or starting a turn. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
-### Work in the background: `/fork`
+### Forking a conversation: `/fork`
 
+`/fork` with no arguments opens a picker to branch the current conversation from any turn
+into a new independent saved session while keeping the original resumable with `/resume`.
 `/fork PROMPT` runs a copy of the conversation in the background while you keep working.
 Add `@MODEL` to use a different model for it. When it finishes, Pax prints its answer
 and the session to resume if you want to continue it.
