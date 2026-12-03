@@ -264,6 +264,21 @@ async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_ru
     assert sorted(seen, key=str) == ['alice', 'bob']
 
 
+async def test_a_tool_step_stream_runs_tools_as_the_runs_user_and_leaves_its_consumer_unbound():
+    seen: list[str | None] = []
+    agent = _recording_agent(seen)
+
+    async with agent.iter('hi', user_id='u-close') as run:
+        async for node in run:
+            if Agent.is_call_tools_node(node):
+                async with node.stream(run.ctx) as events:
+                    async for _ in events:
+                        assert _run_user.resolve_user_id(None) is None
+                assert _run_user.resolve_user_id(None) is None
+
+    assert seen == ['u-close']
+
+
 class _UserRecordingContinuationModel(ScriptedContinuationModel):
     """Records the `user_id` a run started while each streamed segment opens would inherit."""
 

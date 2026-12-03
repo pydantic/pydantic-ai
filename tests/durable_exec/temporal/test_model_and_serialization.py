@@ -48,7 +48,9 @@ from pydantic_ai import (
     UserPromptPart,
     WebSearchTool,
     WebSearchUserLocation,
+    _run_user,
 )
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
@@ -64,10 +66,16 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
+    ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
@@ -113,6 +121,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
 from pydantic_ai.tools import ToolDefinition
 
@@ -170,7 +179,7 @@ try:
         retry_requests_as_application_errors,
     )
     from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
-    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext, deserialize_run_context
     from pydantic_ai.durable_exec.temporal._toolset import with_non_retryable_errors
     from pydantic_ai.durable_exec.temporal._transports import (
         _CompactMessagesParams,  # pyright: ignore[reportPrivateUsage]
@@ -1302,28 +1311,41 @@ class TemporalCapabilityProgressEvent(CapabilityEvent, namespace='temporal_test'
 
 
 async def test_temporal_run_context_rejects_emit_event():
-    """Emitting a custom event from a tool (inside an activity) raises a clear error.
+    """Emitting a custom event inside an activity whose result doesn't carry it raises a clear error.
 
-    Tools run inside activities where the run context is rebuilt without the run's event stream, so
-    `emit` can't reach it and must fail loudly rather than silently drop the event.
+    Activities rebuild the run context without the run's event stream. A tool call's activity records the
+    event in its result for the workflow to emit; any other activity, such as an event stream handler's,
+    must fail loudly rather than silently drop the event.
     """
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
+    ctx = RunContext(
+        deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123', tool_call_id='call-1', tool_name='sync'
+    )
     serialized = TemporalRunContext.serialize_run_context(ctx)
-    reconstructed = TemporalRunContext.deserialize_run_context(serialized, deps=None)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
     with pytest.raises(
-        UserError, match='Emitting events from a tool or event stream handler is not supported under Temporal yet'
+        UserError, match='Emitting events inside a Temporal activity is only supported from a tool call or a capability'
     ):
         await reconstructed.emit(TemporalProgressEvent())
 
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalProgressEvent())
+    assert effects.emitted == [event]
+    assert (event.tool_call_id, event.tool_name) == ('call-1', 'sync')
+
 
 async def test_temporal_run_context_rejects_emit_capability_event():
-    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is rejected as well."""
+    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is only carried by a recording result."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
-    reconstructed = TemporalRunContext.deserialize_run_context(TemporalRunContext.serialize_run_context(ctx), deps=None)
+    serialized = TemporalRunContext.serialize_run_context(ctx)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
-    with pytest.raises(UserError, match='includes a capability emitting a `CapabilityEvent` from one of its own tools'):
+    with pytest.raises(UserError, match='Emitting events inside a Temporal activity is only supported'):
         await reconstructed.emit(TemporalCapabilityProgressEvent())
+
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalCapabilityProgressEvent())
+    assert effects.emitted == [event]
 
 
 async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_late() -> None:
@@ -2649,6 +2671,35 @@ async def test_temporal_model_cancel_suspended_response_outside_workflow():
     assert cancelled == [response]
 
 
+async def test_temporal_cancel_activity_cancels_as_the_runs_user():
+    """The cancel activity binds the serialized run's `user_id`, as the request activities do, so a cancel sent
+    through the Gateway carries the end user; a payload without a run context has no user."""
+    seen: list[str | None] = []
+
+    class RecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            seen.append(_run_user.resolve_user_id(None))
+
+    temporal_model = TemporalModel(
+        RecordingModel(),
+        activity_name_prefix='test__cancel_user_id',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='cancel-user', user_id='u-1')
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['u-1', None]
+
+
 @dataclass
 class CancelTenantDeps:
     tenant_id: str
@@ -3969,6 +4020,32 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     assert streamed_before_failing(rebuilt.value) == partial
 
 
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='without-output-mode'), pytest.param('tool', id='with-output-mode')],
+)
+def test_the_output_mode_of_a_failed_stream_crosses_with_its_error(output_mode: StructuredOutputMode | None):
+    """The output mode a failed `FallbackModel` stream's answering model resolved `'auto'` to reaches the workflow.
+
+    Through JSON, as the details of the activity's failure are stored, so the run replays the partial response
+    against that mode. An error without one, like one recorded before the mode was carried, still loads without it.
+    """
+    partial = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelAPIError('backup', 'stream broke')
+    mark_streamed_before_failing(error, partial)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    wire = _through_json(raised.value)
+    with pytest.raises(ModelAPIError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(wire)
+    assert streamed_before_failing(rebuilt.value) == partial
+    assert resolved_output_mode(rebuilt.value) == output_mode
+
+
 def test_the_timing_of_a_failed_model_request_crosses_with_its_error():
     """When the activity's model request started and how long it ran reach the workflow with the error it raised.
 
@@ -4167,6 +4244,11 @@ def test_the_application_error_keeps_the_type_temporal_retries_on():
             id='context-window',
         ),
         pytest.param(ModelTimeoutError('gpt-test', 'timed out', phase='read'), 'ModelAPIError', id='timeout'),
+        pytest.param(
+            ModelConnectionError('gpt-test', 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'),
+            'ModelAPIError',
+            id='aws-credentials',
+        ),
         pytest.param(
             ModelServerError('gpt-test', 'server_error: failed', in_stream=True), 'ModelAPIError', id='server'
         ),

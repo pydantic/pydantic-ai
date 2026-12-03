@@ -1296,28 +1296,21 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
     return (context_tokens(latest) or None) if latest is not None else None
 
 
-class _UserBoundEvents:
+async def _user_bound_events(
+    events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None
+) -> AsyncGenerator[_messages.AgentStreamEvent]:
     """A node's event stream whose every step runs with the run's `user_id` bound.
 
     The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user
     however the consumer's own context is bound, and nothing stays bound across the consumer's own code.
     """
-
-    def __init__(self, events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None) -> None:
-        self._events = events
-        self._user_id = user_id
-
-    def __aiter__(self) -> _UserBoundEvents:
-        return self
-
-    async def __anext__(self) -> _messages.AgentStreamEvent:
-        with _run_user.bind_user_id(self._user_id):
-            return await self._events.__anext__()
-
-    async def aclose(self) -> None:
-        aclose: Callable[[], Awaitable[None]] | None = getattr(self._events, 'aclose', None)
-        if aclose is not None:  # pragma: no branch
-            await aclose()
+    while True:
+        with _run_user.bind_user_id(user_id):
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
+        yield event
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -3578,18 +3571,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         else:
             wrap_awaitable = _tracked_handler(wrap_request_context)
 
-        # Bound before the task below starts, since an eager task factory runs the handler before `wrap` is assigned.
-        # `wrap` is only looked up once the consumer, which is handed the stream after that, has the model's response.
+        # These two are bound before the task below starts, since an eager task factory runs the handler before `wrap`
+        # is assigned. `wrap` is only looked up once the consumer, which is handed the stream after that, calls them.
         def rejection(
             streamed: _messages.ModelResponse, cut_short: bool, attempt: int
         ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
             return self._stream_rejection(
                 ctx, streamed, cut_short, attempt, stream_done=stream_done, handler=handler_verdict, wrap=wrap
             )
-
-        # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
-        # consumer can't cut the model stream's shielded close short.
-        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
 
         async def _wrap_response() -> _messages.ModelResponse | None:
             """The response `wrap_model_request` finishes with after abandoning the stream.
@@ -3604,6 +3593,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return e.response
             except exceptions.ModelRetry:
                 return None
+
+        # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
+        # consumer can't cut the model stream's shielded close short.
+        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
@@ -5484,11 +5477,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 raise exceptions.RetryModelRequest()
             if not root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
                 raise error
-            # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
-            return _stamp_ui_visibility(
-                await root_capability.on_model_request_error(run_context, request_context=request_context, error=error),
-                request_context.model_request_parameters,
+            recovered = await root_capability.on_model_request_error(
+                run_context, request_context=request_context, error=error
             )
+            if not isinstance(recovered, _messages.ModelResponse):
+                raise exceptions.UserError(
+                    f'An `on_model_request_error` hook returned {recovered!r} instead of a `ModelResponse`. '
+                    'Return a `ModelResponse` to recover from the error, or raise to let it propagate.'
+                ) from error
+            # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
+            return _stamp_ui_visibility(recovered, request_context.model_request_parameters)
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, error, start, retry)
             raise
@@ -5885,7 +5883,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         stream = self._wrapped_stream(ctx)
         try:
-            yield _UserBoundEvents(stream, ctx.state.user_id)
+            yield _user_bound_events(stream, ctx.state.user_id)
 
             # Run the stream to completion if it was not finished:
             async for _event in stream:

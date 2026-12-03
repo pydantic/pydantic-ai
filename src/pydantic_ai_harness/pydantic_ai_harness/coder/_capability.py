@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
@@ -23,6 +23,7 @@ from pydantic_ai_harness.coder._instructions import (
     model_specific_instructions,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
@@ -31,6 +32,7 @@ from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
 from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -211,6 +213,16 @@ def _file_system(*, unrestricted: bool, max_image_side: int | None) -> FileSyste
     return file_system
 
 
+_CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])
+
+
+def _bundled(option: bool | _CapabilityT, default: Callable[[], _CapabilityT]) -> list[_CapabilityT]:
+    """The capability a `Coder` option selects: the bundled `default()` for `True`, the one given, or none for `False`."""
+    if isinstance(option, bool):
+        return [default()] if option else []
+    return [option]
+
+
 def _delegation(
     *,
     sub_agents: bool | SubAgents[AgentDepsT],
@@ -236,7 +248,11 @@ class Coder(CombinedCapability[AgentDepsT]):
     its working directory: attach `LocalWorkspace('.')` (or `WindowsWorkspace('.')`
     on Windows) for a local checkout, or a sandbox provider's capability for
     untrusted work, alongside `Coder()`. A run without a workspace fails at its
-    start. Commands are unrestricted and can outlive runs.
+    start. Only the file tools stay inside the workspace root (unless
+    `unrestricted_filesystem=True`); `shell` commands are unrestricted, not
+    confined to the workspace root, and can outlive runs. When you need
+    confinement, use a sandbox workspace for isolation, `Permissions` to gate
+    `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
         workspace: Deprecated and ignored; attach a workspace capability instead.
@@ -282,6 +298,19 @@ class Coder(CombinedCapability[AgentDepsT]):
         max_image_side: Longest side, in pixels, of an image `read_file` returns; a larger
             one is downscaled to it first. Needs Pillow, which the `coder` extra installs.
             `None` sends images at full size and drops the Pillow requirement.
+        detect_loops: Include `DetectLoops(repeated_call_threshold=None)`, which asks the model to change
+            its approach when it repeats the same calls with unchanged results or repeats text without
+            progress. `repeated_call_threshold` is off so edit-then-rerun test cycles don't false-positive
+            while `repeated_result` still catches stalled calls. It adds nothing to a request until it
+            detects a loop. Pass a `DetectLoops` to use it in place of the bundled one, for example
+            `DetectLoops(action='error')`, or `False` to leave it out, such as when the agent binds its own.
+        wrap_up_at_limits: Include `WrapUpAtLimits()`, which makes the run's last allowed request give a
+            final answer instead of raising `UsageLimitExceeded`. It adds nothing to a request until a
+            usage limit or the run's `timeout=` is about to stop the run. A `delegate_task` child shares
+            the parent's budget and can still spend the last request on its own answer, causing the
+            parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
+            to leave it out, such as when the agent binds its own (for example, after a capability like
+            `SummarizingCompaction` that spends from the run's usage before a request).
     """
 
     def __init__(
@@ -298,6 +327,8 @@ class Coder(CombinedCapability[AgentDepsT]):
         caching: bool = True,
         strict: bool | None = False,
         max_image_side: int | None = MAX_IMAGE_SIDE,
+        detect_loops: bool | DetectLoops[AgentDepsT] = True,
+        wrap_up_at_limits: bool | WrapUpAtLimits[AgentDepsT] = True,
     ) -> None:
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
@@ -366,6 +397,10 @@ class Coder(CombinedCapability[AgentDepsT]):
             ),
             RepairToolArguments[AgentDepsT](),
             _ReportExhaustedRetries[AgentDepsT](),
+        ]
+        capabilities += [
+            *_bundled(detect_loops, lambda: DetectLoops[AgentDepsT](repeated_call_threshold=None)),
+            *_bundled(wrap_up_at_limits, WrapUpAtLimits[AgentDepsT]),
         ]
         if caching:
             capabilities.append(_DefaultCaching[AgentDepsT]())
