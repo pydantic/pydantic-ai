@@ -1162,9 +1162,10 @@ comes after the strategy's trigger fires and before it rewrites the history. Its
 dispatched immediately: a capability listener (`@on_event`, `hooks.on.event`) or `@agent.on_event`
 can `cancel()` it, and the strategy then leaves the history as it is for this request. A cancelled
 attempt isn't a compaction: it records no `compact_messages` span and no receipt, a
-`CompactOnRequest` request it drops doesn't count against `max_per_run`, a `PruneToolResults` prune
-answers the model `Not pruned:` with the listener's reason, and the strategy's trigger fires again
-on a later request.
+`PruneToolResults` prune answers the model `Not pruned:` with the listener's reason, and a
+strategy's own trigger fires again on a later request. A cancelled `CompactOnRequest` request is
+dropped, as core drops a cancelled request: it doesn't count against `max_per_run`, the model isn't
+told, and only a new `compact_context` call asks again.
 
 The end event follows when the compaction left a new `CompactionPart` in the history: the summary of
 `SummarizingCompaction`, or of a `TieredCompaction` or `FallbackCompaction` whose result holds one.

@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from json import dumps
 from typing import (
     TYPE_CHECKING,
-    Any,
+    Generic,
     Literal,
     NamedTuple,
     Protocol,
@@ -26,6 +26,11 @@ from typing import (
     runtime_checkable,
 )
 
+# Core's own record helpers, so the compaction events agree with core's; ruling 203 (A2) removes this use.
+from pydantic_ai._agent_graph import (
+    _default_kept_from,  # pyright: ignore[reportPrivateUsage]
+    _latest_context_tokens,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai._context_size import context_input_tokens, context_tokens
 from pydantic_ai._instructions import instruction_window_start, is_loaded_block, window_boundary_index
 from pydantic_ai._utils import is_str_dict
@@ -785,7 +790,7 @@ async def compact_with_span(
 
 
 @dataclass(kw_only=True)
-class _CompactionEvents:
+class _CompactionEvents(Generic[AgentDepsT]):
     """Core's `CompactionStartEvent` and `CompactionEndEvent` for one strategy compaction.
 
     Core emits these from its own compaction step, for the `compact_history` hooks. Harness strategies
@@ -795,7 +800,7 @@ class _CompactionEvents:
     `compact_history`, where core emits these by construction; this goes away then.
     """
 
-    ctx: RunContext[Any]
+    ctx: RunContext[AgentDepsT]
     strategy: str
     reason: CompactionReason | None
     focus: str | None
@@ -847,19 +852,13 @@ class _CompactionEvents:
             provider_name=model.system,
             messages_before=len(self.messages),
             messages_after=len(compacted),
-            kept_from=_kept_from(compacted, message_index, self.messages),
+            kept_from=_default_kept_from(compacted, message_index, self.messages),
             part_message_index=message_index,
             part_index=part_index,
             replaced=self.messages,
         )
         event = CompactionEndEvent(record=record, tokens_before=_latest_context_tokens(self.messages))
         await self.ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
-
-
-def _latest_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
-    """The context size the latest response in *messages* reported, or `None` without one, as core reports it."""
-    latest = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    return (context_tokens(latest) or None) if latest is not None else None
 
 
 def _new_compaction_part(
@@ -874,18 +873,6 @@ def _new_compaction_part(
             if isinstance(part, CompactionPart) and part not in existing:
                 return message_index, part_index, part
     return None
-
-
-def _kept_from(compacted: Sequence[ModelMessage], holder: int, before: Sequence[ModelMessage]) -> int:
-    """Where the longest tail of *compacted* after the summary's message that *before* ends with starts, as core computes it."""
-    kept_from = len(compacted)
-    while (
-        kept_from > holder + 1
-        and (kept := len(compacted) - kept_from) < len(before)
-        and compacted[kept_from - 1] == before[len(before) - kept - 1]
-    ):
-        kept_from -= 1
-    return kept_from
 
 
 def record_failed_compaction(

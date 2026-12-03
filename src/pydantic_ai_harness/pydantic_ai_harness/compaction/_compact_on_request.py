@@ -218,7 +218,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             tokenizer=self.tokenizer,
             reason='model_requested',
             focus=request.focus,
-            on_cancel=self._uncount,
+            # Dropped like a request core's compaction step drops on a cancel: the model can ask again.
+            on_cancel=lambda _reason: self._uncount(),
         )
         ctx.messages[:] = compacted
         record_compaction_reclaim(
@@ -228,7 +229,7 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         )
         return replace(request_context, messages=compacted)
 
-    def _uncount(self, cancel_reason: str | None) -> None:
+    def _uncount(self) -> None:
         """Take back a request a listener cancelled: it did not run, so it does not count against `max_per_run`."""
         self._accepted -= 1
 
