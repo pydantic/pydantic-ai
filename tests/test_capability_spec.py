@@ -2182,6 +2182,11 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Use Aggregated Usage Attribute Names',
                             'type': 'boolean',
                         },
+                        'span_metadata_keys': {
+                            'items': {'type': 'string'},
+                            'title': 'Span Metadata Keys',
+                            'type': 'array',
+                        },
                     },
                     'title': 'spec_params_Instrumentation',
                     'type': 'object',
