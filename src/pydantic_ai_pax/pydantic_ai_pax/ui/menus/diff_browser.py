@@ -124,6 +124,14 @@ def _compact_path(path: str, max_width: int) -> str:
     return safe if len(safe) <= max_width else '…' + safe[-(max_width - 1) :]
 
 
+def _dropped_notes_notice(dropped: int) -> str:
+    return f'Dropped {dropped} note{"s" if dropped != 1 else ""} for files no longer in the diff.'
+
+
+def _with_dropped_notice(base: str, dropped: int) -> str:
+    return f'{base} {_dropped_notes_notice(dropped)}' if dropped else base
+
+
 def _matches_words(text: str, query: str) -> bool:
     words = query.lower().split()
     lowered = text.lower()
@@ -410,18 +418,26 @@ class DiffBrowser:
         max_scroll = max(0, len(self._rows) - budget)
         self.diff_scroll = min(self.diff_scroll, max_scroll)
 
-    def reload(self, *, mark_reviewed: bool = False) -> None:
-        """Reload repository diffs (or mark reviewed and reload), reconciling notes against the new lines."""
+    def reload(self, *, mark_reviewed: bool = False) -> int:
+        """Reload repository diffs (or mark reviewed and reload), reconciling notes and returning dropped count."""
         self.bundle = self.mark_reviewed_bundle() if mark_reviewed else self.refresh_bundle()
-        self._reconcile_notes()
+        dropped = self._reconcile_notes()
         self._render_cache.clear()
         self._rebuild_rows(keep_position=True)
+        if dropped:
+            self.notice = _dropped_notes_notice(dropped)
+        return dropped
 
-    def _reconcile_notes(self) -> None:
+    def _reconcile_notes(self) -> int:
         if not self.notes:
-            return
+            return 0
+        present_paths = {file.path for scope in _SCOPES for file in self.bundle.view(scope).files}
         updated: dict[NoteAnchor, ReviewNote] = {}
+        dropped = 0
         for anchor, note in self.notes.items():
+            if anchor.path not in present_paths:
+                dropped += 1
+                continue
             if anchor.side == 'file' or anchor.outdated:
                 updated[anchor] = note
                 continue
@@ -440,6 +456,7 @@ class DiffBrowser:
                 )
                 updated[outdated] = ReviewNote(anchor=outdated, text=note.text, context=note.context)
         self.notes = updated
+        return dropped
 
     def _match_note_anchor(self, anchor: NoteAnchor, note: ReviewNote) -> NoteAnchor | None:
         candidates: set[NoteAnchor] = set()
@@ -959,23 +976,25 @@ class DiffBrowser:
 
     def _mark_reviewed(self) -> None:
         try:
-            self.reload(mark_reviewed=True)
+            dropped = self.reload(mark_reviewed=True)
         except ReviewError as exc:
             self.notice = _safe(str(exc))
             return
         new_count = len(self.bundle.since_review.files)
-        if new_count:
-            self.notice = f'Marked reviewed ({new_count} new change{"s" if new_count != 1 else ""} since load).'
-        else:
-            self.notice = 'Marked reviewed.'
+        base = (
+            f'Marked reviewed ({new_count} new change{"s" if new_count != 1 else ""} since load).'
+            if new_count
+            else 'Marked reviewed.'
+        )
+        self.notice = _with_dropped_notice(base, dropped)
 
     def _refresh_action(self) -> None:
         try:
-            self.reload(mark_reviewed=False)
+            dropped = self.reload(mark_reviewed=False)
         except ReviewError as exc:
             self.notice = _safe(str(exc))
             return
-        self.notice = self._omitted_notice() or 'Refreshed.'
+        self.notice = _with_dropped_notice(self._omitted_notice() or 'Refreshed.', dropped)
 
     def _start_note(self) -> None:
         anchor, context = self._active_note_target()

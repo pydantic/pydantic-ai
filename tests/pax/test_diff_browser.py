@@ -386,11 +386,18 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
             since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
         )
 
+    empty_bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(), base='main', baseline='base-2'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(), base='HEAD', baseline='head-1'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
     versions = iter(
         [
             make_ver(v2_diff, baseline='base-1'),
             make_ver(v3_diff, baseline='base-2'),
             make_ver(v4_diff, baseline='base-2'),
+            empty_bundle,
         ]
     )
     initial = make_ver(v1_diff, baseline='base-1')
@@ -475,6 +482,30 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     exported_texts = [note.text for note in closed.notes]
     assert 'Cache compute() so repeated calls stay fast across wraps' in exported_texts
     assert 'Second note on line 13' in exported_texts
+
+    # Reverting the file back to base content (removed from every snapshot) drops its notes with a status notice
+    # so closing does not export stale notes for files with no selectable row.
+    assert browser.reload() == 5
+    assert browser.notes == {}
+    assert browser.notice == 'Dropped 5 notes for files no longer in the diff.'
+    reverted_close = browser.handle_key('q')
+    assert isinstance(reverted_close, CloseReview) and reverted_close.notes == ()
+
+    # Refreshing via Ctrl+G when a single-note file reverts appends the singular dropped-note notice.
+    single_browser = DiffBrowser(
+        bundle=initial,
+        refresh=lambda: empty_bundle,
+        mark_reviewed=lambda: empty_bundle,
+        output=StringIO(),
+        editor_cmd=lambda: ['nvim'],
+    )
+    single_browser.handle_key('ctrl-n')
+    for ch in 'Revert me':
+        single_browser.handle_key(ch)
+    single_browser.handle_key(Key.ENTER)
+    single_browser.handle_key('ctrl-g')
+    assert single_browser.notes == {}
+    assert single_browser.notice == 'Refreshed. Dropped 1 note for files no longer in the diff.'
 
 
 def test_note_input_clips_long_prefix_so_cursor_and_text_stay_visible(tmp_path: Path) -> None:

@@ -534,6 +534,25 @@ async def test_write_checkpoint_ref_handles_missing_and_invalid_targets(repo: Pa
     await write_checkpoint_ref(repo, conversation_id='promo-1', tree_oid=oid)
     assert git(repo, 'rev-parse', '--verify', checkpoint_ref('promo-1')).strip() == oid
 
+    # A pre-existing symbolic review ref pointing at a branch must never mutate or delete that target branch.
+    main_oid = git(repo, 'rev-parse', 'refs/heads/main').strip()
+    sym_id = 'sym-branch-guard'
+    sym_ref = checkpoint_ref(sym_id)
+    git(repo, 'symbolic-ref', sym_ref, 'refs/heads/main')
+    await delete_checkpoint(repo, sym_id)
+    assert git(repo, 'rev-parse', 'refs/heads/main').strip() == main_oid
+    assert git(repo, 'for-each-ref', sym_ref) == ''
+
+    git(repo, 'symbolic-ref', sym_ref, 'refs/heads/main')
+    await save_checkpoint(repo, conversation_id=sym_id, persistent=True, tree_oid=oid)
+    assert git(repo, 'rev-parse', 'refs/heads/main').strip() == main_oid
+    assert git(repo, 'rev-parse', sym_ref).strip() == oid
+
+    git(repo, 'symbolic-ref', sym_ref, 'refs/heads/main')
+    await write_checkpoint_ref(repo, conversation_id=sym_id, tree_oid=oid)
+    assert git(repo, 'rev-parse', 'refs/heads/main').strip() == main_oid
+    assert git(repo, 'rev-parse', sym_ref).strip() == oid
+
 
 async def test_no_commits_repo_and_origin_head_base(tmp_path: Path) -> None:
     """Fresh repos without commits diff against Git's empty tree, and `origin/HEAD` overrides local `main`."""

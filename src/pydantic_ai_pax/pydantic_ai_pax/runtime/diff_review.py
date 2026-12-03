@@ -348,6 +348,7 @@ async def save_checkpoint(
             await git_diff.git(
                 root,
                 'update-ref',
+                '--no-deref',
                 checkpoint_ref(conversation_id),
                 tree_oid,
                 timeout=git_diff.GIT_TIMEOUT,
@@ -493,7 +494,7 @@ async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oi
     ):
         return
     await git_diff.try_git(
-        root, 'update-ref', checkpoint_ref(conversation_id), tree_oid, timeout=timeout, isolated=True
+        root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, timeout=timeout, isolated=True
     )
 
 
@@ -505,7 +506,9 @@ async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
     root = await _try_repo_root(workspace)
     if root is None:
         return
-    await git_diff.try_git(root, 'update-ref', '-d', ref_name, timeout=git_diff.GIT_TIMEOUT, isolated=True)
+    await git_diff.try_git(
+        root, 'update-ref', '--no-deref', '-d', ref_name, timeout=git_diff.GIT_TIMEOUT, isolated=True
+    )
 
 
 def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
