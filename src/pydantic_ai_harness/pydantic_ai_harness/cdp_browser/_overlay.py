@@ -17,6 +17,7 @@ from typing import Annotated, TypeVar
 import anyio
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPError, CDPSession
 
@@ -87,11 +88,7 @@ class OverlaySession(CDPSession):
 
     async def aclose(self) -> None:
         """Cancel the overlay calls still in flight and wait for them, before the connection they use closes."""
-        calls = list(self._calls)
-        for call in calls:
-            call.cancel()
-        with anyio.CancelScope(shield=True):
-            await asyncio.gather(*calls, return_exceptions=True)
+        await cancel_and_drain(*self._calls)
 
     async def send(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
         params = params or {}

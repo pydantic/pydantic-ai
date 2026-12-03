@@ -162,7 +162,7 @@ class PageDriver:
             self.ctx.usage,
         )
 
-    def _settings_for(self, model: DriverModel) -> ModelSettings | None:
+    def _settings_for(self, model: DriverModel) -> ModelSettings:
         """The run's own resolved settings when reusing its model, so its choices (such as not storing) carry over.
 
         Any other model gets a `REQUEST_TIMEOUT_SECONDS` timeout, so a hung request can't hold the tab for a
