@@ -1492,7 +1492,7 @@ class OpenRouterModel(OpenAIChatModel):
         return None
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _OpenRouterChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _OpenRouterChatCompletion:
         response_dict = response.model_dump(warnings=False)
 
         try:
@@ -1579,7 +1579,7 @@ class OpenRouterModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self):
+    def streamed_response_cls(self):
         return OpenRouterStreamedResponse
 
     @override
@@ -1690,14 +1690,14 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
     _annotations: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
 
     @override
-    async def _validate_response(self):
+    async def validate_chunks(self):
         try:
             async for chunk in self._response:
                 chunk_dict = chunk.model_dump()
                 try:
                     validated = _OpenRouterChatCompletionChunk.model_validate(chunk_dict)
                 except ValidationError as exc:
-                    # Parity with `OpenRouterModel._validate_completion`: the same no-completion body can
+                    # Parity with `OpenRouterModel.validate_completion`: the same no-completion body can
                     # arrive mid-stream. `_OpenRouterChatCompletionChunk.choices` is required and non-null,
                     # so a null-`choices` chunk has always been terminal here — unlike `OpenAIStreamedResponse`,
                     # which skips such chunks (https://github.com/pydantic/pydantic-ai/issues/5165). This only
@@ -1706,7 +1706,7 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
                     # Classification only: `FallbackModel`'s window is `Model.request_stream`'s own
                     # `__aenter__`, which returns before any chunk is validated, so this never falls back.
                     # Only the no-completion shape is mapped here: it is the only one of the three shapes
-                    # `_validate_completion` knows that has been reproduced on a stream. An error-envelope
+                    # `validate_completion` knows that has been reproduced on a stream. An error-envelope
                     # chunk never reaches this branch — the openai SDK raises `APIError` at SSE decode for
                     # any body carrying a truthy `error`, handled below — and the nested-provider shape
                     # carries `message`, not `delta`, so it cannot arrive as a chunk at all.
