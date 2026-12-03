@@ -573,6 +573,29 @@ async def test_untagged_setup_error_costs_one_turn_then_the_capability(tmp_path:
         await shell.loader.close('exit')
 
 
+async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = Harness(tmp_path)
+    await harness.loader.command(
+        ['add', 'repo_context', 'pydantic_ai_pax.builtin_plugins.repo_context', '{"global_files": false}']
+    )
+    assert tags(harness.store, 'repo_context') == {'global_files': ['repo-context-global-files']}
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'repo-context-global-files'})
+    older = PluginLoader[None](
+        store=harness.store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=harness.store.load()),
+    )
+    await older.load('repo_context')
+    entry = next(entry for entry in older.entries() if entry.name == 'repo_context')
+    assert entry.loaded is not None
+    assert (
+        entry.ignored == 'repo_context: ignored saved global_files (needs repo-context-global-files); using defaults.'
+    )
+
+
 def test_plugin_class_requires_passes_tags_through_from_host() -> None:
     class Options(BaseModel):
         mode: str = 'plain'
