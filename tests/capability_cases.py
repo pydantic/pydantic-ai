@@ -924,7 +924,7 @@ class Support:
     """How a durable engine runs something: a case's calls here, a workspace backend's calls in W1.
 
     - `supported`: a suite runs it under the engine and checks what the engine records.
-    - `limited`: the same, and `reason` names the limit, which the suite also asserts.
+    - `limited`: the same, and `reason` names the limit.
     - `refused`: the engine raises, matching the `raises` regex, and the suite checks it does.
     - `broken`: the engine runs it and gets it wrong. `issue` tracks the bug, and the suite checks it still
       reproduces, so the cell fails once the bug is fixed.
