@@ -288,13 +288,12 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     `read_only_patterns`. A mount cannot express `allowed_patterns` or `denied_patterns`, so either one
     leaves the sandbox unmounted, as do zero or several file systems and any capability function
     or `DynamicCapability`, which may only resolve to a file system at run time. A `ToolGuardrail`,
-    `ToolCallJudge`, `Hooks` or `Permissions` ask/deny rule (without a `command` filter) is a
-    restriction `pathlib` would bypass too (`_guarded`): one that may check `read_file` leaves
-    nothing mounted, and one that may check a tool that writes, `run_code` included, keeps the
-    mount read-only. Approval gates (`ApprovalRequiredToolset` or `requires_approval=True`) on
-    the assembled run toolset apply the same rule in `_MountWorkspace.for_run` (`_toolset_mode`).
-    `leaves` is `None` when the agent does not expose its capabilities, which may guard tools
-    too: nothing is mounted.
+    `ToolCallJudge` or `Hooks` is a restriction `pathlib` would bypass too (`_guarded`): one that may
+    check `read_file` leaves nothing mounted, and one that may check a tool that writes, `run_code`
+    included, keeps the mount read-only. `Permissions` mode/rules (`_permitted`) and
+    `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow the mount in `_MountWorkspace.for_run`.
+    `leaves` is `None` when the agent does not expose its capabilities, which may guard tools too:
+    nothing is mounted.
     """
     if leaves is None:
         return None
@@ -317,14 +316,14 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
 
 
 _READ_TOOLS = frozenset({'read_file'})
-"""File read tool whose guard or approval check leaves nothing mounted."""
+"""File read tool whose guard or approval wrapper leaves nothing mounted."""
 
 _WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'shell', 'run_code'})
 """Tools whose guard a writable mount would bypass; eager `pathlib` writes run before `run_code`'s."""
 
 
 def _guarded(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
-    """Whether a `ToolGuardrail`, `ToolCallJudge`, `Hooks`, or `Permissions` rule may check or hide any tool in `names`."""
+    """Whether a `ToolGuardrail`, `ToolCallJudge` or `Hooks` may check or hide any tool in `names`."""
     return any(_checks(leaf, names) for leaf in leaves)
 
 
@@ -338,9 +337,8 @@ def _selector_matches(tools: ToolSelector[AgentDepsT], names: frozenset[str]) ->
 def _checks(leaf: AbstractCapability[AgentDepsT], names: frozenset[str]) -> bool:
     """Whether `leaf` may check or hide a call to a tool in `names`.
 
-    A metadata or function selector, like a `Hooks`' registered functions, can't be read
-    before the run, so either one may check any tool. `Permissions` rules with a `command`
-    filter only match shell commands, not file tools.
+    A judge's metadata or function selector, like a `Hooks`' registered functions, can't be read
+    before the run, so either one may check any tool.
     """
     if isinstance(leaf, ToolGuardrail):
         checks = leaf.guard is not None or leaf.result_guard is not None
@@ -349,14 +347,18 @@ def _checks(leaf: AbstractCapability[AgentDepsT], names: frozenset[str]) -> bool
         )
     if isinstance(leaf, Hooks):
         return True
-    if isinstance(leaf, ToolCallJudge):
-        return _selector_matches(leaf.tools, names)
-    if isinstance(leaf, Permissions):
-        return any(
-            rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names)
-            for rule in leaf.rules
-        )
-    return False
+    return isinstance(leaf, ToolCallJudge) and _selector_matches(leaf.tools, names)
+
+
+def _rule_matches(permission: Permissions[AgentDepsT], names: frozenset[str]) -> bool:
+    """Whether any non-command ask/deny rule on `permission` may match a tool in `names`.
+
+    Rules with a `command` filter only match shell commands, not file tools.
+    """
+    return any(
+        rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names)
+        for rule in permission.rules
+    )
 
 
 def _toolset_requires_approval(
@@ -365,7 +367,7 @@ def _toolset_requires_approval(
     *,
     under_approval: bool = False,
 ) -> bool:
-    """Whether `toolset` gates any tool in `names` behind `ApprovalRequiredToolset` or `requires_approval=True`."""
+    """Whether `toolset` wraps any tool in `names` (or an unenumerable toolset) in `ApprovalRequiredToolset`."""
     match toolset:
         case ApprovalRequiredToolset():
             return _toolset_requires_approval(toolset.wrapped, names, under_approval=True)
@@ -376,12 +378,7 @@ def _toolset_requires_approval(
         case WrapperToolset():
             return _toolset_requires_approval(toolset.wrapped, names, under_approval=under_approval)
         case FunctionToolset():
-            if under_approval:
-                return not names.isdisjoint(toolset.tools)
-            return any(
-                name in toolset.tools and (toolset.requires_approval or toolset.tools[name].requires_approval)
-                for name in names
-            )
+            return under_approval and not names.isdisjoint(toolset.tools)
         case ExternalToolset():
             return under_approval and any(tool_def.name in names for tool_def in toolset.tool_defs)
         case _:
@@ -389,7 +386,7 @@ def _toolset_requires_approval(
 
 
 def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT]) -> _MountMode | None:
-    """`mode`, narrowed when `toolset` gates `read_file` or a writing tool behind approval."""
+    """`mode`, narrowed when `toolset` wraps `read_file` or a writing tool in `ApprovalRequiredToolset`."""
     if mode is None or _toolset_requires_approval(toolset, _READ_TOOLS):
         return None
     if mode == 'read-write' and _toolset_requires_approval(toolset, _WRITING_TOOLS):
@@ -418,10 +415,10 @@ def _permitted(
     if mode is None:
         return None
     bound = (permissions,) if isinstance(permissions, Permissions) else permissions or ()
-    if any(_checks(permission, _READ_TOOLS) for permission in bound):
+    if any(_rule_matches(permission, _READ_TOOLS) for permission in bound):
         return None
     if mode == 'read-write' and any(
-        permission.mode_for(ctx) == 'read-only' or _checks(permission, _WRITING_TOOLS) for permission in bound
+        permission.mode_for(ctx) == 'read-only' or _rule_matches(permission, _WRITING_TOOLS) for permission in bound
     ):
         return 'read-only'
     return mode

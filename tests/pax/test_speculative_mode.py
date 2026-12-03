@@ -10,6 +10,7 @@ import re
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import anyio
 from pydantic import JsonValue
@@ -890,12 +891,22 @@ class TestWorkspaceMount:
             'ask_command',
         ],
     )
-    def test_permission_rules_limit_the_mount(self, rule: PermissionRule[None], expected: str | None) -> None:
+    def test_permission_rules_limit_the_mount(
+        self, tmp_path: Path, rule: PermissionRule[None], expected: Literal['read-write', 'read-only'] | None
+    ) -> None:
         """Ask/deny `Permissions` rules on file tools restrict the mount; allow, unrelated, and command rules do not."""
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
         permissions = Permissions[None]('full', rules=[rule])
-        assert mount([coder, permissions]) == expected
-        assert mount([CombinedCapability[None]([coder, permissions])]) == expected
+        local_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
+        )
+        for granted in ([coder, permissions], [CombinedCapability[None]([coder, permissions])]):
+            [speculative] = [
+                capability
+                for capability in speculative_capabilities(SpeculationCounters(), granted)
+                if isinstance(capability, SpeculativeExecution)
+            ]
+            assert guidance(expected).strip() in speculative.get_instructions()(local_ctx)
 
     @pytest.mark.parametrize(
         ('rule', 'seen', 'phrase', 'kept'),
@@ -982,27 +993,6 @@ class TestWorkspaceMount:
         assert all('No host directory is mounted' in (text or '') for text in instructions)
         assert content == 'original'
 
-    @pytest.mark.parametrize(
-        'shell_toolset',
-        [
-            FunctionToolset[object]([Tool(run_shell, name='shell', requires_approval=True)]),
-            FunctionToolset[object]([Tool(run_shell, name='shell')], requires_approval=True),
-        ],
-        ids=['tool_requires_approval', 'toolset_requires_approval'],
-    )
-    async def test_requires_approval_on_writing_tool_mounts_read_only(
-        self, tmp_path: Path, shell_toolset: FunctionToolset[object]
-    ) -> None:
-        """`requires_approval=True` on a writing tool or its `FunctionToolset` mounts the workspace read-only."""
-        file_system = FileSystem[object](read_only_patterns=[])
-        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        returned, instructions, content = await run_pathlib_probe(
-            tmp_path, [file_system, *sandbox], toolsets=[shell_toolset]
-        )
-        assert returned == ['original PermissionError']
-        assert all('mounted read-only' in (text or '') for text in instructions)
-        assert content == 'original'
-
     async def test_approval_required_on_dynamic_toolset_leaves_nothing_mounted(self, tmp_path: Path) -> None:
         """`.approval_required()` over an unenumerable `DynamicToolset` fails closed and leaves nothing mounted."""
         dynamic = DynamicToolset[object](
@@ -1031,7 +1021,11 @@ class TestWorkspaceMount:
         external = ExternalToolset[object](
             [ToolDefinition(name='ext_op', return_schema={'type': 'string'})]
         ).approval_required()
-        dynamic = DynamicToolset[object](lambda ctx: FunctionToolset[object]([Tool(noop, name='ping')]))
+        # Unwrapped dynamic toolsets (e.g. MCP servers or a dynamic toolset with `requires_approval=True`)
+        # are not wrapped in `ApprovalRequiredToolset`, so they do not downgrade the workspace mount.
+        dynamic = DynamicToolset[object](
+            lambda ctx: FunctionToolset[object]([Tool(run_shell, name='shell', requires_approval=True)])
+        )
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
         returned, instructions, content = await run_pathlib_probe(
