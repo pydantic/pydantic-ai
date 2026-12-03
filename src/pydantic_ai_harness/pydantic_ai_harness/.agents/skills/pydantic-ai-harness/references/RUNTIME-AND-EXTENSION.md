@@ -424,7 +424,8 @@ Gotchas:
   `NonDeterministicExecutionError`; SDK 1.x does not detect a mismatch. Deploy a new published
   version.
 - Checkpoints hold model responses, tool results, and step error messages for the retention period.
-- `ctx.enqueue()` is unavailable inside a durable step. Do not detach work with `asyncio.create_task()`.
+- `ctx.enqueue()` from a tool is carried by its step's checkpoint; inside other durable steps (such as an
+  `event_stream_handler`) it raises. Do not detach work with `asyncio.create_task()`.
 - Budget: 30,000 operations and 100 MB of checkpointed state. Return references, not blobs.
 
 ## AbsurdDurability
