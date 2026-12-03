@@ -121,7 +121,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/prompt/prompt_surface.py` | scroll-region ownership, serialized transcript writes, the compact inline start, and changed-row painting once full screen |
 | `ui/prompt/prompt_transcript.py` | bounded styled transcript tail for viewport replay |
 | `ui/prompt/prompt_resize.py` | scoped resize notifications, without terminal IO in signal handlers |
-| `ui/prompt/image_input.py` | the editor's image attachments: clipboard and pasted-path reading, `ImageInput`'s `[image:...]` markers, pending bytes, paste key bindings, Linux clipboard guidance, and the 30-second paste-error lifetime |
+| `ui/prompt/image_input.py` | the editor's image attachments: clipboard and pasted-path reading, `ImageInput`'s `[image:...]` markers, pending bytes, paste key bindings, Linux clipboard guidance, WSL's Windows clipboard through `powershell.exe`, and the 30-second paste-error lifetime |
 | `ui/prompt/prompt_buffer.py` | pure draft editing, undo/redo steps (word- and run-grouped, capped, reset on submit), history navigation, search and cell-width wrapping |
 | `ui/prompt/prompt_completion.py` | bounded daemon completion worker; no terminal ownership |
 | `ui/prompt/input_setup.py` | explicit decoded-key calibration reports, without draft/paste contents or action execution |
