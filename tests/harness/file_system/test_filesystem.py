@@ -598,11 +598,13 @@ class TestRootDir:
         (tmp_path / 'a.txt').write_text('a\n')
         toolset = FileSystem[None]().get_toolset()
         assert isinstance(toolset, FileSystemToolset)
-        workspace = SlottedWorkspace(LocalWorkspaceBackend(tmp_path))
+        inner = CountingWorkspace(tmp_path)
+        workspace = SlottedWorkspace(inner)
         assert await toolset.read_file('a.txt', workspace=workspace) == await toolset.read_file(
             'a.txt', workspace=workspace
         )
-        assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
+        # Without a weak reference to key a cache, each call resolves the bounds again.
+        assert (inner.working_dir_calls, inner.realpath_calls) == (2, 4)
 
     async def test_each_run_resolves_the_boundary_in_its_own_workspace(self, tmp_path: Path) -> None:
         # One toolset serves every run, so durable execution sees the toolset it registered.
