@@ -12,11 +12,6 @@ from pydantic_ai import _state
 from pydantic_ai.messages import InstructionDeltaPart, ModelRequest, UserPromptPart
 
 
-def test_statement_hash_is_lazy_and_absent_for_a_withdrawal():
-    assert _state.Statement('a', 'operator').hash == _state.text_hash('a')
-    assert _state.Statement(None, 'operator').hash is None
-
-
 def test_fold_applies_in_order_and_returns_the_replaced_statement():
     fold = _state.KeyedValues[str]()
     assert fold.apply('a', 'one', 'operator') is None
@@ -26,17 +21,15 @@ def test_fold_applies_in_order_and_returns_the_replaced_statement():
     assert list(fold.statements) == ['a', 'b']
     assert fold.text('a') == 'three'
     assert fold.text('missing') is None
-    assert fold.live() == {'a': ('three', 'none'), 'b': ('two', 'user')}
 
 
-def test_fold_withdrawal_is_kept_but_not_live_and_forget_moves_a_key_to_the_end():
+def test_fold_withdrawal_is_kept_and_forget_moves_a_key_to_the_end():
     fold = _state.KeyedValues[str]()
     fold.apply('a', 'one', 'operator')
     fold.apply('b', 'two', 'operator')
     fold.apply('a', None, 'operator')
     assert fold.text('a') is None
     assert list(fold.statements) == ['a', 'b']
-    assert fold.live() == {'b': ('two', 'operator')}
 
     assert fold.forget('a') == _state.Statement(None, 'operator')
     assert fold.forget('a') is None

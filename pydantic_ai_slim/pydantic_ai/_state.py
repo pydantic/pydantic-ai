@@ -10,6 +10,9 @@ instructions, a capability's instructions lowered below `'operator'` authority, 
 - the change renderer, [`render_change`][pydantic_ai._state.render_change]: a replacement as a diff when that is
   shorter, and only when the earlier statement it was computed against is the one the model has.
 
+The prefix's append-mode blocks keep their own text-only fold (`InstructionValues` in `_instructions`): they're seeded
+from their window's [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart] and carry no authority.
+
 This module is a leaf: the message types depend on it, so it must not import them at runtime.
 """
 
@@ -18,7 +21,6 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 if TYPE_CHECKING:
@@ -38,11 +40,6 @@ class Statement:
 
     text: str | None
     authority: Authority
-
-    @cached_property
-    def hash(self) -> str | None:
-        """The digest of `text`, computed when first asked for, or `None` for a withdrawal."""
-        return text_hash(self.text) if self.text is not None else None
 
 
 @dataclass
@@ -65,14 +62,6 @@ class KeyedValues(Generic[KeyT]):
         """The text `key` last said, `None` if it was withdrawn or never stated."""
         statement = self.statements.get(key)
         return statement.text if statement is not None else None
-
-    def live(self) -> dict[KeyT, tuple[str, Authority]]:
-        """The keys whose last statement isn't a withdrawal, with their text and authority."""
-        return {
-            key: (statement.text, statement.authority)
-            for key, statement in self.statements.items()
-            if statement.text is not None
-        }
 
 
 def differs(previous: Statement | None, text: str | None, authority: Authority) -> bool:
