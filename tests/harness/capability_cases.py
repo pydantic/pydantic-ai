@@ -1411,7 +1411,7 @@ CASES: dict[str, CapabilityCase] = {
         # Temporal refuses its id-less toolset (a `refused` cell in its support table, #9233). Only the browser-use CI job installs
         # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
-        # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
+        # Its browser agent's request, which the suite counts as `model.unprompted_request`.
         durable_steps=DurableSteps(requests=('model.unprompted_request',)),
     ),
     'SmartSearch': CapabilityCase(
