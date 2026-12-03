@@ -4683,6 +4683,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         yielded = False
         async with AsyncExitStack() as session_stack:
+            # Runs a setup or lifecycle hook starts without a `user_id` of its own inherit the session's, until
+            # the session is handed to its caller: bound across the yield, interleaved sessions would leak it to
+            # each other. Afterwards the session binds it around each event it handles instead.
+            setup_user = session_stack.enter_context(ExitStack())
+            setup_user.enter_context(_run_user.bind_user_id(user_id))
             if lifecycle_state is not None:
                 # As for a classic run: nothing the session records is credited to an enclosing run's span.
                 session_stack.enter_context(_usage_attribution.accumulate(None))
@@ -4718,6 +4723,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     # after a short-circuit), the error is suppressed at the exit stack and execution
                     # resumes below — without this, that clean resume would yield a second time and
                     # `asynccontextmanager` would raise `RuntimeError: generator didn't stop after athrow()`.
+                    setup_user.close()
                     try:
                         yield _RealtimeSessionResolution(
                             model=model,
@@ -4833,6 +4839,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     if runner.context_id is not None
                 },
             )
+            setup_user.close()
             try:
                 yield resolution
             finally:

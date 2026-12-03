@@ -10,6 +10,7 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
 
 
@@ -225,3 +226,30 @@ async def test_for_run_hook_starting_a_run_inherits_user_id():
     agent = Agent(TestModel(), capabilities=[StartsRun()])
     await agent.run('hi', user_id='u-hook')
     assert seen == ['u-hook']
+
+
+@pytest.mark.parametrize('order', [('alice', 'bob'), ('bob', 'alice')])
+async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_runs_user(order: tuple[str, str]):
+    seen: list[str | None] = []
+    inner = _recording_agent(seen)
+
+    @dataclass
+    class StartsRun(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            await inner.run('from the hook')
+            return request_context
+
+    agent = Agent(TestModel(custom_output_text='streamed'), capabilities=[StartsRun()])
+
+    async with (
+        agent.run_stream('hi', user_id='alice') as alice,
+        agent.run_stream('hi', user_id='bob') as bob,
+    ):
+        results = {'alice': alice, 'bob': bob}
+        for name in order:
+            await results[name].get_output()
+
+    # The hook fires once per run, as the run's own user whichever opened last or finished first.
+    assert sorted(seen, key=str) == ['alice', 'bob']

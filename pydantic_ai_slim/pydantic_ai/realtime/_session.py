@@ -31,7 +31,7 @@ from opentelemetry import context as otel_context
 from opentelemetry.context import Context
 from typing_extensions import TypeAliasType
 
-from .. import _agent_graph, _instructions, _system_prompt
+from .. import _agent_graph, _instructions, _run_user, _system_prompt
 from .._capability_parts import render_capability_parts_for_live_channel
 from .._deferred_capabilities import LoadCapabilityCallPart, registered_loaded_capability_ids
 from .._enqueue import (
@@ -3246,6 +3246,15 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
+        ctx = self._tool_manager.ctx
+        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user.
+        with _run_user.bind_user_id(ctx.user_id if ctx is not None else None):
+            return await self._handle_pump_event_bound(event)
+
+    async def _handle_pump_event_bound(
+        self,
+        event: RealtimeCodecEvent,
+    ) -> bool:
         if isinstance(event, ToolCall):
             if self._core.take_call(event.tool_call_id):
                 await self._dispatch_tool_call(event)
