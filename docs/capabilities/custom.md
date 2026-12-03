@@ -1446,7 +1446,7 @@ print(ledger)
 
 Keep two things in mind:
 
-- Each operation runs at least once. If the worker stops after an operation's side effect and before the engine records its result, the engine runs the operation again. Make an operation with a side effect idempotent, for example keyed by [`ctx.run_id`][pydantic_ai.tools.RunContext.run_id] and [`ctx.tool_call_id`][pydantic_ai.tools.RunContext.tool_call_id], which stay the same when it runs again.
+- Each operation runs at least once. If the worker stops after an operation's side effect and before the engine records its result, the engine runs the operation again, possibly on another worker. Make an operation with a side effect idempotent: check a store every worker reads, keyed by values that stay the same when the operation runs again, such as [`ctx.run_id`][pydantic_ai.tools.RunContext.run_id] with [`ctx.tool_call_id`][pydantic_ai.tools.RunContext.tool_call_id]. A record kept in one worker's memory doesn't see the first attempt.
 - Deny a call by raising [`ToolFailed`][pydantic_ai.exceptions.ToolFailed], as above: the model sees the message as the tool's result, and the run goes on. `call_tool` runs in workflow code, so under [Temporal](../durable_execution/temporal.md), another exception, such as a `PermissionError`, fails the workflow task, and Temporal retries the task instead of ending the run.
 
 A `before_model_request` or `prepare_model_request` hook that runs as a durable operation can be given copies of the messages, as they may cross the durable boundary, but its [history changes](#steering-messages-and-reminders) are kept as in a plain run, on the first run and on replay: what it changes in place on the messages and parts it was given, and in `before_model_request`, what it appends to `request_context.messages`. The request it returns holds the history's own messages and parts wherever the hook kept them, so a request-only copy stays a copy, as [compaction](#request-only-changes-and-compaction) expects.
@@ -1869,7 +1869,7 @@ print(calls)
 1. [`TRANSIENT_MODEL_ERRORS`][pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS] are the errors waiting may fix: rate limits, an unavailable or overloaded model, server errors and connection errors. Any other error, like an invalid request, is raised as it would be without the capability.
 2. The cooldowns live on the capability instance, which every run of the agent shares, so the second run skips the primary model without calling it.
 
-When every model's cooldown is running, the request goes to the model selected for it, and its error is raised. The cooldowns are kept in the process's memory, so each worker process keeps its own.
+When every model's cooldown is running, the request goes to the model selected for it; if that request fails, its error is raised. The cooldowns are kept in the process's memory, so each worker process keeps its own.
 
 
 ## Publishing capabilities

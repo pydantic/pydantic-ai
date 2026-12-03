@@ -213,7 +213,7 @@ graph TD
 
 ### Cost per model
 
-[`result.usage`][pydantic_ai.agent.AgentRunResult.usage] adds up the cost of every model in the run, but doesn't break it down by model. Each [`ModelResponse`][pydantic_ai.messages.ModelResponse] carries the cost of its own request in [`usage.cost`][pydantic_ai.usage.RequestUsage.cost] and the model that answered in [`model_name`][pydantic_ai.messages.ModelResponse.model_name], so sum the costs by model name over the parent's messages and the delegate's. The delegate's messages aren't in the parent's history, so keep them from inside the tool:
+[`result.usage`][pydantic_ai.agent.AgentRunResult.usage] adds up the cost of every model in the run, but doesn't break it down by model. Each [`ModelResponse`][pydantic_ai.messages.ModelResponse] carries the cost of its own request in [`usage.cost`][pydantic_ai.usage.RequestUsage.cost] and the model that answered in [`model_name`][pydantic_ai.messages.ModelResponse.model_name], so sum the costs by model name over the messages each run added: the parent's [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] and the delegate's. The delegate's messages aren't in the parent's history, so keep them from inside the tool:
 
 ```python {title="agent_delegation_cost_per_model.py"}
 from collections import defaultdict
@@ -247,7 +247,7 @@ async def joke_factory(ctx: RunContext[DelegateMessages], count: int) -> list[st
     r = await joke_generation_agent.run(
         f'Please generate {count} jokes.', usage=ctx.usage
     )
-    ctx.deps.messages.extend(r.all_messages())  # (1)!
+    ctx.deps.messages.extend(r.new_messages())  # (1)!
     return r.output
 
 
@@ -255,24 +255,25 @@ delegate = DelegateMessages()
 result = joke_selection_agent.run_sync('Tell me a joke.', deps=delegate)
 
 cost_by_model: defaultdict[str, Decimal] = defaultdict(Decimal)
-for message in [*result.all_messages(), *delegate.messages]:
+for message in [*result.new_messages(), *delegate.messages]:  # (2)!
     if (
         isinstance(message, ModelResponse)
         and message.model_name
-        and message.usage.cost is not None  # (2)!
+        and message.usage.cost is not None  # (3)!
     ):
         cost_by_model[message.model_name] += message.usage.cost
 print(dict(cost_by_model))
 #> {'{{ openai:medium.name }}': Decimal('0.00042'), '{{ google:medium.name }}': Decimal('0.0001125')}
-print(sum(cost_by_model.values()) == result.usage.cost)  # (3)!
+print(sum(cost_by_model.values()) == result.usage.cost)  # (4)!
 #> True
 ```
 
 1. Keep the delegate's messages each time the tool runs. A tool the model calls more than once adds each run's messages.
-2. `cost` is `None` for a response whose model or provider [genai-prices](https://github.com/pydantic/genai-prices) can't price.
-3. With `usage=ctx.usage`, the run's total includes the delegate's requests, so the costs by model add up to it.
+2. `new_messages()` leaves out a `message_history` passed to the run, whose responses earlier runs paid for. Use `all_messages()` to count the whole conversation instead.
+3. `cost` is `None` for a response whose model or provider [genai-prices](https://github.com/pydantic/genai-prices) can't price.
+4. With `usage=ctx.usage`, the run's total includes the delegate's requests, so here the costs by model add up to it. A response a capability rejected, like one a [`ModelFallback`](capabilities/model-fallback.md) response handler rejected, counts toward the total but isn't in the messages: the response that answered lists it in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts].
 
-Under [Temporal](durable_execution/temporal.md), the tool runs in an activity with a copy of `deps`, so the messages it keeps there don't reach the workflow, just as its [usage doesn't](durable_execution/temporal.md#agent-run-context-and-dependencies).
+Under [Temporal](durable_execution/temporal.md), the tool runs in an activity with a copy of `deps`, so the delegate's messages it keeps there don't reach the workflow, and the breakdown leaves out the delegate's responses. The delegate's usage is left out of `result.usage` the same way: see [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
 
 ## Programmatic agent hand-off
 

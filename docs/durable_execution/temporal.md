@@ -414,7 +414,7 @@ class SupportWorkflow(PydanticAIWorkflow):
         return result.output
 ```
 
-1. The capability's `id` and the operation's name identify the activity, so keep both stable once workflows that use them are running. See [Durable capability operations](../capabilities/custom.md#durable-capability-operations).
+1. The agent's `name`, the capability's `id` and the operation's name identify the activity, so keep all three stable once workflows that use them are running. See [Durable capability operations](../capabilities/custom.md#durable-capability-operations).
 2. Like any instruction function, the method runs before every model request, so every request adds an activity. It receives the activity's [`RunContext`](#agent-run-context-and-dependencies), so `deps` must be serializable.
 
 Run the workflow as in the [example above](#durable-agent). Outside a workflow, the method runs directly, as part of a normal run.
