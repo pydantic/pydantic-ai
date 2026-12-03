@@ -722,7 +722,8 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
 
 - Set it to one static label. Each job's `runs-on` reads the value as that job's only label.
 - Choose a runner that matches GitHub's Ubuntu 24.04 image. `test-all-extras` starts the
-  image's PostgreSQL 16, and several harness integration jobs start Docker containers.
+  image's PostgreSQL 16, `test-durable-exec` and `test-fastmcp-3` start its `postgresql` service
+  for the embedded Hatchet engine, and several harness integration jobs start Docker containers.
 - GitHub passes no configuration variables to a run for a pull request from a fork. Those runs
   use the fallback labels.
 - The Linux leg of `test-clai2-clipboard` reads the variable. Its macOS and Windows legs stay on
