@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any, Literal, TypeGuard, get_args
+from typing import Any, Literal, TypeGuard, assert_never, get_args
 from unittest.mock import patch
 
 from pydantic_ai.capabilities import (
@@ -239,6 +239,8 @@ class DurableSteps:
                 return self.absurd
             case 'pgtask':
                 return self.pgtask
+            case _:
+                assert_never(engine)
 
 
 @dataclass(frozen=True)
