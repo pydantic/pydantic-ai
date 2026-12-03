@@ -414,7 +414,7 @@ async def test_temporal_payload_converter_round_trips_side_effects():
     assert decoded.side_effects is not None
     [pending] = decoded.side_effects.enqueued
     assert pending.enqueue_id == effects.enqueued[0].enqueue_id
-    assert pending._tool_call == ('call-1', 0)
+    assert pending._tool_call == ('call-1', 0)  # pyright: ignore[reportPrivateUsage]
     assert decoded.side_effects.emitted == [
         SyncProgress(done=1, total=1, tool_call_id='call-1', tool_name='sync_files')
     ]
