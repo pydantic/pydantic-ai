@@ -79,7 +79,7 @@ class TestInstallRelay:
         wrapper = state_dir / 'cdp-relay.sh'
         assert checks.commands == [
             ['/fake/uv', 'python', 'find', '--no-project', '>=3.11+gil'],
-            [str(wrapper), '--check'],
+            [str(state_dir / 'cdp-relay.new.sh'), '--check'],
         ]
         assert wrapper.read_text().endswith(
             f'exec /found/python -S {shlex.quote(str(state_dir / "cdp_relay.py"))} "$@"\n'
@@ -196,6 +196,15 @@ Not uninstalled: arc is not known on this platform. Known: chrome, chrome-beta, 
             'Not installed: no-such-python could not run the relay. Choose a Python 3.11 or later with --python.\n'
         )
         assert not (tmp_path / 'profile').exists()
+        assert sorted(path.name for path in state_dir.iterdir()) == ['cdp_relay.py']
+
+    def test_a_failed_reinstall_keeps_the_wrapper_that_works(self, state_dir: Path, tmp_path: Path, checks: Checks):
+        profile = str(tmp_path / 'profile')
+        assert cli(['install-relay', '--browser-dir', profile, '--python', '/good/python']) == 0
+        checks.check_status = 1
+        assert cli(['install-relay', '--browser-dir', profile, '--python', '/bad/python']) == 1
+        assert 'exec /good/python -S' in (state_dir / 'cdp-relay.sh').read_text()
+        assert sorted(path.name for path in state_dir.iterdir()) == ['cdp-relay.sh', 'cdp_relay.py']
 
     def test_a_browser_directory_under_a_file(
         self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str]

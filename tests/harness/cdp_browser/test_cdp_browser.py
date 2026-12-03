@@ -849,6 +849,18 @@ class TestCDPBrowserExtension:
         assert commands(chrome, 'session-extra-target-1')[0] == 'Fetch.enable'
         assert chrome.verdicts == [('https://example.com', 'continue')]
 
+    async def test_the_relay_is_reached_directly_whatever_proxy_is_configured(
+        self, chrome: FakeChrome, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The address holds the relay's token, so it is never handed to a proxy."""
+        (state_dir / 'hosts').mkdir(parents=True)
+        (state_dir / 'hosts' / '1.json').write_text(json.dumps({'port': chrome.port, 'token': 'tok', 'started': 1.0}))
+        monkeypatch.setenv('ws_proxy', f'http://127.0.0.1:{reserve_loopback_port()}')
+        monkeypatch.delenv('no_proxy', raising=False)
+        monkeypatch.delenv('NO_PROXY', raising=False)
+        await Agent(calls_then_reply(NAVIGATE), capabilities=[CDPBrowser(extension=True)]).run('go')
+        assert chrome.requested_paths == ['/tok']
+
     async def test_no_relay_running(self, state_dir: Path):
         agent = Agent(calls_then_reply(NAVIGATE), capabilities=[CDPBrowser(extension=True)])
         with pytest.raises(RuntimeError, match='extension is not running'):

@@ -273,7 +273,7 @@ Bound what it can do with `allowed_domains`, and keep `allowed_methods` at its d
 The egress guard is weaker than on a launched browser:
 
 - A tab the agent's tab opens is put under the guard once it exists, so it can make requests first. Over its own
-  debugging port Chrome holds a new tab until it is guarded; an extension cannot.
+  debugging port Chrome holds a new tab until it is guarded; an extension cannot. It is closed when the run ends.
 - Shared workers, and service workers a site registered before the run, are not under the guard. The tab, its
   frames and its dedicated workers are.
 - WebSockets are not covered, and a hostname is resolved where the agent runs, as on a browser attached with

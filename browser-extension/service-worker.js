@@ -26,7 +26,8 @@ let relayReady = false;
 let lastError = null;
 let retry = RETRY_FIRST;
 let retryTimer = null;
-// client id: {discover: bool, autoAttach: bool, tabs: Set<tabId>}
+// client id: {discover: bool, autoAttach: bool, tabs: Set<tabId>, opened: Set<tabId>}, where `opened` are the tabs
+// its tabs opened
 const clients = new Map();
 // tabId: Set<client id> of the clients attached to it
 const attached = new Map();
@@ -109,7 +110,7 @@ async function onHostMessage(message) {
       showClients();
       break;
     case 'open':
-      clients.set(message.client, {discover: false, autoAttach: false, tabs: new Set()});
+      clients.set(message.client, {discover: false, autoAttach: false, tabs: new Set(), opened: new Set()});
       showClients();
       break;
     case 'close':
@@ -234,12 +235,15 @@ async function releaseUnheld(tabId) {
   }
 }
 
-function closeClient(client) {
+async function closeClient(client) {
   const state = clients.get(client);
   if (!state) return;
-  for (const tabId of [...state.tabs]) release(client, tabId);
   clients.delete(client);
   showClients();
+  // Tabs the client's tabs opened are closed before the debugger lets go of them: left open, they would carry on
+  // with nothing intercepting their requests.
+  await Promise.allSettled([...state.opened].map((tabId) => chrome.tabs.remove(tabId)));
+  for (const tabId of state.tabs) release(client, tabId);
 }
 
 // chrome:// pages, other extensions' pages and the Web Store can't be debugged
@@ -324,6 +328,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     if (!clients.get(client)?.autoAttach) continue;
     try {
       await attach(client, tab.id);
+      clients.get(client)?.opened.add(tab.id);
     } catch {
       // a page that can't be debugged, such as the new tab page, or the tab has closed
     }
@@ -333,6 +338,7 @@ chrome.tabs.onUpdated.addListener((_, change, tab) => {
   if ('url' in change || 'title' in change) tellDiscovering('Target.targetInfoChanged', tab);
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
+  for (const state of clients.values()) state.opened.delete(tabId);
   const targetId = targetIds.get(tabId);
   // while the debugger is attached, its detach event still has the id to send, and forgets it afterwards
   if (!attached.has(tabId)) targetIds.delete(tabId);

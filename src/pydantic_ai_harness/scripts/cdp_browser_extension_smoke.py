@@ -16,6 +16,7 @@ browsers on the machine, loads the extension from `browser-extension/` in the ch
   policy refuses, and reach it when nothing refuses it,
 - a tab or popup window the page opens is under the guard once the extension has attached to it,
 - a page script cannot navigate the tab to a host outside `allowed_domains`,
+- a tab the page opens is closed when the run ends,
 - what the guard does not reach through the extension is printed rather than asserted: a shared worker, and the
   first request of a tab the page opens, which the extension attaches to only once it exists,
 - the run's tab is closed at the end.
@@ -121,11 +122,20 @@ async def _check(state: Path) -> None:
     secret_server, secret_port, secret_hits = await _serve({'/': ('text/html', _SECRET.encode())})
     # Chrome resolves every `.localhost` name to loopback itself, which gives three sites on one address.
     secret_url = f'http://secret.localhost:{secret_port}/'
-    child_server, child_port, child_hits = await _serve({'/child': ('text/html', _child_page(secret_url))})
+    child_server, child_port, child_hits = await _serve(
+        {'/child': ('text/html', _child_page(secret_url)), '/beat': ('text/plain', b'beat')}
+    )
     page_html = _targets_page(secret_url, f'http://child.localhost:{child_port}/child')
     late = f"<script>setTimeout(() => fetch('{secret_url}').catch(() => 0), 700)</script>".encode()
+    beat_url = f'http://child.localhost:{child_port}/beat'
+    beating = f"<script>setInterval(() => fetch('{beat_url}').catch(() => 0), 200)</script>".encode()
     page_server, page_port, _ = await _serve(
-        {'/': ('text/html', page_html), '/late': ('text/html', late), '/plain': ('text/html', b'<title>plain</title>')}
+        {
+            '/': ('text/html', page_html),
+            '/late': ('text/html', late),
+            '/beating': ('text/html', beating),
+            '/plain': ('text/html', b'<title>plain</title>'),
+        }
     )
     page_url = f'http://127.0.0.1:{page_port}/'
     plain_url = f'{page_url}plain'
@@ -170,6 +180,18 @@ async def _check(state: Path) -> None:
         await _run_tools(CDPBrowser[object](extension=True, policy=policy), [_navigate(plain_url), _evaluate(window)])
         assert not secret_hits, 'a popup window the page opened reached the refused host after it was attached'
         print('later requests of a popup window the page opens blocked ok')
+
+        opens = "window.open('/beating'); new Promise(r => setTimeout(r, 1500)).then(() => 'opened')"
+        child_hits.clear()
+        await _run_tools(
+            CDPBrowser[object](extension=True, block_private_addresses=False), [_navigate(plain_url), _evaluate(opens)]
+        )
+        assert '/beat' in child_hits, 'the tab the page opened never made a request, so it proves nothing'
+        await asyncio.sleep(0.5)
+        child_hits.clear()
+        await asyncio.sleep(1)
+        assert not child_hits, 'a tab the page opened was left open, and making requests, after the run ended'
+        print('a tab the page opens is closed when the run ends ok')
 
         open_results = await _run_tools(
             CDPBrowser[object](extension=True, block_private_addresses=False), [_navigate(page_url), _evaluate(wait)]

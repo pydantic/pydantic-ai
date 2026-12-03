@@ -27,18 +27,21 @@ extension or the relay.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import anyio
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
@@ -105,7 +108,7 @@ async def attach_extension() -> AsyncGenerator[CDPClient]:
     for url in await anyio.to_thread.run_sync(relay_urls):
         try:
             with anyio.fail_after(CONNECT_TIMEOUT_SECONDS):
-                ws = await connect(url, max_size=MAX_MESSAGE_SIZE)
+                ws = await connect_directly(url)
         except (OSError, TimeoutError, WebSocketException):
             continue
         async with ws:
@@ -117,6 +120,22 @@ async def attach_extension() -> AsyncGenerator[CDPClient]:
         'The Pydantic AI Browser Control extension is not running. '
         f'Install it in the browser, run `{INSTALL_COMMAND}`, and keep the browser open.'
     )
+
+
+async def connect_directly(url: str) -> ClientConnection:
+    """Connect to a relay over a socket opened here, so no proxy is used.
+
+    `websockets` 15 and later send a connection through a proxy the environment or the system configures, and the
+    relay's address holds its token. Given a socket, every supported version uses it as it is.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    try:
+        await asyncio.get_running_loop().sock_connect(sock, ('127.0.0.1', urlsplit(url).port))
+        return await connect(url, sock=sock, max_size=MAX_MESSAGE_SIZE)
+    except BaseException:
+        sock.close()
+        raise
 
 
 def relay_urls() -> list[str]:
@@ -150,7 +169,8 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None, browse
     """
     if sys.platform == 'win32' and browser_dirs:  # pragma: no cover
         raise ExtensionError('--browser-dir is not available on Windows, where browsers read the registry.')
-    data_dirs = data_directories(browsers, browser_dirs)
+    # On Windows browsers are found in the registry, by `register_windows`.
+    data_dirs = [] if sys.platform == 'win32' else data_directories(browsers, browser_dirs)
     if python is None:
         python = find_python()
     elif (found := shutil.which(python)) or os.sep in python:
@@ -160,13 +180,17 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None, browse
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     relay = directory / 'cdp_relay.py'
     shutil.copy(RELAY_SOURCE, relay)
-    wrapper = write_wrapper(directory, python)
+    # Checked under another name first, so a Python that cannot run the relay does not replace a wrapper that works.
+    staged = write_wrapper(directory, python)
+    wrapper = staged.with_name(staged.name.replace('.new', ''))
     try:
-        checked = subprocess.run([str(wrapper), '--check'], check=False).returncode
+        checked = subprocess.run([str(staged), '--check'], check=False).returncode
     except OSError:
         checked = 1
     if checked != 0:
+        staged.unlink()
         raise ExtensionError(f'{python} could not run the relay. Choose a Python 3.11 or later with --python.')
+    staged.replace(wrapper)
 
     manifest = {
         'name': HOST,
@@ -255,14 +279,14 @@ def find_python() -> str:
 
 
 def write_wrapper(directory: Path, python: str) -> Path:
-    """Write the script browsers start: it runs the relay with `python`, by absolute path."""
+    """Write the script browsers start, as `cdp-relay.new.*`: it runs the relay with `python`, by absolute path."""
     relay = directory / 'cdp_relay.py'
     # -S skips site-packages, which the relay does not use.
     if sys.platform == 'win32':  # pragma: no cover
-        wrapper = directory / 'cdp-relay.bat'
+        wrapper = directory / 'cdp-relay.new.bat'
         wrapper.write_text(f'@echo off\r\n"{python}" -S "{relay}" %*\r\n')
     else:
-        wrapper = directory / 'cdp-relay.sh'
+        wrapper = directory / 'cdp-relay.new.sh'
         command = f'exec {shlex.quote(python)} -S {shlex.quote(str(relay))} "$@"'
         wrapper.write_text(f'#!/bin/sh\n# written by `{INSTALL_COMMAND}`\n{command}\n')
         wrapper.chmod(0o755)
