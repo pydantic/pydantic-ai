@@ -395,7 +395,7 @@ async def commit(workspace: Path, *, message: str, files: Sequence[str] | None =
     except GitError:
         if index is not None:
             with suppress(GitError):  # Why the commit failed matters more.
-                await _git(root, 'read-tree', index)
+                await _git(root, 'read-tree', index, hooks=True)
         raise
     return f'Committed {(await _git(root, "log", "-1", "--no-color", "--format=%h %s")).strip()}'
 
