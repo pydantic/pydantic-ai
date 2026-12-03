@@ -20,7 +20,9 @@ from pydantic_ai import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     RetryFeedbackPart,
@@ -82,8 +84,8 @@ def _history(
     *,
     compaction: Provider | None = None,
     opening: list[SystemPromptPart] | None = None,
-    dropped_request: list[Any] | None = None,
-    dropped_response: list[Any] | None = None,
+    dropped_request: list[ModelRequestPart] | None = None,
+    dropped_response: list[ModelResponsePart] | None = None,
     response_details: dict[str, Any] | None = None,
     compaction_details: dict[str, Any] | None = None,
 ) -> list[ModelMessage]:
@@ -188,6 +190,27 @@ CASES = [
         trims=True,
     ),
     Case('openai-foreign-compaction', 'openai', lambda: _history('openai', compaction='anthropic'), trims=False),
+    Case(
+        'anthropic-context-element',
+        'anthropic',
+        lambda: _history('anthropic', dropped_request=[SystemPromptPart('Weather: sunny.', context_id='weather')]),
+        trims=False,
+    ),
+    Case(
+        'anthropic-request-scoped-prompt',
+        'anthropic',
+        lambda: _history('anthropic', dropped_request=[SystemPromptPart('Answer this one tersely.', scope='request')]),
+        trims=False,
+    ),
+    Case(
+        'anthropic-opening-context-element',
+        'anthropic',
+        lambda: _history(
+            'anthropic',
+            opening=[SystemPromptPart('Be brief.'), SystemPromptPart('Weather: sunny.', context_id='weather')],
+        ),
+        trims=True,
+    ),
     Case(
         'openai-previous-response-id',
         'openai',
