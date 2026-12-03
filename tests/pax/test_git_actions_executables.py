@@ -113,7 +113,7 @@ async def test_git_resolution_timeout_is_a_git_error(
     monkeypatch.setattr(git_actions, 'native_executable', resolver)
     run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), AssertionError('Process must not start.')])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(GitError, match='git executable lookup timed out'):
+    with pytest.raises(GitError, match=f'git {probe} did not finish within'):
         await git_actions.git_status(tmp_path)
     assert run.call_count == (probe == 'status')
 
@@ -175,9 +175,7 @@ async def test_git_lookup_and_process_share_a_deadline(tmp_path: Path, monkeypat
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-async def test_git_process_timeout_uses_its_callers_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe
-) -> None:
+async def test_git_process_timeout_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe) -> None:
     monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
     run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), TimeoutError()])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
@@ -197,6 +195,31 @@ async def test_pull_request_keeps_its_gh_timeout(
         await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
     assert run.call_args.args[0] == ['gh', 'pr', 'create', '--head=work', '--title=Title', '--body-file=-']
     assert deadline.call_args_list == [call(git_actions.GIT_TIMEOUT)] * 4 + [call(git_actions.LONG_TIMEOUT)]
+
+
+@pytest.mark.parametrize('prefix', [['/installed tools/gh'], ['/inert/launcher', '/inert/entry']])
+async def test_pull_request_preserves_the_selected_gh_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    github_repository: list[subprocess.CompletedProcess[bytes]],
+    prefix: list[str],
+) -> None:
+    monkeypatch.setattr(git_actions.gh_cli, 'gh_command', Mock(return_value=prefix))
+    run = AsyncMock(side_effect=[*github_repository, completed(b'https://example.invalid/pull/1\n')])
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    assert await git_actions.open_pull_request(tmp_path, title='Title', body='Body') == 'https://example.invalid/pull/1'
+    assert run.call_args.args[0] == [*prefix, 'pr', 'create', '--head=work', '--title=Title', '--body-file=-']
+
+
+async def test_pull_request_reports_gh_missing_after_its_precheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_repository: list[subprocess.CompletedProcess[bytes]]
+) -> None:
+    monkeypatch.setattr(git_actions.gh_cli, 'gh_command', Mock(side_effect=[['gh'], None]))
+    run = AsyncMock(side_effect=[*github_repository, AssertionError('GH must not start.')])
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    with pytest.raises(GitError, match='gh is not installed'):
+        await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
+    assert run.call_count == 4
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])

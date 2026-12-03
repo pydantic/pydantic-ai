@@ -418,10 +418,6 @@ class _GitError(Exception):
     """A Git command failed; its message is what Git printed."""
 
 
-class _GitLookupTimeout(_GitError):
-    """Executable lookup timed out, so a failed ref probe says nothing about that ref."""
-
-
 async def _git(workspace: Path, *args: str, index: Path | None = None) -> str:
     return (await _run_git(workspace, *args, index=index)).decode(errors='replace')
 
@@ -435,15 +431,13 @@ async def _run_git(workspace: Path, *args: str, input: bytes | None = None, inde
     env = {**os.environ, 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
-    executable: str | None = None
     try:
         with fail_after(GIT_TIMEOUT):
             executable = await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)
             command = [executable, '--no-optional-locks', '-c', 'core.quotepath=off', *args]
             result = await run_process(command, input=input, cwd=workspace, env=env, check=False)
     except TimeoutError:
-        error_type = _GitLookupTimeout if executable is None else _GitError
-        raise error_type(f'git {args[0]} took longer than {GIT_TIMEOUT} seconds') from None
+        raise _GitError(f'git {args[0]} took longer than {GIT_TIMEOUT} seconds') from None
     if result.returncode != 0:
         raise _GitError(result.stderr.decode(errors='replace').strip() or f'git {args[0]} failed')
     return result.stdout
@@ -460,8 +454,6 @@ async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch
         return Changes(scope=scope, note=f'Git could not compare: {exc}')
     try:
         await _git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD')
-    except _GitLookupTimeout as exc:
-        return Changes(scope=scope, note=f'Git could not compare: {exc}')
     except _GitError:
         return Changes(scope=scope, note='This repository has no commits yet.')
     base: str | None = None
@@ -503,15 +495,11 @@ async def _base(workspace: Path) -> str | None:
     """The branch this one is compared with: `origin/HEAD`'s, else the first of `_BASES` that exists."""
     try:
         names = [(await _git(workspace, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD')).strip()]
-    except _GitLookupTimeout:
-        raise
     except _GitError:
         names = []
     for name in [*names, *_BASES]:
         try:
             await _git(workspace, 'rev-parse', '--verify', '--quiet', f'{name}^{{commit}}')
-        except _GitLookupTimeout:
-            raise
         except _GitError:
             continue
         return name

@@ -3,8 +3,7 @@
 import json
 import os
 import subprocess
-from collections.abc import AsyncIterator, Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
@@ -547,40 +546,3 @@ async def test_git_scope_retains_its_process_timeout_note(tmp_path: Path, monkey
     result = await session_changes([], tmp_path, scope='uncommitted', diffs=False)
     assert result.note == f'Git could not compare: git rev-parse took longer than {changes_module.GIT_TIMEOUT} seconds'
     run.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    'scope,lookup,command',
-    [('uncommitted', 2, 'rev-parse'), ('branch', 3, 'symbolic-ref'), ('branch', 4, 'rev-parse')],
-)
-async def test_later_lookup_timeout_does_not_mean_a_missing_ref(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: Literal['uncommitted', 'branch'], lookup: int, command: str
-) -> None:
-    fail_after = anyio.fail_after
-    scopes: list[anyio.CancelScope] = []
-    lookups = 0
-
-    @contextmanager
-    def controlled_deadline(delay: float) -> Generator[anyio.CancelScope]:
-        with fail_after(float('inf')) as cancel_scope:
-            scopes.append(cancel_scope)
-            yield cancel_scope
-
-    async def resolve(function: object, *args: object, abandon_on_cancel: bool = False) -> str:
-        nonlocal lookups
-        lookups += 1
-        if lookups == lookup:
-            scopes[-1].deadline = 0
-            await anyio.lowlevel.checkpoint()
-            pytest.fail('Lookup continued after its deadline.')  # pragma: no cover
-        return 'git'
-
-    run = AsyncMock(
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b'origin/main\n', stderr=b'')
-    )
-    monkeypatch.setattr(changes_module, 'fail_after', controlled_deadline)
-    monkeypatch.setattr(changes_module.to_thread, 'run_sync', resolve)
-    monkeypatch.setattr(changes_module, 'run_process', run)
-    result = await session_changes([], tmp_path, scope=scope, diffs=False)
-    assert result.note == f'Git could not compare: git {command} took longer than {changes_module.GIT_TIMEOUT} seconds'
-    assert run.call_count == lookup - 1

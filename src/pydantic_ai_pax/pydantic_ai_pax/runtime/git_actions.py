@@ -7,8 +7,9 @@ commit, raises `GitError` with what the command printed, so the user sees why.
 
 import os
 import re
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+import typing
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -91,38 +92,49 @@ class _Ran:
 
 async def _run(
     workspace: Path,
+    program: typing.Literal['git', 'gh'],
     *args: str,
-    timeout: float | None = GIT_TIMEOUT,
+    timeout: float = GIT_TIMEOUT,
     env: dict[str, str] | None = None,
     input: bytes | None = None,
     exact: bool = False,
 ) -> _Ran:
-    """Run `args` in `workspace`, feeding it `input` (else nothing) on stdin; its exit code and combined output.
+    """Resolve `program` and run `args` in `workspace`, with one deadline for lookup, execution and error checks.
 
     With `exact`, bytes that are not UTF-8, as in a file name, are kept as surrogates, so a path read from
     the output reaches Git again unchanged; otherwise they are replaced, for text a person or model reads.
     """
     try:
-        with anyio.fail_after(timeout) if timeout is not None else nullcontext():
-            result = await anyio.run_process(
-                list(args),
-                cwd=workspace,
-                input=input,
-                stdin=DEVNULL if input is None else None,
-                check=False,
-                env=env,
-            )
+        with anyio.fail_after(timeout):
+            try:
+                prefix: list[str]
+                if program == 'git':
+                    prefix = [await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)]
+                elif program == 'gh':
+                    command = await to_thread.run_sync(gh_cli.gh_command, abandon_on_cancel=True)
+                    if command is None:
+                        raise FileNotFoundError('gh')
+                    prefix = command
+                else:
+                    typing.assert_never(program)
+                result = await anyio.run_process(
+                    [*prefix, *args],
+                    cwd=workspace,
+                    input=input,
+                    stdin=DEVNULL if input is None else None,
+                    check=False,
+                    env=env,
+                )
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                if not await to_thread.run_sync(workspace.is_dir, abandon_on_cancel=True):
+                    raise LookupError(f'{workspace} no longer exists.') from None
+                if isinstance(exc, FileNotFoundError):
+                    raise GitError(f'{program} is not installed.') from None
+                raise
     except TimeoutError:
-        if timeout is None:
-            raise
-        raise GitError(f'{_label(args)} did not finish within {timeout:g} seconds.') from None
-    except OSError as exc:
-        if not await to_thread.run_sync(workspace.is_dir, abandon_on_cancel=True):
-            # Gone, or replaced by a file, since it was checked.
-            raise LookupError(f'{workspace} no longer exists.') from None
-        if isinstance(exc, FileNotFoundError):
-            raise GitError(f'{args[0]} is not installed.') from None
-        raise
+        raise GitError(f'{_label((program, *args))} did not finish within {timeout:g} seconds.') from None
     output = (result.stdout + result.stderr).decode(errors='surrogateescape' if exact else 'replace')
     return _Ran(code=result.returncode, output=output)
 
@@ -149,46 +161,20 @@ def _git_environment() -> dict[str, str]:
     return environment
 
 
-@contextmanager
-def _git_deadline(args: Sequence[str], timeout: float) -> Generator[None]:
-    """Keep executable lookup and command execution within one Git deadline."""
-    try:
-        with anyio.fail_after(timeout):
-            yield
-    except TimeoutError:
-        label = _label(('git', *args))
-        raise GitError(f'{label} did not finish within {timeout:g} seconds.') from None
-
-
-async def _git_executable(workspace: Path) -> str:
-    """Resolve Git and report unavailable workspaces or missing installations."""
-    try:
-        return await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True)
-    except TimeoutError:
-        raise GitError('git executable lookup timed out.') from None
-    except OSError as exc:
-        if not await to_thread.run_sync(workspace.is_dir, abandon_on_cancel=True):
-            raise LookupError(f'{workspace} no longer exists.') from None
-        if isinstance(exc, FileNotFoundError):
-            raise GitError('git is not installed.') from None
-        raise
-
-
 async def _git(
     workspace: Path, *args: str, timeout: float = GIT_TIMEOUT, input: bytes | None = None, exact: bool = False
 ) -> str:
     """`git ARGS` in `workspace`, its output; `GitError` with what it printed when it fails."""
-    with _git_deadline(args, timeout):
-        ran = await _run(
-            workspace,
-            await _git_executable(workspace),
-            '--literal-pathspecs',
-            *args,
-            timeout=None,
-            env=_git_environment(),
-            input=input,
-            exact=exact,
-        )
+    ran = await _run(
+        workspace,
+        'git',
+        '--literal-pathspecs',
+        *args,
+        timeout=timeout,
+        env=_git_environment(),
+        input=input,
+        exact=exact,
+    )
     if ran.code != 0:
         raise GitError(ran.output.strip() or f'git {args[0]} failed.')
     return ran.output
@@ -196,8 +182,7 @@ async def _git(
 
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
-    with _git_deadline(args, GIT_TIMEOUT):
-        ran = await _run(workspace, await _git_executable(workspace), *args, timeout=None, env=_git_environment())
+    ran = await _run(workspace, 'git', *args, env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 
@@ -488,11 +473,9 @@ async def open_pull_request(workspace: Path, *, title: str, body: str) -> str:
     # `gh pr create --head` pushes nothing: the branch must be on origin under its own name, up to date.
     if status.upstream != f'origin/{status.branch}' or status.ahead:
         await _git(root, 'push', '--set-upstream', 'origin', f'refs/heads/{status.branch}', timeout=LONG_TIMEOUT)
-    gh = await to_thread.run_sync(gh_cli.gh_command)
-    assert gh is not None  # `pull_request` said why otherwise.
     ran = await _run(
         root,
-        *gh,
+        'gh',
         'pr',
         'create',
         f'--head={status.branch}',
