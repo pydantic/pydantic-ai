@@ -332,10 +332,7 @@ def _sum_weighted(current: int, value: int, *, weight: int = 1) -> int:
     ids=['keyword-only', 'partial'],
 )
 async def test_join_plain_reducer_declared_with_takes_ctx_false(reducer: Any, expected: int):
-    """A plain reducer whose keyword-only parameters make its signature look like a context reducer's.
-
-    https://github.com/pydantic/pydantic-ai/issues/13444
-    """
+    """A plain reducer whose keyword-only parameters make its signature look like a context reducer's."""
     assert await _run_two_parallel_values_through(reducer, takes_ctx=False) == expected
 
 

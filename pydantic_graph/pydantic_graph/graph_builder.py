@@ -1431,6 +1431,26 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
         takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]:
+        """Create a join that combines the outputs of the parallel paths it synchronizes with a reducer.
+
+        Args:
+            reducer: Called with the current output and the new inputs from each path, and returns the new output.
+                When `takes_ctx` is set, `reducer` is called with a
+                [`ReducerContext`][pydantic_graph.join.ReducerContext] first, and the current output and inputs after it.
+            initial: The initial output passed to the reducer as `current` for the first path that reaches the join.
+            initial_factory: Alternative to `initial` for creating a fresh initial output for each graph run, to avoid
+                mutable outputs shared across runs.
+            node_id: Optional ID for the node; defaults to the reducer's name if not set.
+            parent_fork_id: Optional ID of the fork this join synchronizes; defaults to the dominating fork.
+            preferred_parent_fork: Whether the dominating fork is selected from the `'farthest'` (default) or the
+                `'closest'` ancestors of this join.
+            takes_ctx: Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext]
+                first. `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any
+                other count a context reducer.
+
+        Returns:
+            A [`Join`][pydantic_graph.join.Join] node to connect into the graph
+        """
         if initial_factory is UNSET:
             initial_factory = lambda: initial  # pyright: ignore[reportAssignmentType]  # noqa: E731
 
