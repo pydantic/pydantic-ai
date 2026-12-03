@@ -455,6 +455,19 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in
+the task run's state in plaintext, as it already stores the model response that requested the call, for the [retention
+period](#execution-limits). A secret that isn't in the model response, because a hook added it to the arguments or a
+validator built it, say from a reference the model passed, is stored there too. Give the tool secrets your application
+owns, such as API keys, from the worker's environment rather than as tool arguments or dependencies, which Render stores
+as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state, pass a value
+that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
+retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
+the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool
+gets the mask, and a warning says so: see [Secrets in tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments).
+
 ## Execution limits
 
 - **JSON inputs and results:** Dependencies, messages, model settings, metadata, tool arguments, events, and
@@ -473,9 +486,10 @@ class Room(BaseModel):
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
-- **Batched requests:** Under [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution), the waits between checks of a batch are plain
-  sleeps, so the task has to stay up for as long as the batch takes, and a retried entry task submits a waiting
-  request again in a new batch.
+- **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
+  response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
+  long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
+  batch.
 
 Retry behavior is described in [Configure retries and timeouts](#6-configure-retries-and-timeouts).
 

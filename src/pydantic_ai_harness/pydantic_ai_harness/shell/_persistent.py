@@ -23,6 +23,7 @@ from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
 
 MAX_FOREGROUND_WAIT: float = 270.0
 """Longest a foreground `shell` call waits before returning handles to the still-running command.
@@ -34,6 +35,11 @@ long command.
 
 _OUTPUT_TAIL_BYTES = 16_000
 """Bytes of the output log returned by a foreground call, and emitted as events per call."""
+
+_UNIT_RESERVE_MIN = 1.0
+_UNIT_RESERVE_POLLS = 4
+"""Time a wait bounded by its durable unit's timeout leaves for the reads after it: this many of its slowest polls,
+and at least `_UNIT_RESERVE_MIN` seconds."""
 
 _EVENT_CHUNK_BYTES = 4096
 _LINE_COUNT_LIMIT = 1_048_576
@@ -208,6 +214,12 @@ async def run_persistent_command(
     The wait is counted in the time slept between polls, not read from a clock: each poll is a
     workspace call, which a durable engine records, so a replayed call makes the same polls
     however long each one took the first time. A poll's own round trip adds to the wait.
+    In a durable unit with a timeout of its own (a Temporal activity), nothing is replayed, so the
+    wait is read from the clock instead, and ends in time for the call to return before the unit
+    times out.
+
+    A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
+    except when the engine abandoned the unit to run it again: the next attempt attaches to the job.
     """
     if not 0 < timeout <= MAX_FOREGROUND_WAIT:
         raise ModelRetry(f'timeout must be greater than zero and at most {MAX_FOREGROUND_WAIT:g} seconds.')
@@ -222,14 +234,10 @@ async def run_persistent_command(
         if output.ctx is not None:
             await output.ctx.emit(CommandStartedEvent(tool_call_id=ctx.tool_call_id, command=command, pid=job.pid))
         if mode == 'foreground':
-            interval = POLL_MIN
-            waited = 0.0
-            while waited < timeout and (await job.status())[0]:
-                emitted = await output.emit()
-                pause = min(interval, timeout - waited)
-                await anyio.sleep(pause)
-                waited += pause
-                interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+            if (time_left := unit_time_left(ctx)) is None:
+                await _wait_counted(job, output, timeout)
+            else:
+                await _wait_on_clock(job, output, timeout, time_left)
             await output.drain()
         await output.finish()
 
@@ -247,10 +255,47 @@ async def run_persistent_command(
         if (status := await job.status_text()) is not None:
             result += f'\n{status}'
     except BaseException as error:
-        # A cancelled or failed call cannot hand back its handles, so it stops the job it started.
-        await _stop_failed_call(job, error)
+        # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
+        # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
+        if not unit_abandoned(ctx):
+            await _stop_failed_call(job, error)
         raise
     return result
+
+
+async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
+    """Wait for the job to exit for up to `timeout` seconds slept between polls."""
+    interval = POLL_MIN
+    waited = 0.0
+    while waited < timeout and (await job.status())[0]:
+        emitted = await output.emit()
+        pause = min(interval, timeout - waited)
+        await anyio.sleep(pause)
+        waited += pause
+        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+
+
+async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
+    """Wait for the job to exit for up to `timeout` seconds on the clock, ending in time for a unit with `time_left`.
+
+    The reads that build the result come after the wait, so it ends early by the time they are expected to take. A
+    durable unit's run context emits no events (see `event_ctx`), so those are the output tail and the exit status.
+    """
+    start = anyio.current_time()
+    interval = POLL_MIN
+    slowest = 0.0
+    while True:
+        polled = anyio.current_time()
+        running = (await job.status())[0]
+        emitted = await output.emit()
+        now = anyio.current_time()
+        slowest = max(slowest, now - polled)
+        reserve = max(_UNIT_RESERVE_MIN, _UNIT_RESERVE_POLLS * slowest)
+        left = min(start + timeout, start + time_left - reserve) - now
+        if not running or left <= 0:
+            return
+        await anyio.sleep(min(interval, left))
+        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
 
 
 async def _stop_failed_call(job: Job, error: BaseException) -> None:

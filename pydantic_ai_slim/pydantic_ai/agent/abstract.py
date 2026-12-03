@@ -44,9 +44,10 @@ from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import set_current_run_context
+from .._run_context import check_realtime_durability, set_current_run_context
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AgentCapability
+from ..capabilities._dynamic import wrap_capability_funcs
 from ..conversation import Conversation
 from ..exceptions import RunCancelled
 from ..output import OutputDataT, OutputSpec, PendingModelResponse
@@ -379,7 +380,15 @@ class _RunStreamEventsContext(Generic[OutputDataT], AbstractAsyncContextManager[
         traceback: TracebackType | None,
     ) -> None:
         if self._iterator is not None:
-            await self._iterator.aclose()
+            try:
+                await self._iterator.aclose()
+            except asyncio.CancelledError as exc:
+                # An external cancellation landing during teardown escapes the drain. It's the run's own
+                # `CancelledError`, already carrying the run state, unless the run's teardown turned its
+                # cancellation into another error: `asyncio.gather` then raises a fresh, bare one.
+                if RunCancelled.from_cancellation(exc) is None:
+                    self._iterator._attach_run_state(exc)  # pyright: ignore[reportPrivateUsage]
+                raise
             # An external cancellation of the consumer task keeps propagating as `CancelledError`;
             # ride the run state along on it, mirroring the translation funnel's behavior for
             # `run()`/`iter()`. Attached after `aclose()` so teardown-committed history is included.
@@ -2172,11 +2181,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         yield
 
     def _check_realtime_signaling(self) -> None:
-        """Raise if this agent can't issue a provider request for a browser call here and now.
+        """Raise if this agent can't open a realtime session or issue a provider request for a browser call here and now.
 
-        `_resolve_realtime_session` applies the same check, for the signaling that resolves the agent;
-        [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], which needs no resolution, calls
-        this directly. Durable agents override it to refuse inside a workflow.
+        `_resolve_realtime_session` applies the same check, for sessions and the signaling that resolves the
+        agent; [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], which needs no resolution,
+        calls this directly. `Agent` defers to its durability capability, and the durable wrapper agents
+        override it, so both refuse in workflow code outside a durable unit.
         """
 
     @asynccontextmanager
@@ -2264,6 +2274,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             output_parts=parts,
         ):
             pass
+        # Processing the tool calls can add calls a tool deferred while running to a
+        # `DeferredToolRequests` output, so the stream's output is the processed one.
+        stream._cached_output = final_result.output  # pyright: ignore[reportPrivateUsage]
 
         # To allow this message history to be used in a future run without dangling tool calls,
         # append a new ModelRequest using the tool returns and retries
@@ -2399,9 +2412,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Use a custom async sleep function for agent-graph delays during the context.
 
         By default the agent graph uses `anyio.sleep` when it needs to wait during a run (e.g. between
-        polls of a suspended/background model response). Durable execution integrations (e.g. Temporal and
-        DBOS) register their engine's durable sleep here so delays survive workflow replays and don't
-        waste activity time.
+        polls of a suspended/background model response). Durability capabilities register their engine's
+        durable sleep here for their runs, from
+        [`BaseDurabilityCapability.durable_sleep`][pydantic_ai.durable_exec.BaseDurabilityCapability.durable_sleep],
+        so delays survive workflow replays and don't waste activity time.
         """
         with _agent_graph.set_agent_graph_sleep(sleep_func):
             yield
@@ -2713,6 +2727,8 @@ class AgentRealtime(Generic[AgentDepsT]):
         from pydantic_ai.realtime import RealtimeModel, infer_realtime_model
 
         self._agent._check_realtime_signaling()  # pyright: ignore[reportPrivateUsage]
+        # A durability capability passed for this call isn't the agent's, so the check above doesn't see it.
+        check_realtime_durability(wrap_capability_funcs(self._capabilities))
         model = self._model if isinstance(self._model, RealtimeModel) else infer_realtime_model(self._model)
         await model.hang_up(session)
 
