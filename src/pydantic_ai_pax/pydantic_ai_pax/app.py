@@ -505,11 +505,13 @@ def _reload_shell(
     A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
-    settings, usage_limits = last.context.settings, last.session.usage_limits
+    settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
     if settings_for is not None:
+        # The project keys are checked again against what is approved and saved now; the file is not read again.
+        project = with_current_approvals(project, store=last.context.store)
         held = settings.model_dump(exclude_unset=True)
         saved = last.context.store.load().model_dump(exclude_unset=True)
-        starting = settings_for(last.context.project).model_dump(exclude_unset=True)
+        starting = settings_for(project).model_dump(exclude_unset=True)
         updated: dict[str, object] = {}
         for field in SETTING_FIELDS.values():
             # A key the session holds as saved keeps its value, also one `/set` chose over a launch flag.
@@ -532,7 +534,7 @@ def _reload_shell(
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),
-            project=shell.context.project,
+            project=project,
             message_history=shell.session.messages,
             summary=shell.session.summary,
             launched=shell.sessions.launched,
