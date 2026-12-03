@@ -236,11 +236,6 @@ PASS_CASES: list[_PassCase] = [
 ]
 """The hand-built histories, and ones that only a pass or two act on, so every pass has a history it changes."""
 
-UNCHANGING_PASSES: dict[str, str] = {
-    'json_string_tool_returns': 'Only a `needs_json_string_tool_returns` profile (Qwen3 Next) runs it; no target has one.',
-}
-"""Passes no case in `PASS_CASES` changes, each with why, which `test_every_pass_changes_some_case` keeps short."""
-
 
 @dataclass(frozen=True)
 class _PassInput:
@@ -314,6 +309,4 @@ async def test_every_pass_changes_some_case():
         for projection_pass in PROJECTION_PASSES
         if _dump(projection_pass.run(case.model(), pass_input.projection()).messages) != _dump(pass_input.messages)
     }
-    assert {
-        projection_pass.name for projection_pass in PROJECTION_PASSES if projection_pass.name not in changing
-    } == set(UNCHANGING_PASSES)
+    assert [projection_pass.name for projection_pass in PROJECTION_PASSES if projection_pass.name not in changing] == []

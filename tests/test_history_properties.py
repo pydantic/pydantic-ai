@@ -192,6 +192,12 @@ def _openrouter_model() -> OpenRouterModel:
 
 
 @cache
+def _qwen3_next_model() -> OpenRouterModel:
+    """Takes a tool's text output as a JSON string field (`needs_json_string_tool_returns`)."""
+    return OpenRouterModel('qwen/qwen3-next-80b-a3b-instruct', provider=OpenRouterProvider(api_key='test-key'))
+
+
+@cache
 def _openai_responses_model() -> OpenAIResponsesModel:
     return OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(api_key='test-key'))
 
@@ -846,9 +852,9 @@ def test_mapping_is_deterministic(case: MapperCase[Any], data: st.DataObject):
 
 # --- hand-built histories ------------------------------------------------------------------------------
 #
-# Fixed cases from `tests/history_cases.py`, rendered for every mapper and for OpenRouter, which sends thinking back in
-# a `reasoning` field. They aren't drawn: each holds the record kinds `prepare_messages` translates or drops, in the
-# shapes a run stores them in.
+# Fixed cases from `tests/history_cases.py`, rendered for every mapper and for two models on OpenRouter: Claude, whose
+# thinking goes back in a `reasoning` field, and Qwen3 Next, which takes a tool's text output as a JSON string. They
+# aren't drawn: each holds the record kinds `prepare_messages` translates or drops, in the shapes a run stores them in.
 
 _OPENROUTER = MapperCase(
     'openrouter',
@@ -859,7 +865,16 @@ _OPENROUTER = MapperCase(
     marks=_needs(openai_imports_successful, 'openai'),
 )
 
-HISTORY_CASE_TARGETS = [*MAPPER_CASES, _OPENROUTER]
+_OPENROUTER_QWEN3_NEXT = MapperCase(
+    'openrouter-qwen3-next',
+    _qwen3_next_model,
+    _openai_chat_body,
+    chat_completions_wire,
+    _baseline_turns(assistant='assistant', results='tool'),
+    marks=_needs(openai_imports_successful, 'openai'),
+)
+
+HISTORY_CASE_TARGETS = [*MAPPER_CASES, _OPENROUTER, _OPENROUTER_QWEN3_NEXT]
 
 
 def history_case_params() -> list[ParameterSet]:
