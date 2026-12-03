@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Pydantic AI Browser Control",
+  "description": "Lets Pydantic AI agents work in tabs they open in this browser.",
+  "version": "0.2.0",
+  "minimum_chrome_version": "125",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA388nxhMxaLj89MzEhySaREjC9J2/CVCwnLZmDiE0Fu0k/VGcj7oWIwAhez7JgktBAKwjVP6FLFa8EmmRMBbhqAvmz2p3S04jFhJZQwWyJoCMOevmf90kQ7HY1WMKAxOQDWw20t8E0gtXu1joBexUO5Jb+Iwh1DoBLb2XgNNblLG+wkztHuTOY9rhZjswByDzPxaxFQthRmWhq5qUK+2itJXZ7Fd+TpZqYA0fWK17qTtsw/LRUZLsNvshlEmW0ZxPB+eSh8H/NKAoMRbsDNCmtiOBP7Hu+X9g2EYerDJcuKtb7zqKEk4Kc5TLWa0foPCL3BCOHkXuUN0n159YGE6QvwIDAQAB",
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "debugger",
+    "tabs",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "action": {
+    "default_title": "Pydantic AI Browser Control: not connected",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

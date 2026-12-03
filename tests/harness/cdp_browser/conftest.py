@@ -7,11 +7,16 @@ import importlib.util
 # `websockets` comes with the `cdp-browser` extra, so an install without it can't import these modules. Ignore them
 # at collection. A conditional expression rather than an `if` statement: branch coverage traces statement arcs, and
 # no single environment can take both arms of an install-dependent branch.
-collect_ignore = ['test_cdp_browser.py', '_fake_chrome.py'] if importlib.util.find_spec('websockets') is None else []
+collect_ignore = (
+    ['test_cdp_browser.py', 'test_extension.py', '_fake_chrome.py']
+    if importlib.util.find_spec('websockets') is None
+    else []
+)
 
 if not collect_ignore:  # pragma: no branch
     import os
     from collections.abc import AsyncGenerator
+    from pathlib import Path
 
     import pytest
     from websockets.asyncio.server import serve
@@ -47,3 +52,9 @@ if not collect_ignore:  # pragma: no branch
             monkeypatch.setattr(client_module, 'start_process', fake.start)
             monkeypatch.setattr(os, 'killpg', fake.killpg)
             yield fake
+
+    @pytest.fixture
+    def state_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        """An empty state directory for the extension's relay, in place of the one in the home directory."""
+        monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+        return tmp_path / 'state' / 'browser-agent'

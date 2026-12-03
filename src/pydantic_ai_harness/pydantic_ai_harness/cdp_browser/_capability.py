@@ -62,7 +62,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     Set `cdp_url` to attach to a Chrome that is already running, such as one a managed-browser provider hosts,
     instead of launching one. The run then opens its tab in a browser context of its own and disconnects at the
     end, leaving the browser running; `cdp_context='default'` uses the browser's default context, with its
-    sign-ins.
+    sign-ins. Set `extension=True` to drive a tab of your everyday browser through the Pydantic AI Browser Control
+    extension.
 
     Durable execution (e.g. `TemporalDurability`) is not supported: a live browser cannot survive activity replay
     or worker restart, so combining both on one agent, or wrapping the agent in a deprecated wrapper agent such as
@@ -139,6 +140,21 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     and the browser's download setting is left as it is. `'default'` requires `cdp_url`.
     """
 
+    extension: bool = False
+    """Drive a tab of the browser the Pydantic AI Browser Control extension is loaded in, instead of launching one.
+
+    The browser is the one you use every day, so the agent acts with every sign-in of its profile. Install the
+    extension and its relay first with `python -m pydantic_ai_harness.cdp_browser install-extension`.
+
+    The run opens its own tab in the browser's default context, closes it when the run ends, and disconnects. The
+    tab, its frames and workers, and the tabs it opens are put under the egress guard; the browser's other tabs
+    are left alone. A tab the agent's tab opens can make requests before the guard reaches it, and WebSockets are
+    not covered, as with `cdp_url`.
+
+    Cannot be combined with `cdp_url` or the launch options. `chrome_sandbox` does not apply, and `headless` only
+    sets the `overlay` default.
+    """
+
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
     """The CDP commands the model may send. Defaults to `DEFAULT_ALLOWED_CDP_METHODS`."""
 
@@ -191,22 +207,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
-        if self.cdp_url is None:
-            if self.cdp_context == 'default':
-                raise UserError('`cdp_context="default"` requires `cdp_url`.')
-        else:
-            launch_options = {
-                'chrome_path': self.chrome_path is not None,
-                'user_data_dir': self.user_data_dir is not None,
-                'extra_args': bool(self.extra_args),
-                'allow_headless_override': self.allow_headless_override,
-                'allow_keep_open': self.allow_keep_open,
-            }
-            if conflicts := [f'`{name}`' for name, is_set in launch_options.items() if is_set]:
-                raise UserError(
-                    f'{", ".join(conflicts)} cannot be combined with `cdp_url`: '
-                    'they configure a Chrome this capability launches, and that browser is already running.'
-                )
+        self._check_attachment_options()
         # Tuples, so list and tuple inputs compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = tuple(self.extra_args)
@@ -219,6 +220,28 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             self._driver = self.driver
         else:
             self._driver = CDPDriver(self.driver)
+
+    def _check_attachment_options(self) -> None:
+        """Refuse the options that contradict each other about which browser the run drives."""
+        if self.extension and self.cdp_url is not None:
+            raise UserError('Pass either `extension` or `cdp_url`, not both: each names the browser to attach to.')
+        if self.cdp_url is None and not self.extension:
+            if self.cdp_context == 'default':
+                raise UserError('`cdp_context="default"` requires `cdp_url`.')
+            return
+        launch_options = {
+            'chrome_path': self.chrome_path is not None,
+            'user_data_dir': self.user_data_dir is not None,
+            'extra_args': bool(self.extra_args),
+            'allow_headless_override': self.allow_headless_override,
+            'allow_keep_open': self.allow_keep_open,
+        }
+        if conflicts := [f'`{name}`' for name, is_set in launch_options.items() if is_set]:
+            attached_by = '`extension`' if self.extension else '`cdp_url`'
+            raise UserError(
+                f'{", ".join(conflicts)} cannot be combined with {attached_by}: '
+                'they configure a Chrome this capability launches, and that browser is already running.'
+            )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -257,6 +280,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             overlay=self.overlay,
             cdp_url=self.cdp_url,
             cdp_context=self.cdp_context,
+            extension=self.extension,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             driver=self._driver,
@@ -279,6 +303,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         overlay: bool | None = None,
         cdp_url: str | None = None,
         cdp_context: CDPContext = 'new',
+        extension: bool = False,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -302,6 +327,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             overlay=overlay,
             cdp_url=cdp_url,
             cdp_context=cdp_context,
+            extension=extension,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,

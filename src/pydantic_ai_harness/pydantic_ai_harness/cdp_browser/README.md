@@ -4,7 +4,8 @@
 [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) (CDP) commands, through one
 `browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends.
 It can also [attach to a browser that is already running](#attaching-to-a-running-browser), such as one a
-managed-browser provider hosts.
+managed-browser provider hosts, or drive a tab of
+[your own browser](#your-own-browser-through-the-extension) through an extension.
 
 Raw CDP is a low-level API: a click is several commands, and extracting data means evaluating JavaScript. Models do
 best with it when they write code that calls `browser_cdp` in loops, so pair it with [Code Mode](../code_mode/). For
@@ -107,6 +108,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `user_data_dir` | `None` | Persistent Chrome profile directory reused across launches (`--user-data-dir`). When `None`, each run uses a throwaway profile deleted on exit. |
 | `cdp_url` | `None` | Attach to a Chrome already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
 | `cdp_context` | `'new'` | With `cdp_url`: `'new'` opens the tab in a browser context of its own, `'default'` in the browser's default context, with its sign-ins. |
+| `extension` | `False` | Drive a tab of your everyday browser through the Pydantic AI Browser Control extension instead of launching one; see [Your own browser, through the extension](#your-own-browser-through-the-extension). |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
@@ -240,6 +242,81 @@ which is where a [profile](https://docs.browser-use.com/cloud/guides/authenticat
 sign-ins. The browser is created for the run, so no one else's sign-ins are in it. A cloud browser is billed until it is stopped or its `timeout` (in minutes) passes, whether or not
 anything is connected to it.
 
+## Your own browser, through the extension
+
+Set `extension=True` to have the agent work in a tab of the browser you use every day, signed in as you. The
+Pydantic AI Browser Control extension serves that browser's tabs over CDP, so it needs no remote debugging port,
+no setting at `chrome://inspect`, and no approval for each connection. It works in Chrome, Chromium, Edge, Brave,
+Arc and Vivaldi (version 125 or later) on macOS, Linux and Windows.
+
+Install it once:
+
+```bash
+python -m pydantic_ai_harness.cdp_browser install-extension
+```
+
+Then open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the directory the command
+printed. Click the extension's toolbar button to see whether it is connected, and how many agents are using it.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser, CodeMode
+
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CDPBrowser(extension=True), CodeMode()])
+```
+
+Each run opens its own tab in the browser's default context, closes it when the run ends, and disconnects. While
+the tab is attached, the browser shows "Pydantic AI Browser Control started debugging this browser"; pressing
+Cancel there detaches it, and the agent's commands then fail. `extension` cannot be combined with `cdp_url` or the
+launch options, and a run fails when no browser with the extension is open.
+
+The agent acts with every sign-in of that browser, so one prompt injection reaches every account signed in there.
+Bound what it can do with `allowed_domains`, and keep `allowed_methods` at its default.
+
+The egress guard is weaker than on a launched browser:
+
+- A tab the agent's tab opens is put under the guard once it exists, so it can make requests first. Over its own
+  debugging port Chrome holds a new tab until it is guarded; an extension cannot.
+- Shared workers, and service workers a site registered before the run, are not under the guard. The tab, its
+  frames and its dedicated workers are.
+- WebSockets are not covered, and a hostname is resolved where the agent runs, as on a browser attached with
+  `cdp_url`. Here the two are the same machine.
+- The browser's other tabs are left as they are, and its own download setting applies.
+
+### How the extension connects
+
+```text
+agent --CDP over WebSocket--> relay --native messaging (stdio)--> extension --chrome.debugger--> tab
+```
+
+- An extension can only start a program that a manifest outside the browser names. `install-extension` copies
+  the relay and the extension to `~/.local/state/browser-agent/` (`%LOCALAPPDATA%\browser-agent` on Windows),
+  writes a wrapper that runs the relay with a Python outside any virtual environment, and writes the manifest
+  into each browser's `NativeMessagingHosts` directory, or its registry key on Windows. No admin rights are
+  needed. The manifest allows only this extension's id. `--browser-dir` registers with a browser the command does
+  not know, or one started with `--user-data-dir`; `--python` chooses the Python that runs the relay. Run it again
+  after an upgrade to update both, and `uninstall-extension` to remove what it wrote.
+- The browser starts the relay when the extension connects, and it runs until the browser quits. It uses only the
+  standard library. It listens on `127.0.0.1` on a random port, and writes the port and a random token to a file
+  in the state directory that only you can read; `CDPBrowser(extension=True)` reads it. A connection with the wrong
+  token, or with an `Origin` header (every web page's has one), is refused. Any program running as you can read the
+  file and drive the browser, outside `allowed_methods` and the egress policy.
+- The extension passes each agent's commands to its tab with `chrome.debugger`, and the tab's events back.
+  Extensions cannot use most `Target.*` commands, so the ones `CDPBrowser` sends to the browser are emulated with
+  `chrome.tabs`.
+
+Its limits:
+
+- A command larger than 1 MB, such as a `Runtime.evaluate` with a very long expression, fails: native messaging
+  caps what the browser accepts. Results and events can be up to 64 MiB.
+- `chrome://` pages, other extensions' pages and the Chrome Web Store cannot be attached to.
+- Snap and Flatpak browsers on Linux cannot start the relay, as their sandbox does not allow it.
+- On macOS, run `install-extension` at the Mac, not over SSH: macOS can refuse writes into the browsers'
+  directories in `~/Library/Application Support` from an SSH session. Afterwards, agents over SSH work.
+- The extension is not in the Chrome Web Store, so it is loaded unpacked.
+
+The relay logs to `cdp-relay.log` in the state directory.
+
 ## Two of them
 
 `CDPBrowser` declares the default `id` `'cdp_browser'`. Two `CDPBrowser`s on one agent that share it are one
@@ -360,3 +437,6 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
 - On a browser attached with `cdp_url`, WebSockets are outside the egress guard; see
   [Attaching to a running browser](#attaching-to-a-running-browser).
+- With `extension=True`, a tab the agent's tab opens can make requests before the egress guard reaches it, and
+  shared workers are outside the guard; see
+  [Your own browser, through the extension](#your-own-browser-through-the-extension).

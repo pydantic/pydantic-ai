@@ -430,7 +430,7 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `cdp_url=None` (attach to a running Chrome instead of launching one),
-`cdp_context='new'`.
+`cdp_context='new'`, `extension=False`.
 
 - `cdp_url` takes a `ws(s)://` browser endpoint, the `http(s)://` address of a DevTools server, or a sync or async
   function of the run context that returns one (called once per run, to provision a managed browser such as Browser
@@ -439,6 +439,12 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   `'default'` uses the browser's sign-ins. WebSockets are outside the egress guard on an attached browser, and the
   launch options (`chrome_path`, `user_data_dir`, `extra_args`, `allow_headless_override`, `allow_keep_open`)
   cannot be combined with it.
+- `extension=True` drives a tab of the user's everyday browser, with its sign-ins, through the Pydantic AI Browser
+  Control extension. The user installs it once with `python -m pydantic_ai_harness.cdp_browser install-extension`,
+  then loads the directory that command prints at `chrome://extensions` ("Load unpacked"). It cannot be combined
+  with `cdp_url` or the launch options. The run's tab, its frames and dedicated workers are under the egress
+  guard; a tab it opens can make requests before the guard reaches it, and shared workers and WebSockets are
+  outside it.
 
 - Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
   its own. A missing Chrome fails the run with `FileNotFoundError`.

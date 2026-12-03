@@ -827,6 +827,44 @@ class TestCDPBrowserAttach:
         assert (capability.cdp_url, capability.cdp_context) == ('http://127.0.0.1:9222', 'default')
 
 
+class TestCDPBrowserExtension:
+    """`extension=True` attaches through the relay of the Pydantic AI Browser Control extension, here the fake Chrome."""
+
+    async def test_drives_a_tab_of_the_newest_relay_that_answers(self, chrome: FakeChrome, state_dir: Path):
+        hosts = state_dir / 'hosts'
+        hosts.mkdir(parents=True)
+        (hosts / '1.json').write_text(json.dumps({'port': chrome.port, 'token': 'tok', 'started': 1.0}))
+        # A browser that crashed leaves its relay's file behind, and files that are not a relay's are skipped.
+        (hosts / '2.json').write_text(json.dumps({'port': reserve_loopback_port(), 'token': 'gone', 'started': 2}))
+        (hosts / '3.json').write_text('not json')
+        (hosts / '4.json').write_text('[]')
+        (hosts / '5.json').write_text(json.dumps({'port': 'x', 'token': 'tok', 'started': 3}))
+        agent = Agent(calls_then_reply(NAVIGATE), capabilities=[CDPBrowser(extension=True)])
+        await agent.run('go')
+        assert chrome.requested_paths == ['/tok']
+        assert chrome.launches == []
+        assert commands(chrome, None) == snapshot(
+            ['Target.createTarget', 'Target.setAutoAttach', 'Target.attachToTarget', 'Target.closeTarget']
+        )
+        assert commands(chrome, 'session-extra-target-1')[0] == 'Fetch.enable'
+        assert chrome.verdicts == [('https://example.com', 'continue')]
+
+    async def test_no_relay_running(self, state_dir: Path):
+        agent = Agent(calls_then_reply(NAVIGATE), capabilities=[CDPBrowser(extension=True)])
+        with pytest.raises(RuntimeError, match='extension is not running'):
+            await agent.run('go')
+
+    def test_options_that_cannot_be_combined(self):
+        with pytest.raises(UserError, match='Pass either `extension` or `cdp_url`, not both'):
+            CDPBrowser(extension=True, cdp_url='ws://127.0.0.1:1')
+        with pytest.raises(UserError, match='`user_data_dir` cannot be combined with `extension`'):
+            CDPBrowser(extension=True, user_data_dir='/profile')
+        assert CDPBrowser(extension=True, cdp_context='default').extension
+
+    def test_from_spec(self):
+        assert CDPBrowser[None].from_spec(extension=True).extension
+
+
 def proxy_port(chrome: FakeChrome) -> int:
     return int(next(arg for arg in chrome.launches[-1] if arg.startswith('--proxy-server=')).rsplit(':', 1)[1])
 
