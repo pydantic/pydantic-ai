@@ -951,6 +951,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
+                await delete_checkpoint(Path(self.workspace), conversation_id)
             await self._flush_unsaved_turn()
             source = self.summary
             copied = list(self._messages[:count])

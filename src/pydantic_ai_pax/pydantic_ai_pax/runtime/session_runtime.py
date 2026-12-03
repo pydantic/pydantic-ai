@@ -1297,10 +1297,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if len(args) > 1 or (args and args[0] not in _DIFF_SCOPES):
             raise ValueError('Usage: /diffs [all|uncommitted|since-review]')
         requested = _DIFF_SCOPES[args[0]] if args else None
+        conversation_id = self.session.summary.id
+
+        def is_persistent() -> bool:
+            return self.session.conversations is not None and _saved_id(self.session) == conversation_id
+
         notes = await open_diff_browser(
             Path(self.session.workspace),
-            conversation_id=self.session.summary.id,
-            persistent=self.session.conversations is not None and _saved_id(self.session) is not None,
+            conversation_id=conversation_id,
+            persistent=is_persistent,
             memory_checkpoints=self._review_checkpoints,
             scope=requested,
         )

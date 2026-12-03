@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -1186,11 +1187,36 @@ async def test_open_diff_browser_and_session_runtime_integration(
         bundle_after = await load_review_bundle(repo, conversation_id=saved_id, persistent=True)
         assert not bundle_after.since_review.has_checkpoint
 
-        # Reclaiming an unused explicit session ID also drops any stale checkpoint ref.
+        # Reclaiming an unused explicit session ID via clear() or fork() also drops any stale checkpoint ref.
         await save_checkpoint(repo, conversation_id='reused-id', persistent=True, tree_oid=bundle_after.snapshot_oid)
         await shell.session.clear(conversation_id='reused-id')
         reused = await load_review_bundle(repo, conversation_id='reused-id', persistent=True)
         assert not reused.since_review.has_checkpoint
+
+        # Saving a conversation while `/diffs` is already open causes Ctrl+A inside that browser to persist the ref.
+        loop = asyncio.get_running_loop()
+        mid_id = shell.session.summary.id
+
+        def save_then_mark_reviewed(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
+            asyncio.run_coroutine_threadsafe(shell.session.prompt('save while diffs open'), loop).result()
+            browser.handle_key('ctrl-a')
+            return ()
+
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            partial(open_diff_browser, run=save_then_mark_reviewed),
+        )
+        await shell.diffs_command([])
+        mid_ref = git(repo, 'rev-parse', '--verify', checkpoint_ref(mid_id)).strip()
+        assert mid_ref
+        reopened = await load_review_bundle(repo, conversation_id=mid_id, persistent=True)
+        assert reopened.since_review.has_checkpoint and reopened.checkpoint_oid == mid_ref
+
+        # Forking with an explicit unused ID also drops any leftover checkpoint ref for that ID.
+        await save_checkpoint(repo, conversation_id='fork-reused-id', persistent=True, tree_oid=mid_ref)
+        await shell.session.fork(conversation_id='fork-reused-id')
+        forked = await load_review_bundle(repo, conversation_id='fork-reused-id', persistent=True)
+        assert not forked.since_review.has_checkpoint
 
         # Closing with no notes returns empty string.
         def close_empty(browser: DiffBrowser) -> tuple[ReviewNote, ...]:

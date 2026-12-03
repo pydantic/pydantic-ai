@@ -1269,22 +1269,29 @@ async def open_diff_browser(
     workspace: Path,
     *,
     conversation_id: str,
-    persistent: bool,
+    persistent: bool | Callable[[], bool],
     memory_checkpoints: dict[str, str],
     scope: DiffScope | None = None,
     run: Callable[[DiffBrowser], tuple[ReviewNote, ...]] | None = None,
 ) -> tuple[ReviewNote, ...]:
     """Load Git diffs and open the `/diffs` browser until closed; returns all recorded notes.
 
+    `persistent` may be a callable so `/diffs` opened mid-turn notices if the conversation is
+    saved before the user presses `Ctrl+A`.
+
     Raises:
         ValueError: no terminal is available (under `without_terminal`), or `workspace` cannot be diffed.
     """
     require_terminal(instead='the Changes panel')
+
+    def is_persistent() -> bool:
+        return persistent() if callable(persistent) else persistent
+
     try:
         initial = await load_review_bundle(
             workspace,
             conversation_id=conversation_id,
-            persistent=persistent,
+            persistent=is_persistent(),
             memory_checkpoint=memory_checkpoints.get(conversation_id),
         )
     except ReviewError as exc:
@@ -1297,20 +1304,23 @@ async def open_diff_browser(
         bundle = await load_review_bundle(
             workspace,
             conversation_id=conversation_id,
-            persistent=persistent,
+            persistent=is_persistent(),
             memory_checkpoint=memory_checkpoints.get(conversation_id),
         )
         latest[0] = bundle
         return bundle
 
     async def mark_and_reload() -> ReviewBundle:
+        persisting = is_persistent()
         oid = await save_checkpoint(
             workspace,
             conversation_id=conversation_id,
-            persistent=persistent,
+            persistent=persisting,
             tree_oid=latest[0].snapshot_oid,
         )
-        if not persistent:
+        if persisting:
+            memory_checkpoints.pop(conversation_id, None)
+        else:
             memory_checkpoints[conversation_id] = oid
         return await load_latest()
 
