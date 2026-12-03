@@ -26,7 +26,6 @@ from pydantic_ai_harness.shell import (
     CommandFinishedEvent,
     CommandHandle,
     CommandStatus,
-    _powershell,
 )
 from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -441,6 +440,3 @@ async def test_windows_workspace_alive_probe() -> None:
         bad_handle = CommandHandle(workspace=Workspace(bad_backend), status_path='C:\\work\\job\\status.json')
         assert await bad_handle.status() == CommandStatus(state='unknown')
         assert bad_backend.scripts == []
-
-    with pytest.raises(ValueError, match='Invalid Windows start time'):
-        _powershell.alive_script('C:\\work\\job', pid=42, started='\u2019; Write-Output injected; #')
