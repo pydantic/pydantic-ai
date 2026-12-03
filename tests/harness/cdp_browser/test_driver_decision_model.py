@@ -1,8 +1,8 @@
-"""`browser_drive` against a real decision model, recorded, so the probabilities its tiebreak reads come from TypeSafe's Jev.
+"""`browser_drive` against a recorded decision model, so the probabilities the tiebreak reads come from TypeSafe's Jev.
 
-Every other `browser_drive` test fakes the decision model's `provider_details`. This one pins the layout a real decision model
-reports for a `Choices` output, which is what `extract_probabilities` reads, as `jev-latest` answered it when it
-resolved to `jev-1.14.0`. Chrome stays `FakeChrome`.
+Every other `browser_drive` test fakes the decision model's `provider_details`. This one pins the layout a real
+decision model reports for a `Choices` output, which is what `extract_probabilities` reads, as `jev-latest` answered
+it when it resolved to `jev-1.14.0`. Chrome stays `FakeChrome`.
 """
 
 from __future__ import annotations

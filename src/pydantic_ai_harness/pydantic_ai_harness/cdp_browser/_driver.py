@@ -191,10 +191,10 @@ class PageDriver:
     async def _decide_dialog(self, dialog_type: str, message: str) -> bool:
         """Ask the decision model; without it, leave a page that asks to be left and stay on any other.
 
-        The command that opened the dialog, an input event or a driver op, is held until it is answered, so its
-        deadline is paused while the model decides and resumes with the time it had left; a navigation has no deadline
-        to pause. Each decision is bounded by `DIALOG_DECISION_SECONDS`, and a drive asks about at most
-        `MAX_DIALOG_DECISIONS` dialogs, so a page opening them in a loop cannot hold the tab.
+        The command that opened the dialog, an input event, a driver op or a navigation, is held until it is answered,
+        so its deadline is paused while the model decides and resumes with the time it had left. Each decision is
+        bounded by `DIALOG_DECISION_SECONDS`, and a drive asks about at most `MAX_DIALOG_DECISIONS` dialogs, so a page
+        opening them in a loop cannot hold the tab.
         """
         fallback = dialog_type == 'beforeunload'
         if self._dialog_decisions >= MAX_DIALOG_DECISIONS or not has_request_room(self.ctx):
@@ -212,18 +212,17 @@ class PageDriver:
         state = StructuredContent(
             value={'goal': self.goal, 'dialog_type': dialog_type, 'message': message, 'history': self._history[-5:]}
         )
-        waiting = self._waiting
-        remaining = waiting.deadline - anyio.current_time() if waiting is not None else math.inf
-        if waiting is not None:
-            waiting.deadline = math.inf
+        # With no command waiting, a fresh scope stands in: pausing it changes nothing.
+        waiting = self._waiting or anyio.CancelScope()
+        remaining = waiting.deadline - anyio.current_time()
+        waiting.deadline = math.inf
         try:
             with anyio.move_on_after(DIALOG_DECISION_SECONDS):
                 return (await self._run_nested(agent, [state])).output
         except MODEL_ERRORS:
             pass
         finally:
-            if waiting is not None:
-                waiting.deadline = anyio.current_time() + remaining
+            waiting.deadline = anyio.current_time() + remaining
         return fallback
 
     async def _resolve_context_id(self) -> int:
@@ -314,26 +313,28 @@ class PageDriver:
 
     async def _navigate(self, url: str) -> None:
         event = self.tab.wait_for_event('Page.loadEventFired')
-        result: dict[str, object] | None = None
+        committed = False
         try:
-            with anyio.move_on_after(NAV_LOAD_TIMEOUT_SECONDS):
+            # Under `_deadline`, so a `beforeunload` dialog the old page raises pauses it while it is decided.
+            with self._deadline(NAV_LOAD_TIMEOUT_SECONDS) as scope:
                 result = await self.tab.send('Page.navigate', {'url': url})
                 # A refused or unreachable page is an answer, not a protocol error.
                 if error := result.get('errorText'):
                     raise CDPError(f'Navigation to {url} failed: {error}')
+                committed = True
                 # A page that commits but never finishes loading is still driven, from what has loaded.
                 await event
         finally:
             event.cancel()
         self._context_id = None
-        if result is None:
+        if scope.cancelled_caught and not committed:
             raise CDPError(f'Navigation to {url} did not start within {NAV_LOAD_TIMEOUT_SECONDS:g}s')
 
     async def _input(self, method: str, params: dict[str, object]) -> None:
         """Send one input event, which Chrome answers only once the page has handled it.
 
-        A page whose handler never returns would hold the tab, and `browser_drive`, forever, so the page script is stopped
-        after `INPUT_TIMEOUT_SECONDS`, as `browser_cdp` does.
+        A page whose handler never returns would hold the tab, and `browser_drive`, forever, so the page script is
+        stopped after `INPUT_TIMEOUT_SECONDS`, as `browser_cdp` does.
         """
         with self._deadline(INPUT_TIMEOUT_SECONDS) as scope:
             await self.tab.send(method, params)

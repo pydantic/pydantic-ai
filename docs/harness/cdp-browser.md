@@ -121,40 +121,39 @@ agent = Agent(
 )
 ```
 
-Each step reads the page's visible text and interactive controls, and the decision model picks one action: click,
-type into a field, choose an option, scroll, press Enter, or stop as done or stuck. The action runs over CDP on the
-same tab, under the same egress policy, as `browser_cdp`, and a `browser_cdp` call waits while a `browser_drive` is running.
-A `url` passed to `browser_drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
+Each step reads the page's visible text and interactive controls, and the decision model picks one action: click, type
+into a field, choose an option, scroll, press Enter, or stop as done or stuck. The action runs over CDP on the same tab,
+under the same egress policy, as `browser_cdp`, and a `browser_cdp` call waits while a `browser_drive` is running. A
+`url` passed to `browser_drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
 
 `browser_drive` sends its own fixed set of commands whatever `allowed_methods` lists: `Page.getFrameTree`,
 `Page.createIsolatedWorld`, `Page.navigate`, `Page.stopLoading`, `Page.handleJavaScriptDialog`,
 `Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and
 `Input.insertText`. Its models choose only among the actions those commands implement.
 
-A language model is asked only to write the text for a field, and to choose between close candidates when the
-decision model reports it is unsure. `text_model` and `tiebreak_model` default to the run's own model, which then
-gets the run's model settings. Unsure means the top choice's probability is under `tiebreak_below` (0.5), or leads
-the runner-up by less than `tiebreak_margin` (0.2); calibrate both for the decision model you use. While `browser_drive`
-runs, an `alert` is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog
-is dismissed.
+A language model is asked only to write the text for a field, and to choose between close candidates when the decision
+model reports it is unsure. `text_model` and `tiebreak_model` default to the run's own model, which then gets the run's
+model settings. Unsure means the top choice's probability is under `tiebreak_below` (0.5), or leads the runner-up by
+less than `tiebreak_margin` (0.2); calibrate both for the decision model you use. While `browser_drive` runs, an `alert`
+is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog is dismissed.
 
-`browser_drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the page
-text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on. A
+`browser_drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the
+page text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on. A
 browser or model error ends it with an `error` report instead of failing the run, while a `UserError`, such as an
-unknown model name, fails the run. `CDPDriver.max_steps` (1 to 40) caps every call: the model can ask for fewer
-steps, not more. Every model request counts toward the run's usage and request limit, and the drive stops as `stuck`
-when the limit leaves no room for another request plus the one the outer model needs to read the report.
+unknown model name, fails the run. `CDPDriver.max_steps` (1 to 40) caps every call: the model can ask for fewer steps,
+not more. Every model request counts toward the run's usage and request limit, and the drive stops as `stuck` when the
+limit leaves no room for another request plus the one the outer model needs to read the report.
 
-Page text and control labels are untrusted. The driver's instructions tell its models to treat them as data, but a
-page can still influence what they pick, as it can for any model that reads it.
+Page text and control labels are untrusted. The driver's instructions tell its models to treat them as data, but a page
+can still influence what they pick, as it can for any model that reads it.
 
 ## Overlay
 
 `overlay=True` adds a script to every page of the tab that moves a cursor to where each command acts and draws a
 labelled box around the element, pausing each interaction briefly so a person watching can follow it. It needs
 `headless=False`: with a headless browser it raises `UserError`, since nobody could see it. It is hidden while
-`Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts
-can see it. The overlay sends its own commands whatever `allowed_methods` lists: `Runtime.addBinding`,
+`Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts can
+see it. The overlay sends its own commands whatever `allowed_methods` lists: `Runtime.addBinding`,
 `Page.addScriptToEvaluateOnNewDocument`, `Runtime.evaluate` and `DOM.getContentQuads`.
 
 ## Two of them
@@ -223,8 +222,8 @@ result under the usual content settings. Requests the egress policy refuses get 
 event stream outside any tool call, and a refused navigation already shows in its tool result as
 `net::ERR_BLOCKED_BY_CLIENT`.
 
-Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps
-it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the
+steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
 (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`,
 `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the
 instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`,

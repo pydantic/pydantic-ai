@@ -13,7 +13,7 @@ T = TypeVar('T')
 
 
 def has_request_room(ctx: RunContext[object]) -> bool:
-    """Whether the run's `request_limit` leaves room for one more nested request and still one for the model's next turn."""
+    """Whether `request_limit` leaves room for one more nested request and still one for the model's next turn."""
     limits = ctx.usage_limits
     return limits is None or limits.request_limit is None or ctx.usage.requests + 1 < limits.request_limit
 

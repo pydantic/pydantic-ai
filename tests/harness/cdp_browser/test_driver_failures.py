@@ -355,8 +355,26 @@ class TestDriveBudget:
         assert 'Selected "Medium" in "Size"' in report
         assert 'status: done' in report
 
-    async def test_a_dialog_a_navigation_opens_is_decided_without_a_deadline_to_pause(self, chrome: FakeChrome) -> None:
-        # Leaving the start page asks `beforeunload`; navigation has no command deadline of its own to pause.
+    async def test_a_dialog_while_no_command_is_timed_is_still_decided(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Stopping a page that won't finish loading has no deadline of its own, so the dialog it brings up pauses
+        # nothing while the model decides it.
+        monkeypatch.setattr(driver_module, 'SETTLE_TIMEOUT_SECONDS', 0)
+        chrome.driver_op_handler = lambda op, element_id, value: {**base_snapshot(), 'readyState': 'loading'}
+        chrome.op_dialogs = {'Page.stopLoading': 'confirm'}
+        picks = choice_responses(['done'])
+
+        def picks_and_accepts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if 'dialog opened' in (info.instructions or ''):
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': True})])
+            return picks(messages, info)
+
+        assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(FunctionModel(picks_and_accepts))))
+        assert chrome.dialog_answers == [True]
+
+    async def test_a_dialog_a_navigation_opens_is_decided(self, chrome: FakeChrome) -> None:
+        # Leaving the start page asks `beforeunload`, which pauses the navigation's deadline while it is decided.
         chrome.driver_op_handler = _page()
         chrome.op_dialogs = {'Page.navigate': 'beforeunload'}
         agent = Agent(
@@ -436,7 +454,7 @@ class TestDriveBudget:
 
 
 class _RealtimeModel(AbstractModel):
-    """A model that is not request-response, as a realtime session's is, so a drive has no text model to fall back on."""
+    """A model that isn't request-response, like a realtime session's, so a drive has no text model to fall back on."""
 
     @property
     def model_name(self) -> str:
@@ -507,8 +525,8 @@ class TestDriveModels:
     async def test_nested_runs_keep_every_usage_limit(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         limits = UsageLimits(request_limit=10, tool_calls_limit=1)
-        # The outer `browser_drive` call uses the one tool call, so a nested run that kept the limit would refuse any tool;
-        # picking needs no tool call of its own, so the drive still finishes.
+        # The outer `browser_drive` call uses the one tool call, so a nested run that kept the limit would refuse any
+        # tool; picking needs no tool call of its own, so the drive still finishes.
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))), usage_limits=limits)
         assert 'status: done' in report
 
@@ -528,7 +546,8 @@ class TestDriveModels:
             model_settings={'temperature': 0.25, 'extra_headers': {'x-tenant': 'acme'}},
             capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done'])))],
         )
-        # Forcing the outer model to call `browser_drive` names a tool the text run doesn't have; it must not carry over.
+        # Forcing the outer model to call `browser_drive` names a tool the text run doesn't have, so it can't carry
+        # over.
         report = drive_report(
             await agent.run(
                 'go', model_settings={'max_tokens': 99, 'tool_choice': ToolOrOutput(function_tools=['browser_drive'])}

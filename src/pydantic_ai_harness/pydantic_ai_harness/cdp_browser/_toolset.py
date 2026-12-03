@@ -111,9 +111,9 @@ so if what you need is missing, wait briefly and evaluate again.
 
 DRIVE_INSTRUCTIONS = """
 
-The `browser_drive` tool takes a goal (and an optional starting `url`) and clicks, types, selects and scrolls on the page
-step by step until the goal is reached, then reports the steps and the page text. Use `browser_drive` for interactive
-browsing, and `browser_cdp` for exact JavaScript extraction, screenshots, or fine-grained control.\
+The `browser_drive` tool takes a goal (and an optional starting `url`) and clicks, types, selects and scrolls on the
+page step by step until the goal is reached, then reports the steps and the page text. Use `browser_drive` for
+interactive browsing, and `browser_cdp` for exact JavaScript extraction, screenshots, or fine-grained control.\
 """
 
 
@@ -151,7 +151,7 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 
 
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
-    """A toolset with a `browser_cdp` tool, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
+    """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
     Each run gets its own throwaway Chrome, launched when the run starts and closed when it ends. Every request
     any of its targets makes is paused until `policy` allows or refuses it.
@@ -308,8 +308,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _dialog_opening(self, session_id: str | None, params: dict[str, object]) -> None:
         """Dismiss a dialog, which would otherwise block the page until something answers it.
 
-        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through. While `browser_drive` is
-        running on the tab, its driver answers instead.
+        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through. While
+        `browser_drive` is running on the tab, its driver answers instead.
         """
         if self._client is None or session_id is None:
             return

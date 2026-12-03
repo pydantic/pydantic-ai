@@ -117,7 +117,7 @@ class FakeChrome:
     dialog_answers: list[bool] = field(default_factory=list[bool])
     """How each dialog opened by `mouse_dialog` or `op_dialogs` was answered."""
     op_dialogs: dict[str, str] = field(default_factory=dict[str, str])
-    """Dialog type to open once during a driver JS op or `Page.navigate`, keyed by the op or method, held until answered."""
+    """Dialog type to open once during a driver JS op or CDP method, keyed by op or method, held until answered."""
     overlay_ops: list[str] = field(default_factory=list[str])
     """Every call into the page's overlay, by op."""
     overlay_reports: list[dict[str, object]] = field(
@@ -232,6 +232,7 @@ class FakeChrome:
             return
         if method in self.unanswered_methods:
             return
+        await self._open_op_dialog(method, session_id)
         if method in self.bare_replies:
             await self.send_raw({'id': message['id']})
             return
@@ -260,7 +261,6 @@ class FakeChrome:
             decided.set()
             await self._reply(message, {})
         elif method == 'Page.navigate':
-            await self._open_op_dialog('Page.navigate', session_id)
             url = str(params['url'])
             outcome = await self._pause(
                 {'url': url, 'resourceType': 'Document', 'frameId': PAGE_TARGET_ID, 'sessionId': PAGE_SESSION}
