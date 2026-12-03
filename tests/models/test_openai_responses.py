@@ -7688,21 +7688,29 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
 
 
 @pytest.mark.parametrize(
-    ('response_provider', 'provider_url', 'part_provider', 'signature', 'expected'),
+    ('response_provider', 'provider_url', 'part_provider', 'thoughts', 'expected'),
     [
         pytest.param(
             'openai-codex',
             'https://chatgpt.com/backend-api/codex',
             'openai-codex',
-            'enc',
+            [('', 'enc')],
             {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
             id='other-endpoint',
         ),
         pytest.param(
             'openai',
+            'https://example-gateway.test/v1',
+            'openai',
+            [('', 'enc')],
+            {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='other-endpoint-same-provider',
+        ),
+        pytest.param(
+            'openai',
             'https://api.openai.com/v1',
             'openai',
-            'enc',
+            [('', 'enc')],
             {'id': 'rs_x', 'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
             id='same-endpoint',
         ),
@@ -7710,7 +7718,7 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
             None,
             None,
             'openai',
-            None,
+            [('thought', None)],
             {
                 'id': 'rs_x',
                 'summary': [{'text': 'thought', 'type': 'summary_text'}],
@@ -7726,7 +7734,7 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
     response_provider: str | None,
     provider_url: str | None,
     part_provider: str,
-    signature: str | None,
+    thoughts: list[tuple[str, str | None]],
     expected: dict[str, Any],
 ):
     """Reasoning is sent back with the ID it was recorded under only when it's from this provider and endpoint.
@@ -7739,8 +7747,9 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
         ModelRequest(parts=[UserPromptPart(content='What is 2+2?')]),
         ModelResponse(
             parts=[
-                ThinkingPart(
-                    content='' if signature else 'thought', id='rs_x', signature=signature, provider_name=part_provider
+                *(
+                    ThinkingPart(content=content, id='rs_x', signature=signature, provider_name=part_provider)
+                    for content, signature in thoughts
                 ),
                 TextPart(content='4', id='msg_x', provider_name=part_provider),
             ],
