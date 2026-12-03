@@ -250,10 +250,14 @@ class TestAzureDurableTaskDurability:
         quiet: Agent[None, str] = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Nothing to bill.')])),
             name='quiet',
+            deps_type=type(None),
             capabilities=[billing, AzureDurableTaskDurability()],
         )
         loading: Agent[None, str] = Agent(
-            FunctionModel(loads_then_calls), name='loading', capabilities=[billing, AzureDurableTaskDurability()]
+            FunctionModel(loads_then_calls),
+            name='loading',
+            deps_type=type(None),
+            capabilities=[billing, AzureDurableTaskDurability()],
         )
         with registered_agent(durable_worker, quiet):
             assert run_agent(durable_worker, quiet, deps=None).output == 'Nothing to bill.'

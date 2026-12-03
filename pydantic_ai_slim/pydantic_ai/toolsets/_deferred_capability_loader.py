@@ -212,11 +212,9 @@ def _describe_error(error: BaseException) -> str:
     Only the type reaches the model: an error's message can hold a URL with credentials in its query, and the tool
     return stays in history. The full error is chained onto the `ToolFailed`, for logs and traces.
     """
+    # An exception group can't be empty, so each level has a first exception to descend to.
     while isinstance(error, BaseExceptionGroup):
-        group: BaseExceptionGroup[BaseException] = error
-        if not group.exceptions:
-            break
-        error = group.exceptions[0]
+        error = error.exceptions[0]
     return type(error).__name__
 
 
