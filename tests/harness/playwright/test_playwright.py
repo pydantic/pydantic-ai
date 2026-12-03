@@ -3028,6 +3028,8 @@ class TestPlaywrightBrowserLifecycle:
     ) -> None:
         page = _FakePage(element_text='Frame text')
         session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        tracer, exporter = _recording_tracer()
+        session.tracer = tracer
         async with session:
             result = await call(_toolset(page, session=session), selector)
         assert result == (
@@ -3035,6 +3037,9 @@ class TestPlaywrightBrowserLifecycle:
             'Target an element inside an iframe with its `aria-ref=` handle from `snapshot`.'
         )
         assert page.timeouts == {}
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes is not None
+        assert span.attributes['browser.outcome'] == 'error'
 
     @pytest.mark.parametrize('kind', list(_PAGE_REPORTS))
     @pytest.mark.parametrize(
@@ -3044,7 +3049,7 @@ class TestPlaywrightBrowserLifecycle:
             pytest.param('https://embed.example.org/', True, id='frame_on_the_web'),
         ],
     )
-    async def test_default_context_console_leaves_out_a_tab_holding_a_frame_outside_the_web(
+    async def test_default_context_console_messages_leave_out_a_tab_holding_a_frame_outside_the_web(
         self,
         monkeypatch: pytest.MonkeyPatch,
         kind: str,
@@ -5478,6 +5483,7 @@ class TestDialogs:
         _populate_default_context(monkeypatch, tabs=1)
         session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
         framed, later = _FakeDialog(page=page), _FakeDialog(page=page)
+        unload = _FakeDialog(type='beforeunload', message='Leave this page?', page=page)
         async with session:
             tools = PlaywrightBrowserToolset[None](session=session)
             await tools.get_text()
@@ -5485,11 +5491,13 @@ class TestDialogs:
             frame = _FakeFrameContent(url=_EXTENSION_FRAME)
             page.frames.append(frame)
             await self._open(session, page, framed)
+            await self._open(session, page, unload)
             # The decision stays armed for the next dialog from a tab the agent can see.
             page.frames.remove(frame)
             await self._open(session, page, later)
             assert [event.describe() for event in session.events] == ['[warning] dialog confirm accepted: Delete this?']
         assert framed.answer == 'dismiss'
+        assert unload.answer == 'accept'
         assert later.answer == 'accept'
 
     async def test_arming_a_dismissal_reports_it(self) -> None:

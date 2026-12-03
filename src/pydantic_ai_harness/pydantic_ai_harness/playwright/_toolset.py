@@ -117,6 +117,12 @@ together when it changed. Pinned in the `[playwright]` extra as
   against a real Chromium. Source:
   <https://playwright.dev/python/docs/frames>. Re-check: the iframe scenario in
   `scripts/playwright_smoke.py`.
+- A selector moves into a child frame only through a top-level step of the
+  `internal:control` engine (`enter-frame`, `any-frame`), which is how frame
+  locators serialize. Engine names match case-sensitively, and a nested
+  selector that enters a frame is rejected. Verified 2026-12-03 against 1.65.2
+  (`parseSelectorString` and `splitSelectorByFrame` in the bundled driver's
+  `coreBundle.js`). Re-check: grep the driver bundle for `splitSelectorByFrame`.
 """
 
 from __future__ import annotations
@@ -238,12 +244,7 @@ _WEB_URL_PREFIXES = ('http://', 'https://')
 """URL prefixes of documents loaded from a web origin, as opposed to pages the browser or a page supplies."""
 
 _FRAME_SWITCH_ENGINE = 'internal:control'
-"""The Playwright selector engine whose steps move a selector into a child frame (`enter-frame`, `any-frame`).
-
-Playwright switches frames only at a top-level step of a selector, and reads a step's engine name as
-written, so a selector without this text stays in the frame it starts in. Verified 2026-12-03 against
-1.65.2. Re-check: `splitSelectorByFrame` and `parseSelectorString` in the bundled driver's `coreBundle.js`.
-"""
+"""The Playwright selector engine whose steps move a selector into a child frame; see the module docstring."""
 
 _FRAME_SWITCH_REFUSAL = (
     f'Error: this browser does not accept selectors that switch frames (`{_FRAME_SWITCH_ENGINE}`). '
@@ -1575,8 +1576,9 @@ class PlaywrightBrowserSession:
         empty. A `beforeunload` does not consume that decision; it stays armed for
         the next `alert`, `confirm` or `prompt`.
 
-        A dialog from a tab the default context leaves out is dismissed and not
-        recorded, and it does not consume the decision either.
+        A dialog from a tab the default context leaves out is not recorded. An
+        `alert`, `confirm` or `prompt` from it is dismissed without consuming the
+        decision.
         """
         withheld = self._withholds_tab(dialog.page)
         if dialog.type == 'beforeunload':

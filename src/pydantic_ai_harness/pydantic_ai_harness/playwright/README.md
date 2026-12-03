@@ -305,7 +305,8 @@ captured by that call's `snapshot` or `screenshot_on_navigate`, but in the
 default CDP context is left out of what tools report and act on: page text,
 `wait_for` and `network_requests` leave it out, and while a tab holds it, that
 tab's console messages, page errors and dialogs are left out of
-`console_messages` and its dialogs are dismissed. Selectors that switch frames
+`console_messages` and its `alert`, `confirm` and `prompt` dialogs are
+dismissed. Selectors that switch frames
 (`internal:control`) are refused in this mode. The next call drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
