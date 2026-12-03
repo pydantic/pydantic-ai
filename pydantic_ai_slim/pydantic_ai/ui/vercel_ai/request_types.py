@@ -213,6 +213,14 @@ class ToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: str | None = None
+    """The AI SDK's `rawInput` (added in `ai` 6.0.297): the argument text received so far.
+
+    Not loaded: `input` already holds the partial arguments, and `dump_messages` never writes an
+    `input-streaming` part.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (added in `ai` 6.0.308): whether `raw_input` is JSON or plain text."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
@@ -332,6 +340,14 @@ class DynamicToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: str | None = None
+    """The AI SDK's `rawInput` (added in `ai` 6.0.297): the argument text received so far.
+
+    Not loaded: `input` already holds the partial arguments, and `dump_messages` never writes an
+    `input-streaming` part.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (added in `ai` 6.0.308): whether `raw_input` is JSON or plain text."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
