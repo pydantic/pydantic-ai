@@ -210,13 +210,17 @@ def owned_toolsets(
 
 
 def _describe_error(error: BaseException) -> str:
-    """`error` as `Type: message`, looking through the exception groups that task groups raise."""
+    """The type of `error`, looking through the exception groups that task groups raise.
+
+    Only the type reaches the model: an error's message can hold a URL with credentials in its query, and the tool
+    return stays in history. The full error is chained onto the `ToolFailed`, for logs and traces.
+    """
     while isinstance(error, BaseExceptionGroup):
         group: BaseExceptionGroup[BaseException] = error
         if not group.exceptions:
             break
         error = group.exceptions[0]
-    return f'{type(error).__name__}: {error}'
+    return type(error).__name__
 
 
 async def resolve_loaded_capability_instructions(
