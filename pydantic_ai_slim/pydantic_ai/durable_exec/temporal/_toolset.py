@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal, Required, Self, cast, get_type_h
 
 import anyio
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
-from pydantic.errors import PydanticUserError
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
@@ -18,6 +17,7 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
@@ -26,24 +26,10 @@ from pydantic_ai.durable_exec._toolset import (
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
-from pydantic_ai.exceptions import (
-    FallbackExceptionGroup,
-    SuspendedResponseExpired,
-    UnexpectedModelBehavior,
-    UnsupportedSettingWarning,
-    UsageLimitExceeded,
-    UserError,
-)
+from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.workspaces import (
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceTimeoutError,
-    WorkspaceUnavailableError,
-)
 
-from ..._unsupported_settings import raised_for_fallback
 from ._model_errors import retry_policy_type
 from ._run_context import TemporalRunContext
 
@@ -173,51 +159,26 @@ both this guard and the non-retryable entry below. The core-stamped name has no 
 """
 
 
-NON_RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
-    UserError,
-    PydanticUserError,
-    UnexpectedModelBehavior,
-    # Every attempt of an activity or tool child workflow checks the limit against the usage it was started with.
-    UsageLimitExceeded,
-    # Every attempt looks up the same suspended job, which the provider no longer has.
-    SuspendedResponseExpired,
-    # A retry cannot fix a workspace timeout, output flood, read-only refusal, or lost environment;
-    # restarting a command could repeat its already-completed side effects.
-    WorkspaceTimeoutError,
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceUnavailableError,
-)
-"""The errors a retry can't fix, which `with_non_retryable_errors` adds to a retry policy, subclasses included.
-
-A `FallbackExceptionGroup` isn't listed: it's retried unless every error in it is one a retry can't fix, see
-`is_non_retryable`.
-"""
-
-
 def is_non_retryable(
     error: BaseException,
     non_retryable_model_errors: tuple[type[Exception], ...] = (),
     retry_policy: RetryPolicy | None = None,
     policy_type: Callable[[BaseException], str] = retry_policy_type,
 ) -> bool:
-    """Whether a retry can't fix `error`.
+    """Whether a retry can't fix `error` on Temporal.
 
-    That's one of `NON_RETRYABLE_ERRORS` or `non_retryable_model_errors`, an `UnsupportedSettingWarning` a model raised
-    for a `fallback_on` that names it, which another attempt would raise again, or an error whose `policy_type`, the type
-    its `ApplicationError` would report on its own, `retry_policy` names in its `non_retryable_error_types`. A
-    `FallbackExceptionGroup` from a `FallbackModel` whose models all failed counts only when every error in it does,
-    so a chain that ran into rate limits or outages is still retried, and one whose errors the retry policy names on
-    their own isn't.
+    That's an error the shared [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts, one of
+    `non_retryable_model_errors`, or an error whose `policy_type`, the type its `ApplicationError` would report on its
+    own, `retry_policy` names in its `non_retryable_error_types`. A `FallbackExceptionGroup` from a `FallbackModel`
+    whose models all failed counts only when every error in it does, so a chain that ran into rate limits or outages is
+    still retried, and one whose errors the retry policy names on their own isn't.
     """
     if isinstance(error, FallbackExceptionGroup):
         return all(
             is_non_retryable(member, non_retryable_model_errors, retry_policy, policy_type)
             for member in error.exceptions
         )
-    if isinstance(error, NON_RETRYABLE_ERRORS + non_retryable_model_errors):
-        return True
-    if isinstance(error, UnsupportedSettingWarning) and raised_for_fallback(error):
+    if _shared_is_non_retryable(error) or isinstance(error, non_retryable_model_errors):
         return True
     return retry_policy is not None and policy_type(error) in (retry_policy.non_retryable_error_types or ())
 
