@@ -1,5 +1,6 @@
 """The composer's `@` picker: a session folder's files, matched as the user types after `@`."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from anyio.from_thread import start_blocking_portal
 from pydantic_ai_pax.builtin_plugins.web import files
 from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles, best, list_paths
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
+from pydantic_ai_pax.runtime.git_command import git_command, git_options
 
 from .test_web_sessions import Fleet
 
@@ -124,3 +126,46 @@ async def test_a_listing_is_reused_until_it_goes_stale(tmp_path: Path, monkeypat
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py']
     monkeypatch.setattr(files, 'FRESH_FOR', -1)
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py', '@second.py']
+
+
+def test_git_command_argv() -> None:
+    assert git_options() == (
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'log.showSignature=false',
+        '-c',
+        f'core.hooksPath={os.devnull}',
+    )
+    assert git_command('status') == ['git', *git_options(), 'status']
+    assert git_command('commit', hooks=True) == [
+        'git',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'log.showSignature=false',
+        'commit',
+    ]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='the fsmonitor probe is a POSIX shell script')
+async def test_list_paths_ignores_core_fsmonitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gitconfig = tmp_path / 'global.gitconfig'
+    gitconfig.touch()
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(gitconfig))
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
+    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    write(repo, 'README.md')
+    marker = tmp_path / 'ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+    subprocess.run(['git', '-C', str(repo), 'config', 'core.fsmonitor', str(probe)], check=True)
+
+    assert await list_paths(repo) == ('README.md',)
+    assert not marker.exists(), f'list_paths triggered core.fsmonitor: {marker.read_text()}'

@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -485,3 +486,42 @@ def test_changes_route_counts_a_running_turns_writes(make_fleet: MakeFleet, tmp_
             assert [(file['path'], file['status']) for file in files] == [('a.py', 'A')]
     finally:
         fleet.portal.call(release.set)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='probe helpers and hooks are POSIX shell scripts')
+@pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+async def test_git_scopes_ignore_config_helpers_and_hooks(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_config: bool
+) -> None:
+    """Changes panel Git calls do not run `core.fsmonitor`, `diff.*.textconv`, or `post-index-change` hooks."""
+    gitconfig = tmp_path / 'global.gitconfig'
+    gitconfig.touch()
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(gitconfig))
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
+    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
+
+    marker = tmp_path / 'ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+
+    (repo / '.gitattributes').write_text('*.py diff=evil\n')
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    (repo / 'new.py').write_text('x = 1\n')
+    git(repo, 'config', 'core.fsmonitor', str(probe))
+    git(repo, 'config', 'diff.evil.textconv', str(probe))
+    if via_config:
+        hooks_dir = tmp_path / 'hooks'
+        hooks_dir.mkdir()
+        git(repo, 'config', 'core.hooksPath', str(hooks_dir))
+    else:
+        hooks_dir = repo / '.git' / 'hooks'
+    hook = hooks_dir / 'post-index-change'
+    hook.write_text(f'#!/bin/sh\necho "post-index-change" >> "{marker}"\nexit 0\n')
+    hook.chmod(0o755)
+
+    messages = [ModelRequest(parts=[UserPromptPart('hi', timestamp=datetime(2020, 1, 1, tzinfo=UTC))])]
+    for scope in ('uncommitted', 'branch', 'session'):
+        await session_changes(messages, repo, scope=scope)
+        assert not marker.exists(), f'session_changes({scope!r}) ran a helper or hook: {marker.read_text()}'

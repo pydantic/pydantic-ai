@@ -403,7 +403,7 @@ async def commit(workspace: Path, *, message: str, files: Sequence[str] | None =
 async def _stage_and_commit(root: Path, chosen: list[ChangedFile], *, message: str, merging: bool) -> None:
     if merging:
         # Every change, deletions included, staged as it is; Git takes no paths to finish a merge.
-        await _git(root, 'add', '--all')
+        await _git(root, 'add', '--all', hooks=True)
         await _git(root, 'commit', '--quiet', f'--message={message}', timeout=LONG_TIMEOUT, hooks=True)
     else:
         await _commit_paths(root, chosen, message=message)
@@ -417,7 +417,9 @@ async def _commit_paths(root: Path, chosen: list[ChangedFile], *, message: str) 
         lambda: [file.path for file in chosen if (root / file.path).is_symlink() or (root / file.path).exists()]
     )
     if present:
-        await _git(root, 'add', '--all', '--pathspec-from-file=-', '--pathspec-file-nul', input=_pathspecs(present))
+        await _git(
+            root, 'add', '--all', '--pathspec-from-file=-', '--pathspec-file-nul', input=_pathspecs(present), hooks=True
+        )
     paths = [path for file in chosen for path in (file.path, file.original) if path is not None]
     await _git(
         root,
