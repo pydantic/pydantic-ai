@@ -17,6 +17,7 @@ untrusted folder's agents still load as before. TODO: a `/sandbox` conversation'
 plugin, which doesn't take this decision yet.
 """
 
+import contextlib
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -252,8 +253,42 @@ def _label(path: Path, start: Path) -> str:
     return Path(os.path.relpath(path, start)).as_posix()
 
 
+def display_path(path: Path) -> str:
+    """Abbreviate `$HOME` to `~` and strip terminal controls from `path`."""
+    shown = str(path)
+    with contextlib.suppress(ValueError, RuntimeError):
+        shown = str(Path('~', path.relative_to(Path.home())))
+    return terminal_text(shown, keep='')
+
+
+def _join_list(items: Sequence[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    return f'{", ".join(items[:-1])} and {items[-1]}'
+
+
+def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
+    """One dim detail line for the trust prompt, naming what answering No leaves untrusted."""
+    start = directory.resolve()
+    files = repository_files(start)
+    found = list(dict.fromkeys(Path(os.path.normpath(start / item)).name for item in files.trusted))
+    separately = list(
+        dict.fromkeys(
+            'MCP servers' if how == '/mcp trust' else '.clai/settings.json' for _, how in files.approved_separately
+        )
+    )
+    session_only = '' if trust.scope.remembered else ' (this session only)'
+    lead = f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted'
+    if separately:
+        verb = 'needs' if separately == ['.clai/settings.json'] else 'need'
+        return f'{lead}{session_only}; {_join_list(separately)} still {verb} approval.'
+    if session_only:
+        return f'{lead}{session_only}.'
+    return f'{lead}; /trust changes it.'
+
+
 def describe(trust: WorkspaceTrust, directory: Path) -> str:
-    """What trusting the folder covers and changes, for the trust prompt and `/trust`."""
+    """What trusting the folder covers and changes, for `/trust`."""
     scope = trust.scope
     covers = 'this repository and its worktrees' if scope.repository else 'this folder and its subfolders'
     lines = [f'{terminal_text(str(scope.key), keep="")}: {covers}.']
@@ -307,7 +342,4 @@ def undecided_notice(trust: WorkspaceTrust | None) -> str | None:
     """For a session nobody is asked in, as with `pax -p` or `pax --web`: that its folder stays untrusted, or `None`."""
     if trust is None or trust.decided:
         return None
-    return (
-        f'{terminal_text(str(trust.scope.key), keep="")} is untrusted, as you have not decided whether to trust it. '
-        'Start Pax there and answer its question, or enter /trust yes, to trust it.'
-    )
+    return f'{display_path(trust.scope.key)} is untrusted. Start Pax there or enter /trust yes to trust it.'

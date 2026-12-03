@@ -9,6 +9,7 @@ from pathlib import Path
 import anyio
 import pytest
 from prompt_toolkit.input import create_pipe_input
+from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
@@ -29,11 +30,16 @@ from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     describe,
+    display_path,
+    prompt_detail,
     repository_files,
     trust_command,
     trust_scope,
     undecided_notice,
 )
+from pydantic_ai_pax.ui.menus.trust_prompt import TrustPrompt, ask_trust
+from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
 
@@ -141,10 +147,10 @@ async def test_first_run_question_is_asked_once_and_remembered(tmp_path: Path, t
     store = SettingsStore(tmp_path / 'config.db')
     folder = tmp_path / 'project'
     folder.mkdir()
-    asked: list[str] = []
+    asked: list[tuple[str, str]] = []
 
-    async def answer(details: str) -> bool:
-        asked.append(details)
+    async def answer(target: str, detail: str) -> bool:
+        asked.append((target, detail))
         return True
 
     console = terminal
@@ -154,7 +160,8 @@ async def test_first_run_question_is_asked_once_and_remembered(tmp_path: Path, t
         assert shell.session.trust is not None and shell.session.trust.trusted
     finally:
         await shell.close('exit')
-    assert len(asked) == 1 and asked[0].startswith(f'{folder.resolve()}: this folder and its subfolders.')
+    assert asked == [(str(folder.resolve()), 'No keeps this folder untrusted; /trust changes it.')]
+    assert console.file.getvalue() == '', 'answering Yes leaves no follow-up banner'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
     assert store.workspace_trust(folder.resolve()) is True
 
     again = shell_in(folder, store)
@@ -164,13 +171,14 @@ async def test_first_run_question_is_asked_once_and_remembered(tmp_path: Path, t
     finally:
         await again.close('exit')
     assert len(asked) == 1, 'a decided folder is not asked about again'
+    assert console.file.getvalue() == '', 'an already decided folder prints no banner'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
 
 
 async def test_no_keeps_the_folder_untrusted_and_is_remembered(tmp_path: Path, terminal: Console) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     console = terminal
 
-    async def decline(details: str) -> bool:
+    async def decline(target: str, detail: str) -> bool:
         return False
 
     shell = shell_in(tmp_path, store)
@@ -180,14 +188,23 @@ async def test_no_keeps_the_folder_untrusted_and_is_remembered(tmp_path: Path, t
     finally:
         await shell.close('exit')
     assert store.workspace_trust(tmp_path.resolve()) is False
-    assert 'Untrusted' in console.file.getvalue()  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+    assert console.file.getvalue().strip() == 'Untrusted. /trust changes it.'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
     assert WorkspaceTrust.saved(store, tmp_path).decided
+
+    # A second launch in a previously declined folder prints no trust banner either.
+    again_console = Console(file=io.StringIO(), force_terminal=True, width=300, height=30)
+    again = shell_in(tmp_path, store)
+    try:
+        await _decide_trust(again, console=again_console, ask=decline)
+    finally:
+        await again.close('exit')
+    assert again_console.file.getvalue() == ''  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
 
 
 async def test_nobody_is_asked_without_a_terminal(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
 
-    async def never(details: str) -> bool:  # pragma: no cover
+    async def never(target: str, detail: str) -> bool:  # pragma: no cover
         raise AssertionError('asked without a terminal')
 
     shell = shell_in(tmp_path, store)
@@ -198,22 +215,17 @@ async def test_nobody_is_asked_without_a_terminal(tmp_path: Path) -> None:
         await shell.close('exit')
 
 
-_DECLINED = "Untrusted: instruction files and skills reach the model as the repository's. /trust changes it."
-
-
 @pytest.mark.parametrize(
     ('keys', 'trusted', 'saved', 'confirmation'),
     [
-        ('1', True, True, 'Trusted. /trust changes it.'),
-        ('\r', False, False, _DECLINED),
-        ('2', False, False, _DECLINED),
-        (
-            '\x1b',
-            False,
-            None,
-            "Untrusted for this session: instruction files and skills reach the model as the repository's. "
-            '/trust changes it.',
-        ),
+        ('1', True, True, None),
+        ('y', True, True, None),
+        ('\x1b[D\r', True, True, None),
+        ('\r', False, False, 'Untrusted. /trust changes it.'),
+        ('2', False, False, 'Untrusted. /trust changes it.'),
+        ('n', False, False, 'Untrusted. /trust changes it.'),
+        ('\x1b', False, None, 'Untrusted for this session. /trust changes it.'),
+        ('\x03', False, None, 'Untrusted for this session. /trust changes it.'),
     ],
 )
 async def test_the_question_defaults_to_untrusted(
@@ -223,12 +235,13 @@ async def test_the_question_defaults_to_untrusted(
     keys: str,
     trusted: bool,
     saved: bool | None,
-    confirmation: str,
+    confirmation: str | None,
 ) -> None:
     store = SettingsStore(tmp_path / 'config.db')
+    transcript = TranscriptBuffer()
     shell = shell_in(tmp_path, store)
     try:
-        with create_pipe_input() as pipe:
+        with create_pipe_input() as pipe, transcript.capture(terminal):
             monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: pipe)
             pipe.send_text(keys)
             await _decide_trust(shell, console=terminal)
@@ -238,8 +251,12 @@ async def test_the_question_defaults_to_untrusted(
     finally:
         await shell.close('exit')
     shown = Text.from_ansi(terminal.file.getvalue()).plain  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
-    assert f'{tmp_path.resolve()}: this folder and its subfolders.' in ' '.join(shown.split())
-    assert shown.rstrip().splitlines()[-1].strip() == confirmation
+    assert f'Trust {tmp_path.resolve()}? Yes / No' in shown
+    assert 'No keeps this folder untrusted; /trust changes it.' in shown
+    recorded = [
+        Text.from_ansi(row).plain for item in transcript.ids() for row in transcript.rows(item, width=300) if row
+    ]
+    assert recorded == ([] if confirmation is None else [confirmation])
     assert store.workspace_trust(tmp_path.resolve()) is saved
 
 
@@ -440,8 +457,7 @@ async def test_headless_run_uses_the_saved_decision_without_asking(
 
     assert await run() == 0
     assert capsys.readouterr().err == (
-        f'{tmp_path.resolve()} is untrusted, as you have not decided whether to trust it. '
-        'Start Pax there and answer its question, or enter /trust yes, to trust it.\n'
+        f'{tmp_path.resolve()} is untrusted. Start Pax there or enter /trust yes to trust it.\n'
     )
     await anyio.to_thread.run_sync(lambda: store.set_workspace_trust(tmp_path.resolve(), trusted=True))
     assert await run() == 0
@@ -491,7 +507,7 @@ async def test_web_launch_names_an_undecided_folder(tmp_path: Path, monkeypatch:
         await web.run_web(settings_for=settings_for, store=store, project=ProjectSettings(), console=console)
         return console.file.getvalue()  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
 
-    assert 'is untrusted, as' in await launch()
+    assert 'is untrusted.' in await launch()
     await anyio.to_thread.run_sync(lambda: store.set_workspace_trust(tmp_path.resolve(), trusted=True))
     assert 'untrusted' not in await launch()
     assert levels == [False, True]
@@ -650,3 +666,129 @@ async def test_folder_authority_is_the_session_folder_s_trust_during_a_run(tmp_p
 
     assert seen == ['none', 'operator']
     assert await folder_authority(tmp_path) == 'operator'
+
+
+def test_display_path_abbreviates_home_and_sanitizes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = Path.home().resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    assert display_path(home) == '~'
+    assert display_path(home / 'src' / 'foo') == str(Path('~', 'src', 'foo'))
+    assert display_path(tmp_path / 'plain') == str(tmp_path / 'plain')
+    assert '\x1b' not in display_path(tmp_path / 'bad\x1b[31mname')
+
+    def no_home() -> Path:
+        raise RuntimeError('no home')
+
+    monkeypatch.setattr(Path, 'home', staticmethod(no_home))
+    assert display_path(home / 'src' / 'foo') == str(home / 'src' / 'foo')
+
+
+def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    trust = WorkspaceTrust.saved(store, repository)
+    assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
+
+    (repository / 'AGENTS.md').write_text('Rules')
+    assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md untrusted; /trust changes it.'
+
+    (repository / '.claude' / 'skills').mkdir(parents=True)
+    (repository / '.agents' / 'agents').mkdir(parents=True)
+    assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md, skills and agents untrusted; /trust changes it.'
+
+    (repository / '.clai').mkdir()
+    (repository / '.clai' / 'settings.json').write_text('{}')
+    assert (
+        prompt_detail(trust, repository)
+        == 'No keeps its AGENTS.md, skills and agents untrusted; .clai/settings.json still needs approval.'
+    )
+
+    (repository / '.mcp.json').write_text('{}')
+    assert (
+        prompt_detail(trust, repository)
+        == 'No keeps its AGENTS.md, skills and agents untrusted; .clai/settings.json and MCP servers still need approval.'
+    )
+
+    (repository / '.clai' / 'settings.json').unlink()
+    assert (
+        prompt_detail(trust, repository)
+        == 'No keeps its AGENTS.md, skills and agents untrusted; MCP servers still need approval.'
+    )
+
+    home = Path.home().resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    home_trust = WorkspaceTrust.saved(store, home)
+    assert prompt_detail(home_trust, home) == 'No keeps this folder untrusted (this session only).'
+
+
+async def test_no_in_home_folder_says_session_only(tmp_path: Path, terminal: Console) -> None:
+    home = Path.home().resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    store = SettingsStore(tmp_path / 'config.db')
+
+    async def decline(target: str, detail: str) -> bool:
+        assert target == '~'
+        assert '(this session only)' in detail
+        return False
+
+    shell = shell_in(home, store)
+    try:
+        await _decide_trust(shell, console=terminal, ask=decline)
+    finally:
+        await shell.close('exit')
+    assert terminal.file.getvalue().strip() == 'Untrusted for this session. /trust changes it.'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+
+
+def test_trust_prompt_frame_and_keys() -> None:
+    prompt = TrustPrompt(
+        target='~/src/foo', detail='No keeps its AGENTS.md untrusted; MCP servers still need approval.'
+    )
+    rows = prompt.frame(width=80)
+    assert len(rows) == 2
+    assert [Text.from_ansi(row).plain for row in rows] == [
+        'Trust ~/src/foo? Yes / No',
+        'No keeps its AGENTS.md untrusted; MCP servers still need approval.',
+    ]
+    assert '\x1b[4mNo\x1b[0m' in rows[0] and '\x1b[4mYes\x1b[0m' not in rows[0]
+    assert rows[1].startswith(theme.sgr(theme.MUTED))
+
+    # Navigation toggles between No and Yes; pastes and unknown keys do nothing.
+    assert prompt.choose(Paste(text='y')) is None
+    assert prompt.choose('x') is None
+    assert prompt.choose('left') is None
+    assert prompt.trusted is True
+    toggled = prompt.frame(width=80)
+    assert '\x1b[4mYes\x1b[0m' in toggled[0] and '\x1b[4mNo\x1b[0m' not in toggled[0]
+    assert prompt.choose('right') is None
+    assert prompt.trusted is False
+    assert prompt.choose('enter') is False
+    assert prompt.choose('Y') is True
+    assert prompt.choose('N') is False
+
+    # Long paths tail-truncate so `Yes / No` stays visible; narrow widths still stay within `width`.
+    long_prompt = TrustPrompt(target='~/a/very/long/project/path/foo', detail='No keeps its AGENTS.md untrusted.')
+    narrow = long_prompt.frame(width=30)
+    plain_q, plain_d = (Text.from_ansi(row).plain for row in narrow)
+    assert plain_q.startswith('Trust …') and plain_q.endswith('foo? Yes / No')
+    assert cell_len(plain_q) <= 30
+    assert plain_d.endswith('…') and cell_len(plain_d) <= 30
+
+    tiny = long_prompt.frame(width=16)
+    assert all(cell_len(Text.from_ansi(row).plain) <= 16 for row in tiny)
+
+
+async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, width=80, height=24)
+    keys: list[QuestionKey] = [TranscriptKey(key='pageup'), 'left', 'enter']
+    it = iter(keys)
+    prompt = TrustPrompt(target='~/src/foo', detail='No keeps this folder untrusted; /trust changes it.')
+    assert prompt.run(console=console, key_source=lambda: next(it)) is True
+
+    # Default `target` preserves backward-compatible `ask_trust(details, console=console)` calls.
+    compat_output = io.StringIO()
+    compat_console = Console(file=compat_output, force_terminal=True, width=80, height=24)
+    with create_pipe_input() as pipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: pipe)
+        pipe.send_text('n')
+        assert await ask_trust('No keeps this folder untrusted.', console=compat_console) is False
+    assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue()).plain
