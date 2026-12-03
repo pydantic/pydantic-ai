@@ -517,3 +517,24 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
 
         monkeypatch.setattr(logfire_session, 'move_on_after', timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
+
+
+async def test_git_email_gives_up_while_git_is_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    deadline = anyio.CancelScope()
+    ran: list[list[str]] = []
+
+    def git_executable() -> str:
+        anyio.from_thread.run_sync(deadline.cancel)  # The time limit passes while Git is looked up.
+        return 'git'
+
+    async def run_process(command: list[str], *, cwd: Path, check: bool) -> None:
+        ran.append(command)
+
+    def timeout(delay: float) -> anyio.CancelScope:
+        return deadline
+
+    monkeypatch.setattr(logfire_session, 'git_executable', git_executable)
+    monkeypatch.setattr(logfire_session, 'run_process', run_process)
+    monkeypatch.setattr(logfire_session, 'move_on_after', timeout)
+    assert await logfire_session.git_email(cwd=Path()) is None
+    assert ran == []

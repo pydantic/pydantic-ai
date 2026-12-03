@@ -205,7 +205,7 @@ async def git_email(*, cwd: Path) -> str | None:
     """Read the Git author email configured for `cwd`, without making telemetry depend on Git."""
     with move_on_after(2):
         try:
-            git = await to_thread.run_sync(git_executable)
+            git = await to_thread.run_sync(git_executable, abandon_on_cancel=True)
             result = await run_process([git, 'config', '--get', 'user.email'], cwd=cwd, check=False)
         except OSError:
             return None
