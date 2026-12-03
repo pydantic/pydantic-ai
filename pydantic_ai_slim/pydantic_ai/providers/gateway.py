@@ -353,6 +353,9 @@ class _GatewayRequestHook:
 
     async def __call__(self, request: httpx.Request | httpx2.Request) -> httpx.Request | httpx2.Request:
         if (request.url.scheme, request.url.host, request.url.port) != self._scheme_host_port:
+            # A redirect away from the Gateway copies the earlier request's headers, and httpx only drops
+            # `Authorization`: the end user's ID is for the Gateway alone.
+            request.headers.pop('X-Pydantic-End-User-Id', None)
             return request
 
         from opentelemetry.propagate import inject

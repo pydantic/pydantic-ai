@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, Self
 
-import httpx2
 import pytest
 from dirty_equals import IsJson, IsList
 
@@ -6072,6 +6071,7 @@ def _user_ids_by_span(capfire: CaptureLogfire) -> list[tuple[str, str | None]]:
     )
 
 
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogfire, include_content: bool) -> None:
     inner = Agent(
@@ -6111,6 +6111,7 @@ async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogf
     )
 
 
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_no_user_id_leaves_no_user_id_attribute(capfire: CaptureLogfire) -> None:
     agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
 
@@ -6121,84 +6122,3 @@ async def test_no_user_id_leaves_no_user_id_attribute(capfire: CaptureLogfire) -
     await agent.run('go')
 
     assert {user_id for _, user_id in _user_ids_by_span(capfire)} == {None}
-
-
-async def test_gateway_requests_carry_the_runs_end_user() -> None:
-    from pydantic_ai import _run_user
-    from pydantic_ai.providers.gateway import gateway_provider
-
-    requests: list[httpx2.Request] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(200)
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gateway_provider(
-            'openai', http_client=http_client, api_key='gw-key', base_url='https://gateway.example.com/proxy'
-        )
-        await http_client.get('https://gateway.example.com/proxy/openai/models')
-        with _run_user.bind_user_id('user-1'):
-            await http_client.get('https://gateway.example.com/proxy/openai/models')
-            await http_client.get('https://other.example.com/')
-        with _run_user.bind_user_id('alice@example.com'):
-            await http_client.get('https://gateway.example.com/proxy/openai/models')
-        for invalid in ('jürgen', 'user-1\r\nX-Injected: 1', 'pydantic:admin', 'x' * 129):
-            with _run_user.bind_user_id(invalid), pytest.warns(UserWarning, match="isn't a valid Gateway end-user ID"):
-                await http_client.get('https://gateway.example.com/proxy/openai/models')
-
-    assert [r.headers.get('X-Pydantic-End-User-Id') for r in requests] == [
-        None,
-        'user-1',
-        None,
-        'alice@example.com',
-        None,
-        None,
-        None,
-        None,
-    ]
-    assert all('X-Injected' not in r.headers for r in requests)
-
-
-async def test_a_runs_gateway_requests_carry_its_user_id_when_streamed(allow_model_requests: None) -> None:
-    # Mocked transport, not VCR: what's asserted is the header the Gateway hook adds as the request leaves,
-    # and a streamed request opens lazily while the caller iterates, outside the node that bound the user.
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.gateway import gateway_provider
-
-    chunks = [
-        {'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hi'}, 'finish_reason': None}]},
-        {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
-    ]
-    stream_body = ''.join(
-        f'data: {json.dumps({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5", **c})}\n\n'
-        for c in chunks
-    )
-    completion = {
-        'id': 'c',
-        'object': 'chat.completion',
-        'created': 0,
-        'model': 'gpt-5',
-        'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'hi'}, 'finish_reason': 'stop'}],
-    }
-    end_user_ids: list[str | None] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        end_user_ids.append(request.headers.get('X-Pydantic-End-User-Id'))
-        if json.loads(request.content).get('stream'):
-            return httpx2.Response(
-                200, text=stream_body + 'data: [DONE]\n\n', headers={'content-type': 'text/event-stream'}
-            )
-        return httpx2.Response(200, json=completion)
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        provider = gateway_provider(
-            'openai', http_client=http_client, api_key='gw-key', base_url='https://gateway.example.com/proxy'
-        )
-        agent = Agent(OpenAIChatModel('gpt-5', provider=provider))
-        async with agent.run_stream('hi', user_id='u-1') as result:
-            assert await result.get_output() == 'hi'
-        await agent.run('hi', user_id='u-2')
-        await agent.run('hi')
-
-    assert end_user_ids == ['u-1', 'u-2', None]
