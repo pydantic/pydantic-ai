@@ -309,15 +309,6 @@ See the Pax docs on [environment variables](src/pydantic_ai_pax/docs/reference.m
 
 ACP integrations can delegate filesystem access and approvals to a client. Evaluate that client's authorization alongside the server's enabled tools; the client-backed filesystem toolset does not add a sandbox. See the [ACP client toolsets](src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/_client_toolsets.py).
 
-## Pax at 1.0 (draft; bugs until then)
-
-Pax is in beta (see [Scope and deployment profiles](#scope-and-deployment-profiles)), so a report that Pax breaks one of these is handled as a bug. They are the start of the boundary Pax intends to hold at 1.0, and are not yet promises.
-
-- Pax's `run.decision_model` setting is off by default. Naming a System One decision model sends the code `smart_search` reads, the texts the `system_one` tool is asked about, and older conversation steps that relevance compaction judges to that model's server: its `/model settings` `base_url`, else `SYSTEM_ONE_BASE_URL`. A project file can set it only once `/project approve` has approved that value, and cannot set the endpoint. `/set run.decision_model null` turns it off.
-- Pax anchors a trusted project MCP file's relative stdio `command` to the folder holding `.mcp.json` or `.clai`.
-- Terminal question routing remembers only an interaction preference, never tool authorization, and a custom text answer to an approval denies the call. With `input.questions=composer`, held tool calls require explicitly focused approval choices; generic send, steering, and queue actions do not approve them. See [Pax permissions](src/pydantic_ai_pax/docs/reference.md#permissions).
-- `pax acp` serves `open_stock_agent` over stdio to the ACP client that starts it. The client names each session's folder, and Pax roots that session's file and shell tools there with the trust you saved for the folder, without asking; a folder you never decided about stays untrusted. Every file write and command waits for the client's permission answer, so the client's approval prompt is the approval boundary, and an "always allow" answer covers the same call for the rest of that session. MCP servers the client offers are not connected. See [Serving it over ACP](src/pydantic_ai_pax/docs/reference.md#serving-it-over-acp).
-
 ## Published failure patterns
 
 These precedents show what to examine when a component or control changes. Read each advisory for its affected versions and conditions. Several were published before [What we treat as a vulnerability](#what-we-treat-as-a-vulnerability) was written down. Resource exhaustion, the application's own secrets in its own telemetry, and new encodings of an address a guard already lists are now handled as bugs; their rows still say what to review.
