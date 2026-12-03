@@ -341,7 +341,7 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
     """A run continuing a compacted history doesn't compact again on the usage of a response the compaction kept.
 
     The kept response that made the tool call reported the 900 tokens of context from before the compaction: core
-    records on the message holding the compaction's part how many messages after it were kept, which survives
+    records on the message holding the compaction's part how many responses after it were kept, which survives
     serializing the history and storing it, and the estimate doesn't anchor on them.
     """
     model = CompactingModel(answer)
