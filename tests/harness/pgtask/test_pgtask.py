@@ -40,6 +40,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
@@ -1114,3 +1115,22 @@ class TestRetryAfter:
 
         assert counter['calls'] == 1
         assert await checkpoints(pgtask_db, task_id) == {}
+
+
+class TestIPythonCodeMode:
+    async def test_run_in_a_task_is_refused(self, pgtask_db: PGTaskDatabase) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+        agent = Agent(
+            TestModel(),
+            name='ipython_refusal',
+            deps_type=type(None),
+            capabilities=[IPythonCodeMode[None](), PGTaskDurability()],
+        )
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(UserError, match=r'^`IPythonCodeMode` is not supported under durable execution'):
+                await agent.run('go')
+
+        await run_in_task(pgtask_db, body)

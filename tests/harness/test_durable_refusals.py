@@ -15,21 +15,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TypeVar
 from uuid import uuid4
 
 import pytest
 
-from pydantic_ai import Agent, RunContext, RunUsage
+from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, PeerConnection, Peers
 from tests.conftest import try_import
@@ -140,7 +136,7 @@ class _WatchedNetwork(InMemoryPeerNetwork):
         super().__init__()
         self.joined: list[str] = []
 
-    def join(
+    def join(  # pragma: no cover - only a `Peers` that joins before it refuses calls it
         self, *, handle: str, inbox: LocalPeerInbox | None = None, workspace: str = '', title: str = ''
     ) -> PeerConnection:
         self.joined.append(handle)
@@ -184,35 +180,6 @@ async def _refusal(agent: Agent[None, str], durability: BaseDurabilityCapability
     return str(excinfo.value)
 
 
-async def _refusal_from_started_run(
-    agent: Agent[None, str], durability: BaseDurabilityCapability[None], code_mode: IPythonCodeMode[None]
-) -> str:
-    """Like `_refusal`, but starting the run by hand: the agent's own `IPythonCodeMode` toolset gets a context.
-
-    A real `agent.run` in Absurd's and pgtask's fake contexts fails in the engine's own run bookkeeping
-    (they have no real task to read a run ID from), before it reaches the toolset.
-    """
-    assert durability.in_durable_context
-    toolset = code_mode.get_wrapper_toolset(FunctionToolset[None]())
-    assert toolset is not None
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
-    with pytest.raises(UserError) as excinfo:
-        await toolset.for_run(ctx)
-    return str(excinfo.value)
-
-
-T = TypeVar('T')
-
-
-@contextmanager
-def _set(variable: ContextVar[T], value: T) -> Generator[None]:
-    token = variable.set(value)
-    try:
-        yield
-    finally:
-        variable.reset(token)
-
-
 def _assert_refused(message: str) -> None:
     assert re.fullmatch(re.escape(_IPYTHON_REFUSAL), message)
 
@@ -253,29 +220,8 @@ async def test_ipython_code_mode_is_refused_in_a_prefect_flow(prefect_test_serve
     _assert_refused(await run())
 
 
-# Absurd and pgtask need a Postgres database for a real task, so their tests set the context variable
-# the engine reads, the way its worker would, and start the run by hand (see `_refusal_from_started_run`).
-
-
-@_ipython_tests
-@_needs_sdk('absurd')
-async def test_ipython_code_mode_is_refused_in_an_absurd_task() -> None:
-    from absurd_sdk import AsyncTaskContext, _current_task_context  # pyright: ignore[reportPrivateUsage]
-
-    agent, durability, code_mode = _agent('absurd')
-    with _set(_current_task_context, AsyncTaskContext.__new__(AsyncTaskContext)):
-        _assert_refused(await _refusal_from_started_run(agent, durability, code_mode))
-
-
-@_ipython_tests
-@_needs_sdk('pgtask')
-async def test_ipython_code_mode_is_refused_in_a_pgtask_task() -> None:
-    from pgtask import Task
-    from pgtask.client import _current_task  # pyright: ignore[reportPrivateUsage]
-
-    agent, durability, code_mode = _agent('pgtask')
-    with _set(_current_task, Task.__new__(Task)):
-        _assert_refused(await _refusal_from_started_run(agent, durability, code_mode))
+# The Absurd and pgtask refusals need a real task on PostgreSQL, so they live with those suites'
+# fixtures: `tests/harness/absurd/test_absurd.py` and `tests/harness/pgtask/test_pgtask.py`.
 
 
 @_ipython_tests

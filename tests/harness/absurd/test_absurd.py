@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.absurd import AbsurdDurability
@@ -1146,3 +1147,19 @@ class TestRetryAfter:
             'unlimited__model.request.retry_after#2',
             'unlimited__model.request#3',
         ]
+
+
+class TestIPythonCodeMode:
+    async def test_run_in_a_task_is_refused(self, absurd: AsyncAbsurd) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+        agent = Agent(
+            TestModel(),
+            name='ipython_refusal',
+            deps_type=type(None),
+            capabilities=[IPythonCodeMode[None](), AbsurdDurability()],
+        )
+        async with running_task_context(absurd):
+            with pytest.raises(UserError, match=r'^`IPythonCodeMode` is not supported under durable execution'):
+                await agent.run('go')
