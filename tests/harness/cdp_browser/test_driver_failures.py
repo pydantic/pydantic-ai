@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 
+import anyio
 import pytest
 from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import TracerProvider
@@ -16,6 +17,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, RunContext, UsageLimits
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models import AbstractModel
@@ -24,6 +26,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPBrowserToolset, CDPDriver, _driver as driver_module
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
     choice_model,
@@ -174,6 +177,19 @@ class TestDriveFailures:
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'click_1', 'click_1', 'done']))))
         assert 'status: done' in report
         assert report.count('Clicked link "Next"') == 3
+
+    async def test_a_redirect_to_a_refused_host_ends_the_drive_with_a_report(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.redirects = {'https://example.com/out': 'http://10.0.0.1/'}
+        agent = Agent(
+            outer_agent_model('Open it', url='https://example.com/out'),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            report = drive_report(await agent.run('go'))
+        assert 'status: error' in report
+        assert 'Navigation to https://example.com/out failed: net::ERR_BLOCKED_BY_CLIENT' in report
+        assert 'Navigated to' not in report
 
     async def test_a_page_that_never_handles_a_click_is_stopped_and_reported(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -463,6 +479,27 @@ class TestDriveTelemetry:
             'cdp_browser.drive.steps': 1,
             'cdp_browser.drive.max_steps': 15,
         }
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_nested_runs_go_to_the_runs_own_tracer_provider(
+        self, chrome: FakeChrome, capfire: CaptureLogfire
+    ) -> None:
+        chrome.driver_op_handler = _page()
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(
+            outer_agent_model('Look'),
+            capabilities=[
+                CDPBrowser(driver=CDPDriver(choice_model(['done']))),
+                Instrumentation(settings=InstrumentationSettings(tracer_provider=provider, version=6)),
+            ],
+        )
+        await agent.run('go')
+        names = {span.name for span in exporter.get_finished_spans()}
+        assert {'cdp_browser.drive', 'invoke_agent cdp_driver'} <= names
+        # Nothing went to the global provider, although every agent is instrumented there.
+        assert agent_run_names(capfire) == []
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_nested_runs_are_traced_without_content_when_the_run_excludes_it(

@@ -16,14 +16,12 @@ from typing import TypeVar
 
 import anyio
 from opentelemetry import context as otel_context
-from opentelemetry.trace import NoOpTracer
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, AgentRunResult, Choices, RunContext, StructuredContent
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_harness._models import is_request_response_model, is_request_settings
+from pydantic_ai_harness._models import host_instrumentation, is_request_response_model, is_request_settings
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import has_request_room, reserved_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
@@ -86,17 +84,6 @@ BROWSER_ERRORS = (CDPError, TimeoutError, *CLOSED_ERRORS)
 """What talking to the tab can fail with; the drive reports it instead of failing the outer run."""
 
 
-def _nested_instrumentation(ctx: RunContext[object]) -> InstrumentationSettings | bool:
-    """Trace the nested model runs when the outer run is traced, and with its content setting.
-
-    The nested runs read page text and write field values, so they follow the outer run's `include_content` rather
-    than whatever `Agent.instrument_all()` says. Their spans go to the global tracer provider.
-    """
-    if isinstance(ctx.tracer, NoOpTracer):
-        return False
-    return InstrumentationSettings(include_content=ctx.trace_include_content)
-
-
 _AnswerT = TypeVar('_AnswerT', bound=BaseModel)
 _OutputT = TypeVar('_OutputT')
 
@@ -131,7 +118,7 @@ class PageDriver:
         self._context_id: int | None = None
         self._last_step: tuple[str, str] | None = None
         self._repeats = 0
-        self._instrument = _nested_instrumentation(ctx)
+        self._instrument = host_instrumentation(ctx)
         self._trace_context = otel_context.get_current()
         self._input_scope = anyio.CancelScope()
         self._dialog_decisions = 0
@@ -297,7 +284,10 @@ class PageDriver:
         event = self.tab.wait_for_event('Page.loadEventFired')
         try:
             with anyio.move_on_after(NAV_LOAD_TIMEOUT_SECONDS):
-                await self.tab.send('Page.navigate', {'url': url})
+                result = await self.tab.send('Page.navigate', {'url': url})
+                # A refused or unreachable page is an answer, not a protocol error.
+                if error := result.get('errorText'):
+                    raise CDPError(f'Navigation to {url} failed: {error}')
                 await event
         finally:
             event.cancel()
@@ -539,7 +529,7 @@ class PageDriver:
         """Drive the browser toward `self.goal` and return a structured text report.
 
         The drive is one `cdp_browser.drive` span; the nested decision, text, tiebreak and dialog model runs appear
-        inside it when the outer run is traced (see `_nested_instrumentation`).
+        inside it, with the host run's own instrumentation settings (see `host_instrumentation`).
         """
         # The configured limit is a ceiling: the model can ask for fewer steps, never more.
         limit = self.config.max_steps if max_steps is None else min(max_steps, self.config.max_steps)
