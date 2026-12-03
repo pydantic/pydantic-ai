@@ -7688,25 +7688,63 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
 
 
 @pytest.mark.parametrize(
-    ('provider_name', 'provider_url', 'expected_id'),
+    ('response_provider', 'provider_url', 'part_provider', 'signature', 'expected'),
     [
-        pytest.param('openai-codex', 'https://chatgpt.com/backend-api/codex', None, id='other-endpoint'),
-        pytest.param('openai', 'https://api.openai.com/v1', 'rs_x', id='same-endpoint'),
+        pytest.param(
+            'openai-codex',
+            'https://chatgpt.com/backend-api/codex',
+            'openai-codex',
+            'enc',
+            {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='other-endpoint',
+        ),
+        pytest.param(
+            'openai',
+            'https://api.openai.com/v1',
+            'openai',
+            'enc',
+            {'id': 'rs_x', 'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='same-endpoint',
+        ),
+        pytest.param(
+            None,
+            None,
+            'openai',
+            None,
+            {
+                'id': 'rs_x',
+                'summary': [{'text': 'thought', 'type': 'summary_text'}],
+                'encrypted_content': None,
+                'type': 'reasoning',
+            },
+            id='response-without-provider',
+        ),
     ],
 )
 async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
-    allow_model_requests: None, provider_name: str, provider_url: str, expected_id: str | None
+    allow_model_requests: None,
+    response_provider: str | None,
+    provider_url: str | None,
+    part_provider: str,
+    signature: str | None,
+    expected: dict[str, Any],
 ):
-    """Encrypted reasoning from another endpoint is sent back without the ID it was recorded under there."""
+    """Reasoning is sent back with the ID it was recorded under only when it's from this provider and endpoint.
+
+    Not a VCR test: the history has to come from another endpoint (or from none), which one recording can't produce,
+    and the cassette matcher ignores the request body, so the reasoning item's `id` is pinned directly.
+    """
     model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock([])))
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='What is 2+2?')]),
         ModelResponse(
             parts=[
-                ThinkingPart(content='', id='rs_x', signature='enc', provider_name=provider_name),
-                TextPart(content='4', id='msg_x', provider_name=provider_name),
+                ThinkingPart(
+                    content='' if signature else 'thought', id='rs_x', signature=signature, provider_name=part_provider
+                ),
+                TextPart(content='4', id='msg_x', provider_name=part_provider),
             ],
-            provider_name=provider_name,
+            provider_name=response_provider,
             provider_url=provider_url,
         ),
     ]
@@ -7715,15 +7753,7 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
         model_settings=cast(OpenAIResponsesModelSettings, model.settings or {}),
         model_request_parameters=ModelRequestParameters(),
     )
-    reasoning_items = [m for m in openai_messages if m.get('type') == 'reasoning']
-    assert len(reasoning_items) == 1
-    assert reasoning_items[0].get('id') == expected_id
-    assert reasoning_items[0] == {
-        **({'id': expected_id} if expected_id else {}),
-        'summary': [],
-        'encrypted_content': 'enc',
-        'type': 'reasoning',
-    }
+    assert [m for m in openai_messages if m.get('type') == 'reasoning'] == [expected]
 
 
 @pytest.mark.parametrize(
