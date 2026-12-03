@@ -247,9 +247,9 @@ _content_agents = {
     'worker_without_content': _content_agent('worker_without_content', InstrumentationSettings(include_content=False)),
     'worker_with_content': _content_agent('worker_with_content', InstrumentationSettings(include_content=True)),
 }
-# The workflow side of a deployment whose workflow worker doesn't instrument the agent and whose activity worker does:
+# The workflow side of a deployment whose workflow worker doesn't instrument the agent while its activity worker may:
 # the same agent, under the same name, but uninstrumented. The worker registers only `_content_agents`.
-_uninstrumented_workflow_side = _content_agent('worker_with_content', None)
+_uninstrumented_workflow_sides = {worker: _content_agent(worker, None) for worker in _content_agents}
 
 
 @workflow.defn
@@ -257,7 +257,7 @@ class ContentWorkflow:
     @workflow.run
     async def run(self, worker: str, run_include_content: bool | None) -> None:
         if run_include_content is None:
-            await _uninstrumented_workflow_side.run('prompt-sentinel')
+            await _uninstrumented_workflow_sides[worker].run('prompt-sentinel')
         else:
             await _content_agents[worker].run(
                 'prompt-sentinel',
@@ -271,6 +271,7 @@ class ContentWorkflow:
         ('worker_not_instrumented', True, 'judged prompt-sentinel'),
         ('worker_not_instrumented', False, None),
         ('worker_without_content', True, None),
+        ('worker_without_content', None, 'judged prompt-sentinel'),
         ('worker_with_content', True, 'judged prompt-sentinel'),
         ('worker_with_content', None, 'judged prompt-sentinel'),
     ],

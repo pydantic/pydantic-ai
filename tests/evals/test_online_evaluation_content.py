@@ -8,7 +8,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -98,16 +98,17 @@ def exported_telemetry(capfire: CaptureLogfire) -> str:
 
 @dataclass(frozen=True)
 class Instrumented:
-    """How the evaluated run is instrumented."""
+    """How the evaluated run is instrumented: each field is the `include_content` of that layer's settings, if any."""
 
     id: str
-    capability: InstrumentationSettings | None = None
-    """Settings of an `Instrumentation` capability on the agent."""
-    agent: InstrumentationSettings | bool | None = None
-    """The agent's own `instrument`."""
-    run: InstrumentationSettings | None = None
-    """Settings of an `Instrumentation` capability passed to this one run."""
-    instrument_all: InstrumentationSettings | bool = False
+    capability: bool | None = None
+    """An `Instrumentation` capability on the agent."""
+    agent: bool | Literal['off'] | None = None
+    """The agent's own `instrument`; `'off'` sets it to `False`."""
+    run: bool | None = None
+    """An `Instrumentation` capability passed to this one run."""
+    instrument_all: bool | None = None
+    """`Agent.instrument_all()`; `None` turns it off."""
 
 
 async def run_evaluated_agent(case: Instrumented) -> list[str | None]:
@@ -120,17 +121,22 @@ async def run_evaluated_agent(case: Instrumented) -> list[str | None]:
         received.extend(result.reason for result in results)
         received.extend(failure.error_message for failure in failures)
 
-    Agent.instrument_all(case.instrument_all)
+    Agent.instrument_all(
+        False if case.instrument_all is None else InstrumentationSettings(include_content=case.instrument_all)
+    )
     evaluation = OnlineEvaluation[object](
         evaluators=[QuoteInReason(), RaiseQuoting()], config=OnlineEvalConfig(default_sink=sink)
     )
     capabilities: list[AbstractCapability[object]] = [evaluation]
     if case.capability is not None:
-        capabilities.append(Instrumentation(settings=case.capability))
+        capabilities.append(Instrumentation(settings=InstrumentationSettings(include_content=case.capability)))
     agent = Agent(TestModel(custom_output_text=OUTPUT), capabilities=capabilities)
-    agent.instrument = case.agent
+    if case.agent == 'off':
+        agent.instrument = False
+    elif case.agent is not None:
+        agent.instrument = InstrumentationSettings(include_content=case.agent)
     run_capabilities: list[AbstractCapability[object]] | None = (
-        [Instrumentation(settings=case.run)] if case.run is not None else None
+        [Instrumentation(settings=InstrumentationSettings(include_content=case.run))] if case.run is not None else None
     )
     await agent.run(PROMPT, capabilities=run_capabilities)
     await wait_for_evaluations()
@@ -139,13 +145,9 @@ async def run_evaluated_agent(case: Instrumented) -> list[str | None]:
 
 CONTENT_ALLOWED = [
     Instrumented(id='not_instrumented'),
-    Instrumented(id='capability_includes_content', capability=InstrumentationSettings(include_content=True)),
-    Instrumented(id='instrument_all_includes_content', instrument_all=InstrumentationSettings(include_content=True)),
-    Instrumented(
-        id='agent_not_instrumented_under_instrument_all_without_content',
-        agent=False,
-        instrument_all=InstrumentationSettings(include_content=False),
-    ),
+    Instrumented(id='capability_includes_content', capability=True),
+    Instrumented(id='instrument_all_includes_content', instrument_all=True),
+    Instrumented(id='agent_not_instrumented_under_instrument_all_without_content', agent='off', instrument_all=False),
 ]
 
 
@@ -179,14 +181,12 @@ async def test_content_exported_where_the_run_allows_it(capfire: CaptureLogfire,
 
 
 CONTENT_WITHHELD = [
-    Instrumented(id='capability_without_content', capability=InstrumentationSettings(include_content=False)),
-    Instrumented(id='agent_instrument_without_content', agent=InstrumentationSettings(include_content=False)),
-    Instrumented(id='run_without_content', run=InstrumentationSettings(include_content=False)),
-    Instrumented(id='instrument_all_without_content', instrument_all=InstrumentationSettings(include_content=False)),
+    Instrumented(id='capability_without_content', capability=False),
+    Instrumented(id='agent_instrument_without_content', agent=False),
+    Instrumented(id='run_without_content', run=False),
+    Instrumented(id='instrument_all_without_content', instrument_all=False),
     Instrumented(
-        id='capability_without_content_under_instrument_all_with_content',
-        capability=InstrumentationSettings(include_content=False),
-        instrument_all=InstrumentationSettings(include_content=True),
+        id='capability_without_content_under_instrument_all_with_content', capability=False, instrument_all=True
     ),
 ]
 
