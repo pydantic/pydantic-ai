@@ -23,7 +23,7 @@ from typing import Annotated, Any, Literal
 
 import pytest
 from packaging.version import Version
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
 from pydantic_ai._json_schema import JsonSchema
@@ -1261,6 +1261,11 @@ def test_anthropic_tool_deferral_mode_tracks_tool_search_support(model_name: str
 
 
 def test_strict_removed_constraint_warns_on_model_request():
+    """A strict tool whose constraints `transform_schema()` drops warns when the request parameters are prepared.
+
+    Unit (not VCR): the warning comes before any request, so a recording adds nothing.
+    `tests/models/anthropic/test_output.py` checks the same warning on a recorded run.
+    """
     from anthropic import transform_schema
 
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
@@ -1378,7 +1383,10 @@ def test_anthropic_sealed_system_block_models(model_name: str, sealed: bool):
 
 
 def test_strict_removed_constraint_does_not_warn_for_native_output():
-    """Anthropic forces strict mode for native output, so it isn't a choice the user made and doesn't warn."""
+    """Anthropic forces strict mode for native output, so it isn't a choice the user made and doesn't warn.
+
+    Unit (not VCR): what's checked is that no warning is raised while the request parameters are prepared.
+    """
     from pydantic_ai.output import OutputObjectDefinition
 
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
@@ -1405,8 +1413,11 @@ def test_strict_removed_constraint_does_not_warn_for_native_output():
         pytest.param({'limit': {'type': 'integer', 'default': 10}}, False, id='default-value'),
     ],
 )
-def test_strict_removed_constraint_default_key(properties: dict[str, Any], warns: bool):
-    """A `default` value isn't a constraint, but an argument named `default` keeps its constraints checked."""
+def test_strict_removed_constraint_default_key(properties: dict[str, JsonSchema], warns: bool):
+    """A `default` value isn't a constraint, but an argument named `default` keeps its constraints checked.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
     parameters = ModelRequestParameters(
         function_tools=[
@@ -1431,7 +1442,7 @@ def test_strict_removed_constraint_default_key(properties: dict[str, Any], warns
         pytest.param({'enum': ['a', 'b']}, {'enum': 'a'}, id='list-replaced'),
     ],
 )
-def test_lossy_check_counts_a_shortened_or_replaced_list(before: dict[str, Any], after: dict[str, Any]):
+def test_lossy_check_counts_a_shortened_or_replaced_list(before: dict[str, JsonValue], after: dict[str, JsonValue]):
     """A list the transformation shortens or replaces counts as removed information.
 
     A unit test of the comparison: `transform_schema()` keeps lists as they are today, so no real schema reaches
