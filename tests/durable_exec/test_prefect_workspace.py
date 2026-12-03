@@ -315,7 +315,7 @@ async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagat
     observed_in_tool: list[tuple[bool, str | None]] = []
     seen_ephemeral_tools: list[list[str]] = []
     write_calls: list[str] = []
-    attempts: list[tuple[str, str, str, str]] = []
+    attempts: list[tuple[str, str, str, str, str]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tool_names = [t.name for t in info.function_tools]
@@ -364,6 +364,7 @@ async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagat
         assert standalone_note.timestamp is not None
         attempts.append(
             (
+                turn1.conversation.conversation_id,
                 side_standalone.run_id,
                 side_standalone.side_conversation_id,
                 side_standalone.conversation.conversation_id,
@@ -377,6 +378,5 @@ async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagat
     assert len(attempts) == 2
     assert attempts[1] == attempts[0]
     assert seen_ephemeral_tools == [['read_item']]
-    assert observed_in_tool == [(False, None), (True, observed_in_tool[1][1])]
-    assert observed_in_tool[1][1] is not None
+    assert observed_in_tool == [(False, None), (True, attempts[0][0])]
     assert write_calls == []

@@ -737,11 +737,6 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
         seen_ephemeral.append(('sub_agent', ctx.ephemeral))
         return ''
 
-    def call_sub(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('ask_sub', {}, tool_call_id='sub1')])
-        return ModelResponse(parts=[TextPart('parent-done')])
-
     async def stream_sub(messages: list[ModelMessage], info: AgentInfo):
         if len(messages) == 1:
             yield {0: DeltaToolCall(name='ask_sub', json_args='{}', tool_call_id='sub1')}
@@ -749,7 +744,7 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
             yield 'parent-'
             yield 'done'
 
-    agent = Agent(FunctionModel(call_sub, stream_function=stream_sub), capabilities=[EphemeralObserver()])
+    agent = Agent(FunctionModel(stream_function=stream_sub), capabilities=[EphemeralObserver()])
 
     @agent.tool
     async def ask_sub(ctx: RunContext[Any]) -> str:
