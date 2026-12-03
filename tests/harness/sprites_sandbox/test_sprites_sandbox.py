@@ -16,7 +16,7 @@ from typing import Any
 import anyio
 import httpx
 import pytest
-from sprites import AsyncSprite
+from sprites import AsyncSprite, AsyncSpritesClient
 from sprites.exceptions import (
     APIError,
     AuthenticationError,
@@ -923,6 +923,42 @@ class TestSpritesSandbox:
         transport.delete_on_exit = True
         with pytest.raises(WorkspaceUnavailableError, match=sprite.name):
             await backend.run(['echo', 'ok'])
+
+    async def test_a_deletion_the_control_plane_shows_late_is_unavailable(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The deletion kills the command, wrapper and all, while the control plane still lists the Sprite
+        # for one more lookup, as the live suite saw on 2026-11-25 and 2026-11-30.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0)
+        backend = SpritesSandboxBackend()
+        sprite = await backend.get_sandbox()
+        get = transport.get
+
+        async def lagging_get(client: AsyncSpritesClient, name: str) -> AsyncSprite:
+            found = await get(client, name)
+            transport.names.discard(name)
+            return found
+
+        monkeypatch.setattr(transport, 'get', lagging_get)
+
+        with pytest.raises(WorkspaceUnavailableError, match=sprite.name):
+            await backend.run('kill -9 0', shell=True)
+
+    async def test_a_killed_wrapper_with_a_live_sprite_returns_its_exit(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Killing its own process group also kills the wrapper, so the Sprite is looked up until the wait ends.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_WAIT', 0.05)
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0.01)
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        gets = transport.gets
+
+        result = await backend.run('kill -9 0', shell=True)
+
+        # The fake reports the signal as `-9 % 256`; only that the result comes back is the backend's.
+        assert result.exit_code != 0
+        assert transport.gets - gets > 1
 
     async def test_deletion_check_ends_by_the_command_deadline(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
