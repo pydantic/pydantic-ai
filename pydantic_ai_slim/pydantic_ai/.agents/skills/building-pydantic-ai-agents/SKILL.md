@@ -239,7 +239,7 @@ A spec names a capability by bare class name; only the built-ins resolve by defa
 `names={'Planning': 'pydantic_ai_harness.planning:Planning'}` (imported only when a spec uses it),
 `entry_points='pydantic_ai.capabilities'` (the group packages register their capabilities in), or `modules`. Tiers resolve `types` > `names` > `entry_points` > `modules` > built-ins.
 For a spec from someone you trust less than your own code, pass `capability_policy=CapabilityPolicy.strict()`
-(built-ins only, `MCP` only at a public `https` URL) or a `CapabilityPolicy(allow=[...], config={...})` of your own.
+(model-facing built-ins only: no workspaces, `WebFetch` or `NativeTool`; `MCP` only at a public `https` URL) or a `CapabilityPolicy(allow=[...], config={...})` of your own.
 
 ### Realtime (speech-to-speech) sessions
 

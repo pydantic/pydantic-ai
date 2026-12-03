@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, CapabilityNamespace, CapabilityPolicy
 from pydantic_ai.agent.spec import AgentSpec, get_capability_registry
-from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, Thinking
+from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, SetToolMetadata, Thinking
 from pydantic_ai.exceptions import UserError
 
 _CAPABILITY_MODULE = """
@@ -699,6 +699,14 @@ def test_the_strict_policy_allows_only_built_ins():
     [
         pytest.param({'url': 'http://mcp.example.com/mcp'}, id='not https'),
         pytest.param({'url': 'https://localhost/mcp'}, id='localhost'),
+        pytest.param({'url': 'https://api.localhost/mcp'}, id='localhost subdomain'),
+        pytest.param({'url': 'https://localhost./mcp'}, id='localhost with root label'),
+        pytest.param({'url': 'https:///mcp'}, id='no host'),
+        pytest.param({'url': f'https://{"a" * 64}.example.com/mcp'}, id='invalid hostname'),
+        pytest.param({'url': 'https://127.1/mcp'}, id='short loopback'),
+        pytest.param({'url': 'https://0x7f.0.0.1/mcp'}, id='hex loopback'),
+        pytest.param({'url': 'https://127\u30020\u30020\u30021/mcp'}, id='ideographic dots'),
+        pytest.param({'url': 'https://169.254.169.254./mcp'}, id='metadata with root label'),
         pytest.param({'url': 'https://10.0.0.1/mcp'}, id='private'),
         pytest.param({'url': 'https://169.254.169.254/latest/meta-data/'}, id='cloud metadata'),
         pytest.param({'url': 'https://[::ffff:127.0.0.1]/mcp'}, id='mapped loopback'),
@@ -710,12 +718,83 @@ def test_the_strict_policy_refuses_mcp_servers_it_cannot_vouch_for(arguments: di
         Agent.from_spec(_spec({'MCP': arguments}), capability_policy=CapabilityPolicy.strict())
 
 
-def test_the_strict_policy_allows_a_public_https_mcp_server():
+@pytest.mark.parametrize('url', ['https://mcp.example.com/mcp', 'https://93.184.215.14/mcp'])
+def test_the_strict_policy_allows_a_public_https_mcp_server(url: str):
     agent = Agent.from_spec(
-        _spec({'MCP': {'url': 'https://mcp.example.com/mcp', 'allowed_tools': ['search']}}),
+        _spec({'MCP': {'url': url, 'allowed_tools': ['search']}}),
         capability_policy=CapabilityPolicy.strict(),
     )
 
     [mcp] = [c for c in _loaded(agent) if isinstance(c, MCP)]
-    assert mcp.url == 'https://mcp.example.com/mcp'
+    assert mcp.url == url
     assert mcp.allowed_tools == ['search']
+
+
+@pytest.mark.parametrize('name', ['LocalWorkspace', 'WindowsWorkspace', 'WebFetch', 'NativeTool', 'Instrumentation'])
+def test_the_strict_policy_refuses_built_ins_that_reach_past_the_model(name: str):
+    """A spec could otherwise run commands on this host, fetch from its network, or pick an endpoint unchecked."""
+    with pytest.raises(UserError, match=re.escape(f'resolves to `pydantic_ai.capabilities:{name}`')):
+        Agent.from_spec(_spec(name), capability_policy=CapabilityPolicy.strict())
+
+
+def test_a_policy_refuses_arguments_its_function_refuses():
+    def refuse(arguments: dict[str, Any]) -> dict[str, Any]:
+        raise ValueError('not this greeting')
+
+    with pytest.raises(UserError, match="does not allow the arguments of capability 'Greeting': not this greeting"):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            capability_policy=CapabilityPolicy(config={'Greeting': refuse}),
+        )
+
+
+def test_a_policy_passes_keyword_arguments_through_as_the_capability_takes_them():
+    """`SetToolMetadata.from_spec` takes `**metadata`: a check sees, and returns, its entries at the top level."""
+    seen: list[dict[str, Any]] = []
+
+    def check(arguments: dict[str, Any]) -> dict[str, Any]:
+        seen.append(arguments)
+        return arguments
+
+    agent = Agent.from_spec(
+        _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True}}),
+        capability_policy=CapabilityPolicy(config={'SetToolMetadata': check}),
+    )
+
+    assert seen == [{'tools': ['search'], 'code_mode': True}]
+    [capability] = [c for c in _loaded(agent) if isinstance(c, SetToolMetadata)]
+    assert capability.metadata == {'code_mode': True}
+
+
+class _DefaultGreeting(BaseModel):
+    greeting: str = 'policy default'
+
+
+def test_a_policy_model_s_defaults_reach_the_capability():
+    """A default in the policy's model is a value it chose, so leaving the argument out doesn't skip it."""
+    agent = Agent.from_spec(
+        _spec({'Greeting': {}}),
+        custom_capability_types=[Greeting],
+        capability_policy=CapabilityPolicy(config={'Greeting': _DefaultGreeting}),
+    )
+
+    assert [c.greeting for c in _loaded(agent) if isinstance(c, Greeting)] == ['policy default']
+
+
+@dataclass
+class Listing(AbstractCapability):
+    names: tuple[str, ...] = ()
+
+    @classmethod
+    def from_spec(cls, *names: str) -> Listing:
+        return cls(names)
+
+
+def test_a_policy_refuses_to_check_positional_only_arguments():
+    with pytest.raises(UserError, match='takes keyword arguments only'):
+        Agent.from_spec(
+            _spec({'Listing': ['a']}),
+            custom_capability_types=[Listing],
+            capability_policy=CapabilityPolicy(config={'Listing': lambda arguments: arguments}),
+        )

@@ -9,6 +9,7 @@ import inspect
 import ipaddress
 import pkgutil
 import re
+import socket
 import urllib.parse
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -363,13 +364,20 @@ class CapabilityPolicy:
 
     @classmethod
     def strict(cls) -> CapabilityPolicy:
-        """A policy for specs from callers you don't trust: Pydantic AI's built-in capabilities only.
+        """A policy for specs from callers you don't trust: the built-in capabilities that can't reach the host.
 
-        `MCP` may only connect to an `https` URL whose host isn't `localhost` or a private, loopback,
-        link-local or cloud metadata IP address, and may not start a local server. A hostname that
-        resolves to a private address isn't caught here.
+        It allows the built-ins that change how the model is called or what it sees, plus `MCP` and
+        `PrefixTools`, and nothing else: not `LocalWorkspace` or `WindowsWorkspace`, which run commands on this
+        machine, `WebFetch`, which fetches from its network, `NativeTool`, which hands the provider any tool
+        including an MCP server, or `Instrumentation`, which decides where traces go. A built-in added later
+        isn't allowed until it's added here. `MCP` may only connect to an `https` URL whose host isn't
+        `localhost` or a private, loopback, link-local or cloud metadata IP address, in any spelling, and may
+        not start a local server; a hostname that resolves to a private address isn't caught.
         """
-        return cls(allow=['pydantic_ai.capabilities:*'], config={'MCP': _PublicMCPArguments})
+        return cls(
+            allow=[f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS],
+            config={'MCP': _PublicMCPArguments},
+        )
 
 
 def _admit(policy: CapabilityPolicy, name: str, target: str) -> None:
@@ -397,15 +405,53 @@ def _checked_arguments(
         )
     try:
         # Arguments the capability doesn't take are refused here, like ones the check refuses.
-        bound = inspect.signature(cls if uses_default else cls.from_spec).bind_partial(*spec.args, **spec.kwargs)
-        arguments = dict(bound.arguments)
+        arguments = _keyword_arguments(cls if uses_default else cls.from_spec, spec)
         if isinstance(check, type) and issubclass(check, BaseModel):
-            checked = check.model_validate(arguments).model_dump(mode='json', exclude_unset=True)
+            # Every field, defaults included: a policy model's default is a value it chose, not one it left open.
+            checked = check.model_validate(arguments).model_dump(mode='json')
         else:
             checked = check(arguments)
     except (ValueError, TypeError) as e:
         raise UserError(f'The capability policy does not allow the arguments of capability {name!r}: {e}') from e
     return CapabilitySpec.model_construct(name=spec.name, arguments=checked)
+
+
+_STRICT_BUILT_INS = (
+    'BatchModelRequests',
+    'Caching',
+    'Citations',
+    'FileUnderstanding',
+    'ImageGeneration',
+    'IncludeToolReturnSchemas',
+    'MCP',
+    'ModelFallback',
+    'NativeCompaction',
+    'PrefixTools',
+    'RaiseContentFilterError',
+    'ReinjectSystemPrompt',
+    'RetryOnModelErrors',
+    'SetToolMetadata',
+    'Thinking',
+    'ToolSearch',
+    'WebSearch',
+    'XSearch',
+)
+"""The built-in capabilities `CapabilityPolicy.strict()` allows."""
+
+
+def _keyword_arguments(target: Callable[..., Any], spec: CapabilitySpec) -> dict[str, Any]:
+    """The spec's arguments by parameter name, with `**kwargs` ones at the top level, as `target` would take them."""
+    signature = inspect.signature(target)
+    arguments: dict[str, Any] = {}
+    for parameter, value in signature.bind_partial(*spec.args, **spec.kwargs).arguments.items():
+        kind = signature.parameters[parameter].kind
+        if kind is inspect.Parameter.VAR_KEYWORD:
+            arguments.update(value)
+        elif kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_POSITIONAL):
+            raise TypeError(f'a checked capability takes keyword arguments only, and `{parameter}` is positional-only')
+        else:
+            arguments[parameter] = value
+    return arguments
 
 
 @functools.cache
@@ -437,15 +483,23 @@ class _PublicMCPArguments(BaseModel):
     @classmethod
     def _public_https(cls, url: str) -> str:
         parsed = urllib.parse.urlsplit(url)
-        host = (parsed.hostname or '').lower()
-        if parsed.scheme != 'https' or not host:
+        if parsed.scheme != 'https' or not parsed.hostname:
             raise ValueError(f'`url` must be an `https` URL, not {url!r}')
+        try:
+            # As the HTTP client reads it: `127。0。0。1` is `127.0.0.1`, and `localhost.` is `localhost`.
+            host = parsed.hostname.encode('idna').decode('ascii').rstrip('.').lower()
+        except UnicodeError as e:
+            raise ValueError(f'`url` has a host that is not a valid hostname: {url!r}') from e
         if host == 'localhost' or host.endswith('.localhost'):
             raise ValueError(f'`url` must not point at `localhost`: {url!r}')
         try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            return url
+            # Every IPv4 spelling a resolver reads, like `127.1` or `0x7f.1`, as the dotted address.
+            host = str(ipaddress.IPv4Address(socket.inet_aton(host)))
+        except OSError:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                return url
         if is_private_ip(host) or is_cloud_metadata_ip(host):
             raise ValueError(f'`url` must not point at a private address: {url!r}')
         return url
@@ -496,8 +550,8 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
     def target(self, name: str) -> str:
         """The `module:attribute` target `name` resolves to, without importing it."""
         entry = self._entries[name]
-        if isinstance(entry, _Clash):
-            raise ValueError(entry.message)
+        # Only called for a name the registry contains, which a clash isn't.
+        assert not isinstance(entry, _Clash)
         return entry if isinstance(entry, str) else _class_target(entry)
 
     def loadable(self) -> dict[str, type[AbstractCapability[Any]]]:

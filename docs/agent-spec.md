@@ -156,7 +156,7 @@ A namespace decides which classes a spec can name, not which arguments it can gi
 
 ### Limiting what a spec may load
 
-A namespace says what each name means; a [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy] in `capability_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `CapabilityPolicy.strict()` allows only the built-in capabilities, and an `MCP` server only at an `https` URL that isn't `localhost` or a private, loopback or cloud metadata IP address:
+A namespace says what each name means; a [`CapabilityPolicy`][pydantic_ai.agent.CapabilityPolicy] in `capability_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `CapabilityPolicy.strict()` allows the built-in capabilities that change how the model is called or what it sees, plus `MCP` and `PrefixTools`. It leaves out `LocalWorkspace` and `WindowsWorkspace`, which run commands on this machine, `WebFetch`, `NativeTool` and `Instrumentation`, and allows an `MCP` server only at an `https` URL that isn't `localhost` or a private, loopback or cloud metadata IP address:
 
 ```python {title="capability_policy_strict.py"}
 from pydantic_ai import Agent, CapabilityPolicy
@@ -203,7 +203,7 @@ In a pattern, `*` matches within one part of a target, not across a `.` or `:`, 
 
 A `config` check can be a function, which gets the arguments as a dict and returns the ones to use or raises a `ValueError`, or a Pydantic model, which validates them. A positional argument reaches the check under its parameter name. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
 
-A policy applies to every capability in the spec, including one nested inside another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] wraps. The nested capability has to be loaded on the thread loading the spec: a capability whose `from_spec` loads one on another thread loads it unchecked.
+A policy applies to every capability in the spec, including one nested inside another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] wraps. The nested capability has to be loaded on the thread loading the spec: a capability whose `from_spec` loads one on another thread loads it unchecked. A spec passed to `agent.run(spec=...)`, `iter` or `override` is loaded without a policy, so load one you don't trust with `Agent.from_spec` instead.
 
 See [Publishing capabilities](capabilities/custom.md#publishing-capabilities) for how to make custom capabilities work with agent specs.
 
