@@ -3306,14 +3306,20 @@ class Writes(Plugin):
 ```
 
 Pax flushes any streaming text before it prints what you return, so your output
-never lands in the middle of a paragraph.
+never lands in the middle of a paragraph. Renderers run in load order and stop at
+the first non-`None` renderable; a renderer may also record lightweight display
+state for a `get_status_segments()` fragment alongside what it draws (noting that
+an earlier plugin's renderer claiming the event skips later renderers).
 
 Override `render_task(self, event: TaskProgress) -> RenderableType | None` to draw
-a delegated task's stream event in the transcript the same way. Pax consults loaded
-plugins' `render_task` hooks in load order, stops at the first non-`None` renderable,
-releases any held task start row first, and prints through the active turn's
-`StreamRenderer` (or straight to the console when idle). Return `None` to leave the
-event out.
+a delegated task's stream event in the transcript the same way. Pax skips
+`PartStartEvent`, `PartDeltaEvent`, and `PartEndEvent` (so text and thinking deltas
+never invoke task renderers), consults loaded plugins' `render_task` hooks in load
+order, stops at the first non-`None` renderable, releases any held task start row
+first, and prints through the active turn's `StreamRenderer` (or straight to the
+console when idle). Return `None` to leave the event out. Override `has_render` /
+`has_render_task` to return `False` when a setting turns rendering off so inactive
+plugins are skipped entirely.
 
 `/resume` shows the restored conversation through the same renderers. It sends
 `FunctionToolCallEvent` and `FunctionToolResultEvent` built from the saved

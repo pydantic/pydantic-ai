@@ -220,7 +220,7 @@ class Status:
         """
         shown = self.subagent() or self
         estimated = '~' if shown.context_estimated else ''
-        context = f'{estimated}{compact_tokens(shown.context_tokens)}/{compact_tokens(shown.window)}'
+        context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
         output_label = 'streamed tokens'
         if shown.output_tokens is not None:
@@ -433,7 +433,7 @@ def _join(fields: dict[FooterField, list[tuple[str, str]]], order: Sequence[Foot
     return painted
 
 
-def compact_tokens(count: int | None) -> str:
+def _compact_tokens(count: int | None) -> str:
     """Round to whole thousands or tenths of a million without trailing `.0`."""
     if count is None:
         return '?'

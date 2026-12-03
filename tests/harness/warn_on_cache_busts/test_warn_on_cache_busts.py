@@ -17,9 +17,8 @@ from __future__ import annotations
 import copy
 import pickle
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Generator
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -38,13 +37,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelResponse,
-    ModelResponseStreamEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     TextPart,
     ToolCallPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -62,6 +60,7 @@ from pydantic_ai_harness.warn_on_cache_busts import (
     CacheNotEnabledWarning,
     WarnOnCacheBusts,
 )
+from tests.harness._replay_model import ReplayModel
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -405,82 +404,6 @@ async def test_run_without_conversation_id_is_judged_alone() -> None:
         )
 
 
-@dataclass
-class _PresetStream(StreamedResponse):
-    """Stream a preset `ModelResponse` with its exact usage and model/provider identity."""
-
-    response: ModelResponse
-
-    def __post_init__(self) -> None:
-        self._usage = self.response.usage
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for index, part in enumerate(self.response.parts):
-            if isinstance(part, TextPart):
-                for event in self._parts_manager.handle_text_delta(vendor_part_id=index, content=part.content):
-                    yield event
-            else:
-                assert isinstance(part, ToolCallPart)
-                maybe = self._parts_manager.handle_tool_call_delta(
-                    vendor_part_id=index,
-                    tool_name=part.tool_name,
-                    args=part.args_as_json_str(),
-                    tool_call_id=part.tool_call_id,
-                )
-                assert maybe is not None
-                yield maybe
-
-    @property
-    def model_name(self) -> str:
-        return self.response.model_name or 'replay'
-
-    @property
-    def provider_name(self) -> str | None:
-        return self.response.provider_name
-
-    @property
-    def provider_url(self) -> str | None:
-        return self.response.provider_url
-
-    @property
-    def timestamp(self) -> datetime:
-        return self.response.timestamp
-
-
-class _ReplayModel(Model):
-    """Model replaying preset `ModelResponse`s for both request and streaming paths."""
-
-    def __init__(self, responses: list[ModelResponse], *, profile: ModelProfile | None = None) -> None:
-        super().__init__(profile=profile)
-        self._responses = list(responses)
-
-    @property
-    def model_name(self) -> str:
-        return 'replay'
-
-    @property
-    def system(self) -> str:
-        return 'test'
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        raise NotImplementedError
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncGenerator[StreamedResponse]:
-        yield _PresetStream(model_request_parameters=model_request_parameters, response=self._responses.pop(0))
-
-
 async def test_hook_on_an_unbound_instance_uses_private_marks() -> None:
     """A hook called on the instance the agent was built with, rather than a `for_run` copy, still judges."""
     monitor = WarnOnCacheBusts[None]()
@@ -510,9 +433,7 @@ async def test_hook_on_an_unbound_instance_uses_private_marks() -> None:
     async def record(ctx: RunContext[None], event: CacheBustDetectedEvent) -> None:
         events.append(event)
 
-    agent = Agent(
-        _ReplayModel(responses), deps_type=type(None), capabilities=[_UnboundForwarder(), hooks], tools=[noop]
-    )
+    agent = Agent(ReplayModel(responses), deps_type=type(None), capabilities=[_UnboundForwarder(), hooks], tools=[noop])
     with pytest.warns(CacheBustWarning, match='request 2: .* a prior request established ~8000'):
         await agent.run('hi')
     assert len(events) == 1
@@ -1128,7 +1049,7 @@ async def test_warn_false_emits_event_without_python_warnings(monkeypatch: pytes
         return 'ok'
 
     agent = Agent(
-        _ReplayModel(responses, profile=_profile(timedelta(minutes=5))),
+        ReplayModel(responses, profile=_profile(timedelta(minutes=5))),
         deps_type=type(None),
         capabilities=[WarnOnCacheBusts[None](warn=False, id='cache_monitor'), hooks],
         tools=[noop],
@@ -1178,7 +1099,7 @@ async def test_warn_false_emits_event_without_python_warnings(monkeypatch: pytes
         not_enabled_events.append(event)
 
     uncached = Agent(
-        _ReplayModel(
+        ReplayModel(
             [
                 ModelResponse(
                     parts=[TextPart('done')],
@@ -1207,6 +1128,26 @@ async def test_warn_false_emits_event_without_python_warnings(monkeypatch: pytes
             )
         ]
     )
+
+    # Non-streaming run (`request` path) also stays silent when `warn=False`.
+    non_streaming = Agent(
+        ReplayModel(
+            [
+                ModelResponse(
+                    parts=[TextPart('done')],
+                    usage=RequestUsage(input_tokens=5000),
+                    provider_name='anthropic',
+                    model_name='cached-model',
+                )
+            ],
+            profile=ModelProfile(supports_cache=True),
+        ),
+        deps_type=type(None),
+        capabilities=[WarnOnCacheBusts[None](warn=False)],
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await non_streaming.run('prompt')
 
 
 def test_cache_bust_event_serializes_and_roundtrips() -> None:

@@ -60,7 +60,6 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     SidePanel,
     TaskCatalog,
-    TaskProgress,
     TaskRenderer,
     TurnStart,
     bare_screen,
@@ -420,20 +419,8 @@ class SessionPlugins(Generic[DepsT]):
         return [loaded.plugin.render for loaded in self._loaded.values() if loaded.plugin.has_render]
 
     def task_renderers(self) -> list[TaskRenderer]:
-        """Consulted for each delegated task's stream events, in load order."""
+        """Consulted for each delegated task's non-delta stream events, in load order."""
         return [loaded.plugin.render_task for loaded in self._loaded.values() if loaded.plugin.has_render_task]
-
-    def has_task_renderers(self) -> bool:
-        """Whether any loaded plugin overrides `render_task`."""
-        return any(loaded.plugin.has_render_task for loaded in self._loaded.values())
-
-    def render_task(self, event: TaskProgress) -> RenderableType | None:
-        """Return the first non-`None` renderable from loaded plugins' `render_task` hooks, in load order."""
-        for renderer in self.task_renderers():
-            renderable = renderer(event)
-            if renderable is not None:
-                return renderable
-        return None
 
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""

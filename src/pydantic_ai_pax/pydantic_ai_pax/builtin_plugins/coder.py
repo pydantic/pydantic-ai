@@ -51,6 +51,7 @@ from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
@@ -72,7 +73,6 @@ from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.cache_notice import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -670,6 +670,14 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             raise ValueError(f'Skill {loaded.name!r} is now `user-invocable: false`. /reload updates the commands.')
         self.host.submit_prompt(skill.render(args[0] if args else ''))
         return ''
+
+    @property
+    def has_render(self) -> bool:
+        return self.settings.cache_notices
+
+    @property
+    def has_render_task(self) -> bool:
+        return self.settings.cache_notices
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (self._cache_notice_segment,) if self.settings.cache_notices else ()

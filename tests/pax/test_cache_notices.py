@@ -2,30 +2,23 @@
 
 import io
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 from pydantic import JsonValue
 from rich.console import Console, RenderableType
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, PartDeltaEvent, PartEndEvent, PartStartEvent, TextPartDelta
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
-    ModelMessage,
     ModelResponse,
-    ModelResponseStreamEvent,
     TextPart,
     ToolCallPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import DelegationStartedEvent, DelegationTask, DelegationTaskEvent, SubAgents
@@ -37,6 +30,7 @@ from pydantic_ai_pax.builtin_plugins.coder import (
     CoderSettings,
     CoderSource,
 )
+from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -57,88 +51,12 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.cache_notice import cache_footer_label, cache_notice_row, cache_notice_text
 from pydantic_ai_pax.ui.rendering.status import Status
+from tests.harness._replay_model import ReplayModel
 
 
 def _usage(*, read: int = 0, write: int = 0, input_tokens: int = 100) -> RequestUsage:
     return RequestUsage(input_tokens=input_tokens, output_tokens=10, cache_read_tokens=read, cache_write_tokens=write)
-
-
-@dataclass
-class _PresetStream(StreamedResponse):
-    """Stream one preset `ModelResponse` with exact cache usage and model/provider identity."""
-
-    response: ModelResponse
-
-    def __post_init__(self) -> None:
-        self._usage = self.response.usage
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for index, part in enumerate(self.response.parts):
-            if isinstance(part, TextPart):
-                for event in self._parts_manager.handle_text_delta(vendor_part_id=index, content=part.content):
-                    yield event
-            else:
-                assert isinstance(part, ToolCallPart)
-                maybe = self._parts_manager.handle_tool_call_delta(
-                    vendor_part_id=index,
-                    tool_name=part.tool_name,
-                    args=part.args_as_json_str(),
-                    tool_call_id=part.tool_call_id,
-                )
-                assert maybe is not None
-                yield maybe
-
-    @property
-    def model_name(self) -> str:
-        return self.response.model_name or 'claude-sonnet-4-5'
-
-    @property
-    def provider_name(self) -> str | None:
-        return self.response.provider_name
-
-    @property
-    def provider_url(self) -> str | None:
-        return self.response.provider_url
-
-    @property
-    def timestamp(self) -> datetime:
-        return self.response.timestamp
-
-
-class _ReplayModel(Model):
-    """Model replaying preset `ModelResponse`s in order across requests and sub-agents."""
-
-    def __init__(self, responses: Sequence[ModelResponse], *, profile: ModelProfile | None = None) -> None:
-        super().__init__(profile=profile)
-        self._responses = list(responses)
-
-    @property
-    def model_name(self) -> str:
-        return 'claude-sonnet-4-5'
-
-    @property
-    def system(self) -> str:
-        return 'anthropic'
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        raise NotImplementedError
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncGenerator[StreamedResponse]:
-        yield _PresetStream(model_request_parameters=model_request_parameters, response=self._responses.pop(0))
 
 
 def _coder_capabilities(**settings: JsonValue) -> list[AbstractCapability[None]]:
@@ -147,7 +65,7 @@ def _coder_capabilities(**settings: JsonValue) -> list[AbstractCapability[None]]
         console=Console(file=io.StringIO()),
         settings={'repo_context': False, 'skill_folders': [], **settings},
     )
-    return cast(list[AbstractCapability[None]], list(CoderPlugin[None].from_host(host).get_capabilities()))
+    return [cap for cap in CoderPlugin[None].from_host(host).get_capabilities() if not callable(cap)]
 
 
 def _response(
@@ -197,7 +115,12 @@ async def _shell(
     )
     output = io.StringIO()
     console = Console(file=output, force_terminal=False, width=200)
-    model = _ReplayModel(responses, profile=ModelProfile(default_cache_retention=timedelta(minutes=5)))
+    model = ReplayModel(
+        responses,
+        profile=ModelProfile(default_cache_retention=timedelta(minutes=5)),
+        model_name='claude-sonnet-4-5',
+        system='anthropic',
+    )
     shell = create_shell(
         create_stock_agent(model),
         deps=None,
@@ -232,25 +155,25 @@ def test_cache_notice_formatting_and_sanitization() -> None:
     )
     assert cache_footer_label(miss) == 'cache miss 0/166k'
     assert cache_footer_label(miss, subagent=True) == 'sub-agent cache miss 0/166k'
-    assert cache_notice_text(miss) == (
+    assert cache_notice_row(miss).plain == (
         'Prompt cache: request 2 reused 0 of ~166,000 previously cached tokens (anthropic/claude-sonnet-4-5).'
     )
 
     drop = CacheBustDetectedEvent(
         step=1,
         reason='unknown',
-        established_tokens=166_000,
+        established_tokens=1_500_000,
         cache_read_tokens=41_000,
-        missed_tokens=125_000,
+        missed_tokens=1_459_000,
         earlier_run=True,
         idle_seconds=30.0,
         provider_name=None,
         model_name=None,
     )
-    assert cache_footer_label(drop) == 'cache drop 41k/166k'
-    assert cache_footer_label(drop, subagent=True) == 'sub-agent cache drop 41k/166k'
-    assert cache_notice_text(drop, subagent='Explore [12345678]') == (
-        'Prompt cache (Explore [12345678]): request 1 reused 41,000 of ~166,000 tokens cached in an earlier turn.'
+    assert cache_footer_label(drop) == 'cache drop 41k/1.5m'
+    assert cache_footer_label(drop, subagent=True) == 'sub-agent cache drop 41k/1.5m'
+    assert cache_notice_row(drop, subagent='Explore [12345678]').plain == (
+        'Prompt cache (Explore [12345678]): request 1 reused 41,000 of ~1,500,000 tokens cached in an earlier turn.'
     )
 
     dirty = CacheBustDetectedEvent(
@@ -361,6 +284,8 @@ async def test_coder_plugin_owns_cache_notice_lifecycle_and_respects_opt_out() -
     disabled = CoderPlugin[None].from_host(
         PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={'cache_notices': False})
     )
+    assert disabled.has_render is False
+    assert disabled.has_render_task is False
     assert disabled.get_status_segments() == ()
     assert disabled.render(bust) is None
     assert disabled.render_task(TaskProgress(task=task, event=bust)) is None
@@ -559,7 +484,7 @@ async def test_background_subagent_render_task_prints_and_releases_held_start_ro
     console = Console(file=output, force_terminal=False, width=200)
     coder = CoderPlugin[None].from_host(PluginHost[None](name='coder', console=console, settings={}))
     (segment,) = coder.get_status_segments()
-    tasks = Tasks(console=console, conversation_id=lambda: 'conv-1', render_task=coder.render_task)
+    tasks = Tasks(console=console, conversation_id=lambda: 'conv-1', task_renderers=lambda: (coder.render_task,))
     record = DelegationTask(
         id='abcd1234efgh',
         conversation_id='conv-1',
@@ -602,8 +527,10 @@ async def test_background_subagent_render_task_prints_and_releases_held_start_ro
     )
 
 
-async def test_plugin_loader_render_task_consults_plugins_in_load_order(tmp_path: Path) -> None:
-    """`Plugin.render_task` counts as a renderer in `LoadedPlugin.summary` and returns the first non-None match."""
+async def test_task_renderers_skip_part_deltas_and_emit_on_held_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`Tasks` skips `task_renderers` on part deltas, consults renderers in order, and emits on held start rows."""
 
     class Silent(Plugin[NoSettings, None]):
         def render_task(self, event: TaskProgress) -> RenderableType | None:
@@ -611,11 +538,17 @@ async def test_plugin_loader_render_task_consults_plugins_in_load_order(tmp_path
             return None
 
     class Label(Plugin[NoSettings, None]):
+        def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+            super().__init__(host, settings)
+            self.seen: list[object] = []
+
         def render_task(self, event: TaskProgress) -> RenderableType | None:
+            self.seen.append(event.event)
             return f'task:{event.task.agent}'
 
     host = PluginHost[None](name='label', console=Console(file=io.StringIO()), settings={})
-    loaded = collect(Label.from_host(host))
+    label_plugin = Label.from_host(host)
+    loaded = collect(label_plugin)
     assert loaded.plugin.has_render_task is True
     assert loaded.summary() == '1 renderer'
 
@@ -636,8 +569,7 @@ async def test_plugin_loader_render_task_consults_plugins_in_load_order(tmp_path
         activity='working',
         usage=RunUsage(),
     )
-    progress = TaskProgress(task=task, event=None)
-    assert base.render_task(progress) is None
+    assert base.render_task(TaskProgress(task=task, event=None)) is None
 
     store = SettingsStore(tmp_path / 'plugins.db')
     loader: PluginLoader[None] = PluginLoader(
@@ -646,11 +578,63 @@ async def test_plugin_loader_render_task_consults_plugins_in_load_order(tmp_path
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
     )
-    assert loader.has_task_renderers() is False
-    assert loader.render_task(progress) is None
+    assert loader.task_renderers() == []
     loader._loaded['a'] = collect(Silent.from_host(host))  # pyright: ignore[reportPrivateUsage]
     loader._loaded['b'] = loaded  # pyright: ignore[reportPrivateUsage]
-    assert loader.has_task_renderers() is True
-    assert loader.render_task(progress) == 'task:Explore'
+    assert len(loader.task_renderers()) == 2
+
+    output = io.StringIO()
+    tasks = Tasks(
+        console=Console(file=output, force_terminal=False, width=200),
+        conversation_id=lambda: 'conv-1',
+        task_renderers=loader.task_renderers,
+    )
+    record = DelegationTask(
+        id='abcd1234efgh',
+        conversation_id='conv-1',
+        agent_name='Explore',
+        prompt='scan files',
+        status='running',
+        started_at=1.0,
+    )
+
+    # Text/part streaming deltas must never build `TaskInfo` or call `render_task`.
+    info_calls = 0
+    real_info = tasks.info
+
+    def tracked_info(rec: DelegationTask) -> TaskInfo:
+        nonlocal info_calls
+        info_calls += 1
+        return real_info(rec)
+
+    monkeypatch.setattr(tasks, 'info', tracked_info)
+    for delta_event in (
+        PartStartEvent(index=0, part=TextPart('hi')),
+        PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=' there')),
+        PartEndEvent(index=0, part=TextPart('hi there')),
+    ):
+        await tasks.deliver(DelegationTaskEvent(task=record, event=delta_event))
+    assert info_calls == 0
+    assert label_plugin.seen == []
+    assert output.getvalue() == ''
+
+    # A plugin `render_task` renderable for `DelegationStartedEvent` still emits while `show_task_models()` holds the start row.
+    started = DelegationStartedEvent(
+        agent_name='Explore',
+        task='scan files',
+        truncated=False,
+        model=None,
+        task_id=record.id,
+        inherits_tools=False,
+    )
+    await tasks.deliver(DelegationTaskEvent(task=record, event=started))
+    assert info_calls == 1
+    assert label_plugin.seen == [started]
+    assert output.getvalue().strip() == 'task:Explore'
+
+    # When no renderer returns a value, nothing prints.
     loader._loaded.pop('b')  # pyright: ignore[reportPrivateUsage]
-    assert loader.render_task(progress) is None
+    output.seek(0)
+    output.truncate()
+    await tasks.deliver(DelegationTaskEvent(task=record, event=started))
+    assert output.getvalue() == ''
