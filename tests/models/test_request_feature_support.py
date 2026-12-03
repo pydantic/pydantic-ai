@@ -33,7 +33,7 @@ from typing import Literal
 
 import pytest
 
-from pydantic_ai.exceptions import ModelFeature, ModelFeatureUnsupportedError, UserError
+from pydantic_ai.exceptions import ModelFeature, ModelFeatureUnsupportedError
 from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
@@ -277,12 +277,16 @@ async def test_request_features_match_the_profile(case: Case, allow_model_reques
 
 
 def _is_refusal(feature_id: str, error: BaseException | None) -> bool:
-    """Whether `error` is a deliberate refusal rather than a crash: `ModelFeatureUnsupportedError` naming the feature
-    for one in `MODEL_FEATURES`; for any other, a `UserError` or the `NotImplementedError` adapters raise for content
-    they can't map. A `KeyError`, `TypeError` or `ValueError` is a crash, even where the profile says to refuse."""
+    """Whether `error` is a deliberate refusal rather than a crash.
+
+    For a feature in `MODEL_FEATURES` that's `ModelFeatureUnsupportedError` naming the feature. For any other it's a
+    `RuntimeError`: `UserError`, the `NotImplementedError` OpenAI and Anthropic raise for content they can't map, and the
+    bare `RuntimeError` Cohere and HuggingFace raise. A `KeyError`, `TypeError`, `ValueError` or `AttributeError` is a
+    crash, even where the profile says to refuse.
+    """
     if (model_feature := MODEL_FEATURES.get(feature_id)) is not None:
         return isinstance(error, ModelFeatureUnsupportedError) and error.feature == model_feature
-    return isinstance(error, (UserError, NotImplementedError))
+    return isinstance(error, RuntimeError)
 
 
 def test_exceptions_name_known_cases_and_features():

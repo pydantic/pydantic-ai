@@ -9947,6 +9947,7 @@ async def test_bedrock_sends_citations_only_to_models_that_cite(
     with_citations = (await probe({'citations': True}, DOCUMENT_REQUEST)).payload
 
     assert baseline is not None
+    assert with_citations is not None, f'{model_name} sent no request with citations'
     assert (with_citations != baseline) is cites
 
 
