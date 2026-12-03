@@ -322,15 +322,18 @@ def returns(messages: list[ModelMessage]) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    'prune',
+    ('prune', 'strategy'),
     [
-        lambda: ClearToolResults(max_messages=3, keep_pairs=1),
-        lambda: DeduplicateFileReads(file_key=file_key),
+        pytest.param(
+            lambda: ClearToolResults(max_messages=3, keep_pairs=1), 'clear_tool_results', id='clear_tool_results'
+        ),
+        pytest.param(
+            lambda: DeduplicateFileReads(file_key=file_key), 'deduplicate_file_reads', id='deduplicate_file_reads'
+        ),
     ],
-    ids=['clear_tool_results', 'deduplicate_file_reads'],
 )
 async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
-    prune: Callable[[], ClearToolResults[None] | DeduplicateFileReads[None]],
+    prune: Callable[[], ClearToolResults[None] | DeduplicateFileReads[None]], strategy: str
 ) -> None:
     recorder = Recorder(cancel=1)
     with traced() as spans:
@@ -342,10 +345,7 @@ async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
 
     assert recorder.kinds == ['compaction_start', 'compaction_start']
     [span] = compact_spans(spans)
-    assert span.attributes is not None and span.attributes['compaction.strategy'] in {
-        'clear_tool_results',
-        'deduplicate_file_reads',
-    }
+    assert span.attributes is not None and span.attributes['compaction.strategy'] == strategy
     assert returns(second.all_messages()) != returns(tool_history())
 
 
