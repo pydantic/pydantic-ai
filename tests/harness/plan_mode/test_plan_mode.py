@@ -1,0 +1,689 @@
+"""Tests for `PlanMode`."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    Instrumentation,
+    LocalWorkspace,
+    PrefixTools,
+)
+from pydantic_ai.messages import (
+    InstructionDeltaPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import DEFAULT_PLAN_MODE_INSTRUCTIONS, FileSystem, Permissions, PlanMode, Planning
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, approval_ask
+from pydantic_ai_harness.plan_mode import (
+    EXIT_PLAN_MODE_KIND,
+    EXIT_PLAN_MODE_TOOL_NAME,
+    ExitPlanModeCallPart,
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    ask_plan_approval,
+    is_plan_mode_active,
+    plan_approval_ask,
+    plan_approval_requests,
+    plan_denial_message,
+)
+from pydantic_ai_harness.plan_mode._capability import _PlanModeGuard  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.planning import InMemoryPlanStore
+from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
+
+pytestmark = pytest.mark.anyio
+
+
+def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
+    """Issue each `(tool_name, args)` in turn, one per model request, then return `'done'`."""
+    queue = list(calls)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        if queue:
+            name, args = queue.pop(0)
+            return ModelResponse(parts=[ToolCallPart(name, dict(args))])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond)
+
+
+def _returns(messages: Sequence[ModelMessage]) -> list[ToolReturnPart]:
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+def _shell_tool(ran: list[str]) -> Tool[None]:
+    def run_cmd(command: str) -> str:
+        ran.append(command)
+        return f'ran: {command}'
+
+    return Tool(run_cmd, name='shell', metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+
+
+async def test_active_plan_mode_denies_writes_commands_and_writable_delegates(tmp_path: Path) -> None:
+    (tmp_path / 'hello.txt').write_text('hello')
+    ran_commands: list[str] = []
+    delegated: list[str] = []
+
+    def echo_agent(name: str) -> Agent[None, str]:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            delegated.append(name)
+            return ModelResponse(parts=[TextPart(f'from {name}')])
+
+        return Agent(FunctionModel(respond), name=name, description=f'{name} helper')
+
+    sub_agents = SubAgents[None](
+        agents=[
+            SubAgent(echo_agent('reader'), read_only=True),
+            SubAgent(echo_agent('writer'), read_only=False),
+        ],
+        include_self=True,
+        agent_folders=None,
+    )
+    agent = Agent(
+        _calls(
+            ('read_file', {'path': 'hello.txt'}),
+            ('write_file', {'path': 'out.txt', 'content': 'nope'}),
+            ('edit_file', {'path': 'hello.txt', 'old_text': 'hello', 'new_text': 'bye'}),
+            ('create_directory', {'path': 'subdir'}),
+            ('shell', {'command': 'echo hi'}),
+            ('delegate_task', {'agent_name': 'reader', 'task': 'inspect'}),
+            ('delegate_task', {'agent_name': 'writer', 'task': 'mutate'}),
+            ('delegate_task', {'agent_name': 'self', 'task': 'mutate'}),
+            ('write_plan', {'items': [{'id': '1', 'content': 'Implement feature'}]}),
+        ),
+        deps_type=type(None),
+        tools=[_shell_tool(ran_commands)],
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), sub_agents, PlanMode()],
+    )
+
+    result = await agent.run('plan this')
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == [
+        'success',  # read_file
+        'denied',  # write_file
+        'denied',  # edit_file
+        'denied',  # create_directory
+        'denied',  # shell
+        'success',  # delegate_task(reader)
+        'denied',  # delegate_task(writer)
+        'denied',  # delegate_task(self)
+        'success',  # write_plan
+    ]
+    assert 'hello' in str(returns[0].content)
+    assert 'file writes are disabled' in str(returns[1].content)
+    assert 'shell commands are disabled' in str(returns[4].content)
+    assert 'from reader' in str(returns[5].content)
+    assert 'not read-only' in str(returns[6].content)
+    assert 'not read-only' in str(returns[7].content)
+    assert not (tmp_path / 'out.txt').exists()
+    assert not (tmp_path / 'subdir').exists()
+    assert (tmp_path / 'hello.txt').read_text() == 'hello'
+    assert ran_commands == []
+    assert delegated == ['reader']
+
+
+async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -> None:
+    active = False
+
+    def helper(name: str) -> Agent[object, str]:
+        return Agent(TestModel(custom_output_text=f'{name} ok'), deps_type=object, name=name, description=name)
+
+    ro_agent = SubAgent[object](helper('Explore'), read_only=True)
+    rw_agent = SubAgent[object](helper('Worker'), read_only=False)
+    tasks = DelegationTasks(agents={'Explore': ro_agent, 'Worker': rw_agent}, aliases={'search': 'Explore'})
+
+    worker_task_id: list[str] = []
+    explore_task_id: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        nonlocal active
+        returns = _returns(messages)
+        if len(returns) == 0:
+            # First run Worker while plan mode is off so a resumable writable task exists.
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'Worker', 'task': 'seed'})])
+        if len(returns) == 1:
+            # Extract Worker task id, then turn plan mode on and delegate to aliased read-only Explore.
+            worker_task_id.append(next(iter(tasks.records)))
+            active = True
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'search', 'task': 'explore'})])
+        if len(returns) == 2:
+            explore_id = next(tid for tid in tasks.records if tid != worker_task_id[0])
+            explore_task_id.append(explore_id)
+            return ModelResponse(parts=[ToolCallPart('list_tasks', {})])
+        if len(returns) == 3:
+            return ModelResponse(
+                parts=[ToolCallPart('message_task', {'task_id': explore_task_id[0], 'message': 'more details'})]
+            )
+        if len(returns) == 4:
+            return ModelResponse(
+                parts=[ToolCallPart('message_task', {'task_id': worker_task_id[0], 'message': 'keep editing'})]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            SubAgents(agents=[rw_agent], task_control=TaskControl(auto_background_after=None), agent_folders=None),
+            PlanMode(active=lambda _ctx: active, planning=False),
+        ],
+    )
+    async with tasks.opened():
+        with tasks.bind():
+            result = await agent.run('go')
+
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'success', 'success', 'success', 'denied']
+    assert any(record.agent_name == 'Explore' for record in tasks.records.values())
+    assert 'not read-only' in str(returns[4].content)
+
+
+async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path: Path) -> None:
+    seen_instructions: list[str | None] = []
+    ran_commands: list[str] = []
+
+    calls = [
+        ToolCallPart('write_file', {'path': 'a.txt', 'content': 'ok'}),
+        ToolCallPart('shell', {'command': 'echo ok'}),
+        ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'unused'}),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_instructions.append(info.instructions)
+        if calls:
+            return ModelResponse(parts=[calls.pop(0)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        tools=[_shell_tool(ran_commands)],
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(False, planning=False)],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'success', 'success']
+    assert 'already off' in str(returns[2].content)
+    assert (tmp_path / 'a.txt').read_text() == 'ok'
+    assert ran_commands == ['echo ok']
+    assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (text or '') for text in seen_instructions)
+
+
+async def test_exit_plan_mode_pauses_without_handler_and_resumes_in_same_flow(tmp_path: Path) -> None:
+    def other_tool() -> str:  # pragma: no cover
+        return 'other'
+
+    agent = Agent[None, str | DeferredToolRequests](
+        _calls(
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': '  1. Edit file  '}),
+            ('write_file', {'path': 'result.txt', 'content': 'written'}),
+        ),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        tools=[Tool(other_tool, requires_approval=True)],
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False)],
+    )
+    paused = await agent.run('plan then write')
+    assert isinstance(paused.output, DeferredToolRequests)
+    requests = plan_approval_requests(paused.output)
+    assert len(requests) == 1
+    assert isinstance(requests[0].call, ExitPlanModeCallPart)
+    assert requests[0].summary == '1. Edit file'
+
+    # Unrelated approvals are ignored by `plan_approval_requests`.
+    unrelated = DeferredToolRequests(approvals=[ToolCallPart('other_tool', {}, tool_call_id='other-1')])
+    assert plan_approval_requests(unrelated) == []
+
+    # Resuming with approval turns plan mode off and lets the write succeed.
+    resumed = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={requests[0].call.tool_call_id: ToolApproved()}),
+    )
+    assert resumed.output == 'done'
+    assert (tmp_path / 'result.txt').read_text() == 'written'
+
+
+async def test_in_run_approval_and_revision_feedback(tmp_path: Path) -> None:
+    ran_commands: list[str] = []
+    seen_requests: list[PlanApprovalRequest] = []
+    decisions = iter(
+        [
+            PlanApprovalDecision(approved=False),
+            PlanApprovalDecision(approved=False, feedback='Also cover error handling.'),
+            PlanApprovalDecision(approved=True),
+        ]
+    )
+
+    async def approver(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        seen_requests.append(request)
+        return next(decisions)
+
+    agent = Agent(
+        _calls(
+            ('write_file', {'path': 'a.txt', 'content': 'early'}),
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'v1'}),
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'v2'}),
+            ('write_file', {'path': 'a.txt', 'content': 'still planning'}),
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'v3 with error handling'}),
+            ('write_file', {'path': 'a.txt', 'content': 'approved'}),
+            ('shell', {'command': 'pytest'}),
+        ),
+        deps_type=type(None),
+        tools=[_shell_tool(ran_commands)],
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            PlanMode(planning=False),
+            HandleDeferredToolCalls(plan_approval_ask(approver)),
+        ],
+    )
+    result = await agent.run('implement')
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == [
+        'denied',  # early write
+        'denied',  # v1 declined without feedback
+        'denied',  # v2 declined with feedback
+        'denied',  # still planning write
+        'success',  # v3 approved
+        'success',  # approved write
+        'success',  # approved shell
+    ]
+    assert returns[1].content == plan_denial_message(seen_requests[0])
+    assert 'Also cover error handling.' in str(returns[2].content)
+    assert 'Plan approved' in str(returns[4].content)
+    assert (tmp_path / 'a.txt').read_text() == 'approved'
+    assert ran_commands == ['pytest']
+    assert [req.summary for req in seen_requests] == ['v1', 'v2', 'v3 with error handling']
+
+
+async def test_plan_approval_ask_leaves_other_approvals_to_next_handler() -> None:
+    handled: list[str] = []
+
+    def gated() -> str:
+        return 'ran'
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:  # pragma: no cover
+        raise AssertionError(f'unexpected plan request: {request}')
+
+    async def approve_other(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        del ctx
+        handled.extend(call.tool_name for call in requests.approvals)
+        return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+
+    agent = Agent(
+        _calls(('gated', {})),
+        deps_type=type(None),
+        tools=[Tool(gated, requires_approval=True)],
+        capabilities=[
+            PlanMode(planning=False),
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+            HandleDeferredToolCalls(approve_other),
+        ],
+    )
+    result = await agent.run('go')
+    assert result.output == 'done'
+    assert handled == ['gated']
+
+
+async def test_write_plan_runs_before_exit_plan_mode_in_same_response(tmp_path: Path) -> None:
+    store = InMemoryPlanStore()
+    items_at_approval: list[int] = []
+
+    async def approver(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        items_at_approval.append(len(await store.get_items()))
+        return PlanApprovalDecision(approved=True)
+
+    responded = False
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        nonlocal responded
+        if not responded:
+            responded = True
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('write_plan', {'items': [{'id': '1', 'content': 'Step 1'}]}),
+                    ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'Step 1'}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            PlanMode(planning=Planning(store=store)),
+            HandleDeferredToolCalls(plan_approval_ask(approver)),
+        ],
+    )
+    result = await agent.run('plan')
+    assert result.output == 'done'
+    assert items_at_approval == [1]
+
+
+async def test_planning_merges_with_existing_planning_store(tmp_path: Path) -> None:
+    store = InMemoryPlanStore()
+    agent = Agent(
+        _calls(('write_plan', {'items': [{'id': 's1', 'content': 'Keep store'}]})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Planning(store=store), PlanMode()],
+    )
+    await agent.run('plan')
+    items = await store.get_items()
+    assert [item.content for item in items] == ['Keep store']
+
+
+async def test_on_approve_sync_async_observer_and_reenter_mid_run(tmp_path: Path) -> None:
+    # 1. Async stateful callback clears `active`, and toggling back on mid-run re-engages plan mode.
+    state = {'active': True}
+    events: list[str] = []
+
+    async def on_approve_async(ctx: RunContext[None]) -> None:
+        events.append(f'approved:{ctx.run_id is not None}')
+        state['active'] = False
+
+    async def always_approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    step = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'})])
+        if step == 2:
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'a.txt', 'content': 'ok'})])
+        if step == 3:
+            # User toggles plan mode back on mid-run!
+            state['active'] = True
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'b.txt', 'content': 'blocked'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            PlanMode(active=lambda _ctx: state['active'], planning=False, on_approve=on_approve_async),
+            HandleDeferredToolCalls(plan_approval_ask(always_approve)),
+        ],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'success', 'denied']
+    assert events == ['approved:True']
+    assert (tmp_path / 'a.txt').read_text() == 'ok'
+    assert not (tmp_path / 'b.txt').exists()
+
+    # 2. Sync observer callback that leaves `active` unchanged still lets PlanMode exit for the rest of the run.
+    observed: list[str] = []
+    observer_agent = Agent(
+        _calls(
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}),
+            ('write_file', {'path': 'c.txt', 'content': 'allowed'}),
+        ),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            PlanMode(active=lambda _ctx: True, planning=False, on_approve=lambda _ctx: observed.append('seen')),
+            HandleDeferredToolCalls(plan_approval_ask(always_approve)),
+        ],
+    )
+    result2 = await observer_agent.run('go')
+    assert [part.outcome for part in _returns(result2.all_messages())] == ['success', 'success']
+    assert observed == ['seen']
+    assert (tmp_path / 'c.txt').read_text() == 'allowed'
+
+
+@pytest.mark.parametrize('plan_first', [True, False])
+async def test_plan_mode_wraps_permissions_then_hands_off_on_approval(tmp_path: Path, plan_first: bool) -> None:
+    permission_prompts: list[str] = []
+    ran_commands: list[str] = []
+
+    async def approve_permission(request: PermissionRequest) -> PermissionDecision:
+        permission_prompts.append(request.subject)
+        return PermissionDecision(approved=True)
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    plan_cap = PlanMode[None](planning=False)
+    perm_cap = Permissions[None]('read-only')
+    ordered = [plan_cap, perm_cap] if plan_first else [perm_cap, plan_cap]
+
+    agent = Agent(
+        _calls(
+            ('write_file', {'path': 'a.txt', 'content': 'blocked-by-plan'}),
+            ('shell', {'command': 'echo blocked-by-plan'}),
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'ready'}),
+            ('write_file', {'path': 'a.txt', 'content': 'asks-permissions'}),
+        ),
+        deps_type=type(None),
+        tools=[_shell_tool(ran_commands)],
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            *ordered,
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+            HandleDeferredToolCalls(approval_ask(approve_permission)),
+        ],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['denied', 'denied', 'success', 'success']
+    # While in plan mode, writes/commands were denied before `Permissions` ever prompted;
+    # after approval, `Permissions('read-only')` prompted for `a.txt`.
+    assert permission_prompts == ['a.txt']
+    assert (tmp_path / 'a.txt').read_text() == 'asks-permissions'
+    assert ran_commands == []
+
+
+async def test_prefix_tools_composition_and_is_plan_mode_active(tmp_path: Path) -> None:
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    writer = Agent(TestModel(custom_output_text='w'), name='writer', description='writer')
+    prefixed_plan = PrefixTools(PlanMode[None](planning=False), prefix='pm')
+    agent = Agent(
+        _calls(
+            ('fs_write_file', {'path': 'a.txt', 'content': 'no'}),
+            ('sub_delegate_task', {'agent_name': 'writer', 'task': 'no'}),
+            (f'pm_{EXIT_PLAN_MODE_TOOL_NAME}', {'summary': 'plan'}),
+            ('fs_write_file', {'path': 'a.txt', 'content': 'yes'}),
+        ),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            PrefixTools(FileSystem(), prefix='fs'),
+            PrefixTools(SubAgents(agents=[SubAgent(writer)], agent_folders=None), prefix='sub'),
+            prefixed_plan,
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+        ],
+    )
+    result = await agent.run('go')
+    assert [part.outcome for part in _returns(result.all_messages())] == ['denied', 'denied', 'success', 'success']
+    assert (tmp_path / 'a.txt').read_text() == 'yes'
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    assert is_plan_mode_active([prefixed_plan], ctx) is True
+    assert is_plan_mode_active([PrefixTools(PlanMode[None](False, planning=False), prefix='pm')], ctx) is False
+
+
+async def test_instructions_append_and_withdraw_without_rewriting_history(tmp_path: Path) -> None:
+    active = False
+    recorded_instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        recorded_instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), PlanMode(active=lambda _ctx: active, planning=False)],
+    )
+
+    r1 = await agent.run('turn 1')
+    active = True
+    r2 = await agent.run('turn 2', message_history=r1.all_messages())
+    active = False
+    r3 = await agent.run('turn 3', message_history=r2.all_messages())
+
+    # Static system instructions stay constant across all turns; changes append as `InstructionDeltaPart`.
+    assert recorded_instructions == [None, None, None]
+    deltas = [
+        part
+        for message in r3.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode:mode'
+    ]
+    assert len(deltas) == 2
+    assert deltas[0].content == DEFAULT_PLAN_MODE_INSTRUCTIONS
+    assert deltas[1].content is None
+
+
+async def test_durable_replay_reads_approval_marker_from_history(tmp_path: Path) -> None:
+    guard = _PlanModeGuard[None](True)
+    approved_msg = ModelRequest(
+        parts=[
+            ToolReturnPart(
+                tool_name=EXIT_PLAN_MODE_TOOL_NAME,
+                content='Plan approved.',
+                tool_call_id='c1',
+                tool_kind=EXIT_PLAN_MODE_KIND.id,
+                metadata={'plan_mode_approved': {'run_id': 'run-1'}},
+            ),
+            # Unrelated/invalid metadata on same kind is ignored cleanly.
+            ToolReturnPart(
+                tool_name=EXIT_PLAN_MODE_TOOL_NAME,
+                content='Other',
+                tool_call_id='c2',
+                tool_kind=EXIT_PLAN_MODE_KIND.id,
+                metadata={'unrelated': True},
+            ),
+        ]
+    )
+    same_run = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='run-1', messages=[approved_msg])
+    other_run = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), run_id='run-2', messages=[approved_msg]
+    )
+    assert guard.is_active(same_run) is False
+    assert guard.is_active(other_run) is True
+
+
+async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(tracer_provider=provider)
+
+    writer = Agent(TestModel(custom_output_text='w'), name='writer', description='writer')
+    ran_commands: list[str] = []
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    agent = Agent(
+        _calls(
+            ('write_file', {'path': 'a.txt', 'content': 'no'}),
+            ('shell', {'command': 'echo no'}),
+            ('delegate_task', {'agent_name': 'writer', 'task': 'no'}),
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}),
+        ),
+        deps_type=type(None),
+        tools=[_shell_tool(ran_commands)],
+        capabilities=[
+            Instrumentation(settings),
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            SubAgents(agents=[SubAgent(writer)], agent_folders=None),
+            PlanMode(planning=False),
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+        ],
+    )
+    await agent.run('go')
+
+    attrs = [
+        {key: value for key, value in (span.attributes or {}).items() if key.startswith('plan_mode.')}
+        for span in exporter.get_finished_spans()
+    ]
+    recorded = [item for item in attrs if item]
+    assert recorded == [
+        {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
+        {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
+        {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
+        {'plan_mode.active': True, 'plan_mode.decision': 'ask', 'plan_mode.action': 'exit'},
+        {'plan_mode.active': True, 'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
+    ]
+
+
+async def test_plan_mode_spec_round_trip() -> None:
+    loaded = PlanMode.from_spec(False, planning=False, instructions='Custom', id='custom_plan')
+    assert isinstance(loaded, PlanMode)
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'PlanMode': {'active': True, 'planning': False}}]},
+        custom_capability_types=[PlanMode],
+    )
+    assert isinstance(agent, Agent)
+    # Direct helper checks for coverage of `ask_plan_approval` returning `None`.
+    assert await ask_plan_approval(DeferredToolRequests(), lambda _req: _unreachable()) is None
+
+
+async def _unreachable() -> PlanApprovalDecision:  # pragma: no cover
+    raise AssertionError('should not be called')
+
+
+def test_plan_mode_lazy_root_exports() -> None:
+    import pydantic_ai_harness
+
+    assert pydantic_ai_harness.PlanMode is PlanMode
+    assert pydantic_ai_harness.DEFAULT_PLAN_MODE_INSTRUCTIONS == DEFAULT_PLAN_MODE_INSTRUCTIONS
+    assert _PlanModeGuard.get_serialization_name() is None
+    # Verify non-callable `active` default and `PlanMode(id=...)` pass-through.
+    cap = PlanMode[None](planning=False, id='custom')
+    leaves: list[AbstractCapability[None]] = []
+    cap.apply(leaves.append)
+    assert any(isinstance(leaf, _PlanModeGuard) and leaf.id == 'custom' for leaf in leaves)
+    _check: Callable[[PlanApprovalRequest], object] = lambda req: req  # noqa: E731
+    assert callable(_check)

@@ -16,6 +16,7 @@ independently run sessions), `DynamicWorkflow` (the model scripts sub-agent call
 | Fan-out, chaining, voting, or retry loops over sub-agents, where intermediate results should not enter the parent context | `DynamicWorkflow` |
 | A second opinion from another (often stronger) model, not a task hand-off | `Advisor` |
 | Keep a checklist across a long run, or hand a plan from a planner run to an executor run | `Planning` |
+| Explore and plan read-only until a person approves `exit_plan_mode`, then continue implementing in the same run | `PlanMode` |
 | A slow tool should not block the agent | `BackgroundTools` |
 
 Start with `SubAgents` when unsure; its sub-agents move to a `DynamicWorkflow` catalog unchanged.
@@ -99,6 +100,37 @@ Gotchas:
   `PlanDeletedEvent` from `pydantic_ai_harness.planning`, via `@agent.on_event(...)`. Only mutations
   made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
+
+## PlanMode
+
+Read-only planning mode bundling `Planning` with an in-run approval gate (`exit_plan_mode`). While active,
+denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`), shell-declared commands, and
+non-`read_only` `SubAgents` delegations, and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only
+`InstructionPart` (`on_change='append'`).
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
+from pydantic_ai_harness import FileSystem, PlanMode, Shell
+from pydantic_ai_harness.plan_mode import PlanApprovalDecision, plan_approval_ask
+
+agent = Agent(
+    'test',
+    capabilities=[
+        LocalWorkspace('.'),
+        FileSystem(),
+        Shell(),
+        PlanMode(),
+        HandleDeferredToolCalls(plan_approval_ask(lambda req: PlanApprovalDecision(approved=True))),
+    ],
+)
+```
+
+Key parameters: `active=True` (`bool | Callable[[RunContext], bool]`), `planning=True` (`bool | Planning`),
+`instructions=DEFAULT_PLAN_MODE_INSTRUCTIONS`, `on_approve=None` (sync or async callback), `id='plan_mode'`.
+Approving `exit_plan_mode` turns plan mode off and continues the same run under normal `Permissions`;
+declining keeps plan mode active and sends `feedback` to the model. On durable engines without external events
+(DBOS, Temporal), pass `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approver))`.
 
 ## SubAgents
 

@@ -41,6 +41,7 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     Hooks,
     ValidatedToolArgs,
+    WrapperCapability,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
@@ -58,6 +59,8 @@ from pydantic_ai_harness.code_mode import (
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.plan_mode import EXIT_PLAN_MODE_KIND, is_plan_mode_active
+from pydantic_ai_harness.plan_mode._capability import _PlanModeGuard  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_pax.clai_docs import ClaiDocs
@@ -349,10 +352,14 @@ def _permitted(
     mode: _MountMode | None,
     permissions: _RunPermissions[AgentDepsT],
     ctx: RunContext[AgentDepsT],
+    *,
+    plan_modes: Sequence[AbstractCapability[AgentDepsT]] = (),
 ) -> _MountMode | None:
-    """`mode`, read-only while any of `permissions` is in `read-only` mode, whose file writes ask first."""
+    """`mode`, read-only while any `Permissions` is in `read-only` mode or any `PlanMode` is active."""
     bound = (permissions,) if isinstance(permissions, Permissions) else permissions or ()
-    if mode == 'read-write' and any(permission.mode_for(ctx) == 'read-only' for permission in bound):
+    if mode == 'read-write' and (
+        any(permission.mode_for(ctx) == 'read-only' for permission in bound) or is_plan_mode_active(plan_modes, ctx)
+    ):
         return 'read-only'
     return mode
 
@@ -364,11 +371,15 @@ class _MountWorkspace(WrapperToolset[AgentDepsT]):
     mode: _MountMode | None = None
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`: in `read-only` mode `pathlib` must not write what the file tools would ask about."""
+    plan_modes: Sequence[AbstractCapability[AgentDepsT]] = ()
+    """The run's `PlanMode` guards: while active, `pathlib` must not write what plan mode denies."""
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         code_mode = self.wrapped
         assert isinstance(code_mode, CodeModeToolset)
-        mount = await _workspace_mount(ctx.workspace, _permitted(self.mode, self.permissions, ctx))
+        mount = await _workspace_mount(
+            ctx.workspace, _permitted(self.mode, self.permissions, ctx, plan_modes=self.plan_modes)
+        )
         return await replace(code_mode, mount=mount).for_run(ctx)
 
 
@@ -383,17 +394,21 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
     mount_mode: _MountMode | None = None
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`, one or several; any of them in `read-only` mode mounts the directory read-only for that run."""
+    plan_modes: Sequence[AbstractCapability[AgentDepsT]] = ()
+    """The run's `PlanMode` guards; any active guard mounts the directory read-only for that run."""
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """`CodeMode`'s toolset, mounted per run by `_MountWorkspace`."""
         code_mode = super().get_wrapper_toolset(toolset)
         assert code_mode is not None
-        return _MountWorkspace(code_mode, mode=self.mount_mode, permissions=self.permissions)
+        return _MountWorkspace(
+            code_mode, mode=self.mount_mode, permissions=self.permissions, plan_modes=self.plan_modes
+        )
 
 
 def _sandboxed(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
-    """Every tool except `NATIVE_TOOLS` and, in a run that prompts a task, the delegate tool its script calls."""
-    if tool_def.name in NATIVE_TOOLS:
+    """Every tool except `NATIVE_TOOLS`, `exit_plan_mode`, and, in a run that prompts a task, the delegate tool its script calls."""
+    if tool_def.name in NATIVE_TOOLS or tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id:
         return False
     return not (is_task_prompt(ctx) and is_delegate_tool(ctx, tool_def))
 
@@ -430,6 +445,17 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
     """Where `WorkspaceCodeMode` keeps the session's REPL, so the guidance says whether state outlives the run."""
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`, one or several; any of them in `read-only` mode mounts the directory read-only, as the guidance then says."""
+    plan_modes: Sequence[AbstractCapability[AgentDepsT]] = ()
+    """The run's `PlanMode` guards; any active guard mounts the directory read-only, as the guidance then says."""
+    _run_mount: _MountMode | None = field(default=None, init=False, repr=False)
+    _mount_resolved: bool = field(default=False, init=False, repr=False)
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> 'SpeculativeExecution[AgentDepsT]':
+        """Freeze this run's mount mode to match `_MountWorkspace`, keeping guidance cache-stable across mid-run plan approval."""
+        clone = replace(self)
+        clone._run_mount = _permitted(self.mount, self.permissions, ctx, plan_modes=self.plan_modes)
+        clone._mount_resolved = True
+        return clone
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
         """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime."""
@@ -437,7 +463,12 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
         def describe(ctx: RunContext[AgentDepsT]) -> str:
             local = self.mount is None or _is_local(ctx.workspace)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
-            mount = _permitted(self.mount, self.permissions, ctx) if local else 'remote'
+            effective = (
+                self._run_mount
+                if self._mount_resolved
+                else _permitted(self.mount, self.permissions, ctx, plan_modes=self.plan_modes)
+            )
+            mount = effective if local else 'remote'
             return guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
 
         return describe
@@ -608,6 +639,25 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
         return item if isinstance(item, list) else [item]
 
 
+def _plan_mode_guards(
+    leaves: Sequence[AbstractCapability[AgentDepsT]] | None,
+) -> tuple[AbstractCapability[AgentDepsT], ...]:
+    """Every `_PlanModeGuard` inside `leaves`, unwrapping `WrapperCapability` layers such as `PrefixTools`."""
+    if not leaves:
+        return ()
+    found: list[AbstractCapability[AgentDepsT]] = []
+
+    def visit(capability: AbstractCapability[AgentDepsT]) -> None:
+        if isinstance(capability, _PlanModeGuard):
+            found.append(capability)
+        elif isinstance(capability, WrapperCapability):
+            capability.wrapped.apply(visit)
+
+    for leaf in leaves:
+        leaf.apply(visit)
+    return tuple(found)
+
+
 def speculative_capabilities(
     counters: SpeculationCounters,
     granted: Sequence[AgentCapability[AgentDepsT]] | None,
@@ -624,6 +674,7 @@ def speculative_capabilities(
     leaves = _leaves(granted)
     mode = _mount_mode(leaves)
     permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
+    plan_modes = _plan_mode_guards(leaves)
     return [
         WorkspaceCodeMode(
             tools=_sandboxed,
@@ -634,10 +685,11 @@ def speculative_capabilities(
             eager=True,
             mount_mode=mode,
             permissions=permissions,
+            plan_modes=plan_modes,
             os_access=OSAccess(),
             repl_store=repl_states,
         ),
         EagerTiming(),
-        SpeculativeExecution(counters, mode, speculate, repl_states, permissions),
+        SpeculativeExecution(counters, mode, speculate, repl_states, permissions, plan_modes),
         ShowSandboxCalls(),
     ]

@@ -604,6 +604,8 @@ class LivePrompt:
                 return 'paste image'
             case 'ctrl-r':
                 return 'search history'
+            case 'backtab' if 'backtab' in self.chords:
+                return 'toggle plan mode'
             case 'tab' | 'backtab':
                 return 'complete'
             case 'f2':
