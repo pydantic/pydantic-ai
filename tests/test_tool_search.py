@@ -9125,8 +9125,8 @@ async def test_keyword_search_matches_non_ascii_words(
     """A non-ASCII query finds the tools whose text holds its words, and never spends a retry.
 
     `hindi` matches only because the query and the description split at the same combining marks (#16005).
-    `chinese-with-digit` also finds `unrelated`, as on main: digits go with Latin words, so `1` stays an
-    ASCII token of its own. Unit test, not VCR: keyword search runs locally and sends no model request.
+    `chinese-with-digit` also finds `unrelated`: digits go with Latin words, so `1` stays an ASCII token of its
+    own. Unit test, not VCR: keyword search runs locally and sends no model request.
     """
     assert await _keyword_matches(path, corpus, [query]) == expected
 
@@ -9157,6 +9157,16 @@ async def test_keyword_search_latin_word_next_to_another_script(
     Unit test, not VCR: keyword search runs locally and sends no model request.
     """
     assert await _keyword_matches(path, [('tool', description)], [query]) == ['tool']
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+async def test_keyword_search_does_not_match_a_piece_of_a_word(path: _KeywordSearchPath) -> None:
+    """A query that is only the start of the word `café` finds nothing: matching is by whole word, as with `cafe`.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    corpus: list[tuple[str, str | None]] = [('accented', 'Order a café latte.'), ('plain', 'Order a cafe latte.')]
+    assert await _keyword_matches(path, corpus, ['caf']) == []
 
 
 _ASCII_CORPUS: list[tuple[str, str | None]] = [
