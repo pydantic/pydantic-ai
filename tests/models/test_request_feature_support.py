@@ -33,7 +33,7 @@ from typing import Literal
 
 import pytest
 
-from pydantic_ai.exceptions import ModelFeature, ModelFeatureUnsupportedError
+from pydantic_ai.exceptions import ModelFeature, ModelFeatureUnsupportedError, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
@@ -271,13 +271,18 @@ async def test_request_features_match_the_profile(case: Case, allow_model_reques
     wrong_errors = {
         feature_id: repr(error)
         for feature_id, (_, outcome, _, error) in observed.items()
-        if outcome == 'raises'
-        and (model_feature := MODEL_FEATURES.get(feature_id)) is not None
-        and not (isinstance(error, ModelFeatureUnsupportedError) and error.feature == model_feature)
+        if outcome == 'raises' and not _is_refusal(feature_id, error)
     }
-    assert not wrong_errors, (
-        f'{case.id} refuses these without `ModelFeatureUnsupportedError` naming the feature: {wrong_errors}'
-    )
+    assert not wrong_errors, f'{case.id} raises these without a deliberate refusal: {wrong_errors}'
+
+
+def _is_refusal(feature_id: str, error: BaseException | None) -> bool:
+    """Whether `error` is a deliberate refusal rather than a crash: `ModelFeatureUnsupportedError` naming the feature
+    for one in `MODEL_FEATURES`; for any other, a `UserError` or the `NotImplementedError` adapters raise for content
+    they can't map. A `KeyError`, `TypeError` or `ValueError` is a crash, even where the profile says to refuse."""
+    if (model_feature := MODEL_FEATURES.get(feature_id)) is not None:
+        return isinstance(error, ModelFeatureUnsupportedError) and error.feature == model_feature
+    return isinstance(error, (UserError, NotImplementedError))
 
 
 def test_exceptions_name_known_cases_and_features():
