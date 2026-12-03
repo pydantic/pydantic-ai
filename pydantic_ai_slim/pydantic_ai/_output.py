@@ -219,7 +219,7 @@ def text_tool_calls_hint(text: str, *, forced_tool_choice: bool) -> str | None:
         text = text[3:-3].removeprefix('json').strip()
     try:
         calls = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # `RecursionError`: JSON nested deeper than the parser's limit
         return None
     if not (
         isinstance(calls, list)

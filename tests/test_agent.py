@@ -3776,6 +3776,7 @@ async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_outp
         '[{"name": "get_weather"}]',
         '[{"name": "get_weather", "parameters": {}}, "get_time"]',
         '[{"name": "get_weather", "parameters": {"city": "Paris"}',
+        pytest.param('[' * 100_000 + ']' * 100_000, id='nested-deeper-than-the-json-parser-allows'),
     ],
 )
 async def test_output_retries_error_is_unchanged_for_text_that_is_not_tool_calls(text: str):
