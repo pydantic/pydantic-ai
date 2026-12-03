@@ -39,7 +39,7 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
-from pydantic_ai._fallback import AttemptLog
+from pydantic_ai._fallback import AttemptLog, has_no_actionable_output
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
     DEFAULT_INSTRUMENTATION_VERSION,
@@ -5721,18 +5721,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     __repr__ = dataclasses_no_defaults_repr
 
 
-def _has_no_actionable_output(response: _messages.ModelResponse) -> bool:
-    """Whether the response has no parts, or only thinking and text parts with empty content.
-
-    A `TextPart` with empty content carries no text output; adapters preserve such parts (e.g. when a gateway returns
-    a text item with `text: null`) so their IDs round-trip.
-    """
-    return all(
-        isinstance(p, _messages.ThinkingPart) or (isinstance(p, _messages.TextPart) and not p.content)
-        for p in response.parts
-    )
-
-
 @dataclasses.dataclass
 class _GatheredOutput:
     """The output a model response carries, gathered from its parts by `_gather_output`."""
@@ -5936,7 +5924,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 'Resume it by running the agent with this message history and no new prompt.'
             )
 
-        if _has_no_actionable_output(self.model_response):
+        if has_no_actionable_output(self.model_response):
             try:
                 end = await self._end_without_output(ctx)
             except ToolRetryError as e:
