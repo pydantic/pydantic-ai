@@ -872,7 +872,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             not validated.args_valid
             and self.final_result is None
             and self.ctx.state.is_incomplete_tool_call(validated.call)
-            and not any(self.tool_manager.output_tool_call_args_valid(self.tool_calls[i]) for i in self.output_indices)
+            and not any(
+                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
+                for i in self.output_indices
+            )
         ):
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 

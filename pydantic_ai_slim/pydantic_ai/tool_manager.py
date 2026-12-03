@@ -1205,7 +1205,7 @@ class ToolManager(Generic[AgentDepsT]):
         ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
         return name, tool, ctx, tool.toolset.processors[name]
 
-    def output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
+    def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
         """Whether an output tool call's arguments pass the output processor's own validation.
 
         Only the processor's `hook_validate` runs. The capabilities' output validate hooks (`before_output_validate`,
