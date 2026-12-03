@@ -5,6 +5,7 @@ from typing import Literal, cast
 
 from typing_extensions import override
 
+from .._ephemeral import ephemeral_grounding_conversation_id
 from ..messages import ModelRequest, ModelResponse
 from ..profiles import ModelProfileSpec, merge_profile
 from ..profiles.openai import OpenAIModelProfile
@@ -75,7 +76,9 @@ class OpenAICodexModel(OpenAIResponsesModel):
         messages: list[ModelRequest | ModelResponse],
         model_settings: OpenAIResponsesModelSettings,
     ) -> OpenAIResponsesModelSettings:
-        session_id = next((m.conversation_id for m in reversed(messages) if m.conversation_id), None)
+        session_id = ephemeral_grounding_conversation_id() or next(
+            (m.conversation_id for m in reversed(messages) if m.conversation_id), None
+        )
         if session_id is None:
             return model_settings
 

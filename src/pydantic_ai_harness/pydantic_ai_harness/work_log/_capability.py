@@ -11,6 +11,7 @@ from typing import Any
 import anyio.to_thread
 from pydantic_core import PydanticSerializationError
 
+from pydantic_ai._ephemeral import ephemeral_grounding_conversation_id
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -263,16 +264,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
 
     def _target(self, ctx: RunContext[AgentDepsT]) -> tuple[WorkLogStore, str]:
         """The store, bound to the run's workspace when it keeps logs there, and this conversation's log id."""
-        log_id = ctx.conversation_id
-        if ctx.ephemeral:
-            log_id = next(
-                (
-                    msg.conversation_id
-                    for msg in reversed(ctx.messages)
-                    if msg.conversation_id is not None and msg.conversation_id != ctx.conversation_id
-                ),
-                log_id,
-            )
+        log_id = ephemeral_grounding_conversation_id(ctx) or ctx.conversation_id
         assert log_id is not None, 'every run resolves a conversation id at its start'
         store = self.store
         return (store.bind(ctx.workspace) if isinstance(store, WorkspaceWorkLogStore) else store), log_id

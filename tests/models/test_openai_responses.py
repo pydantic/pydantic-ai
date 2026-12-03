@@ -21046,6 +21046,28 @@ async def test_session_affinity_isolated_between_conversations(allow_model_reque
     assert first['prompt_cache_key'] != second['prompt_cache_key']
 
 
+async def test_session_affinity_preserved_during_run_ephemeral(allow_model_requests: None):
+    """Grounded ephemeral side turns keep the parent conversation's session headers and prompt cache key."""
+    model, mock = _codex_model_with_streams(3)
+    agent = Agent(model)
+
+    turn1 = await agent.run('main prompt', conversation_id='conv-1')
+    side = await agent.run_ephemeral('side check', conversation=turn1.conversation, tools='all')
+    standalone = await agent.run_ephemeral('standalone', tools='all')
+
+    assert side.conversation_id != 'conv-1'
+    main_kwargs, side_kwargs, standalone_kwargs = mock.response_kwargs
+    for kwargs in (main_kwargs, side_kwargs):
+        assert kwargs['extra_headers']['session-id'] == 'conv-1'
+        assert kwargs['extra_headers']['thread-id'] == 'conv-1'
+        assert kwargs['extra_headers']['x-client-request-id'] == 'conv-1'
+        assert kwargs['prompt_cache_key'] == 'conv-1'
+
+    assert standalone_kwargs['extra_headers']['session-id'] == standalone.conversation_id
+    assert standalone_kwargs['prompt_cache_key'] == standalone.conversation_id
+    assert standalone_kwargs['prompt_cache_key'] != 'conv-1'
+
+
 async def test_session_affinity_explicit_overrides_win(allow_model_requests: None):
     model, mock = _codex_model_with_stream(_codex_stream(slim_completed=True))
     settings = OpenAIResponsesModelSettings(

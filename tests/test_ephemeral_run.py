@@ -617,8 +617,35 @@ async def test_ephemeral_validation_and_error_cases():
         await agent.run_ephemeral('q', tools='readonly')
 
     extra_ts: FunctionToolset[Any] = FunctionToolset()
+
+    @extra_ts.tool_plain
+    def extra_lookup() -> str:
+        return 'extra-ok'  # pragma: no cover
+
     with pytest.raises(UserError, match="Cannot pass `toolsets` when `tools='none'`"):
         await agent.run_ephemeral('q', toolsets=[extra_ts])
+
+    # Accepted `toolsets=` path: forwarded under `tools='all'` and filtered by a `ToolSelector`.
+    seen_extra_tools: list[list[str]] = []
+
+    def inspect_extra_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_extra_tools.append([t.name for t in info.function_tools])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    extra_agent = Agent(FunctionModel(inspect_extra_model))
+
+    @extra_agent.tool_plain
+    def base_tool() -> str:
+        return 'base-ok'  # pragma: no cover
+
+    await extra_agent.run_ephemeral('q', tools='all', toolsets=[extra_ts])
+    await extra_agent.run_ephemeral('q', tools=['base_tool'], toolsets=[extra_ts])
+    await extra_agent.run_ephemeral('q', tools=['extra_lookup'], toolsets=[extra_ts])
+    assert seen_extra_tools == [
+        ['base_tool', 'extra_lookup'],
+        ['base_tool'],
+        ['extra_lookup'],
+    ]
 
     with pytest.raises(UserError, match='`record_summary` must not be empty'):
         await agent.run_ephemeral('q', record_summary='   ')
@@ -736,18 +763,28 @@ def test_run_ephemeral_sync():
 
 
 def test_durable_run_context_ephemeral_serialization():
-    """`DurableRunContext` omits `ephemeral` when False (preserving payload shape) and carries it when True."""
+    """`DurableRunContext` omits ephemeral fields when unset and carries them when set."""
     normal_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized_normal = DurableRunContext.serialize_run_context(normal_ctx)
     assert 'ephemeral' not in serialized_normal
+    assert '_ephemeral_grounding_conversation_id' not in serialized_normal
     restored_normal = DurableRunContext.deserialize_run_context(serialized_normal, deps=None)
     assert restored_normal.ephemeral is False
+    assert restored_normal._ephemeral_grounding_conversation_id is None  # pyright: ignore[reportPrivateUsage]
 
-    ephemeral_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), ephemeral=True)
+    ephemeral_ctx = RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        ephemeral=True,
+        _ephemeral_grounding_conversation_id='conv-parent',
+    )
     serialized_ephemeral = DurableRunContext.serialize_run_context(ephemeral_ctx)
     assert serialized_ephemeral['ephemeral'] is True
+    assert serialized_ephemeral['_ephemeral_grounding_conversation_id'] == 'conv-parent'
     restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
     assert restored_ephemeral.ephemeral is True
+    assert restored_ephemeral._ephemeral_grounding_conversation_id == 'conv-parent'  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_ephemeral_inherits_from_ambient_durable_run_context():

@@ -342,6 +342,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     Persistence capabilities (such as `StepPersistence` and `WorkLog`) check this flag and skip writing
     durable records for ephemeral turns. Inherited by nested agent runs started inside an ephemeral turn.
     """
+    _ephemeral_grounding_conversation_id: str | None = field(default=None, repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The durable conversation ID this ephemeral side turn is grounded on, if any. Used so read-only
+    capabilities (like `WorkLog`) and conversation-keyed prompt-cache affinity (like `OpenAICodexModel`)
+    target the grounded conversation without colliding with its mutable `conversation_id`. Not inherited
+    by nested runs.
+    """
     run_id: str | None = None
     """Unique identifier for the agent run.
 

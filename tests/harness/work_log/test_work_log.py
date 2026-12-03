@@ -1606,3 +1606,46 @@ async def test_work_log_ignores_ephemeral_turns_and_keeps_tools(tmp_path: Path) 
     side_ro = await ws_agent.run_ephemeral('Read-only side check')
     assert side_ro.output == 'ws-ok'
     assert not (tmp_path / '.pydantic-ai-harness').exists()
+
+
+async def test_work_log_ephemeral_reads_grounded_conversation_across_multi_conversation_history() -> None:
+    """When grounding history spans conversations A and B and `conversation_id='B'` is passed, `WorkLog` reads B's log."""
+    mem_store = InMemoryWorkLogStore()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 5:
+            return ModelResponse(parts=[ToolCallPart('search_work_log', {}, tool_call_id='swl-b')])
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and isinstance(last.parts[0], UserPromptPart):
+            return ModelResponse(parts=[TextPart(f'reply:{last.parts[0].content}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[WorkLog(mem_store)])
+
+    turn_a = await agent.run('alpha', conversation_id='conv-a')
+    turn_b = await agent.run('beta', message_history=turn_a.all_messages(), conversation_id='conv-b')
+    entries_a = await mem_store.read('conv-a')
+    entries_b = await mem_store.read('conv-b')
+    assert [e['content'] for e in entries_a] == ['reply:alpha']
+    assert [e['content'] for e in entries_b] == ['reply:beta']
+
+    # Passing `conversation_id='conv-b'` matches B's grounding messages; `_target()` must still read B's log, not A's.
+    side = await agent.run_ephemeral(
+        'Check beta',
+        message_history=turn_b.all_messages(),
+        conversation_id='conv-b',
+        tools='all',
+    )
+    tool_returns = [
+        part
+        for msg in side.ephemeral_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'search_work_log'
+    ]
+    assert len(tool_returns) == 1
+    search_result = TypeAdapter(WorkLogSearchResult).validate_python(tool_returns[0].content)
+    assert search_result['total_entries'] == 1
+    assert 'reply:beta' in search_result['matches'][0]['excerpt']
+    assert await mem_store.read('conv-a') == entries_a
+    assert await mem_store.read('conv-b') == entries_b

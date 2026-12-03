@@ -2766,10 +2766,21 @@ class TestAtomicFileWrites:
 async def test_step_persistence_ignores_ephemeral_turns_and_nested_runs() -> None:
     """`StepPersistence` writes zero runs, events, snapshots, or tool effects for ephemeral turns."""
     step_store = InMemoryStepStore()
+    nested_run_ids: list[str] = []
+
+    def nested_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('sub_tool', {}, tool_call_id='tc-sub')])
+        return ModelResponse(parts=[TextPart('nested-ok')])
+
     nested_agent = Agent(
-        TestModel(custom_output_text='nested-ok'),
+        FunctionModel(nested_model_fn),
         capabilities=[StepPersistence(store=step_store, agent_name='nested', capture_frontier=True)],
     )
+
+    @nested_agent.tool_plain
+    def sub_tool() -> str:
+        return 'sub-effect'
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(t.name == 'call_nested' for t in info.function_tools) and len(messages) == 3:
@@ -2784,6 +2795,7 @@ async def test_step_persistence_ignores_ephemeral_turns_and_nested_runs() -> Non
     @agent.tool
     async def call_nested(ctx: RunContext[object]) -> str:
         res = await nested_agent.run('sub check')
+        nested_run_ids.append(res.run_id)
         return res.output
 
     turn1 = await agent.run(
@@ -2803,6 +2815,7 @@ async def test_step_persistence_ignores_ephemeral_turns_and_nested_runs() -> Non
 
     side_with_tools = await agent.run_ephemeral('Nested check', conversation=turn1.conversation, tools='all')
     assert side_with_tools.output == 'done'
+    assert len(nested_run_ids) == 1
 
     def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise RuntimeError('side failure')
@@ -2813,5 +2826,9 @@ async def test_step_persistence_ignores_ephemeral_turns_and_nested_runs() -> Non
     assert await step_store.list_runs() == runs_before
     assert await step_store.list_events(run_id=main_store_run_id) == events_before
     assert await step_store.latest_snapshot(run_id=main_store_run_id) == snap_before
+    assert await step_store.get_tool_effect(run_id=side_with_tools.run_id, tool_call_id='tc-nested') is None
+    assert await step_store.get_tool_effect(run_id=nested_run_ids[0], tool_call_id='tc-sub') is None
+    assert await step_store.list_unresolved_tool_effects(run_id=side_with_tools.run_id) == []
+    assert await step_store.list_unresolved_tool_effects(run_id=nested_run_ids[0]) == []
     assert await continue_run(step_store, run_id=main_store_run_id) == snap_before.messages
     assert await fork_run(step_store, run_id=main_store_run_id) == snap_before.messages

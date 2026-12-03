@@ -2040,6 +2040,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 compaction_only=compaction_only,
                 ephemeral=ephemeral_config is not None or in_ephemeral_run(),
                 ephemeral_tools=None if ephemeral_config is None else ephemeral_config.tools,
+                ephemeral_grounding_conversation_id=(
+                    None if ephemeral_config is None else ephemeral_config.grounding_conversation_id
+                ),
                 spec=spec,
             )
             async with prepared.open() as agent_run:
@@ -2075,6 +2078,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         compaction_only: bool = False,
         ephemeral: bool = False,
         ephemeral_tools: EphemeralTools[Any] | None = None,
+        ephemeral_grounding_conversation_id: str | None = None,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> _PreparedAgentRun[AgentDepsT, Any]:
         # Consume the pending `AgentRunEvents` binding before ANY user-supplied code (capability /
@@ -2257,6 +2261,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             messages=state.message_history,
             run_step=0,
             ephemeral=ephemeral,
+            _ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
@@ -2496,6 +2501,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             deadline=deadline,
             compaction_only=compaction_only,
             ephemeral=ephemeral,
+            ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
         )
 
         user_prompt_node = _agent_graph.UserPromptNode[AgentDepsT](

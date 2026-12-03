@@ -20,16 +20,17 @@ from .tools import AgentDepsT, ToolSelector
 
 if TYPE_CHECKING:
     from .conversation import Conversation
+    from .tools import RunContext
 
 _T = TypeVar('_T')
 
 __all__ = (
     'EphemeralRun',
-    'EphemeralSummary',
     'EphemeralTools',
     'PreparedEphemeralInputs',
     'build_ephemeral_note',
     'claim_ephemeral_run',
+    'ephemeral_grounding_conversation_id',
     'ephemeral_run',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
@@ -47,9 +48,6 @@ EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
   callable): disables native tools and deferred loaders, and keeps only matching function tools.
 """
-
-EphemeralSummary: TypeAlias = bool | str | Callable[[Any], str]
-"""How [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] optionally records a single host note."""
 
 
 def restricts_ephemeral_tools(tools: EphemeralTools[Any] | None) -> bool:
@@ -101,6 +99,7 @@ class PreparedEphemeralInputs:
     prior_messages: list[_messages.ModelMessage]
     grounding_history: list[_messages.ModelMessage] | None
     side_conversation_id: str
+    grounding_conversation_id: str | None
     durable_conversation_id: str
 
 
@@ -111,7 +110,7 @@ def prepare_ephemeral_inputs(
     conversation_id: str | None,
     tools: EphemeralTools[Any],
     toolsets: Sequence[Any] | None,
-    record_summary: EphemeralSummary,
+    record_summary: bool | str | Callable[[Any], str],
 ) -> PreparedEphemeralInputs:
     """Validate `run_ephemeral()` arguments and prepare the isolated grounding history."""
     if conversation is not None:
@@ -128,18 +127,20 @@ def prepare_ephemeral_inputs(
     prior_messages = list(conversation.messages) if conversation is not None else list(message_history or ())
     grounding_history = deepcopy(prior_messages) if prior_messages else None
     side_conversation_id = 'new' if conversation_id is None else conversation_id
-    durable_conversation_id = (
+    grounding_conversation_id = (
         conversation.conversation_id
         if conversation is not None
         else next(
             (msg.conversation_id for msg in reversed(prior_messages) if msg.conversation_id is not None),
-            str(uuid7()),
+            None,
         )
     )
+    durable_conversation_id = grounding_conversation_id or str(uuid7())
     return PreparedEphemeralInputs(
         prior_messages=prior_messages,
         grounding_history=grounding_history,
         side_conversation_id=side_conversation_id,
+        grounding_conversation_id=grounding_conversation_id,
         durable_conversation_id=durable_conversation_id,
     )
 
@@ -190,9 +191,10 @@ def build_ephemeral_note(
 
 @dataclasses.dataclass
 class EphemeralRun:
-    """Pending `ephemeral_run`, recording its tool policy and whether an `Agent` run claimed it."""
+    """Pending `ephemeral_run`, recording its tool policy, grounding conversation, and whether an `Agent` run claimed it."""
 
     tools: EphemeralTools[Any] = 'none'
+    grounding_conversation_id: str | None = None
     claimed: bool = False
 
 
@@ -211,10 +213,22 @@ def in_ephemeral_run() -> bool:
     return ambient is not None and ambient.ephemeral
 
 
+def ephemeral_grounding_conversation_id(ctx: RunContext[Any] | None = None) -> str | None:
+    """Return the durable conversation ID the current ephemeral run is grounded on, if any."""
+    run_ctx = ctx if ctx is not None else get_current_run_context()
+    if run_ctx is not None:
+        return run_ctx._ephemeral_grounding_conversation_id  # pyright: ignore[reportPrivateUsage]
+    return None
+
+
 @contextmanager
-def ephemeral_run(tools: EphemeralTools[Any] = 'none') -> Generator[EphemeralRun]:
+def ephemeral_run(
+    tools: EphemeralTools[Any] = 'none',
+    *,
+    grounding_conversation_id: str | None = None,
+) -> Generator[EphemeralRun]:
     """Mark the next agent run started in this context as an ephemeral side turn."""
-    pending = EphemeralRun(tools=tools)
+    pending = EphemeralRun(tools=tools, grounding_conversation_id=grounding_conversation_id)
     pending_token = _ephemeral.set(pending)
     active_token = _in_ephemeral.set(True)
     try:

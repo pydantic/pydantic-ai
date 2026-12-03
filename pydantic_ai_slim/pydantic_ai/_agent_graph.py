@@ -1598,6 +1598,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     after its first request step's compaction instead of sending that request."""
     ephemeral: bool = dataclasses.field(default=False, repr=False)
     """Whether this run is an ephemeral side turn (propagated to `RunContext.ephemeral`)."""
+    ephemeral_grounding_conversation_id: str | None = dataclasses.field(default=None, repr=False)
+    """Durable conversation ID this ephemeral side turn is grounded on, if any."""
     added_compaction_request: _messages.ModelRequest | None = dataclasses.field(default=None, repr=False)
     """The request a `compact_history` run added after the history's last response to compact it with, which the run
     removes when it ends, with whatever it holds, like the statement of an appending dynamic system prompt that
@@ -6483,6 +6485,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         else DEFAULT_INSTRUMENTATION_VERSION,
         run_step=ctx.state.run_step,
         ephemeral=ctx.deps.ephemeral,
+        _ephemeral_grounding_conversation_id=ctx.deps.ephemeral_grounding_conversation_id,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
         metadata=ctx.state.metadata,

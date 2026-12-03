@@ -106,6 +106,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('deadline', None),
     ('_tool_name_path', ()),
     ('ephemeral', False),
+    ('_ephemeral_grounding_conversation_id', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -341,6 +342,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
             serialized['_tool_name_path'] = tool_name_path
         if ctx.ephemeral:
             serialized['ephemeral'] = True
+        if grounding_cid := ctx._ephemeral_grounding_conversation_id:
+            serialized['_ephemeral_grounding_conversation_id'] = grounding_cid
         return serialized
 
     @classmethod

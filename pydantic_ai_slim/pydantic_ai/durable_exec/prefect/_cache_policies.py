@@ -189,8 +189,13 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
         # Ephemeral side turns must not share cached task results with durable runs (or vice versa).
-        # Projected only when True, so the keys of normal runs are unchanged.
+        # Projected only when set, so the keys of normal runs are unchanged.
         **({'ephemeral': True} if value.ephemeral else {}),
+        **(
+            {'_ephemeral_grounding_conversation_id': value._ephemeral_grounding_conversation_id}  # pyright: ignore[reportPrivateUsage]
+            if value._ephemeral_grounding_conversation_id is not None  # pyright: ignore[reportPrivateUsage]
+            else {}
+        ),
     }
 
 
