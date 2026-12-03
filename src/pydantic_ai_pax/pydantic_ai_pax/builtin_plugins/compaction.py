@@ -47,6 +47,7 @@ from pydantic_ai_harness.compaction import (
     estimate_context_tokens,
     estimate_message_tokens,
 )
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
@@ -107,6 +108,11 @@ class CompactionSettings(BaseModel):
         description='Experimental: with background compaction on, start the summary at this fraction of the threshold, '
         'or of threshold_tokens when set.',
     )
+    search_history: bool = Field(
+        default=False,
+        description="Give the model a tool that searches this conversation's saved history, so it can get back "
+        'what compaction dropped. Needs saved sessions.',
+    )
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
@@ -123,6 +129,9 @@ THRESHOLD_TOKENS_FEATURE = 'compaction-threshold-tokens'
 
 COMPACT_AT = 'compact_at'
 """The settings menu row that edits `threshold` and `threshold_tokens` together; not a setting itself."""
+
+SEARCH_HISTORY_FEATURE = 'compaction-search-history'
+"""Builds without it would reject a saved `search_history`, so they drop it."""
 
 _TEXT_FIELDS = frozenset({'strategy', 'summarization_model'})
 """Settings typed as plain text; the others are typed as JSON numbers."""
@@ -158,6 +167,7 @@ class CompactionSource:
             row('summarization_model', 'Summarization model'),
             row('background_compaction', 'Background compaction', ('true', 'false')),
             row('background_start', 'Background start'),
+            row('search_history', 'Search history', ('true', 'false')),
         )
 
     def _compact_at(self) -> FieldRow:
@@ -193,6 +203,7 @@ class CompactionSource:
             'summarization_model': settings.summarization_model,
             'background_compaction': settings.background_compaction,
             'background_start': settings.background_start,
+            'search_history': settings.search_history,
         }
         return shown(values[row.key])
 
@@ -414,6 +425,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         # Tags the settings, so a build without a feature uses the defaults instead of failing to load.
         requires = {key: [BACKGROUND_COMPACTION_FEATURE] for key in ('background_compaction', 'background_start')}
         requires['threshold_tokens'] = [THRESHOLD_TOKENS_FEATURE]
+        requires['search_history'] = [SEARCH_HISTORY_FEATURE]
         return cls(host, host.settings(CompactionSettings, requires=requires))
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
@@ -446,7 +458,19 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold=self.settings.threshold,
                 threshold_tokens=self.settings.threshold_tokens,
             ),
+            *self._history_search(),
         )
+
+    def _history_search(self) -> tuple[ConversationSearch[None], ...]:
+        """With `search_history` on, a search over the steps this conversation saved, where compaction keeps the originals.
+
+        Only the conversation's own runs are searched, never another session's. Without saved sessions there is
+        nothing to search, so nothing is added.
+        """
+        store = self.host.conversation.step_store
+        if not self.settings.search_history or not isinstance(store, SnapshotStore):
+            return ()
+        return (ConversationSearch(SnapshotHistorySource(store), scope='conversation'),)
 
     def get_commands(self) -> Sequence[Command]:
         return (
