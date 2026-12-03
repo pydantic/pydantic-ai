@@ -1,6 +1,6 @@
 // Shows where the agent is acting on the page: a cursor (a dot) that moves from place to place, and a labelled
-// box around the element. `overlay.py` injects this into every new document and calls `__agentOverlay(op, ...)`.
-// The page tells the host what it is showing through the `__agentOverlayShown` binding.
+// box around the element. `_overlay.py` injects this into every new document and calls `__agentOverlay(op, ...)`.
+// `disarm` returns where the cursor is heading and how long ago an interaction was shown, so the host can pace it.
 //
 // Input the host sends (`Input.*`, `DOM.focus`) is shown before it lands, with the host waiting `CONFIG.delay` ms.
 // What the agent does from JavaScript (`el.click()`) takes effect at once, so it is shown as it happens.
@@ -38,6 +38,7 @@
   // the host is saying where it is about to act
   let fromHost = false
   let notes = 0
+  let shownAt = null
 
   let root = null
   let layer = null
@@ -261,16 +262,6 @@
   }
 
   /**
-   * Tell the host where the cursor is heading, so it can pace the agent's command and start the cursor from the same
-   * place on the next page. The host can't ask instead: Chrome answers nothing while a navigation is pending.
-   */
-  function tell() {
-    try {
-      window.__agentOverlayShown(JSON.stringify({ cursor: placed ? [target.x, target.y] : null }))
-    } catch {}
-  }
-
-  /**
    * Show an interaction that is happening now. True if it showed something new. Never throws: this runs inside the
    * page's own event dispatch and setters.
    */
@@ -278,7 +269,7 @@
     if (!armed || (pointing && !fromHost) || notes++ >= MAX_NOTES) return false
     try {
       const fresh = reveal(el, x, y, box, label)
-      if (fresh) tell()
+      if (fresh) shownAt = performance.now()
       return fresh
     } catch {
       return false
@@ -336,6 +327,7 @@
         case 'arm': {
           // x, y: where the cursor was on the previous page, if anywhere
           const [mouse, x, y] = args
+          if (!armed) shownAt = null
           armed = true
           pointing = !!mouse
           notes = 0
@@ -357,11 +349,14 @@
             fromHost = false
           }
         }
-        case 'disarm':
+        case 'disarm': {
           armed = false
           pointing = false
           restore(...args)
-          return placed ? [target.x, target.y] : null
+          const shownAgo = shownAt == null ? null : Math.max(0, performance.now() - shownAt)
+          shownAt = null
+          return { cursor: placed ? [target.x, target.y] : null, shownAgo }
+        }
         case 'place':
           restore(...args)
           return true

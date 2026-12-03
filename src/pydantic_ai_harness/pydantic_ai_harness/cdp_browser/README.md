@@ -156,8 +156,8 @@ can still influence what they pick, as it can for any model that reads it.
 labelled box around the element, pausing each interaction briefly so a person watching can follow it. It needs
 `headless=False`: with a headless browser it raises `UserError`, since nobody could see it. It is hidden while
 `Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts can
-see it. The overlay sends its own commands whatever `allowed_methods` lists: `Runtime.addBinding`,
-`Page.addScriptToEvaluateOnNewDocument`, `Runtime.evaluate` and `DOM.getContentQuads`.
+see it. The overlay sends its own commands whatever `allowed_methods` lists: `Page.addScriptToEvaluateOnNewDocument`,
+`Runtime.evaluate` and `DOM.getContentQuads`.
 
 ## Two of them
 

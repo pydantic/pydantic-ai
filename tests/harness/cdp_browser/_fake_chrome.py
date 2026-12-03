@@ -26,7 +26,6 @@ from websockets.asyncio.server import ServerConnection
 PAGE_TARGET_ID = 'PAGE-TARGET'
 PAGE_SESSION = 'page-session'
 OVERLAY_CALL = 'window.__agentOverlay?.('
-OVERLAY_BINDING = '__agentOverlayShown'
 
 
 @dataclass
@@ -120,12 +119,8 @@ class FakeChrome:
     """Dialog type to open once during a driver JS op or CDP method, keyed by op or method, held until answered."""
     overlay_ops: list[str] = field(default_factory=list[str])
     """Every call into the page's overlay, by op."""
-    overlay_reports: list[dict[str, object]] = field(
-        default_factory=lambda: [{'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': [12.0, 34.0]})}]
-    )
-    """`Runtime.bindingCalled` params the overlay sends after it shows an interaction (`arm` or `place`)."""
-    overlay_cursor: object = field(default_factory=lambda: [12.0, 34.0])
-    """What the overlay answers to `disarm`: where its cursor now is."""
+    overlay_disarm: object = field(default_factory=lambda: {'cursor': [12.0, 34.0], 'shownAgo': None})
+    """What the overlay answers to `disarm`: its cursor position and ms since an interaction was shown."""
     failing_overlay_ops: set[str] = field(default_factory=set[str])
     """Overlay ops answered with a protocol error, as when a navigation destroys the page mid-call."""
     hanging_overlay_ops: set[str] = field(default_factory=set[str])
@@ -348,8 +343,8 @@ class FakeChrome:
         result = self.driver_op_handler(op, element_id, value)
         await self._reply(message, {'result': {'type': 'object', 'value': result}})
 
-    async def _overlay_call(self, message: dict[str, object], args: list[object], session_id: str | None) -> None:
-        """Answer a call into the page's overlay as `_overlay.js` does, reporting what it showed through its binding."""
+    async def _overlay_call(self, message: dict[str, object], args: list[object]) -> None:
+        """Answer a call into the page's overlay as `_overlay.js` does."""
         op = args[0]
         self.overlay_ops.append(str(op))
         if op in self.hanging_overlay_ops:
@@ -359,15 +354,12 @@ class FakeChrome:
                 {'id': message['id'], 'error': {'code': -32000, 'message': 'Execution context destroyed'}}
             )
             return
-        if op in ('arm', 'place'):
-            for report in self.overlay_reports:
-                await self._event('Runtime.bindingCalled', report, session_id)
-        value = self.overlay_cursor if op == 'disarm' else self.overlay_at_answer if op == 'at' else None
+        value = self.overlay_disarm if op == 'disarm' else self.overlay_at_answer if op == 'at' else None
         await self._reply(message, {'result': {'type': 'object', 'value': value}})
 
     async def _evaluate(self, message: dict[str, object], expression: str, session_id: str | None) -> None:
         if expression.startswith(OVERLAY_CALL):
-            await self._overlay_call(message, json.loads(f'[{expression[len(OVERLAY_CALL) : -1]}]'), session_id)
+            await self._overlay_call(message, json.loads(f'[{expression[len(OVERLAY_CALL) : -1]}]'))
             return
         if expression == 'hang':
             self.hanging.set()

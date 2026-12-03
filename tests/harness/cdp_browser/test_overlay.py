@@ -1,14 +1,10 @@
 """The `overlay` that shows a person watching a headed browser where each command acts.
 
-Chrome is `FakeChrome`, whose page overlay answers each call at once and reports what it showed through the
-binding, so these cover what the overlay does with the page's answers, including ones a page should not send.
+Chrome is `FakeChrome`, whose page overlay answers each call at once, so these cover what the overlay does with the
+page's answers, including malformed ones.
 """
 
 from __future__ import annotations
-
-import itertools
-import json
-from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -20,7 +16,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _overlay as overlay_module
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.cdp_browser._driver_helpers import base_snapshot, choice_model, outer_agent_model
-from tests.harness.cdp_browser._fake_chrome import OVERLAY_BINDING, FakeChrome
+from tests.harness.cdp_browser._fake_chrome import FakeChrome
 
 NAVIGATE: dict[str, object] = {'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}
 FOCUS: dict[str, object] = {'method': 'DOM.focus', 'params': {'nodeId': 1}}
@@ -69,19 +65,40 @@ class TestOverlay:
         assert 'at' not in chrome.overlay_ops
         assert 'DOM.focus' in [m for _, m, _ in chrome.received]
 
-    async def test_reports_the_page_should_not_send_are_ignored(self, chrome: FakeChrome) -> None:
-        chrome.overlay_reports = [
-            {'name': 'someOtherBinding', 'payload': json.dumps({'cursor': [1, 2]})},
-            {'name': OVERLAY_BINDING, 'payload': 'not json'},
-            # A valid cursor, but padded past what the overlay ever sends, so it is never parsed.
-            {'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': [1, 2], 'pad': 'x' * 300})},
-            {'name': OVERLAY_BINDING, 'payload': json.dumps({})},
-            {'name': OVERLAY_BINDING, 'payload': json.dumps({'cursor': 'top left'})},
-        ]
-        chrome.overlay_cursor = 'nowhere'
-        await _run([CLICK], [NAVIGATE])
-        # No cursor was ever reported, so a navigation has none to put back.
+    @pytest.mark.parametrize(
+        'disarm',
+        [
+            'nowhere',
+            {},
+            {'cursor': 'top left'},
+            {'cursor': [1.0, 2.0], 'shownAgo': -5000.0},
+            {'cursor': [1.0, 2.0], 'shownAgo': 'forever'},
+        ],
+        ids=['not-a-dict', 'empty', 'bad-cursor', 'negative-shown-ago', 'non-numeric-shown-ago'],
+    )
+    async def test_reports_the_page_should_not_send_are_ignored(
+        self, chrome: FakeChrome, pauses: list[float], disarm: object
+    ) -> None:
+        chrome.overlay_disarm = disarm
+        await _run([EVALUATE], [NAVIGATE])
+        # No valid cursor or show time was reported, so neither pacing nor post-navigation placement runs.
         assert 'place' not in chrome.overlay_ops
+        assert pauses == []
+
+    async def test_a_mouse_event_with_bad_coordinates_is_sent_without_being_shown(self, chrome: FakeChrome) -> None:
+        bad_click: dict[str, object] = {
+            'method': 'Input.dispatchMouseEvent',
+            'params': {'type': 'mousePressed', 'x': 'left', 'y': 10},
+        }
+        await _run([bad_click])
+        assert 'at' not in chrome.overlay_ops
+        assert 'Input.dispatchMouseEvent' in [m for _, m, _ in chrome.received]
+
+    async def test_a_click_remembers_its_cursor_even_if_disarm_fails(self, chrome: FakeChrome) -> None:
+        chrome.overlay_at_answer = True
+        chrome.failing_overlay_ops = {'disarm'}
+        await _run([CLICK], [NAVIGATE])
+        assert 'place' in chrome.overlay_ops
 
     async def test_an_overlay_that_does_not_answer_in_time_is_no_longer_waited_on(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -137,18 +154,16 @@ class TestOverlay:
         assert pauses == [0.4]
 
     async def test_a_script_command_waits_out_the_rest_of_the_delay(
-        self, chrome: FakeChrome, pauses: list[float], monkeypatch: pytest.MonkeyPatch
+        self, chrome: FakeChrome, pauses: list[float]
     ) -> None:
-        # Each reading of the clock is 0.1 s after the last: the command starts, the page reports what it showed,
-        # and the command answers. So 0.1 s of the 0.4 s delay has passed since the page showed it.
-        ticks = itertools.count()
-        monkeypatch.setattr(overlay_module, 'time', SimpleNamespace(monotonic=lambda: next(ticks) / 10))
+        # The page reports that an interaction was shown 100 ms ago, leaving 0.3 s of the 0.4 s delay.
+        chrome.overlay_disarm = {'cursor': [12.0, 34.0], 'shownAgo': 100.0}
         await _run([EVALUATE])
         assert pauses == [pytest.approx(0.3)]
 
-    async def test_the_binding_is_added_once(self, chrome: FakeChrome) -> None:
+    async def test_it_adds_no_page_binding(self, chrome: FakeChrome) -> None:
         await _run([CLICK], [EVALUATE], [CLICK])
-        assert [m for _, m, _ in chrome.received].count('Runtime.addBinding') == 1
+        assert 'Runtime.addBinding' not in [m for _, m, _ in chrome.received]
 
     async def test_a_page_that_goes_away_mid_call_does_not_fail_the_command(self, chrome: FakeChrome) -> None:
         chrome.failing_overlay_ops = {'hide', 'show'}
