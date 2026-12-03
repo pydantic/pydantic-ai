@@ -223,14 +223,20 @@ async def test_git_call_sites_without_git_on_path(
     assert not planted.hijacked.exists()
 
 
-def test_gh_command_ignores_the_working_directory_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gh_command_finds_only_gh_exe_outside_the_working_directory_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workspace = tmp_path / 'workspace'
+    batch = tmp_path / 'batch'
     trusted = tmp_path / 'trusted'
-    for directory in (workspace, trusted):
+    for directory in (workspace, batch, trusted):
         directory.mkdir()
-        _script(directory / 'gh.exe', 'exit 0')
+    _script(workspace / 'gh.exe', 'exit 0')
+    _script(batch / 'gh.cmd', 'exit 0')
+    _script(batch / 'gh.bat', 'exit 0')
+    _script(trusted / 'gh.exe', 'exit 0')
     monkeypatch.chdir(workspace)
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(trusted))))
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(batch), str(trusted))))
     assert gh_command(windows=True) == [str(trusted.resolve() / 'gh.exe')]
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace))))
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(batch))))
     assert gh_command(windows=True) is None
