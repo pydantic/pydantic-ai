@@ -16,7 +16,7 @@ NOTED_IN_TOOL_RESULTS.
 from __future__ import annotations
 
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from itertools import count
 from pathlib import Path
@@ -47,7 +47,7 @@ from pydantic_ai.messages import (
     VideoUrl,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
@@ -1240,7 +1240,7 @@ def _two_photo_calls() -> list[ModelMessage]:
     ]
 
 
-async def _wire_openai_chat(messages: list[ModelMessage]) -> object:
+async def _wire_openai_chat(messages: list[ModelMessage]) -> Sequence[object]:
     model = OpenAIChatModel('gpt-5-mini', provider=OpenAIProvider(api_key='test-key'))
     return await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
 
@@ -1286,7 +1286,7 @@ async def _wire_google_gemini3(messages: list[ModelMessage]) -> object:
     return contents
 
 
-async def _wire_google_interactions(messages: list[ModelMessage]) -> object:
+async def _wire_google_interactions(messages: list[ModelMessage]) -> Sequence[object]:
     model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test-key'))
     _, steps = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
     return steps
@@ -2001,10 +2001,6 @@ async def test_tuple_tool_return_file_the_model_cannot_read_is_noted(allow_model
     )
 
 
-def _describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('A kiwi on a plate.')])
-
-
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_tuple_tool_return_file_is_described_for_a_model_that_cannot_read_it(allow_model_requests: None):
     """`FileUnderstanding` describes a file in a returned tuple for a text-only model, and the caption stays.
@@ -2013,7 +2009,13 @@ async def test_tuple_tool_return_file_is_described_for_a_model_that_cannot_read_
     """
     content = await _tuple_photo_tool_message(
         profile=ModelProfile(supports_image_input=False),
-        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_describe))],
+        capabilities=[
+            FileUnderstanding(
+                fallback_subagent_model=FunctionModel(
+                    lambda messages, info: ModelResponse(parts=[TextPart('A kiwi on a plate.')])
+                )
+            )
+        ],
     )
 
     assert content == snapshot(
@@ -2031,30 +2033,18 @@ _FILELESS_TOOL_RETURNS: dict[str, object] = {
 }
 
 
-async def _tool_result_openai_chat(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
-    model = OpenAIChatModel('gpt-5-mini', provider=OpenAIProvider(api_key='test-key'))
-    mapped = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
-    return mapped[-1]
-
-
-async def _tool_result_anthropic(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
+async def _wire_anthropic(messages: list[ModelMessage]) -> Sequence[object]:
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
     _, mapped = await model._map_message(messages, ModelRequestParameters(), {})  # pyright: ignore[reportPrivateUsage]
-    return mapped[-1]
+    return mapped
 
 
-async def _tool_result_bedrock(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
+async def _wire_bedrock(messages: list[ModelMessage], request: pytest.FixtureRequest) -> Sequence[object]:
     model = BedrockConverseModel(
         'us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=request.getfixturevalue('bedrock_provider')
     )
     _, mapped = await model._map_messages(messages, ModelRequestParameters(), None)  # pyright: ignore[reportPrivateUsage]
-    return mapped[-1]
-
-
-async def _tool_result_google_interactions(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
-    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test-key'))
-    _, steps = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
-    return steps[-1]
+    return mapped
 
 
 @dataclass(frozen=True)
@@ -2062,7 +2052,8 @@ class FilelessToolReturnCase:
     """How one provider renders each of `_FILELESS_TOOL_RETURNS` as a tool result."""
 
     id: str
-    mapper: Callable[[list[ModelMessage], pytest.FixtureRequest], Awaitable[object]]
+    mapper: Callable[[list[ModelMessage], pytest.FixtureRequest], Awaitable[Sequence[object]]]
+    """Renders the conversation; the test reads its last message, the tool result."""
     expected: dict[str, object]
     marks: tuple[pytest.MarkDecorator, ...] = ()
 
@@ -2070,7 +2061,7 @@ class FilelessToolReturnCase:
 FILELESS_TOOL_RETURN_CASES: list[FilelessToolReturnCase] = [
     FilelessToolReturnCase(
         id='openai_chat',
-        mapper=_tool_result_openai_chat,
+        mapper=lambda messages, _: _wire_openai_chat(messages),
         expected=snapshot(
             {
                 'list': {'role': 'tool', 'tool_call_id': 'status1', 'content': '["a","b"]'},
@@ -2085,7 +2076,7 @@ FILELESS_TOOL_RETURN_CASES: list[FilelessToolReturnCase] = [
     ),
     FilelessToolReturnCase(
         id='anthropic',
-        mapper=_tool_result_anthropic,
+        mapper=lambda messages, _: _wire_anthropic(messages),
         expected=snapshot(
             {
                 'list': {
@@ -2153,7 +2144,7 @@ FILELESS_TOOL_RETURN_CASES: list[FilelessToolReturnCase] = [
     ),
     FilelessToolReturnCase(
         id='bedrock',
-        mapper=_tool_result_bedrock,
+        mapper=_wire_bedrock,
         expected=snapshot(
             {
                 'list': {
@@ -2216,7 +2207,7 @@ FILELESS_TOOL_RETURN_CASES: list[FilelessToolReturnCase] = [
     ),
     FilelessToolReturnCase(
         id='google_interactions',
-        mapper=_tool_result_google_interactions,
+        mapper=lambda messages, _: _wire_google_interactions(messages),
         expected=snapshot(
             {
                 'list': {
@@ -2285,10 +2276,15 @@ async def test_tool_return_without_a_file_keeps_a_tuple_as_one_value(
         ModelResponse(parts=[ToolCallPart(tool_name='status', args={}, tool_call_id='status1')]),
     ]
     rendered = {
-        name: await case.mapper(
-            [*call, ModelRequest(parts=[ToolReturnPart(tool_name='status', content=content, tool_call_id='status1')])],
-            request,
-        )
+        name: (
+            await case.mapper(
+                [
+                    *call,
+                    ModelRequest(parts=[ToolReturnPart(tool_name='status', content=content, tool_call_id='status1')]),
+                ],
+                request,
+            )
+        )[-1]
         for name, content in _FILELESS_TOOL_RETURNS.items()
     }
 
