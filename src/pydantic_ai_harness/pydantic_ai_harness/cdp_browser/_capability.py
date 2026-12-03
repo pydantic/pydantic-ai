@@ -99,6 +99,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Defaults to `None`, which enables the overlay automatically when running headed (`headless=False`) and disables it
     when headless. Set `True` or `False` to force it on or off.
+
+    Each interaction is shown for 0.3 seconds before it takes effect. A click the agent makes from JavaScript is
+    held back for that long too, so it happens just after its expression finishes, which the tool's instructions
+    tell the model.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
