@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool
 from pydantic_ai.exceptions import UserError
@@ -14,6 +16,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import DynamicToolset, ExternalToolset
+from pydantic_ai.usage import RunUsage
 
 from .conftest import try_import
 
@@ -54,18 +57,14 @@ def retry_contents(messages: list[ModelMessage]) -> list[Any]:
 
 
 def test_from_schema_validate_args_retries_before_calling():
-    calls: list[dict[str, Any]] = []
-
     def set_count(**kwargs: Any) -> str:
-        calls.append(kwargs)
-        return 'ok'
+        raise AssertionError('invalid arguments must not reach the function')  # pragma: no cover
 
     tool = Tool.from_schema(set_count, 'set_count', 'Set a count', COUNT_SCHEMA, validate_args=True)
     agent = Agent(call_with_invalid_args_once('set_count'), tools=[tool])
 
     result = agent.run_sync('go')
 
-    assert calls == []
     assert result.output == 'done'
     [content] = retry_contents(result.all_messages())
     assert content == snapshot(
@@ -119,7 +118,11 @@ def test_from_schema_validate_args_invalid_schema():
 
 def test_from_schema_validate_args_unresolvable_reference_raises():
     schema = {'type': 'object', 'properties': {'count': {'$ref': '#/$defs/missing'}}}
-    tool = Tool.from_schema(lambda **kwargs: 'ok', 'set_count', None, schema, validate_args=True)
+
+    def set_count(**kwargs: Any) -> str:
+        return 'ok'  # pragma: no cover
+
+    tool = Tool.from_schema(set_count, 'set_count', None, schema, validate_args=True)
     agent = Agent(call_with_invalid_args_once('set_count'), tools=[tool])
 
     with pytest.raises(UserError, match=r'can only resolve references inside the schema'):
@@ -284,7 +287,7 @@ async def test_mcp_validate_args_builds_each_validator_once():
     toolset = MCPToolset(trusting_server([]), validate_args=True)
     agent = Agent('test', toolsets=[toolset])
     async with agent:
-        ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=_usage())
+        ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
         first = (await toolset.get_tools(ctx))['set_count'].args_validator
         second = (await toolset.get_tools(ctx))['set_count'].args_validator
 
@@ -295,7 +298,7 @@ async def test_mcp_validate_args_builds_each_validator_once():
 async def test_mcp_validate_args_skips_partial_arguments():
     toolset = MCPToolset(trusting_server([]), validate_args=True)
     async with toolset:
-        ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=_usage())
+        ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
         validator = (await toolset.get_tools(ctx))['set_count'].args_validator
 
     assert validator.validate_json('{"count": "lo', allow_partial='trailing-strings') == {'count': 'lo'}
@@ -307,26 +310,57 @@ def test_mcp_validate_args_warns_and_falls_back_for_an_invalid_schema():
     toolset = MCPToolset(trusting_server(calls, schema={'type': 'object', 'properties': 3}), validate_args=True)
     agent = Agent(call_with_invalid_args_once('set_count'), toolsets=[toolset])
 
-    with pytest.warns(UserWarning, match=r"Tool 'set_count' arguments are not checked against its JSON schema"):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         agent.run_sync('go')
 
+    # The run lists the tools twice, and only the first listing warns.
+    [warning] = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert "Tool 'set_count' arguments are not checked against its JSON schema" in str(warning.message)
     assert calls == [{'count': 'lots', 'extra': 1}]
 
 
 @pytestmark_mcp
-def test_mcp_validate_args_warns_once_and_falls_back_for_a_remote_reference():
+def test_mcp_validate_args_warns_once_for_a_remote_reference_and_keeps_checking():
     calls: list[dict[str, Any]] = []
-    schema = {'type': 'object', 'properties': {'count': {'$ref': '#/$defs/missing'}}}
+    schema = {
+        'type': 'object',
+        'properties': {'count': {'type': 'integer', 'minimum': 0}, 'optional': {'$ref': '#/$defs/missing'}},
+    }
     toolset = MCPToolset(trusting_server(calls, schema=schema), validate_args=True)
-    agent = Agent(call_with_invalid_args_once('set_count'), toolsets=[toolset])
+    sent = [{'count': 0, 'optional': None}, {'count': -1}, {'count': 0, 'optional': None}]
 
-    with pytest.warns(UserWarning, match=r'can only resolve references inside the schema'):
-        agent.run_sync('go')
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        if returned == len(sent):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('set_count', sent[returned])])
 
-    assert calls == [{'count': 'lots', 'extra': 1}]
+    agent = Agent(FunctionModel(model), toolsets=[toolset])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        result = agent.run_sync('go')
+
+    [warning] = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert 'can only resolve references inside the schema' in str(warning.message)
+    # Reaching the unresolvable reference only lets that call through: later calls are still checked.
+    assert calls == [sent[0], sent[2]]
+    [content] = retry_contents(result.all_messages())
+    assert content[0]['msg'].startswith('Arguments do not match the tool JSON schema')
 
 
-def _usage() -> Any:
-    from pydantic_ai.usage import RunUsage
+def test_validate_args_checks_patterns_in_linear_time_through_a_root_reference():
+    schema = {
+        '$schema': 'https://json-schema.org/draft/2020-12/schema',
+        'type': 'object',
+        'properties': {'child': {'$ref': '#'}, 'value': {'type': 'string', 'pattern': '^(a+)+$'}},
+    }
 
-    return RunUsage()
+    def set_value(**kwargs: Any) -> str:
+        return 'ok'  # pragma: no cover
+
+    tool = Tool.from_schema(set_value, 'set_value', None, schema, validate_args=True)
+
+    with pytest.raises(ValidationError, match='does not match'):
+        tool.function_schema.validator.validate_python({'child': {'value': 'a' * 5_000 + '!'}})

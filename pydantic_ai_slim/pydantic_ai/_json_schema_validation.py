@@ -82,7 +82,11 @@ def json_schema_validator(
         },
     )
     # An empty registry resolves references inside the schema and never fetches a remote one.
-    validator: Any = validator_class(json_schema, registry=Registry[Any]())
+    # A `$schema` would make `jsonschema` switch back to its stock validator, which checks patterns with Python's `re`,
+    # when a `$ref` resolves to the schema's root, so it's left out: `validator_class` already is that dialect.
+    validator: Any = validator_class(
+        {key: value for key, value in json_schema.items() if key != '$schema'}, registry=Registry[Any]()
+    )
 
     def validate(value: dict[str, Any]) -> dict[str, Any]:
         if VALIDATING_PARTIAL_OUTPUT.get():
@@ -96,8 +100,8 @@ def json_schema_validator(
         if problems:
             raise PydanticCustomError(
                 'json_schema_mismatch',
-                f'{mismatch}: {{problems}}',
-                {'problems': '; '.join(problems)},
+                '{mismatch}: {problems}',
+                {'mismatch': mismatch, 'problems': '; '.join(problems)},
             )
         return value
 
@@ -123,7 +127,8 @@ def json_schema_args_validator(
         tool_name: The name of the tool, for the validation error and warnings.
         what: The feature to name in error messages, in backticks.
         on_unusable_schema: What to do with a schema that can't be checked, such as an invalid one or one with a
-            remote `$ref`: `'raise'` a `UserError`, or `'warn'` once and keep using `base` alone.
+            remote `$ref`: `'raise'` a `UserError`, or `'warn'` once and keep using `base` alone (for a
+            reference only found unresolvable while checking a call, just that call goes unchecked).
     """
     require_jsonschema(what)
     try:
@@ -154,9 +159,10 @@ class _JsonSchemaArgsValidator:
         warn_on_unresolvable: bool,
     ) -> None:
         self._base = base
-        self._check: Callable[[dict[str, Any]], dict[str, Any]] | None = check
+        self._check = check
         self._tool_name = tool_name
         self._warn_on_unresolvable = warn_on_unresolvable
+        self._warned = False
 
     def validate_json(
         self,
@@ -174,7 +180,7 @@ class _JsonSchemaArgsValidator:
 
     def _checked(self, args: Any, allow_partial: bool | Literal['off', 'on', 'trailing-strings']) -> Any:
         # Partial arguments rarely meet `required` and the like yet, so only complete ones are checked.
-        if self._check is None or allow_partial not in (False, 'off'):
+        if allow_partial not in (False, 'off'):
             return args
         try:
             return self._check(args)
@@ -185,8 +191,10 @@ class _JsonSchemaArgsValidator:
             # A reference the schema can't resolve only shows once a call is checked.
             if not self._warn_on_unresolvable:
                 raise
-            self._check = None
-            _warn_unchecked(self._tool_name, e)
+            # Only this call goes unchecked: other calls are still checked, so arguments can't switch the check off.
+            if not self._warned:
+                self._warned = True
+                _warn_unchecked(self._tool_name, e)
             return args
 
 
