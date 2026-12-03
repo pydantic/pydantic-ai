@@ -650,7 +650,8 @@ def test_a_policy_checks_arguments_with_a_model():
             custom_capability_types=[Greeting],
             capability_policy=policy,
         )
-    with pytest.raises(UserError, match="does not allow the arguments of capability 'Greeting'"):
+    # An argument the capability doesn't take is refused before the model sees it.
+    with pytest.raises(UserError, match="got an unexpected keyword argument 'extra'"):
         Agent.from_spec(
             _spec({'Greeting': {'greeting': 'hi', 'extra': 1}}),
             custom_capability_types=[Greeting],
@@ -712,6 +713,10 @@ def test_the_strict_policy_allows_only_built_ins():
         pytest.param({'url': 'https://169.254.169.254/latest/meta-data/'}, id='cloud metadata'),
         pytest.param({'url': 'https://[::ffff:127.0.0.1]/mcp'}, id='mapped loopback'),
         pytest.param({'url': 'https://mcp.example.com/mcp', 'local': 'server.py'}, id='local server'),
+        pytest.param(
+            {'url': 'https://mcp.example.com/mcp', 'native': {'id': 'other', 'url': 'http://10.0.0.5/mcp'}},
+            id='native server',
+        ),
     ],
 )
 def test_the_strict_policy_refuses_mcp_servers_it_cannot_vouch_for(arguments: dict[str, Any]):
@@ -874,3 +879,41 @@ def test_the_strict_policy_allows_a_nested_built_in():
         capability_policy=CapabilityPolicy.strict(),
     )
     assert [type(c) for c in _loaded(agent)] == [PrefixTools]
+
+
+def test_a_policy_checks_a_re_exported_target_the_same_way_every_time(write_module: ModuleWriter):
+    """A lookup imports the class, but the name keeps its configured target for every later check."""
+    implementation = _capability_module(write_module, 'ns_policy_impl')
+    package = write_module('ns_policy_reexport', f'from {implementation} import Greeting\n\n__all__ = ["Greeting"]\n')
+
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': ['Greeting', {'PrefixTools': {'prefix': 'again', 'capability': 'Greeting'}}]},
+        capability_namespace=CapabilityNamespace(names={'Greeting': f'{package}:Greeting'}),
+        capability_policy=CapabilityPolicy(allow=[f'{package}:*', 'pydantic_ai.capabilities:PrefixTools']),
+    )
+
+    assert [type(c).__name__ for c in _loaded(agent)] == ['Greeting', 'PrefixTools']
+
+
+class _CodeModeOnly(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    tools: list[str]
+    code_mode: bool
+
+
+def test_a_policy_model_refuses_keyword_arguments_it_does_not_list():
+    """With `**metadata`, the capability takes any key; the model's `extra='forbid'` is what refuses one."""
+    policy = CapabilityPolicy(config={'SetToolMetadata': _CodeModeOnly})
+
+    agent = Agent.from_spec(
+        _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True}}), capability_policy=policy
+    )
+    [capability] = [c for c in _loaded(agent) if isinstance(c, SetToolMetadata)]
+    assert capability.metadata == {'code_mode': True}
+
+    with pytest.raises(UserError, match='Extra inputs are not permitted'):
+        Agent.from_spec(
+            _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True, 'secret': 'x'}}),
+            capability_policy=policy,
+        )

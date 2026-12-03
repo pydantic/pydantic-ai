@@ -477,6 +477,8 @@ class _PublicMCPArguments(BaseModel):
     model_config = ConfigDict(extra='allow')
 
     url: str
+    # Not an `MCPServerTool`, which would hand the provider a server URL of its own, unchecked.
+    native: bool = False
     local: bool | None = None
 
     @field_validator('url')
@@ -525,6 +527,9 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
 
     def __init__(self, entries: dict[str, _Target], installed: frozenset[str] = frozenset()) -> None:
         self._entries = entries
+        # The targets as configured, which a lookup doesn't replace: a class re-exported from a package's
+        # `__init__` keeps the package's target, not that of the module defining it.
+        self._targets = {name: entry for name, entry in entries.items() if isinstance(entry, str)}
         # Names whose entry comes from an installed entry point, which the caller did not write.
         self._installed = installed
 
@@ -549,10 +554,12 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
 
     def target(self, name: str) -> str:
         """The `module:attribute` target `name` resolves to, without importing it."""
+        if (target := self._targets.get(name)) is not None:
+            return target
         entry = self._entries[name]
-        # Only called for a name the registry contains, which a clash isn't.
-        assert not isinstance(entry, _Clash)
-        return entry if isinstance(entry, str) else _class_target(entry)
+        # Only called for a name the registry contains, which a clash isn't, and a target is in `_targets`.
+        assert not isinstance(entry, _Clash | str)
+        return _class_target(entry)
 
     def loadable(self) -> dict[str, type[AbstractCapability[Any]]]:
         """Every capability, imported, for the JSON schema.
