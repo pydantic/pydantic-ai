@@ -1078,12 +1078,14 @@ class GiveUpOnEveryResponse(AbstractCapability[Any]):
         raise FallbackExceptionGroup('All fallback models failed', [RuntimeError('gave up')])
 
 
-async def test_chain_given_up_on_after_the_consumer_left_reports_no_rejection():
-    """A chain given up on over a response the consumer stopped reading ends the request without a rejection event.
+@pytest.mark.parametrize('read_to_the_end', [True, False], ids=['read to the end', 'left'])
+async def test_chain_given_up_on_reports_its_rejection_only_to_a_consumer_still_reading(read_to_the_end: bool):
+    """A chain given up on over a streamed response is reported as a rejection only while the consumer still reads.
 
-    The consumer is no longer reading the stream the event would be reported in.
+    A consumer that stopped reading the stream gets no rejection, before or after the `FallbackExceptionGroup`.
     """
-    agent = Agent(announcing_model(), capabilities=[GiveUpOnEveryResponse()])
+    listener = AttemptListener()
+    agent = Agent(announcing_model(), capabilities=[GiveUpOnEveryResponse(), listener])
     seen: list[AgentStreamEvent] = []
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(FallbackExceptionGroup, match='All fallback'):
@@ -1091,11 +1093,16 @@ async def test_chain_given_up_on_after_the_consumer_left_reports_no_rejection():
             async for node in run:  # pragma: no branch
                 if Agent.is_model_request_node(node):  # pragma: no branch
                     async with node.stream(run.ctx) as stream:
-                        async for event in stream:  # pragma: no branch
+                        async for event in stream:
                             seen.append(event)
-                            break
+                            if not read_to_the_end:
+                                break
 
-    assert not any(isinstance(event, ModelResponseRejectedEvent) for event in seen)
+    expected = [(1, 1)] if read_to_the_end else []
+    assert listener.rejected == expected
+    assert [
+        (event.run_step, event.attempt) for event in seen if isinstance(event, ModelResponseRejectedEvent)
+    ] == expected
 
 
 async def test_consumer_raising_during_another_attempt_leaves_no_task_behind():
