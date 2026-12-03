@@ -1,6 +1,8 @@
 """Portable public Git actions with inert executable paths and mocked process boundaries."""
 
+import asyncio
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Event
 from typing import Literal
@@ -279,11 +281,48 @@ async def test_git_process_timeout_is_reported(tmp_path: Path, monkeypatch: pyte
 async def test_pull_request_keeps_its_gh_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_repository: list[subprocess.CompletedProcess[bytes]]
 ) -> None:
-    run = AsyncMock(side_effect=[*github_repository, TimeoutError()])
+    started = anyio.Event()
+    action_finished = anyio.Event()
+    gh: asyncio.Future[subprocess.CompletedProcess[bytes]] = asyncio.get_running_loop().create_future()
+    git = iter(github_repository)
+
+    async def run_process(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if command[0] == 'git':
+            return next(git)
+        assert command[0] == 'gh'
+        started.set()
+        return await gh
+
+    run = AsyncMock(side_effect=run_process)
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(GitError, match=f'gh pr did not finish within {git_actions.LONG_TIMEOUT:g} seconds'):
-        await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
-    assert run.call_args.args[0] == ['gh', 'pr', 'create', '--head=work', '--title=Title', '--body-file=-']
+    clock = Clock()
+    clock.install(monkeypatch)
+
+    async def advance_deadlines() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        clock.advance(seconds=git_actions.GIT_TIMEOUT + 1)
+        await anyio.sleep(0)
+        await anyio.wait_all_tasks_blocked()
+        assert not action_finished.is_set()
+        assert not gh.done()
+        clock.advance(seconds=git_actions.LONG_TIMEOUT - git_actions.GIT_TIMEOUT)
+        await anyio.sleep(0)
+        await anyio.wait_all_tasks_blocked()
+        assert action_finished.is_set()
+        assert gh.cancelled()
+
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(advance_deadlines)
+            with pytest.raises(GitError, match=f'gh pr did not finish within {git_actions.LONG_TIMEOUT:g} seconds'):
+                try:
+                    await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
+                finally:
+                    action_finished.set()
+            assert run.call_args.args[0] == ['gh', 'pr', 'create', '--head=work', '--title=Title', '--body-file=-']
+    finally:
+        gh.cancel()
 
 
 @pytest.mark.parametrize('prefix', [['/installed tools/gh'], ['/inert/launcher', '/inert/entry']])
