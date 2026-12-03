@@ -724,7 +724,13 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                             # recover via on_node_run_error by sending new tasks.
                             maybe_overridden_result = yield caller_view
                             self._raise_if_echoed(task_result, maybe_overridden_result)
-                        source_fork_run_ids = self._source_fork_run_ids(task_result.source)
+                        source_fork_run_ids = {fsi.node_run_id for fsi in task_result.source.fork_stack}
+                        # A map that finishes streaming, or that mapped an empty iterable, may complete its own
+                        # fork run.
+                        if (
+                            streamed_fork_run_id := self.streaming_fork_runs.get(task_result.source.task_id)
+                        ) is not None:
+                            source_fork_run_ids.add(streamed_fork_run_id)
                         if await self._apply_task_result(task_result, maybe_overridden_result) == 'end':
                             # If we got an end marker, this task is definitely done, and we're ready to
                             # start cleaning everything up
@@ -863,17 +869,6 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 fork_run_ids = None
             else:
                 return
-
-    def _source_fork_run_ids(self, task: GraphTask) -> set[NodeRunID]:
-        """The parent fork runs whose joins `task`'s result may complete.
-
-        Those are the fork runs in its fork stack, plus, for a map that finishes streaming or that mapped an empty
-        iterable, the map's own fork run.
-        """
-        fork_run_ids = {fsi.node_run_id for fsi in task.fork_stack}
-        if (streamed_fork_run_id := self.streaming_fork_runs.get(task.task_id)) is not None:
-            fork_run_ids.add(streamed_fork_run_id)
-        return fork_run_ids
 
     def _waits_on_intermediate_join(self, join_id: JoinID, join_state: JoinState) -> bool:
         """Whether an intermediate join of `join_id` is still an active reducer in the same run of its parent fork."""

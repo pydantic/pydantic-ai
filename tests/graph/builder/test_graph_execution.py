@@ -896,7 +896,7 @@ async def test_join_finalizes_when_map_over_empty_list_finishes(explicit_parent_
 
 
 async def test_reduce_first_value_cancels_empty_map_before_its_join_fires():
-    """A map over an empty list in a branch that `ReduceFirstValue` cancels doesn't fire its join."""
+    """A map over an empty list in a branch that `ReduceFirstValue` cancels doesn't fire its join mid-run."""
     g = GraphBuilder(output_type=str)
 
     @g.step
