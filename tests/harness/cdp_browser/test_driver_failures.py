@@ -180,6 +180,21 @@ class TestDriveFailures:
         assert 'status: done' in report
         assert report.count('Clicked link "Next"') == 3
 
+    async def test_a_navigation_chrome_never_answers_ends_the_drive_without_claiming_it(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(driver_module, 'NAV_LOAD_TIMEOUT_SECONDS', 0)
+        chrome.driver_op_handler = _page()
+        chrome.unanswered_methods.add('Page.navigate')
+        agent = Agent(
+            outer_agent_model('Open it', url='https://example.com/slow'),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))],
+        )
+        report = drive_report(await agent.run('go'))
+        assert 'status: error' in report
+        assert 'Navigation to https://example.com/slow did not start within 0s' in report
+        assert 'Navigated to' not in report
+
     async def test_a_redirect_to_a_refused_host_ends_the_drive_with_a_report(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         chrome.redirects = {'https://example.com/out': 'http://10.0.0.1/'}

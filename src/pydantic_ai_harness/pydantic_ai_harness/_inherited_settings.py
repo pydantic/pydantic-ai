@@ -61,11 +61,12 @@ def inherit_run_model_settings(
     """Copy allowlisted data-handling settings from the run for a nested request on its own model."""
     if not ctx_settings:
         return None
-    # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
+    # Nested requests run in the classic request pipeline, where `ctx.model_settings` never holds
+    # `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
     inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_RUN_SETTINGS}
     # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
-    # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
+    # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the nested request.
     tool_choice = raw.get('tool_choice')
     if tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools):
         inherited['tool_choice'] = 'none'

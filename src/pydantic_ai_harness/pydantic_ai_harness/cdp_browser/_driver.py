@@ -314,16 +314,20 @@ class PageDriver:
 
     async def _navigate(self, url: str) -> None:
         event = self.tab.wait_for_event('Page.loadEventFired')
+        result: dict[str, object] | None = None
         try:
             with anyio.move_on_after(NAV_LOAD_TIMEOUT_SECONDS):
                 result = await self.tab.send('Page.navigate', {'url': url})
                 # A refused or unreachable page is an answer, not a protocol error.
                 if error := result.get('errorText'):
                     raise CDPError(f'Navigation to {url} failed: {error}')
+                # A page that commits but never finishes loading is still driven, from what has loaded.
                 await event
         finally:
             event.cancel()
         self._context_id = None
+        if result is None:
+            raise CDPError(f'Navigation to {url} did not start within {NAV_LOAD_TIMEOUT_SECONDS:g}s')
 
     async def _input(self, method: str, params: dict[str, object]) -> None:
         """Send one input event, which Chrome answers only once the page has handled it.
