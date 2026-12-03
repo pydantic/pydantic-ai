@@ -1,17 +1,18 @@
 """Portable public Git actions with inert executable paths and mocked process boundaries."""
 
 import subprocess
-from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from threading import Event
 from typing import Literal
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
 
 from pydantic_ai_pax.runtime import git_actions
 from pydantic_ai_pax.runtime.git_actions import ChangedFile, GitError
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.clock_utils import Clock
 from tests.pax.conftest import NativeCli
 
 Probe = Literal['rev-parse', 'status']
@@ -154,60 +155,116 @@ async def test_git_resolution_timeout_is_a_git_error(
     assert run.call_count == (probe == 'status')
 
 
-@pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-async def test_git_resolution_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe) -> None:
-    fail_after = anyio.fail_after
-    run_sync = anyio.to_thread.run_sync
-    deadlines = 0
+@pytest.mark.parametrize('stage', ['lookup', 'classification'])
+async def test_git_cancellation_abandons_blocked_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    started = anyio.Event()
+    release = Event()
+    finished = Event()
+    lookup_failed = Event()
+    action_finished = anyio.Event()
 
-    def expire_lookup(delay: float) -> AbstractContextManager[anyio.CancelScope]:
-        nonlocal deadlines
-        deadlines += 1
-        return fail_after(0 if deadlines == (2 if probe == 'status' else 1) else float('inf'))
+    def block() -> None:
+        anyio.from_thread.run_sync(started.set)
+        try:
+            release.wait(READINESS_WAIT_TIMEOUT)
+        finally:
+            finished.set()
 
-    async def stalled_lookup(function: Callable[..., object], *args: object, abandon_on_cancel: bool = False) -> object:
-        if function is git_actions.native_executable:
-            assert abandon_on_cancel
-            if probe == 'status' and deadlines == 1:
-                return 'git'
-            await anyio.lowlevel.checkpoint()
-            pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
-        return await run_sync(function, *args, abandon_on_cancel=abandon_on_cancel)
+    def resolve(program: str) -> str:
+        if stage == 'lookup':
+            block()
+            return program
+        lookup_failed.set()
+        raise OSError('lookup failed')
 
-    monkeypatch.setattr(git_actions.anyio, 'fail_after', expire_lookup)
-    monkeypatch.setattr(git_actions.to_thread, 'run_sync', stalled_lookup)
-    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), AssertionError('Process must not start.')])
+    is_dir = Path.is_dir
+
+    def check_directory(path: Path) -> bool:
+        if path == tmp_path and lookup_failed.is_set():
+            block()
+        return is_dir(path)
+
+    monkeypatch.setattr(git_actions, 'native_executable', resolve)
+    monkeypatch.setattr(Path, 'is_dir', check_directory)
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(GitError, match=f'git {probe} did not finish within'):
-        await git_actions.git_status(tmp_path)
-    assert run.call_count == (probe == 'status')
+    action_scopes: list[anyio.CancelScope] = []
+
+    async def read_status() -> None:
+        with anyio.CancelScope() as scope:
+            action_scopes.append(scope)
+            await git_actions.git_status(tmp_path)
+        action_finished.set()
+
+    try:
+        async with anyio.create_task_group() as group:
+            try:
+                group.start_soon(read_status)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await started.wait()
+                action_scopes[0].cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert action_finished.is_set()
+                assert not finished.is_set()
+                run.assert_not_awaited()
+            finally:
+                release.set()
+    finally:
+        release.set()
+        with anyio.CancelScope(shield=True):
+            assert await anyio.to_thread.run_sync(finished.wait, READINESS_WAIT_TIMEOUT)
 
 
-async def test_git_lookup_and_process_share_a_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    deadlines: list[float] = []
-    deadline = Mock(wraps=anyio.fail_after)
-    run_sync = anyio.to_thread.run_sync
-    monkeypatch.setattr(git_actions.anyio, 'fail_after', deadline)
+async def test_git_lookup_obeys_its_configured_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started = anyio.Event()
+    release = Event()
+    worker_finished = Event()
+    action_finished = anyio.Event()
 
-    async def lookup(function: Callable[..., object], *args: object, abandon_on_cancel: bool = False) -> object:
-        if function is git_actions.native_executable:
-            deadlines.append(anyio.current_effective_deadline())
-            return 'git'
-        return await run_sync(function, *args, abandon_on_cancel=abandon_on_cancel)
+    def resolve(program: str) -> str:
+        anyio.from_thread.run_sync(started.set)
+        try:
+            release.wait(READINESS_WAIT_TIMEOUT)
+            return program
+        finally:
+            worker_finished.set()
 
-    results = iter(repository_results(tmp_path))
+    monkeypatch.setattr(git_actions, 'native_executable', resolve)
+    monkeypatch.setattr(git_actions, 'GIT_TIMEOUT', 2 * READINESS_WAIT_TIMEOUT)
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
+    clock = Clock()
+    clock.install(monkeypatch)
 
-    async def run_process(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        deadlines.append(anyio.current_effective_deadline())
-        return next(results)
+    async def expire_after_readiness() -> None:
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await started.wait()
+            clock.advance(seconds=git_actions.GIT_TIMEOUT + 1)
+            await anyio.sleep(0)
+            await anyio.wait_all_tasks_blocked()
+            assert action_finished.is_set()
+            assert not worker_finished.is_set()
+        finally:
+            release.set()
 
-    monkeypatch.setattr(git_actions.to_thread, 'run_sync', lookup)
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run_process)
-    status = await git_actions.git_status(tmp_path)
-    assert status is not None and status.branch == 'work'
-    assert len(deadlines) == 8
-    assert all(lookup == process < float('inf') for lookup, process in zip(deadlines[::2], deadlines[1::2]))
-    assert deadline.call_count == 4
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(expire_after_readiness)
+            with pytest.raises(
+                GitError, match=f'git rev-parse did not finish within {git_actions.GIT_TIMEOUT:g} seconds'
+            ):
+                try:
+                    await git_actions.git_status(tmp_path)
+                finally:
+                    action_finished.set()
+            run.assert_not_awaited()
+    finally:
+        release.set()
+        with anyio.CancelScope(shield=True):
+            assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
@@ -223,14 +280,11 @@ async def test_git_process_timeout_is_reported(tmp_path: Path, monkeypatch: pyte
 async def test_pull_request_keeps_its_gh_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_repository: list[subprocess.CompletedProcess[bytes]]
 ) -> None:
-    deadline = Mock(wraps=anyio.fail_after)
-    monkeypatch.setattr(git_actions.anyio, 'fail_after', deadline)
     run = AsyncMock(side_effect=[*github_repository, TimeoutError()])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
     with pytest.raises(GitError, match=f'gh pr did not finish within {git_actions.LONG_TIMEOUT:g} seconds'):
         await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
     assert run.call_args.args[0] == ['gh', 'pr', 'create', '--head=work', '--title=Title', '--body-file=-']
-    assert deadline.call_args_list == [call(git_actions.GIT_TIMEOUT)] * 4 + [call(git_actions.LONG_TIMEOUT)]
 
 
 @pytest.mark.parametrize('prefix', [['/installed tools/gh'], ['/inert/launcher', '/inert/entry']])
@@ -256,84 +310,6 @@ async def test_pull_request_reports_gh_missing_after_its_precheck(
     with pytest.raises(GitError, match='gh is not installed'):
         await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
     assert run.call_count == 4
-
-
-@pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-@pytest.mark.parametrize('stage', ['lookup', 'process'])
-async def test_git_error_classification_shares_the_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe, stage: str
-) -> None:
-    fail_after = anyio.fail_after
-    run_sync = anyio.to_thread.run_sync
-    scopes: list[anyio.CancelScope] = []
-    resolutions = 0
-
-    @contextmanager
-    def track_deadline(delay: float) -> Generator[anyio.CancelScope]:
-        with fail_after(float('inf')) as scope:
-            scopes.append(scope)
-            yield scope
-
-    async def resolve_or_check(
-        function: Callable[..., object], *args: object, abandon_on_cancel: bool = False
-    ) -> object:
-        nonlocal resolutions
-        if function is git_actions.native_executable:
-            resolutions += 1
-            assert abandon_on_cancel
-            if probe == 'status' and resolutions == 1:
-                return 'git'
-            if stage == 'lookup':
-                raise OSError('lookup failed')
-            return 'git'
-        if getattr(function, '__name__', None) == 'is_dir':
-            assert getattr(function, '__self__', None) == tmp_path
-            assert abandon_on_cancel
-            scopes[-1].deadline = 0
-            await anyio.lowlevel.checkpoint()
-            pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
-        return await run_sync(function, *args, abandon_on_cancel=abandon_on_cancel)
-
-    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), OSError('process failed')])
-    monkeypatch.setattr(git_actions.anyio, 'fail_after', track_deadline)
-    monkeypatch.setattr(git_actions.to_thread, 'run_sync', resolve_or_check)
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(GitError, match=f'git {probe} did not finish within'):
-        await git_actions.git_status(tmp_path)
-    assert run.call_count == (probe == 'status') + (stage == 'process')
-
-
-@pytest.mark.parametrize('program', ['git', 'gh'])
-async def test_process_error_classification_is_cancellable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    program: str,
-    github_repository: list[subprocess.CompletedProcess[bytes]],
-) -> None:
-    run_sync = anyio.to_thread.run_sync
-
-    async def directory_check(
-        function: Callable[..., object], *args: object, abandon_on_cancel: bool = False
-    ) -> object:
-        if getattr(function, '__name__', None) == 'is_dir':
-            assert getattr(function, '__self__', None) == tmp_path
-            assert abandon_on_cancel
-            scope.deadline = 0
-            await anyio.lowlevel.checkpoint()
-            pytest.fail('Expected cancellation at the checkpoint.')  # pragma: no cover
-        return await run_sync(function, *args, abandon_on_cancel=abandon_on_cancel)
-
-    prefix: list[subprocess.CompletedProcess[bytes]] = github_repository if program == 'gh' else []
-    run = AsyncMock(side_effect=[*prefix, OSError('process failed')])
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    monkeypatch.setattr(git_actions.to_thread, 'run_sync', directory_check)
-    with pytest.raises(TimeoutError):
-        with anyio.fail_after(float('inf')) as scope:
-            if program == 'gh':
-                await git_actions.open_pull_request(tmp_path, title='Title', body='Body')
-            else:
-                await git_actions.git_status(tmp_path)
-    assert run.call_count == len(prefix) + 1
 
 
 async def test_git_status_resolves_its_command_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

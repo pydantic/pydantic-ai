@@ -182,7 +182,7 @@ async def _git(
 
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
-    ran = await _run(workspace, 'git', *args, env=_git_environment())
+    ran = await _run(workspace, 'git', *args, timeout=GIT_TIMEOUT, env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 

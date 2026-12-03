@@ -68,7 +68,7 @@ async def _git_files(folder: Path) -> list[str] | None:
     try:
         process = await anyio.open_process(
             [
-                await to_thread.run_sync(native_executable, 'git'),
+                await to_thread.run_sync(native_executable, 'git', abandon_on_cancel=True),
                 '-C',
                 str(folder),
                 'ls-files',

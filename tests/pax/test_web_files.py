@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 
 import anyio
@@ -12,6 +13,7 @@ from anyio.from_thread import start_blocking_portal
 from pydantic_ai_pax.builtin_plugins.web import files
 from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles, best, list_paths
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import NativeCli
 
 from .test_web_sessions import Fleet
@@ -156,3 +158,46 @@ async def test_listing_without_resolved_git(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(files.anyio, 'open_process', run)
     assert await list_paths(tmp_path) == ('README.md',)
     run.assert_not_called()
+
+
+async def test_listing_cancellation_abandons_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started = anyio.Event()
+    release = Event()
+    worker_finished = Event()
+    action_finished = anyio.Event()
+    scopes: list[anyio.CancelScope] = []
+
+    def resolve(program: str) -> str:
+        anyio.from_thread.run_sync(started.set)
+        try:
+            release.wait(READINESS_WAIT_TIMEOUT)
+            return program
+        finally:
+            worker_finished.set()
+
+    async def read() -> None:
+        with anyio.CancelScope() as scope:
+            scopes.append(scope)
+            await list_paths(tmp_path)
+        action_finished.set()
+
+    monkeypatch.setattr(files, 'native_executable', resolve)
+    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
+    monkeypatch.setattr(files.anyio, 'open_process', run)
+    try:
+        async with anyio.create_task_group() as group:
+            try:
+                group.start_soon(read)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await started.wait()
+                scopes[0].cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert action_finished.is_set()
+                assert not worker_finished.is_set()
+                run.assert_not_awaited()
+            finally:
+                release.set()
+    finally:
+        release.set()
+        with anyio.CancelScope(shield=True):
+            assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)
