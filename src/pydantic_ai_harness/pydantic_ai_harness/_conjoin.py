@@ -98,11 +98,8 @@ class RecordsStated:
         )
         if stated is not None:
             return stated
-        own = [get(capability) for capability in capabilities]
-        if all(tools == own[0] for tools in own[1:]):
-            # Instances that agree, like those of one class at its default, keep that value as it is.
-            return own[0]
-        return intersection(own, owner=owner, field='tools', empty_means_all=False) or []
+        # Only instances of one class combine, so those that leave `tools` unstated all have its default.
+        return get(capabilities[0])
 
 
 C = TypeVar('C', bound=RecordsStated)
