@@ -2410,10 +2410,10 @@ not the filesystem the file tools act on there.
   `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
   the agent's own, or a plugin's) also mounts it read-only for that run.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
-  `ToolGuardrail`, `ToolCallJudge`, `Permissions` ask/deny rule (without a
-  `command` filter), or `requires_approval=True` that may check or hide
-  `read_file`, an `.approval_required()` wrapper around a toolset containing
-  `read_file`, no `FileSystem`, more than one, a supplied agent that does not
+  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
+  `command` filter) that may check or hide `read_file`, an `.approval_required()`
+  wrapper around a toolset containing `read_file` or a dynamic/unenumerable
+  toolset, no `FileSystem`, more than one, a supplied agent that does not
   expose its capabilities, or a plugin that adds a capability function or
   `DynamicCapability` (which could supply one at run time). So does any
   `Hooks`, such as a `before_tool` hooks table, and a `ToolCallJudge` or

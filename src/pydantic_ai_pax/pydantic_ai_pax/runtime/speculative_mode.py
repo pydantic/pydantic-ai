@@ -49,6 +49,7 @@ from pydantic_ai.toolsets import (
     AbstractToolset,
     ApprovalRequiredToolset,
     CombinedToolset,
+    ExternalToolset,
     FunctionToolset,
     WrapperToolset,
 )
@@ -291,9 +292,9 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     restriction `pathlib` would bypass too (`_guarded`): one that may check `read_file` leaves
     nothing mounted, and one that may check a tool that writes, `run_code` included, keeps the
     mount read-only. Approval gates (`ApprovalRequiredToolset` or `requires_approval=True`) on
-    those tools apply the same rule (`_toolset_mode`), both here and over the assembled toolset
-    in `_MountWorkspace.for_run`. `leaves` is `None` when the agent does not expose its
-    capabilities, which may guard tools too: nothing is mounted.
+    the assembled run toolset apply the same rule in `_MountWorkspace.for_run` (`_toolset_mode`).
+    `leaves` is `None` when the agent does not expose its capabilities, which may guard tools
+    too: nothing is mounted.
     """
     if leaves is None:
         return None
@@ -312,7 +313,7 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
         and not file_system.read_only_patterns
         and not _guarded(leaves, _WRITING_TOOLS)
     )
-    return _toolset_mode('read-write' if writable else 'read-only', file_system.get_toolset())
+    return 'read-write' if writable else 'read-only'
 
 
 _READ_TOOLS = frozenset({'read_file'})
@@ -328,11 +329,9 @@ def _guarded(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[
 
 
 def _selector_matches(tools: ToolSelector[AgentDepsT], names: frozenset[str]) -> bool:
-    """Whether `tools` may select a tool in `names`; `'all'`, metadata dicts, and predicates may select any."""
-    if tools == 'all' or isinstance(tools, dict) or callable(tools):
+    """Whether `tools` may select a tool in `names`; strings, metadata dicts, and predicates may select any."""
+    if isinstance(tools, str | dict) or callable(tools):
         return True
-    if isinstance(tools, str):
-        return tools in names
     return not names.isdisjoint(tools)
 
 
@@ -383,8 +382,10 @@ def _toolset_requires_approval(
                 name in toolset.tools and (toolset.requires_approval or toolset.tools[name].requires_approval)
                 for name in names
             )
+        case ExternalToolset():
+            return under_approval and any(tool_def.name in names for tool_def in toolset.tool_defs)
         case _:
-            return False
+            return under_approval
 
 
 def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT]) -> _MountMode | None:

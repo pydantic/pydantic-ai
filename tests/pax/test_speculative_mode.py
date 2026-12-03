@@ -43,7 +43,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
-from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import (
@@ -448,6 +448,16 @@ def selects(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
     return True  # pragma: no cover -- only inspected, never run.
 
 
+def run_shell(command: str) -> str:
+    # Only inspected for its tool metadata, never called.
+    return command  # pragma: no cover
+
+
+def noop() -> str:
+    # Only inspected for its tool metadata, never called.
+    return 'ok'  # pragma: no cover
+
+
 def judge(tools: ToolSelector[None] = 'all') -> ToolCallJudge[None]:
     return ToolCallJudge[None](TestModel(), question='Is this call risky?', tools=tools)
 
@@ -562,6 +572,7 @@ class TestWorkspaceMount:
             (judge(['grep']), 'read-write'),
             (judge(['read_file']), None),
             (judge(), None),
+            (judge('fs_read_file'), None),
             (judge({'kind': 'write'}), None),
             (judge(selects), None),
             (hooks_before_execute(['write_file']), None),
@@ -574,6 +585,7 @@ class TestWorkspaceMount:
             'judge_other',
             'judge_reads',
             'judge_all',
+            'judge_str',
             'judge_metadata',
             'judge_function',
             'hooks_writes',
@@ -844,7 +856,7 @@ class TestWorkspaceMount:
             (PermissionRule[None]('ask', tools=['write_file']), 'read-only'),
             (PermissionRule[None]('deny', tools=['edit_file']), 'read-only'),
             (PermissionRule[None]('ask', tools=['edit_file'], args={'path': '*.py'}), 'read-only'),
-            (PermissionRule[None]('deny', tools='write_file'), 'read-only'),
+            (PermissionRule[None]('deny', tools='write_file'), None),
             (PermissionRule[None]('deny', tools=['run_code']), 'read-only'),
             (PermissionRule[None]('deny', tools=['shell']), 'read-only'),
             (PermissionRule[None]('deny', tools=['read_file']), None),
@@ -970,28 +982,38 @@ class TestWorkspaceMount:
         assert all('No host directory is mounted' in (text or '') for text in instructions)
         assert content == 'original'
 
-    async def test_requires_approval_on_write_or_read_file_limits_the_mount(self, tmp_path: Path) -> None:
-        """`requires_approval=True` on `write_file` mounts read-only; on `read_file` leaves nothing mounted."""
-        write_gated = FileSystem[object](read_only_patterns=[])
-        write_toolset = write_gated.get_toolset()
-        assert isinstance(write_toolset, FunctionToolset)
-        write_toolset.tools['write_file'].requires_approval = True
-        sandbox = speculative_capabilities(SpeculationCounters(), (write_gated,))
-        returned, instructions, content = await run_pathlib_probe(tmp_path, [write_gated, *sandbox])
+    @pytest.mark.parametrize(
+        'shell_toolset',
+        [
+            FunctionToolset[object]([Tool(run_shell, name='shell', requires_approval=True)]),
+            FunctionToolset[object]([Tool(run_shell, name='shell')], requires_approval=True),
+        ],
+        ids=['tool_requires_approval', 'toolset_requires_approval'],
+    )
+    async def test_requires_approval_on_writing_tool_mounts_read_only(
+        self, tmp_path: Path, shell_toolset: FunctionToolset[object]
+    ) -> None:
+        """`requires_approval=True` on a writing tool or its `FunctionToolset` mounts the workspace read-only."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        returned, instructions, content = await run_pathlib_probe(
+            tmp_path, [file_system, *sandbox], toolsets=[shell_toolset]
+        )
         assert returned == ['original PermissionError']
         assert all('mounted read-only' in (text or '') for text in instructions)
         assert content == 'original'
 
-        read_gated = FileSystem[object](read_only_patterns=[])
-        read_toolset = read_gated.get_toolset()
-        assert isinstance(read_toolset, FunctionToolset)
-        read_toolset.tools['read_file'].requires_approval = True
-        [speculative] = [
-            cap
-            for cap in speculative_capabilities(SpeculationCounters(), (read_gated,))
-            if isinstance(cap, SpeculativeExecution)
-        ]
-        assert speculative.mount is None
+    async def test_approval_required_on_dynamic_toolset_leaves_nothing_mounted(self, tmp_path: Path) -> None:
+        """`.approval_required()` over an unenumerable `DynamicToolset` fails closed and leaves nothing mounted."""
+        dynamic = DynamicToolset[object](
+            lambda ctx: FunctionToolset[object]([Tool(noop, name='publish')])
+        ).approval_required()
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, *sandbox], toolsets=[dynamic])
+        assert returned == ['FileNotFoundError FileNotFoundError']
+        assert all('No host directory is mounted' in (text or '') for text in instructions)
+        assert content == 'original'
 
     async def test_approval_required_on_shell_mounts_read_only(self, tmp_path: Path) -> None:
         """`.approval_required()` on a write-only toolset (`Shell`) keeps reads mounted and blocks writes."""
@@ -1004,15 +1026,16 @@ class TestWorkspaceMount:
         assert content == 'original'
 
     async def test_approval_required_on_unrelated_toolset_keeps_read_write_mount(self, tmp_path: Path) -> None:
-        """`.approval_required()` on an unrelated or external toolset does not restrict the workspace mount."""
-        unrelated = FunctionToolset[object]([Tool(lambda: 'ok', name='publish')]).approval_required()
+        """`.approval_required()` on unrelated/external toolsets or an unwrapped dynamic toolset keeps read-write."""
+        unrelated = FunctionToolset[object]([Tool(noop, name='publish')]).approval_required()
         external = ExternalToolset[object](
             [ToolDefinition(name='ext_op', return_schema={'type': 'string'})]
         ).approval_required()
+        dynamic = DynamicToolset[object](lambda ctx: FunctionToolset[object]([Tool(noop, name='ping')]))
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
         returned, instructions, content = await run_pathlib_probe(
-            tmp_path, [file_system, *sandbox], toolsets=[unrelated, external]
+            tmp_path, [file_system, *sandbox], toolsets=[unrelated, external, dynamic]
         )
         assert returned == ['original']
         assert all('mounted read-write' in (text or '') for text in instructions)
