@@ -422,6 +422,44 @@ class TestCodegen:
         with pytest.raises(OutputModelError, match=match):
             OutputModelStore(tmp_path).author('Unsafe', _GRADING_SCHEMA)
 
+    def test_author_rejects_python_regex_engine_fallback_on_root_and_nested_models(self, tmp_path: Path) -> None:
+        store = OutputModelStore(tmp_path)
+        safe_schema: dict[str, object] = {
+            'title': 'SafePattern',
+            'description': 'Linear regex pattern.',
+            'type': 'object',
+            'properties': {'code': {'type': 'string', 'pattern': '^[a-z]+$'}},
+            'required': ['code'],
+        }
+        authored = store.author('SafePattern', safe_schema)
+        assert 'regex_engine' not in authored.source
+
+        root_lookaround: dict[str, object] = {
+            'title': 'RootLookaround',
+            'description': 'Pattern triggering python-re fallback.',
+            'type': 'object',
+            'properties': {'s': {'type': 'string', 'pattern': '^(?=a)(a+)+$'}},
+            'required': ['s'],
+        }
+        with pytest.raises(OutputModelError, match="'regex_engine'"):
+            store.author('RootLookaround', root_lookaround)
+
+        nested_lookaround: dict[str, object] = {
+            'title': 'NestedLookaround',
+            'description': 'Nested model pattern triggering python-re fallback.',
+            'type': 'object',
+            'properties': {
+                'inner': {
+                    'type': 'object',
+                    'properties': {'s': {'type': 'string', 'pattern': '^(?=a)(a+)+$'}},
+                    'required': ['s'],
+                }
+            },
+            'required': ['inner'],
+        }
+        with pytest.raises(OutputModelError, match="'regex_engine'"):
+            store.author('NestedLookaround', nested_lookaround)
+
 
 class TestOutputModelStore:
     async def test_author_evolves_versions_and_preserves_prior_files(self, tmp_path: Path) -> None:

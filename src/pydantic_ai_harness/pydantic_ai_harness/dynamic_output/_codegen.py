@@ -165,10 +165,11 @@ _DISALLOWED_CALL_KEYWORDS = frozenset(
         'field_title_generator',
         'json_encoders',
         'model_title_generator',
+        'regex_engine',
         'schema_generator',
     }
 )
-"""Callable-accepting Pydantic keyword arguments rejected outright in generated models."""
+"""Callable-accepting or unsafe Pydantic keyword arguments rejected outright in generated models."""
 
 _SAFE_BUILTIN_NAMES = frozenset(
     {
