@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from itertools import takewhile
 from json import dumps
 from typing import (
     TYPE_CHECKING,
@@ -1242,16 +1243,12 @@ def keep_standing_system_prompt(
 
 def _opening_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
     """The system prompt parts a history opens with, before its first response or other request part."""
-    parts: list[SystemPromptPart] = []
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            break
-        for part in message.parts:
-            if isinstance(part, SystemPromptPart):
-                parts.append(part)
-            elif not (is_pinned(part) or is_receipt_part(part)):
-                return parts
-    return parts
+    requests = takewhile(lambda message: isinstance(message, ModelRequest), messages)
+    opening = takewhile(
+        lambda part: isinstance(part, SystemPromptPart) or is_pinned(part) or is_receipt_part(part),
+        (part for message in requests for part in message.parts),
+    )
+    return [part for part in opening if isinstance(part, SystemPromptPart)]
 
 
 def prepend_first_user_message(
