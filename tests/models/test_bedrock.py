@@ -23,6 +23,7 @@ from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
+    AudioUrl,
     BinaryContent,
     CachePoint,
     Citation,
@@ -70,6 +71,7 @@ from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRetry,
     ModelTimeoutError,
@@ -1686,6 +1688,35 @@ def _tool_return_documents_history() -> list[ModelMessage]:
             ]
         ),
     ]
+
+
+async def test_bedrock_tool_return_audio_url_is_a_feature_error(bedrock_provider: BedrockProvider) -> None:
+    """An `AudioUrl` in a tool return raises `ModelFeatureUnsupportedError`, which fallbacks move past.
+
+    Unit test: `prepare_messages` swaps tool-return files the profile can't read for a note, so this hands the
+    adapter the messages directly to reach its own refusal.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Play it.')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='get_audio', args={}, tool_call_id='tool-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_audio',
+                    tool_call_id='tool-1',
+                    content=[AudioUrl(url='https://example.com/clip.mp3')],
+                )
+            ]
+        ),
+    ]
+
+    with pytest.raises(NotImplementedError, match='AudioUrl is not supported in Bedrock tool returns') as exc_info:
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, ModelRequestParameters(), BedrockModelSettings()
+        )
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_bedrock_tool_return_documents_without_citation_support(bedrock_provider: BedrockProvider) -> None:
