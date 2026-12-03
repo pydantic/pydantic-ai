@@ -312,7 +312,7 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
     `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: the lookup runs as
     on Windows, and the MCP SDK's `stdio_client` records the command Pax hands it instead of starting a process.
     """
-    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd', lambda directory: 'exit 1')
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd')
     handed: list[str] = []
 
     def stdio_client(server: StdioServerParameters, errlog: TextIO) -> NoReturn:

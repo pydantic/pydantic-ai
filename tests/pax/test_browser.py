@@ -9,6 +9,7 @@ import sys
 import webbrowser
 from functools import partial
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -77,20 +78,28 @@ def test_failing_opener_reports_not_opened(
 
 
 def test_a_browser_on_windows_comes_from_path_never_the_working_directory(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, opened: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Windows starts a bare `$BROWSER` from the current directory before `PATH`, so a repository could supply it.
 
-    Simulated on POSIX: executable `opener.exe` scripts stand in for Windows programs.
+    Simulated on POSIX: the lookup runs as on Windows, and `Popen` records the program it is handed instead of
+    starting a process.
     """
-    plant_programs(tmp_path, monkeypatch, 'opener.exe', lambda directory: f'printf {directory.name} > {opened}')
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'opener.exe')
+    handed: list[str] = []
+
+    def popen(argv: list[str], **kwargs: object) -> NoReturn:
+        handed.append(argv[0])
+        raise OSError('the test starts no process')
+
     monkeypatch.setenv('BROWSER', 'opener')
     monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=True))
-    assert open_browser(URL) is True
-    assert opened.read_text(encoding='utf-8') == 'trusted'
+    monkeypatch.setattr(browser.subprocess, 'Popen', popen)
+    assert open_browser(URL) is False
+    assert handed == [str(trusted.resolve() / 'opener.exe')]
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
-    assert open_browser(URL) is False, 'a browser missing from PATH is never taken from the working directory'
-    assert opened.read_text(encoding='utf-8') == 'trusted'
+    assert open_browser(URL) is False
+    assert len(handed) == 1, 'a browser missing from PATH is never taken from the working directory'
 
 
 def test_option_like_url_is_not_passed_to_the_opener(

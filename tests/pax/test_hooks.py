@@ -8,6 +8,7 @@ import signal
 import sys
 from functools import partial
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -251,22 +252,27 @@ async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_
 ) -> None:
     """Windows starts a bare program name from the current directory before `PATH`, so a repository could supply it.
 
-    Simulated on POSIX: executable `tool.exe` scripts stand in for Windows programs.
+    Simulated on POSIX: the lookup runs as on Windows, and the spawn records the program it is handed instead of
+    starting a process.
     """
-    workspace, _ = plant_programs(
-        tmp_path, monkeypatch, 'tool.exe', lambda directory: f'printf {directory.name} > ran.txt'
-    )
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    handed: list[str] = []
+
+    async def spawn(executable: str, *args: str, **kwargs: object) -> NoReturn:
+        handed.append(executable)
+        raise OSError('the test starts no process')
+
     loaded = hooks_plugin(workspace, {}, io.StringIO()).plugin
     assert isinstance(loaded, HooksPlugin)
     monkeypatch.setattr(hooks_module, 'program_executable', partial(program_executable, windows=True))
-    done = await loaded.run('turn_end', HookCommand(command=[program]), {})
-    assert done.outcome == 'ok' and (workspace / 'ran.txt').read_text() == 'trusted'
-    done = await loaded.run('turn_end', HookCommand(command=[str(workspace / 'tool.exe')]), {})
-    assert done.outcome == 'ok' and (workspace / 'ran.txt').read_text() == 'workspace', 'a path runs as written'
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    for command in ([program], [str(workspace / 'tool.exe')]):
+        await loaded.run('turn_end', HookCommand(command=command), {})
+    assert handed == [str(trusted.resolve() / 'tool.exe'), str(workspace / 'tool.exe')], 'a path runs as written'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
     done = await loaded.run('turn_end', HookCommand(command=[program]), {})
-    assert done.outcome == 'failed', 'a program missing from PATH is never taken from the working directory'
-    assert (workspace / 'ran.txt').read_text() == 'workspace'
+    assert done.outcome == 'failed' and 'was not found in an absolute PATH directory' in done.stderr
+    assert len(handed) == 2, 'a program missing from PATH is never taken from the working directory'
 
 
 @pytest.mark.parametrize(('event', 'outcome'), [('before_tool', 'blocked'), ('after_tool', 'failed')])

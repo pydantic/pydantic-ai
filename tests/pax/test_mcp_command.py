@@ -35,6 +35,7 @@ from pydantic_ai_pax.mcp import (
 )
 from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
@@ -306,19 +307,24 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
 ) -> None:
     """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
 
-    Simulated on POSIX: executable `edit.exe` scripts stand in for Windows programs.
+    Simulated on POSIX: the lookup runs as on Windows, and the editor call records the command it is handed instead
+    of starting a process.
     """
-    plant_programs(
-        tmp_path,
-        monkeypatch,
-        'edit.exe',
-        lambda directory: f'[ "$1" = --wait ] && printf \'{{"from": "{directory.name}"}}\' > "$2"',
-    )
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'edit.exe')
+    handed: list[list[str]] = []
+
+    def call(argv: list[str]) -> int:
+        handed.append(argv[:-1])
+        return 0
+
     monkeypatch.setenv('VISUAL', 'edit --wait')
     monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
-    assert edit_in_editor('{}') == '{"from": "trusted"}', 'the arguments after the program are kept'
+    monkeypatch.setattr(text_editor.subprocess, 'call', call)
+    assert edit_in_editor('{}') == '{}'
+    assert handed == [[str(trusted.resolve() / 'edit.exe'), '--wait']], 'the arguments after the program are kept'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
-    assert edit_in_editor('{}') is None, 'an editor missing from PATH is never taken from the working directory'
+    assert edit_in_editor('{}') is None
+    assert len(handed) == 1, 'an editor missing from PATH is never taken from the working directory'
 
 
 async def test_project_file_trust(tmp_path: Path) -> None:
