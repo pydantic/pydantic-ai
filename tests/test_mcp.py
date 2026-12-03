@@ -147,6 +147,7 @@ with try_import() as imports_successful:
     from .mcp_task_server import TASK_SERVER_UNAVAILABLE, TaskConfig, fastmcp_tasks
 
 with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
 
@@ -1466,6 +1467,53 @@ class TestMCPToolsetIntegration:
                 await agent.run('Hello', usage_limits=UsageLimits(cost_limit=Decimal('0.001')), usage=usage)
         assert sampled == snapshot(['sampled', 'sampled'])
         assert usage.cost == snapshot(Decimal('0.00130'))
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+    @pytest.mark.vcr
+    async def test_in_process_sampling_by_a_provider_counts_its_reported_usage_and_cost(
+        self, allow_model_requests: None, openai_api_key: str
+    ):
+        """A provider's sampling response counts in the run's usage with the tokens it reported, priced like the run's own."""
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_once(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+            await ctx.session.create_message([message], max_tokens=1000, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            return 'sampled'
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_once', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(OpenAIChatModel('gpt-5.6-luna', provider=OpenAIProvider(api_key=openai_api_key)))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('Hello')
+        # The agent's own 2 requests and 20 input / 10 output tokens, plus the provider's reported sampling usage.
+        # The agent's `FunctionModel` is unpriced, so the cost is the sampling response's.
+        assert result.usage == snapshot(
+            RunUsage(
+                details={
+                    'accepted_prediction_tokens': 0,
+                    'audio_tokens': 0,
+                    'reasoning_tokens': 0,
+                    'rejected_prediction_tokens': 0,
+                },
+                output_tokens=17,
+                input_tokens=28,
+                requests=3,
+                cost=Decimal('0.0000100'),
+                tool_calls=1,
+            )
+        )
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
