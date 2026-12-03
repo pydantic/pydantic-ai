@@ -23,6 +23,11 @@ runs:
     # `setup-uv` retries the request for uv's version manifest only until the response headers
     # arrive. A body that stalls for 5 seconds fails the step without a retry, even with an exact
     # `version` (https://github.com/pydantic/pydantic-ai/issues/15727).
+    # Both steps download the uv archive from GitHub Releases, a separate host from
+    # `releases.astral.sh`. From `releases.astral.sh` the archive can arrive very slowly for minutes
+    # without failing, and `setup-uv` puts no time limit on that download, so the step outlasts the
+    # job's `timeout-minutes` and the retry never runs
+    # (https://github.com/pydantic/pydantic-ai/issues/15866).
     - id: first-attempt
       continue-on-error: true
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -30,6 +35,7 @@ runs:
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}
+        download-from-astral-mirror: false
 
     - if: steps.first-attempt.outcome == 'failure'
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -37,3 +43,4 @@ runs:
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}
+        download-from-astral-mirror: false
