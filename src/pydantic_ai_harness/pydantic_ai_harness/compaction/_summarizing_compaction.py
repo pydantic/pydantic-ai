@@ -55,8 +55,8 @@ from pydantic_ai.output import TextOutput
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._inherited_settings import (
-    _inherited_summary_settings_adapter,  # pyright: ignore[reportPrivateUsage]
     inherit_run_model_settings,
+    inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
@@ -1262,7 +1262,7 @@ async def write_summary(
     if summarizer.model is None and inherited_settings:
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
             ctx.model,
-            _inherited_summary_settings_adapter().validate_python(inherited_settings),
+            inherited_settings_adapter().validate_python(inherited_settings),
             summarizer.model_settings,
         )
     else:

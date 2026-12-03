@@ -17,8 +17,8 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
 
 @with_config(ConfigDict(arbitrary_types_allowed=True))
-class _InheritedSummarySettings(ModelSettings, total=False):
-    """`ModelSettings` extended with the allowlisted provider-specific keys for `model=None` summaries."""
+class _InheritedRunSettings(ModelSettings, total=False):
+    """`ModelSettings` extended with the allowlisted provider-specific keys a nested request inherits."""
 
     # Storage opt-outs, retention limits, and provider data-handling policy.
     openai_store: object
@@ -42,28 +42,28 @@ class _InheritedSummarySettings(ModelSettings, total=False):
     google_interactions_safety_settings: object
 
 
-# Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
+# Run settings a nested request on the run's own model inherits: data-handling, safety/compliance,
 # attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
 # reasoning, tool, and server-side conversation settings stay scoped to the outer run.
-_INHERITED_SUMMARY_SETTINGS: frozenset[str] = (
-    _InheritedSummarySettings.__optional_keys__ - ModelSettings.__optional_keys__
+_INHERITED_RUN_SETTINGS: frozenset[str] = (
+    _InheritedRunSettings.__optional_keys__ - ModelSettings.__optional_keys__
 ) | {'extra_headers'}
 
 
 @cache
-def _inherited_summary_settings_adapter() -> TypeAdapter[_InheritedSummarySettings]:
-    return TypeAdapter(_InheritedSummarySettings)
+def inherited_settings_adapter() -> TypeAdapter[_InheritedRunSettings]:
+    return TypeAdapter(_InheritedRunSettings)
 
 
 def inherit_run_model_settings(
     ctx_settings: ModelSettings | RealtimeModelSettings | None,
 ) -> dict[str, object] | None:
-    """Copy allowlisted data-handling settings from the run for a `model=None` summary."""
+    """Copy allowlisted data-handling settings from the run for a nested request on its own model."""
     if not ctx_settings:
         return None
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
     raw: Mapping[str, object] = ctx_settings
-    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
+    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_RUN_SETTINGS}
     # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
     # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
     tool_choice = raw.get('tool_choice')
@@ -75,4 +75,4 @@ def inherit_run_model_settings(
 def inherited_run_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
     """`inherit_run_model_settings`, validated as `ModelSettings` for a nested agent."""
     inherited = inherit_run_model_settings(ctx_settings)
-    return _inherited_summary_settings_adapter().validate_python(inherited) if inherited else None
+    return inherited_settings_adapter().validate_python(inherited) if inherited else None
