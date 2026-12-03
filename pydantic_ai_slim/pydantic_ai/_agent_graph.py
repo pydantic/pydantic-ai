@@ -857,6 +857,9 @@ class _HandlerState:
     """The current attempt's response, kept for history when a hook converts it into a `ModelRetry`."""
     usage_recorded: bool = False
     """Whether `response`'s usage was already committed at the provider boundary."""
+    over_limit_response: _messages.ModelResponse | None = None
+    """The billed response the request itself stopped on by crossing a usage limit, kept for history as
+    `'interrupted'` (see `ModelRequestNode._keep_over_limit_response`)."""
     accounted_responses: list[_messages.ModelResponse] = dataclasses.field(
         default_factory=list[_messages.ModelResponse]
     )
@@ -3931,6 +3934,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     ctx, state.response, record_usage=not state.usage_recorded, described=state.described_attempts
                 )
             return await self._build_retry_node(ctx, e)
+        except exceptions.UsageLimitExceeded:
+            await _settle_pending(state.pending, None)
+            self._keep_over_limit_response(ctx, state)
+            raise
         except BaseException:
             await _settle_pending(state.pending, None)
             raise
@@ -3944,6 +3951,22 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             described=state.described_attempts,
             attempt=self._serving_attempt,
         )
+
+    def _keep_over_limit_response(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], state: _HandlerState
+    ) -> None:
+        """Commit the billed response a usage limit stopped the request on, as `'interrupted'`.
+
+        A continued response (Anthropic `pause_turn`, OpenAI background mode) is checked against the limits mid-chain
+        and once merged, before the step commits it. Its segments were billed, so it's kept like any response that
+        crosses a limit (see `_finish_handling`), and a run resumed from the history doesn't request it again.
+
+        Only the response the request itself stopped on is kept: one a hook rejected or replaced stays out of history
+        even when the step then ends on a usage limit, as a `FallbackExceptionGroup` can.
+        """
+        response = state.over_limit_response
+        if response is not None and response is state.response:
+            self._append_response(ctx, replace(response, state='interrupted'), record_usage=False)
 
     async def _request_attempts(
         self,
@@ -3974,6 +3997,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             await self._prepare_for_attempt_model(ctx, run_context, request_context, baseline)
             state.response = None
             state.usage_recorded = False
+            state.over_limit_response = None
             try:
                 request_context, attempt_model, compaction, prepared = await self._prepare_and_compact_attempt(
                     ctx, run_context, request_context
@@ -4139,6 +4163,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _record_carried_attempts(ctx, request_context, error)
             if state.response is not None:
                 state.record(ctx, state.response, request_context)
+                if isinstance(error, exceptions.UsageLimitExceeded):
+                    state.over_limit_response = state.response
             if not isinstance(error, Exception):
                 raise error
             recovered = await self._recover_model_request_error(ctx, run_context, request_context, error, failed, start)
