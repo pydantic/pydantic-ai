@@ -58,6 +58,7 @@ from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
     reject_durable_unsupported_capabilities,
+    reject_durable_unsupported_run_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
@@ -1411,6 +1412,9 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
 
         self._reject_unsupported_runtime_toolsets(toolsets)
         if DBOS.workflow_id is not None and DBOS.step_id is None:
+            reject_durable_unsupported_run_capabilities(
+                self.wrapped, capabilities, wrapper='DBOSAgent', container_noun='DBOS workflow'
+            )
             capabilities = [*(capabilities or ()), _reject_workspace_in_workflow]
         with self._dbos_overrides(toolsets):
             async with super().iter(
