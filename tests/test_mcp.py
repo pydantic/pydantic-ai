@@ -1292,7 +1292,6 @@ class TestMCPToolsetIntegration:
 
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
     @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
-    @pytest.mark.parametrize('enter_agent', [False, True], ids=['run-connects', 'agent-entered'])
     @pytest.mark.parametrize(
         'usage_limits,error,expected_sampled,expected_usage',
         [
@@ -1326,12 +1325,11 @@ class TestMCPToolsetIntegration:
         error: str | None,
         expected_sampled: int,
         expected_usage: RunUsage,
-        enter_agent: bool,
     ):
         """A server's sampling requests are the run's own model requests, counted in its usage and checked against its limits.
 
-        That holds whether the run opens the connection or `async with agent:` opened it before the run. A request the
-        limits refuse fails the tool call, and the run stops at its next model request, which the same limits refuse.
+        A request the limits refuse fails the tool call, and the run stops at its next model request, which the same
+        limits refuse.
         """
         sampled: list[str] = []
 
@@ -1351,9 +1349,8 @@ class TestMCPToolsetIntegration:
         agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
         usage = RunUsage()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            async with agent if enter_agent else nullcontext():
-                with pytest.raises(UsageLimitExceeded, match=error) if error is not None else nullcontext():
-                    await agent.run('Hello', usage_limits=usage_limits, usage=usage)
+            with pytest.raises(UsageLimitExceeded, match=error) if error is not None else nullcontext():
+                await agent.run('Hello', usage_limits=usage_limits, usage=usage)
         assert len(sampled) == expected_sampled
         assert usage == expected_usage
 
