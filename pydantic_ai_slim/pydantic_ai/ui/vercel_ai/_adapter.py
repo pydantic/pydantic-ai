@@ -116,6 +116,7 @@ from ._utils import (
     load_text_part,
     merged_text_citations,
     tool_return_output,
+    without_superseded_approvals,
 )
 from .request_types import (
     DataUIPart,
@@ -476,7 +477,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             enqueued=enqueued,
             has_steps=any(isinstance(part, StepStartUIPart) for part in msg.parts),
         )
-        for part in msg.parts:
+        for part in without_superseded_approvals(msg.parts):
             if context.pending_returns and (
                 isinstance(part, StepStartUIPart)
                 or (not context.has_steps and isinstance(part, TextUIPart | ReasoningUIPart | FileUIPart))
