@@ -3575,17 +3575,18 @@ views inside the browser with **Ctrl+V** (or `v`):
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.
 
-Loading or refreshing `/diffs` snapshots the working tree (including tracked and untracked
-non-ignored files) once as an immutable Git tree in `.git/objects` via a temporary index, and diffs
-all three views against that snapshot so concurrent edits never sneak into what you reviewed.
-Pressing **Ctrl+A** records that exact reviewed tree as the checkpoint and reloads, so any edits
-made while `/diffs` was open appear immediately under **Since review**. For saved sessions, Pax
-anchors the tree under `refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps
-those blobs reachable until the saved session is deleted (or you remove the ref manually with
-`git update-ref -d refs/pax/reviews/<session-id>`). Unignored files such as a local `.env` are
-included in those objects; normal `git push` omits `refs/pax/reviews/*`, while `git push --mirror`
-or a refspec that pushes `refs/*` includes them. Unsaved sessions keep the checkpoint in memory
-until the conversation is saved, cleared, or closed.
+Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
+into an immutable Git tree in `.git/objects` via a temporary index (untracked files above 2 MB are
+listed as `Too large to diff.` without hashing their contents), and diffs all three views against
+that snapshot so concurrent edits never sneak into what you reviewed. Pressing **Ctrl+A** records
+that exact reviewed tree as the checkpoint and reloads, so any edits made while `/diffs` was open
+appear immediately under **Since review**. For saved sessions, Pax anchors the tree under
+`refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps those blobs reachable
+until the saved session is deleted (or you remove the ref manually with
+`git update-ref -d refs/pax/reviews/<session-id>`). Unignored files up to 2 MB such as a local
+`.env` are included in those objects; normal `git push` omits `refs/pax/reviews/*`, while
+`git push --mirror` or a refspec that pushes `refs/*` includes them. Unsaved sessions keep the
+checkpoint in memory until the conversation is saved, cleared, or closed.
 
 Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **Enter** to save or
 **Esc** to cancel. Pressing **Ctrl+N** on a file heading or from the file list attaches a

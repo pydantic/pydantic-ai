@@ -657,14 +657,16 @@ def create_shell(
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
     )
-    session.on_change = _ConversationFooter(
+    footer = _ConversationFooter(
         status=status,
         fire=loader.fire,
         shown=session.conversation_id,
         history=lambda: session.messages,
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
-        on_changed=lambda event: shell.sync_review_checkpoint(event),
-    ).changed
+    )
+    session.on_change = partial(
+        _on_conversation_changed, footer=footer, sync_checkpoint=lambda event: shell.sync_review_checkpoint(event)
+    )
     session.on_delete = loader.fire
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
@@ -855,7 +857,6 @@ class _ConversationFooter:
     fire: Callable[[ConversationChanged], Awaitable[None]]
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
-    on_changed: Callable[[ConversationChanged], Awaitable[None]]
     refresh_cost: Callable[[], None] = lambda: None
 
     async def changed(self, event: ConversationChanged) -> None:
@@ -865,8 +866,17 @@ class _ConversationFooter:
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
-        await self.on_changed(event)
         await self.fire(event)
+
+
+async def _on_conversation_changed(
+    event: ConversationChanged,
+    *,
+    footer: _ConversationFooter,
+    sync_checkpoint: Callable[[ConversationChanged], Awaitable[None]],
+) -> None:
+    await sync_checkpoint(event)
+    await footer.changed(event)
 
 
 class Inbox:

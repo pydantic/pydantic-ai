@@ -145,6 +145,27 @@ def _is_windows_batch_editor(command: Sequence[str]) -> bool:
     return Path(resolved).suffix.lower() in ('.cmd', '.bat')
 
 
+def _match_in_file(
+    file: ReviewedFile,
+    *,
+    anchor: NoteAnchor,
+    context: tuple[str, ...],
+    baseline: str,
+) -> tuple[bool, set[NoteAnchor]]:
+    """Check whether `anchor` still matches `context` in `file`, collecting shifted candidates."""
+    shifted: set[NoteAnchor] = set()
+    for idx in range(len(file.lines)):
+        entry_anchor = anchor_for_entry(file.path, file.lines, idx, baseline=baseline)
+        if entry_anchor.side != anchor.side or entry_anchor.baseline != anchor.baseline:
+            continue
+        if diff_context_lines(file.lines, idx) != context:
+            continue
+        if entry_anchor == anchor:
+            return True, set()
+        shifted.add(entry_anchor)
+    return False, shifted
+
+
 # Spawns an external terminal editor in real interactive sessions.
 def _run_editor_command(command: Sequence[str]) -> int:  # pragma: no cover
     print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
@@ -249,6 +270,8 @@ class DiffBrowser:
             file_anchor = NoteAnchor(path=file.path, side='file')
             rows.append(_DiffRow(kind='file', path=file.path, file=file, anchor=file_anchor))
             self._append_note_rows(rows, file_anchor, wrap_width)
+            for outdated_anchor in self._outdated_anchors(file.path):
+                self._append_note_rows(rows, outdated_anchor, wrap_width)
             if file.note is not None:
                 rows.append(_DiffRow(kind='info', path=file.path, file=file, text=file.note))
             else:
@@ -276,6 +299,11 @@ class DiffBrowser:
             if anchor not in seen_anchors:
                 self._append_note_rows(rows, anchor, wrap_width)
                 seen_anchors.add(anchor)
+
+    def _outdated_anchors(self, path: str) -> list[NoteAnchor]:
+        return [
+            note.anchor for note in self.ordered_notes() if note.anchor.path == path and note.anchor.side == 'outdated'
+        ]
 
     def _append_note_rows(self, rows: list[_DiffRow], anchor: NoteAnchor, wrap_width: int) -> None:
         note = self.notes.get(anchor)
@@ -338,10 +366,43 @@ class DiffBrowser:
         self.diff_scroll = min(self.diff_scroll, max_scroll)
 
     def reload(self, *, mark_reviewed: bool = False) -> None:
-        """Reload repository diffs (or mark reviewed and reload), preserving cursor and notes."""
+        """Reload repository diffs (or mark reviewed and reload), reconciling notes against the new lines."""
         self.bundle = self.mark_reviewed_bundle() if mark_reviewed else self.refresh_bundle()
+        self._reconcile_notes()
         self._render_cache.clear()
         self._rebuild_rows(keep_position=True)
+
+    def _reconcile_notes(self) -> None:
+        if not self.notes:
+            return
+        updated: dict[NoteAnchor, ReviewNote] = {}
+        for anchor, note in self.notes.items():
+            if anchor.side in ('file', 'outdated'):
+                updated[anchor] = note
+                continue
+            matched = self._match_note_anchor(anchor, note)
+            if matched is not None and matched not in updated:
+                updated[matched] = ReviewNote(anchor=matched, text=note.text, context=note.context)
+            else:
+                outdated = NoteAnchor(path=anchor.path, side='outdated', line=anchor.line, baseline=anchor.baseline)
+                updated[outdated] = ReviewNote(anchor=outdated, text=note.text, context=note.context)
+        self.notes = updated
+
+    def _match_note_anchor(self, anchor: NoteAnchor, note: ReviewNote) -> NoteAnchor | None:
+        candidates: set[NoteAnchor] = set()
+        for scope in _SCOPES:
+            snap = self.bundle.view(scope)
+            baseline = snap.baseline or scope
+            if anchor.side in ('old', 'hunk') and anchor.baseline != baseline:
+                continue
+            file = next((item for item in snap.files if item.path == anchor.path), None)
+            if file is None:
+                continue
+            exact, shifted = _match_in_file(file, anchor=anchor, context=note.context, baseline=baseline)
+            if exact:
+                return anchor
+            candidates.update(shifted)
+        return next(iter(candidates)) if len(candidates) == 1 else None
 
     def frame(self, *, width: int, height: int) -> list[str]:
         """Render one bounded responsive frame for `(width, height)` without terminal IO."""
@@ -565,7 +626,9 @@ class DiffBrowser:
     def _render_note_row(self, row: _DiffRow, *, cursor_mark: str) -> str:
         bar = _colored('┃', role=theme.WARNING, bold=True)
         if row.note_line_index == 0:
-            tag = 'File note:' if row.anchor is not None and row.anchor.side == 'file' else 'Note:'
+            assert row.anchor is not None
+            side = row.anchor.side
+            tag = 'File note:' if side == 'file' else 'Outdated note:' if side == 'outdated' else 'Note:'
             return f'{cursor_mark}  {bar} {_colored(tag, role=theme.WARNING, bold=True)} {_safe(row.text)}'
         return f'{cursor_mark}  {bar}       {_safe(row.text)}'
 
@@ -639,9 +702,12 @@ class DiffBrowser:
 
     def _render_input_line(self, prefix: str, *, width: int, role: str) -> str:
         safe_prefix = _safe(prefix)
+        max_prefix = max(0, width - min(12, max(2, width // 3)))
+        if len(safe_prefix) > max_prefix:
+            safe_prefix = safe_prefix[:max_prefix]
         text = _safe(self.input_buffer)
         cursor = min(self.input_cursor, len(text))
-        avail = max(4, width - len(safe_prefix) - 2)
+        avail = max(1, width - len(safe_prefix) - 1)
         start = max(0, cursor - avail + 1)
         window = text[start : start + avail]
         rel = cursor - start
@@ -1094,7 +1160,7 @@ class DiffBrowser:
         assert row is not None
         if row.entry is not None:
             return row.entry.new_line or row.entry.old_line
-        if row.anchor is not None and row.anchor.line > 0:
+        if row.anchor is not None and row.anchor.side != 'outdated' and row.anchor.line > 0:
             return row.anchor.line
         return None
 

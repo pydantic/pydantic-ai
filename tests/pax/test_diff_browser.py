@@ -24,6 +24,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.diff_review import (
+    DiffEntry,
     DiffSnapshot,
     NoteAnchor,
     ReviewBundle,
@@ -31,6 +32,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     ReviewError,
     ReviewNote,
     checkpoint_ref,
+    format_notes_for_prompt,
     load_review_bundle,
     parse_unified_diff,
     save_checkpoint,
@@ -328,6 +330,130 @@ def test_old_side_notes_are_disambiguated_by_diff_baseline(tmp_path: Path) -> No
     all_text = plain_frame(browser.frame(width=100, height=20))
     assert 'Note: Main removal note' in all_text
     assert 'Head removal note' not in all_text
+
+
+def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
+    """Reloading after edits shifts notes whose context moved and marks unmatched notes outdated instead of mis-anchoring."""
+    target = tmp_path / 'src' / 'app.py'
+    target.parent.mkdir(parents=True)
+    target.write_text('ok = True\n')
+    v1_diff, _ = parse_unified_diff(
+        '--- a/src/app.py\n'
+        '+++ b/src/app.py\n'
+        '@@ -10,3 +10,4 @@ def f():\n'
+        ' def f():\n'
+        '-    return 1\n'
+        '+    x = compute()\n'
+        '+    return x\n'
+    )
+    # Version 2: 2 lines inserted above, shifting `+    x = compute()` from line 11 to line 13 with same context.
+    v2_diff, _ = parse_unified_diff(
+        '--- a/src/app.py\n'
+        '+++ b/src/app.py\n'
+        '@@ -10,3 +12,4 @@ def f():\n'
+        ' def f():\n'
+        '-    return 1\n'
+        '+    x = compute()\n'
+        '+    return x\n'
+    )
+    # Version 3: line 13 replaced by unrelated code (context no longer matches) and baseline changed.
+    v3_diff, _ = parse_unified_diff(
+        '--- a/src/app.py\n'
+        '+++ b/src/app.py\n'
+        '@@ -10,2 +12,3 @@ def f():\n'
+        ' def f():\n'
+        '+    unrelated = 42\n'
+        '+    return unrelated\n'
+    )
+
+    def make_ver(lines: tuple[DiffEntry, ...], *, baseline: str) -> ReviewBundle:
+        f = ReviewedFile(path='src/app.py', status='M', added=2, removed=1, lines=lines, uncommitted=True)
+        return ReviewBundle(
+            repo_root=tmp_path,
+            all=DiffSnapshot(scope='all', files=(f,), base='main', baseline=baseline),
+            uncommitted=DiffSnapshot(scope='uncommitted', files=(f,), base='HEAD', baseline='head-1'),
+            since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+        )
+
+    versions = iter(
+        [
+            make_ver(v2_diff, baseline='base-1'),
+            make_ver(v3_diff, baseline='base-2'),
+            make_ver(v3_diff, baseline='base-2'),
+        ]
+    )
+    initial = make_ver(v1_diff, baseline='base-1')
+    browser = DiffBrowser(
+        bundle=initial,
+        refresh=lambda: next(versions),
+        mark_reviewed=lambda: initial,
+        output=StringIO(),
+        editor_cmd=lambda: ['nvim'],
+    )
+    # Add a file note, an old-side note on `-    return 1` (line 11), and a new-side note on `+    x = compute()` (line 11).
+    browser.handle_key('ctrl-n')
+    for ch in 'Top note':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    for _ in range(4):
+        browser.handle_key(Key.DOWN)  # file note, hunk, context, remove
+    browser.handle_key('ctrl-n')
+    for ch in 'Why remove 1?':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    browser.handle_key(Key.DOWN)  # note row
+    browser.handle_key(Key.DOWN)  # `+    x = compute()` (line 11)
+    browser.handle_key('ctrl-n')
+    for ch in 'Cache compute()':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+
+    # First reload: `+    x = compute()` shifted from line 11 to line 13; note follows it cleanly!
+    browser.reload()
+    assert NoteAnchor(path='src/app.py', side='new', line=13) in browser.notes
+    assert NoteAnchor(path='src/app.py', side='old', line=11, baseline='base-1') in browser.notes
+
+    # Second reload: line 13 now holds unrelated code and baseline changed -> both line notes become outdated.
+    browser.reload()
+    outdated_notes = [note for note in browser.ordered_notes() if note.anchor.side == 'outdated']
+    assert len(outdated_notes) == 2
+    rendered = plain_frame(browser.frame(width=100, height=24))
+    assert 'Outdated note: Cache compute()' in rendered
+    assert 'Outdated note: Why remove 1?' in rendered
+    exported = format_notes_for_prompt(browser.ordered_notes())
+    assert '`src/app.py` (outdated):' in exported
+    assert '`src/app.py:13`' not in exported
+
+    # Opening editor from an outdated note row omits the stale line number, and another reload preserves outdated notes.
+    browser.handle_key(Key.HOME)
+    browser.handle_key(Key.DOWN)  # file note
+    browser.handle_key(Key.DOWN)  # first outdated note
+    req = browser.handle_key('ctrl-e')
+    assert isinstance(req, OpenInEditor) and req.line is None
+    browser.reload()
+    assert len(browser.notes) == 3
+
+
+def test_note_input_clips_long_prefix_so_cursor_and_text_stay_visible(tmp_path: Path) -> None:
+    """Editing a note on a very long file path clips the prompt prefix so typed text and cursor remain visible."""
+    long_path = 'very/deeply/nested/directory/structure/with/a/very_long_module_name.py'
+    lines, _ = parse_unified_diff(f'--- a/{long_path}\n+++ b/{long_path}\n@@ -1 +1 @@\n-old = 1\n+new = 2\n')
+    file = ReviewedFile(path=long_path, status='M', added=1, removed=1, lines=lines, uncommitted=True)
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key('ctrl-n')
+    for ch in 'fixme':
+        browser.handle_key(ch)
+    frame = browser.frame(width=40, height=14)
+    assert 'fixme▌' in plain_frame(frame)
 
 
 def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:

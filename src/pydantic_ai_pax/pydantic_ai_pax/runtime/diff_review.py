@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+import stat
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -25,10 +27,12 @@ from pydantic_ai_pax.runtime.git_diff import FileStatus, GitDiffFile, GitError
 
 DiffScope = Literal['all', 'uncommitted', 'since_review']
 DiffLineKind = Literal['hunk', 'add', 'remove', 'context', 'meta']
-NoteSide = Literal['file', 'new', 'old', 'hunk']
+NoteSide = Literal['file', 'new', 'old', 'hunk', 'outdated']
 
 MAX_DIFF_LINES = 2_000
 """Parsed diff entries kept per file before clipping."""
+MAX_UNTRACKED_BYTES = 2_000_000
+"""Untracked files larger than this are listed as too large without hashing them into `.git/objects`."""
 REF_PREFIX = 'refs/pax/reviews/'
 """Private Git ref namespace for saved conversation review checkpoints."""
 _HUNK_RE = re.compile(r'^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -114,7 +118,7 @@ class NoteAnchor:
     @property
     def label(self) -> str:
         """Compact location shown in UI prompts and formatted notes (`path` or `path:line`)."""
-        if self.side == 'file' or self.line <= 0:
+        if self.side in ('file', 'outdated') or self.line <= 0:
             return self.path
         return f'{self.path}:{self.line}'
 
@@ -241,13 +245,13 @@ def diff_context_lines(entries: Sequence[DiffEntry], entry_index: int, *, radius
 
 
 def sort_notes(notes: Iterable[ReviewNote]) -> tuple[ReviewNote, ...]:
-    """Return review notes in deterministic path, file-before-line, line, side, and baseline order."""
+    """Return review notes in deterministic path, file/outdated-before-line, line, side, and baseline order."""
     return tuple(
         sorted(
             notes,
             key=lambda note: (
                 note.anchor.path,
-                0 if note.anchor.side == 'file' else 1,
+                0 if note.anchor.side == 'file' else 1 if note.anchor.side == 'outdated' else 2,
                 note.anchor.line,
                 note.anchor.side,
                 note.anchor.baseline,
@@ -264,7 +268,7 @@ def format_notes_for_prompt(notes: Sequence[ReviewNote]) -> str:
 
 def _format_note_block(note: ReviewNote) -> str:
     anchor = note.anchor
-    suffix = ' (removed)' if anchor.side == 'old' else ''
+    suffix = ' (removed)' if anchor.side == 'old' else ' (outdated)' if anchor.side == 'outdated' else ''
     heading = f'`{anchor.label}`{suffix}:'
     body = note.text.strip()
     if not note.context:
@@ -335,7 +339,7 @@ async def save_checkpoint(
     """
     async with _review_errors():
         root = await _repo_root(workspace)
-        oid = tree_oid if tree_oid is not None else await _snapshot_working_tree(root)
+        oid = tree_oid if tree_oid is not None else (await _snapshot_working_tree(root))[0]
         if persistent:
             await git_diff.git(
                 root, 'update-ref', checkpoint_ref(conversation_id), oid, timeout=git_diff.GIT_TIMEOUT, isolated=True
@@ -343,11 +347,45 @@ async def save_checkpoint(
         return oid
 
 
-async def _snapshot_working_tree(root: Path) -> str:
+def _partition_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) -> tuple[list[str], tuple[str, ...]]:
+    """Split untracked paths into `(snapshot_paths, oversized_paths)` without following symlinks."""
+    small: list[str] = []
+    oversized: list[str] = []
+    for rel in paths:
+        st = (root / rel).lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
+            oversized.append(rel)
+        else:
+            small.append(rel)
+    return small, tuple(oversized)
+
+
+async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[str, ...]]:
     timeout = git_diff.GIT_TIMEOUT
+    raw_untracked = await git_diff.git(
+        root, 'ls-files', '-z', '--others', '--exclude-standard', timeout=timeout, isolated=True
+    )
+    untracked = [path for path in raw_untracked.split('\0') if path]
+    small_untracked, oversized = (
+        await to_thread.run_sync(partial(_partition_untracked, root, untracked, max_bytes=MAX_UNTRACKED_BYTES))
+        if untracked
+        else ([], ())
+    )
     async with git_diff.temp_index(root, intent_to_add=False, timeout=timeout, isolated=True) as index:
-        await git_diff.git(root, 'add', '-A', '--', ':/', index=index, timeout=timeout, isolated=True)
-        return (await git_diff.git(root, 'write-tree', index=index, timeout=timeout, isolated=True)).strip()
+        await git_diff.git(root, 'add', '-u', '--', ':/', index=index, timeout=timeout, isolated=True)
+        if small_untracked:
+            for batch in git_diff.batch_paths(small_untracked):
+                await git_diff.git(
+                    root,
+                    'add',
+                    '--',
+                    *(f':(top,literal){path}' for path in batch),
+                    index=index,
+                    timeout=timeout,
+                    isolated=True,
+                )
+        tree_oid = (await git_diff.git(root, 'write-tree', index=index, timeout=timeout, isolated=True)).strip()
+    return tree_oid, oversized
 
 
 async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oid: str) -> None:
@@ -404,6 +442,21 @@ async def _try_repo_root(workspace: Path) -> Path | None:
     return Path(root_text) if root_text else None
 
 
+def _merge_oversized(
+    files: Sequence[ReviewedFile],
+    omitted: int,
+    oversized: Sequence[str],
+    *,
+    max_files: int,
+) -> tuple[tuple[ReviewedFile, ...], int]:
+    if not oversized:
+        return tuple(files), omitted
+    extra = [ReviewedFile(path=path, status='A', note='Too large to diff.', uncommitted=True) for path in oversized]
+    combined = sorted([*files, *extra], key=lambda item: item.path)
+    kept = combined[:max_files]
+    return tuple(kept), omitted + (len(combined) - len(kept))
+
+
 async def _load_views(
     root: Path,
     *,
@@ -412,16 +465,26 @@ async def _load_views(
     uncommitted_target: str,
     checkpoint_oid: str | None,
 ) -> ReviewBundle:
-    snapshot_oid = await _snapshot_working_tree(root)
+    snapshot_oid, oversized = await _snapshot_working_tree(root)
     uncommitted_files, uncommitted_omitted, uncommitted_paths = await _diff_view(
         root, uncommitted_target, right=snapshot_oid
     )
-    uncommitted_marked = tuple(_mark_uncommitted(uncommitted_files, uncommitted_paths))
+    uncommitted_marked, uncommitted_omitted = _merge_oversized(
+        _mark_uncommitted(uncommitted_files, uncommitted_paths),
+        uncommitted_omitted,
+        oversized,
+        max_files=git_diff.MAX_FILES,
+    )
     if all_target == uncommitted_target:
         all_files, all_omitted = uncommitted_marked, uncommitted_omitted
     else:
         raw_all, all_omitted, _ = await _diff_view(root, all_target, right=snapshot_oid)
-        all_files = tuple(_mark_uncommitted(raw_all, uncommitted_paths))
+        all_files, all_omitted = _merge_oversized(
+            _mark_uncommitted(raw_all, uncommitted_paths),
+            all_omitted,
+            oversized,
+            max_files=git_diff.MAX_FILES,
+        )
     since_snapshot = await _since_review_snapshot(
         root, checkpoint_oid=checkpoint_oid, snapshot_oid=snapshot_oid, uncommitted_paths=uncommitted_paths
     )

@@ -91,7 +91,7 @@ class DiffResult:
 def _git_command(args: Sequence[str], *, isolated: bool) -> list[str]:
     base = ['git', '--no-optional-locks', '-c', 'core.quotepath=off']
     if isolated:
-        base.extend(('-c', 'core.fsmonitor=false'))
+        base.extend(('-c', 'core.fsmonitor=false', '-c', f'core.hooksPath={os.devnull}'))
     base.extend(args)
     return base
 
@@ -358,7 +358,8 @@ async def diff_against(
     return DiffResult(files=files, omitted=omitted, all_paths=all_paths)
 
 
-def _batch_paths(paths: Sequence[str]) -> list[list[str]]:
+def batch_paths(paths: Sequence[str]) -> list[list[str]]:
+    """Group repo-relative `paths` into argv-safe batches for `:(top,literal)` pathspecs."""
     batches: list[list[str]] = []
     current: list[str] = []
     size = 0
@@ -387,7 +388,7 @@ async def _fetch_patches(
     bodies: dict[str, str] = {}
     truncated_paths: set[str] = set()
     remaining = max_patch_bytes
-    batches = _batch_paths(text_paths)
+    batches = batch_paths(text_paths)
     for batch_idx, batch in enumerate(batches):
         raw, hit_limit = await run_git_bounded(
             workspace,

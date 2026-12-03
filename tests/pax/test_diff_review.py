@@ -279,10 +279,56 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     plain_cmd, plain_env, plain_stdin = captured[0]
     iso_cmd, iso_env, iso_stdin = captured[1]
     assert 'core.fsmonitor=false' not in plain_cmd and plain_stdin is None
+    assert f'core.hooksPath={os.devnull}' not in plain_cmd
     assert plain_env['OPENAI_API_KEY'] == 'sk-test-secret'
     assert 'core.fsmonitor=false' in iso_cmd and iso_stdin == subprocess.DEVNULL
+    assert f'core.hooksPath={os.devnull}' in iso_cmd
     assert 'OPENAI_API_KEY' not in iso_env
     assert iso_env['GIT_TERMINAL_PROMPT'] == '0' and iso_env['GIT_OPTIONAL_LOCKS'] == '0'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX executable hook script')
+async def test_isolated_review_operations_do_not_execute_git_hooks(repo: Path) -> None:
+    """`/diffs` snapshots and checkpoint ref updates disable `core.hooksPath` so checkout hooks never run."""
+    hooks = repo / 'evil_hooks'
+    hooks.mkdir()
+    marker = repo / 'hook_executed'
+    for name in ('reference-transaction', 'post-index-change'):
+        script = hooks / name
+        script.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    git(repo, 'config', 'core.hooksPath', str(hooks))
+    (repo / 'a.py').write_text('def a():\n    return 77\n')
+
+    bundle = await load_review_bundle(repo, conversation_id='hook-1', persistent=True)
+    await save_checkpoint(repo, conversation_id='hook-1', persistent=True, tree_oid=bundle.snapshot_oid)
+    await delete_checkpoint(repo, 'hook-1')
+    assert not marker.exists()
+
+
+async def test_oversized_untracked_files_are_listed_without_hashing_into_git(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Untracked files above `MAX_UNTRACKED_BYTES` are shown as too large and never hashed into `.git/objects`."""
+    git(repo, 'switch', '-q', '-c', 'feat-big')
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    git(repo, 'add', 'a.py')
+    git(repo, 'commit', '-q', '-m', 'branch commit')
+    (repo / 'small.py').write_text('x = 1\n')
+    huge_payload = 'BIG_UNTRACKED_BLOB_' * 12 + '\n'
+    (repo / 'huge.dat').write_text(huge_payload)
+    huge_oid = git(repo, 'hash-object', 'huge.dat').strip()
+    monkeypatch.setattr(module, 'MAX_UNTRACKED_BYTES', 64)
+
+    bundle = await load_review_bundle(repo, conversation_id='big-1', persistent=True)
+    for view in (bundle.uncommitted, bundle.all):
+        by_path = {f.path: f for f in view.files}
+        assert by_path['small.py'].status == 'A' and by_path['small.py'].lines
+        assert by_path['huge.dat'].status == 'A' and by_path['huge.dat'].note == 'Too large to diff.'
+        assert by_path['huge.dat'].uncommitted is True
+    # Confirm `huge.dat`'s blob was never written into `.git/objects`.
+    check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', huge_oid], capture_output=True, check=False)
+    assert check.returncode != 0
 
 
 async def test_uncommitted_badge_survives_display_cap_and_snapshot_excludes_concurrent_edits(
@@ -627,11 +673,23 @@ def test_parse_unified_diff_anchors_context_and_prompt_formatting() -> None:
             context=diff_context_lines(entries, 2, radius=1),
         ),
         ReviewNote(anchor=NoteAnchor(path='app.py', side='file'), text='Add module docstring.'),
+        ReviewNote(
+            anchor=NoteAnchor(path='app.py', side='outdated', line=99),
+            text='Re-check after refactor.',
+            context=('-old_line = 0', '+new_line = 0'),
+        ),
         ReviewNote(anchor=NoteAnchor(path='z.py', side='file'), text='   '),
     ]
     assert format_notes_for_prompt(notes) == snapshot("""\
 `app.py`:
 Add module docstring.
+
+`app.py` (outdated):
+```diff
+-old_line = 0
++new_line = 0
+```
+Re-check after refactor.
 
 `app.py:11` (removed):
 ```diff
