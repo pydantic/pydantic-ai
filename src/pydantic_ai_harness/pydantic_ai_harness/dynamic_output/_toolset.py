@@ -62,8 +62,10 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
         """Author or evolve a structured output schema from JSON Schema.
 
         The draft schema is lint-checked, compiled into a Pydantic v2 model, validated,
-        persisted as `<name>.v<version>.py`, and activated immediately for this run.
-        Reusing a name creates a new version (`v2`, `v3`, ...) without overwriting earlier versions.
+        persisted as `<name>.v<version>.py`, and activated immediately as the single active
+        output schema for this run (deactivating any previously active schema, even under a
+        different name). Reusing a name creates a new version (`v2`, `v3`, ...) without
+        overwriting earlier versions.
 
         Args:
             name: Identifier for the output schema (letters, digits, underscores, starting with a letter).
@@ -100,10 +102,10 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
         return '\n'.join(lines)
 
     async def deactivate_output_schema(self, name: str) -> ToolReturn[str] | str:
-        """Deactivate the active output schema matching `name`.
+        """Deactivate the single currently active output schema if its name matches `name`.
 
         Args:
-            name: Name of the active output schema to deactivate.
+            name: Name of the currently active output schema to deactivate.
         """
         deactivated = await self._operations.deactivate(name)
         slug: str | None = None

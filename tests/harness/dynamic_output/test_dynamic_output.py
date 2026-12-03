@@ -24,7 +24,7 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import Authority, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -262,24 +262,30 @@ class TestCodegen:
             'import datetime\n'
             'import pydantic\n'
             'import typing\n'
+            'from enum import StrEnum\n'
             'from typing import Annotated, Literal, cast\n'
             'from pydantic import BaseModel, ConfigDict, Field\n'
             '\n'
             'AliasType = int | str\n'
             'TaggedAlias: int = 1\n'
             '\n'
+            'class Choice(StrEnum):\n'
+            '    ALPHA = "alpha"\n'
+            '\n'
             'class Empty(BaseModel):\n'
             '    """Empty model."""\n'
             '    pass\n'
             '\n'
             'class Full(BaseModel):\n'
-            '    model_config = ConfigDict(extra="allow", populate_by_name=True)\n'
+            '    model_config = ConfigDict(extra="allow", populate_by_name=True, json_schema_extra={"version": 1})\n'
             '    __annotations__ = {"__pydantic_extra__": dict[str, int]}\n'
-            '    x: Annotated[int, pydantic.Field(ge=-10, le=+10, description="not python!")] = -1\n'
+            '    x: Annotated[int, pydantic.Field(ge=-10, le=+10, description="not python!", json_schema_extra=None)] = -1\n'
             '    kind: Literal["not python syntax!"] = "not python syntax!"\n'
             '    qual_kind: typing.Literal["also not python!"] = "also not python!"\n'
+            '    choice: Choice = Choice.ALPHA\n'
             '    tags: tuple[str, ...] = ("a",)\n'
             '    items: list[str] = Field(default_factory=list)\n'
+            '    nested: Empty = Field(default_factory=Empty)\n'
             '    unique: set[str] = {"a"}\n'
             '    when: datetime.date | None = None\n'
             '    forward: "Empty | None" = None\n'
@@ -303,10 +309,12 @@ class TestCodegen:
             ('class Broken(:\n', 'invalid Python syntax'),
             ('import os\n', 'disallowed module'),
             ('import pathlib\n', 'disallowed module'),
+            ('import pydantic.networks\n', 'disallowed module'),
             ('from os import system\n', 'disallowed module'),
             ('from . import helper\n', 'disallowed module'),
             ('from typing import *\n', 'disallowed symbol'),
             ('from typing import __all__\n', 'disallowed symbol'),
+            ('from typing import sys\n', 'disallowed symbol'),
             ('from pydantic import ImportString\n', 'disallowed symbol'),
             ('def evil():\n    pass\n', 'disallowed statement'),
             ('print("hi")\n', 'disallowed statement'),
@@ -320,13 +328,37 @@ class TestCodegen:
                 'disallowed statement',
             ),
             ('x = eval("1")\n', 'disallowed symbol'),
-            ('x = __builtins__.Field()\n', 'disallowed name'),
-            ('x = unknown_mod.Field()\n', 'disallowed name'),
+            ('x = __builtins__.Field()\n', 'disallowed attribute'),
+            ('x = unknown_mod.Field()\n', 'disallowed attribute'),
+            ('import typing\nx = typing.Field()\n', 'disallowed attribute'),
             ('x = (1)(2)\n', 'disallowed call'),
             ('from pydantic import Field\nx = Field(**payload)\n', 'disallowed call keyword'),
             ('from pydantic import Field\nx = Field(__class__=1)\n', 'disallowed call keyword'),
-            ('from pydantic import Field\nx = Field(default_factory=breakpoint)\n', 'disallowed name'),
-            ('from pydantic import Field\nx = Field(default_factory=exit)\n', 'disallowed name'),
+            ('from pydantic import Field\nx = Field(default_factory=breakpoint)\n', 'default_factory'),
+            ('from pydantic import Field\nx = Field(default_factory=exit)\n', 'default_factory'),
+            (
+                'import typing\nfrom pydantic import BaseModel, Field\n'
+                "class A(BaseModel):\n    b: str = Field(default_factory=typing.sys.modules['os'].getcwd)\n",
+                'default_factory',
+            ),
+            (
+                'import typing\nfrom pydantic import BaseModel, ConfigDict\n'
+                "class A(BaseModel):\n    model_config = ConfigDict(alias_generator=typing.sys.modules['os'].system)\n",
+                'disallowed call keyword',
+            ),
+            (
+                'from pydantic import BaseModel, ConfigDict\n'
+                'class A(BaseModel):\n    model_config = ConfigDict(alias_generator=str)\n',
+                'disallowed call keyword',
+            ),
+            (
+                'from pydantic import BaseModel, Field\nclass A(BaseModel):\n    x: int = Field(json_schema_extra=str)\n',
+                'json_schema_extra',
+            ),
+            ('import typing\nx = typing\n', 'disallowed name'),
+            ('import typing\nx = typing.sys\n', 'disallowed attribute'),
+            ('import typing\nx = typing.sys.modules\n', 'disallowed attribute'),
+            ('from pydantic import BaseModel\nclass A(BaseModel):\n    x: int = [1][0]\n', 'disallowed subscript'),
             ('x = __builtins__\n', 'disallowed name'),
             ('from pydantic import BaseModel\nclass A(BaseModel):\n    x: UnknownType\n', 'disallowed name'),
             ('from pydantic import Field\nx = Field.__class__\n', 'disallowed attribute'),
@@ -1121,15 +1153,41 @@ class TestDynamicOutput:
         authored_cls = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
         assert authored_cls is not None
 
+        module_realpath_calls = 0
+
+        class _CountingBackend(LocalWorkspaceBackend):
+            async def realpath(self, path: str) -> str:
+                nonlocal module_realpath_calls
+                if path.endswith('grading.v1.py'):
+                    module_realpath_calls += 1
+                return await super().realpath(path)
+
+        validate_calls = 0
+
+        class _CountValidations(AbstractCapability[object]):
+            async def before_output_validate(
+                self, ctx: RunContext[object], *, output_context: OutputContext, output: str | dict[str, object]
+            ) -> str | dict[str, object]:
+                nonlocal validate_calls
+                validate_calls += 1
+                return output
+
         agent = Agent(
             TestModel(call_tools=[], custom_output_args={'student_name': 'Gina', 'grade': 10}),
-            capabilities=[LocalWorkspace(tmp_path), cap],
+            capabilities=[_CountValidations(), cap],
             output_type=DynamicOutput.placeholder_output_type(),
         )
-        async with agent.run_stream('Stream grade') as streamed:
+        partials: list[BaseModel] = []
+        async with agent.run_stream('Stream grade', workspace=_CountingBackend(tmp_path)) as streamed:
+            async for partial in streamed.stream_output():
+                partials.append(partial)
             output = await streamed.get_output()
         assert isinstance(output, authored_cls)
         assert output.model_dump() == {'student_name': 'Gina', 'grade': 10}
+        assert validate_calls >= 2
+        # Each authority check calls realpath twice (explicitly and inside authority_of): once in
+        # prepare_output_tools and once on the first wrap_output_validate, then cached for later chunks.
+        assert module_realpath_calls == 4
 
     async def test_guidance_and_serialization_and_tool_approval(self, tmp_path: Path) -> None:
         assert DynamicOutput.get_serialization_name() is None
@@ -1434,7 +1492,8 @@ class TestDynamicOutput:
         result = await agent.run('submit fixed model')
         assert result.output == _FixedModel(old_field='ok')
 
-        # A placeholder whose dynamic_output_target metadata was replaced by a non-dict passes through wrap_output_validate.
+        # A placeholder whose dynamic_output_target metadata was replaced by a non-dict passes through
+        # wrap_output_validate, and DynamicOutputPlaceholder rejects unbound validation instead of accepting extra data.
         class _CorruptDynamicTarget(AbstractCapability[object]):
             async def prepare_output_tools(
                 self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
@@ -1444,17 +1503,26 @@ class TestDynamicOutput:
         store_dir = tmp_path / 'models_loaded'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
         cap = DynamicOutput[object](directory=store_dir)
-        authored_cls = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
-        assert authored_cls is not None
         agent_corrupt = Agent(
             TestModel(call_tools=[], custom_output_args={'student_name': 'Ada', 'grade': 9}),
             capabilities=[LocalWorkspace(tmp_path), cap, _CorruptDynamicTarget()],
             output_type=DynamicOutput.placeholder_output_type(),
+            retries=0,
         )
-        result_corrupt = await agent_corrupt.run('submit placeholder with overwritten metadata')
-        assert isinstance(result_corrupt.output, BaseModel)
-        assert not isinstance(result_corrupt.output, authored_cls)
-        assert result_corrupt.output.model_dump() == {'student_name': 'Ada', 'grade': 9}
+        with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+            await agent_corrupt.run('submit placeholder with overwritten metadata')
+
+        # With defer_loading=True, calling the placeholder before loading the capability is rejected too.
+        deferred_unbound = DynamicOutput[object](directory=store_dir)
+        deferred_unbound.defer_loading = True
+        agent_unbound = Agent(
+            TestModel(call_tools=[], custom_output_args={'arbitrary': 'bypass'}),
+            capabilities=[LocalWorkspace(tmp_path), deferred_unbound],
+            output_type=DynamicOutput.placeholder_output_type(),
+            retries=0,
+        )
+        with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+            await agent_unbound.run('submit before loading deferred capability')
 
         # An earlier capability dropping all output tools passes an empty list to prepare_output_tools.
         class _DropOutputTools(AbstractCapability[object]):

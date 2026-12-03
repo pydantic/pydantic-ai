@@ -11,26 +11,165 @@ from dataclasses import dataclass
 
 _NAME_RE = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,63}')
 
-_ALLOWED_IMPORT_MODULES = frozenset(
+_ALLOWED_MODULE_EXPORTS: dict[str, frozenset[str]] = {
+    '__future__': frozenset({'annotations'}),
+    'collections.abc': frozenset({'Mapping', 'Sequence', 'Set'}),
+    'datetime': frozenset({'date', 'datetime', 'time', 'timedelta', 'timezone'}),
+    'decimal': frozenset({'Decimal'}),
+    'enum': frozenset({'Enum', 'IntEnum', 'StrEnum'}),
+    'ipaddress': frozenset(
+        {'IPv4Address', 'IPv4Interface', 'IPv4Network', 'IPv6Address', 'IPv6Interface', 'IPv6Network'}
+    ),
+    'pydantic': frozenset(
+        {
+            'AliasChoices',
+            'AnyHttpUrl',
+            'AnyUrl',
+            'AwareDatetime',
+            'Base64Bytes',
+            'Base64Encoder',
+            'Base64Str',
+            'BaseModel',
+            'ByteSize',
+            'ConfigDict',
+            'EmailStr',
+            'EncodedBytes',
+            'EncodedStr',
+            'Field',
+            'FileUrl',
+            'FutureDate',
+            'FutureDatetime',
+            'HttpUrl',
+            'Json',
+            'JsonValue',
+            'NaiveDatetime',
+            'NameEmail',
+            'NegativeFloat',
+            'NegativeInt',
+            'NonNegativeFloat',
+            'NonNegativeInt',
+            'NonPositiveFloat',
+            'NonPositiveInt',
+            'PastDate',
+            'PastDatetime',
+            'PositiveFloat',
+            'PositiveInt',
+            'RootModel',
+            'SecretBytes',
+            'SecretStr',
+            'SerializeAsAny',
+            'Strict',
+            'StrictBool',
+            'StrictBytes',
+            'StrictFloat',
+            'StrictInt',
+            'StrictStr',
+            'StringConstraints',
+            'UUID1',
+            'UUID3',
+            'UUID4',
+            'UUID5',
+            'UUID6',
+            'UUID7',
+            'UUID8',
+            'conbytes',
+            'condecimal',
+            'confloat',
+            'confrozenset',
+            'conint',
+            'conlist',
+            'conset',
+            'constr',
+        }
+    ),
+    'pydantic.networks': frozenset({'AnyHttpUrl', 'AnyUrl', 'EmailStr', 'FileUrl', 'HttpUrl', 'NameEmail'}),
+    'pydantic.types': frozenset(
+        {
+            'AwareDatetime',
+            'Base64Bytes',
+            'Base64Str',
+            'ByteSize',
+            'FutureDate',
+            'FutureDatetime',
+            'Json',
+            'JsonValue',
+            'NaiveDatetime',
+            'NegativeFloat',
+            'NegativeInt',
+            'NonNegativeFloat',
+            'NonNegativeInt',
+            'NonPositiveFloat',
+            'NonPositiveInt',
+            'PastDate',
+            'PastDatetime',
+            'PositiveFloat',
+            'PositiveInt',
+            'SecretBytes',
+            'SecretStr',
+            'Strict',
+            'StrictBool',
+            'StrictBytes',
+            'StrictFloat',
+            'StrictInt',
+            'StrictStr',
+            'StringConstraints',
+            'UUID1',
+            'UUID3',
+            'UUID4',
+            'UUID5',
+            'UUID6',
+            'UUID7',
+            'UUID8',
+            'conbytes',
+            'condecimal',
+            'confloat',
+            'confrozenset',
+            'conint',
+            'conlist',
+            'conset',
+            'constr',
+        }
+    ),
+    'typing': frozenset(
+        {
+            'Annotated',
+            'Any',
+            'ClassVar',
+            'Dict',
+            'Final',
+            'FrozenSet',
+            'List',
+            'Literal',
+            'Mapping',
+            'Optional',
+            'Sequence',
+            'Set',
+            'Tuple',
+            'TypeAlias',
+            'TypeAliasType',
+            'Union',
+            'cast',
+        }
+    ),
+    'typing_extensions': frozenset({'Annotated', 'Literal', 'TypeAlias', 'TypeAliasType'}),
+    'uuid': frozenset({'UUID'}),
+}
+"""Pure typing/data modules and their allowlisted exports permitted in `datamodel-code-generator` output."""
+
+_SAFE_FACTORY_NAMES = frozenset({'bool', 'bytes', 'dict', 'float', 'frozenset', 'int', 'list', 'set', 'str', 'tuple'})
+"""Safe builtin constructors permitted as `default_factory` values alongside module-local classes."""
+
+_DISALLOWED_CALL_KEYWORDS = frozenset(
     {
-        '__future__',
-        'collections.abc',
-        'datetime',
-        'decimal',
-        'enum',
-        'ipaddress',
-        'pydantic',
-        'pydantic.networks',
-        'pydantic.types',
-        'typing',
-        'typing_extensions',
-        'uuid',
+        'alias_generator',
+        'exclude_if',
+        'field_title_generator',
+        'json_encoders',
+        'model_title_generator',
+        'schema_generator',
     }
 )
-"""Pure typing/data modules permitted in `datamodel-code-generator` output."""
-
-_DISALLOWED_IMPORT_SYMBOLS = frozenset({'ImportString'})
-"""Symbols inside allowed modules that can perform dynamic module imports."""
+"""Callable-accepting Pydantic keyword arguments rejected outright in generated models."""
 
 _SAFE_BUILTIN_NAMES = frozenset(
     {
@@ -111,6 +250,7 @@ class OutputModelError(Exception):
 class _AstScope:
     allowed_names: frozenset[str]
     local_classes: frozenset[str]
+    imported_modules: Mapping[str, str]
 
 
 def _is_word_boundary(name: str, index: int) -> bool:
@@ -157,25 +297,23 @@ def _is_dunder(name: str) -> bool:
     return name.startswith('__') and name.endswith('__')
 
 
-def _check_import(stmt: ast.Import | ast.ImportFrom) -> set[str]:
-    bound: set[str] = set()
+def _check_import(stmt: ast.Import | ast.ImportFrom) -> tuple[set[str], dict[str, str]]:
     if isinstance(stmt, ast.Import):
+        modules: dict[str, str] = {}
         for alias in stmt.names:
-            if alias.name not in _ALLOWED_IMPORT_MODULES:
+            if alias.name not in _ALLOWED_MODULE_EXPORTS or ('.' in alias.name and alias.asname is None):
                 raise OutputModelError(f'Generated module imports disallowed module {alias.name!r}.')
-            bound.add(alias.asname or alias.name.split('.')[0])
-        return bound
-    if stmt.level != 0 or stmt.module not in _ALLOWED_IMPORT_MODULES:
+            modules[alias.asname or alias.name] = alias.name
+        return set(), modules
+    allowed_exports = _ALLOWED_MODULE_EXPORTS.get(stmt.module or '') if stmt.level == 0 else None
+    if allowed_exports is None:
         raise OutputModelError(f'Generated module imports from disallowed module {stmt.module!r}.')
+    bound: set[str] = set()
     for alias in stmt.names:
-        if (
-            alias.name == '*'
-            or alias.name in _DISALLOWED_IMPORT_SYMBOLS
-            or (alias.name.startswith('__') and stmt.module != '__future__')
-        ):
+        if alias.name not in allowed_exports:
             raise OutputModelError(f'Generated module imports disallowed symbol {alias.name!r}.')
         bound.add(alias.asname or alias.name)
-    return bound
+    return bound, {}
 
 
 def _collect_top_level_targets(stmt: ast.stmt) -> set[str]:
@@ -191,12 +329,19 @@ def _collect_top_level_targets(stmt: ast.stmt) -> set[str]:
 def _collect_scope(tree: ast.Module) -> _AstScope:
     local_classes = frozenset(stmt.name for stmt in tree.body if isinstance(stmt, ast.ClassDef))
     allowed = set(_SAFE_BUILTIN_NAMES)
+    imported_modules: dict[str, str] = {}
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            allowed.update(_check_import(stmt))
+            names, modules = _check_import(stmt)
+            allowed.update(names)
+            imported_modules.update(modules)
         else:
             allowed.update(_collect_top_level_targets(stmt))
-    return _AstScope(allowed_names=frozenset(allowed), local_classes=local_classes)
+    return _AstScope(
+        allowed_names=frozenset(allowed),
+        local_classes=local_classes,
+        imported_modules=imported_modules,
+    )
 
 
 def _is_named_type(expr: ast.expr, target_name: str) -> bool:
@@ -215,22 +360,47 @@ def _check_string_annotation(text: str, scope: _AstScope, *, allow_str_annotatio
     _check_expr(parsed.body, scope, in_annotation=True, allow_str_annotation=False)
 
 
+def _check_attribute(node: ast.Attribute, scope: _AstScope) -> None:
+    if _is_dunder(node.attr) or not isinstance(node.value, ast.Name):
+        raise OutputModelError(f'Generated module accesses disallowed attribute {node.attr!r}.')
+    base = node.value.id
+    if base in scope.local_classes:
+        return
+    module = scope.imported_modules.get(base)
+    if module is not None and node.attr in _ALLOWED_MODULE_EXPORTS[module]:
+        return
+    raise OutputModelError(f'Generated module accesses disallowed attribute {base}.{node.attr!r}.')
+
+
+def _check_call_keyword(kw: ast.keyword, scope: _AstScope) -> None:
+    if kw.arg is None or _is_dunder(kw.arg) or kw.arg in _DISALLOWED_CALL_KEYWORDS:
+        raise OutputModelError(f'Generated module contains disallowed call keyword argument {kw.arg!r}.')
+    if kw.arg == 'default_factory':
+        if not (isinstance(kw.value, ast.Name) and kw.value.id in (_SAFE_FACTORY_NAMES | scope.local_classes)):
+            raise OutputModelError('Generated module `default_factory` must be a safe builtin or local class.')
+        return
+    if kw.arg == 'json_schema_extra':
+        if not (isinstance(kw.value, ast.Dict) or (isinstance(kw.value, ast.Constant) and kw.value.value is None)):
+            raise OutputModelError('Generated module `json_schema_extra` must be a dict literal or `None`.')
+    _check_expr(kw.value, scope)
+
+
 def _check_call(node: ast.Call, scope: _AstScope) -> None:
     allowed = _ALLOWED_CALL_NAMES | scope.local_classes
     func = node.func
     if isinstance(func, ast.Name):
         if func.id not in allowed or func.id not in scope.allowed_names:
             raise OutputModelError(f'Generated module calls disallowed symbol {func.id!r}.')
-    elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.attr in allowed:
-        _check_expr(func.value, scope)
+    elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.attr in _ALLOWED_CALL_NAMES:
+        module = scope.imported_modules.get(func.value.id)
+        if module is None or func.attr not in _ALLOWED_MODULE_EXPORTS[module]:
+            raise OutputModelError(f'Generated module calls disallowed attribute {func.value.id}.{func.attr!r}.')
     else:
         raise OutputModelError('Generated module contains a disallowed call expression.')
     for arg in node.args:
         _check_expr(arg, scope)
     for kw in node.keywords:
-        if kw.arg is None or _is_dunder(kw.arg):
-            raise OutputModelError('Generated module contains disallowed call keyword arguments.')
-        _check_expr(kw.value, scope)
+        _check_call_keyword(kw, scope)
 
 
 def _check_dict(node: ast.Dict, scope: _AstScope, *, values_in_annotation: bool = False) -> None:
@@ -248,21 +418,18 @@ def _check_subscript(
     in_annotation: bool,
     allow_str_annotation: bool,
 ) -> None:
-    _check_expr(node.value, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
-    if in_annotation and _is_named_type(node.value, 'Literal'):
+    if not in_annotation:
+        raise OutputModelError('Generated module contains disallowed subscript outside type annotations.')
+    _check_expr(node.value, scope, in_annotation=True, allow_str_annotation=allow_str_annotation)
+    if _is_named_type(node.value, 'Literal'):
         _check_expr(node.slice, scope, in_annotation=False)
         return
-    if (
-        in_annotation
-        and _is_named_type(node.value, 'Annotated')
-        and isinstance(node.slice, ast.Tuple)
-        and node.slice.elts
-    ):
+    if _is_named_type(node.value, 'Annotated') and isinstance(node.slice, ast.Tuple) and node.slice.elts:
         _check_expr(node.slice.elts[0], scope, in_annotation=True, allow_str_annotation=allow_str_annotation)
         for meta in node.slice.elts[1:]:
             _check_expr(meta, scope, in_annotation=False)
         return
-    _check_expr(node.slice, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
+    _check_expr(node.slice, scope, in_annotation=True, allow_str_annotation=allow_str_annotation)
 
 
 def _expr_children(node: ast.expr) -> tuple[ast.expr, ...] | None:
@@ -290,9 +457,7 @@ def _check_leaf_expr(
         if _is_dunder(node.id) or node.id not in scope.allowed_names:
             raise OutputModelError(f'Generated module references disallowed name {node.id!r}.')
         return
-    if _is_dunder(node.attr):
-        raise OutputModelError(f'Generated module accesses disallowed attribute {node.attr!r}.')
-    _check_expr(node.value, scope)
+    _check_attribute(node, scope)
 
 
 def _check_expr(

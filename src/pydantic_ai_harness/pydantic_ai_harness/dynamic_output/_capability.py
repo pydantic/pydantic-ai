@@ -62,15 +62,15 @@ _DEFAULT_GUIDANCE = (
     '`author_output_schema(name, json_schema)`. Provide a valid JSON Schema object (`"type": "object"`) '
     'with a clear `title`, `description`, `properties`, and `required` fields; external `$ref` pointers and '
     'extension keywords are not allowed. The schema is linted, compiled into a Pydantic v2 model, returned as '
-    'Python source, and activated immediately as your dynamic output tool for this run. Re-authoring under the '
-    'same name saves a new version (`v2`, `v3`, ...) rather than overwriting earlier versions; prefer small, '
-    'backward-compatible evolutions over rewrites. Use `list_output_schemas` and `deactivate_output_schema` to '
-    'inspect or deactivate authored schemas.'
+    'Python source, and activated immediately as the single active dynamic output tool for this run '
+    '(deactivating any previously active schema). Re-authoring under the same name saves a new version '
+    '(`v2`, `v3`, ...) rather than overwriting earlier versions; prefer small, backward-compatible evolutions '
+    'over rewrites. Use `list_output_schemas` and `deactivate_output_schema` to inspect or deactivate authored schemas.'
 )
 
 
 class DynamicOutputPlaceholder(BaseModel):
-    """Permissive `BaseModel` slot rewritten by `DynamicOutput` once an output schema is active."""
+    """Placeholder `BaseModel` slot rewritten by `DynamicOutput` once an output schema is active."""
 
     model_config = ConfigDict(
         extra='allow',
@@ -85,12 +85,12 @@ class DynamicOutputPlaceholder(BaseModel):
     ) -> core_schema.CoreSchema:
         def _validate(
             value: object,
-            inner: core_schema.ValidatorFunctionWrapHandler,
+            _inner: core_schema.ValidatorFunctionWrapHandler,
             info: core_schema.ValidationInfo,
         ) -> object:
             active = _ACTIVE_OUTPUT_MODEL.get()
             if active is None:
-                return inner(value)
+                raise ValueError('No active dynamic output model is bound.')
             model_cls, partial = active
             allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if partial else 'off'
             return model_cls.__pydantic_validator__.validate_python(
@@ -223,6 +223,11 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     _run_initialized: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has captured its starting active record from `manifest.json`."""
 
+    _validated_models: dict[tuple[str, str], type[BaseModel]] = field(
+        default_factory=dict[tuple[str, str], type[BaseModel]], init=False, repr=False, compare=False
+    )
+    """Per-run cache of `(module_file, class_name)` already authority-checked and loaded for output validation."""
+
     @staticmethod
     def placeholder_output_type(*, name: str | None = None) -> ToolOutput[BaseModel]:
         """Return a `ToolOutput[BaseModel]` slot rewritten by `DynamicOutput` once an output schema is active.
@@ -249,6 +254,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         clone = copy(self)
         clone._run_record = None
         clone._run_initialized = False
+        clone._validated_models = {}
         return clone
 
     @property
@@ -408,15 +414,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         target = _target_from_output_context(output_context)
         if target is None:
             return await handler(output)
-        await self._check_workspace(ctx.workspace)
-        await self._check_module_path(ctx.workspace, target[0])
-        snapshot = await self._read_module_source(target[0])
-        model_cls = load_model_from_source(
-            resolved_path=snapshot.resolved_path,
-            source=snapshot.source,
-            class_name=target[1],
-            stamp=(snapshot.mtime_ns, snapshot.size),
-        )
+        model_cls = self._validated_models.get(target)
+        if model_cls is None:
+            await self._check_workspace(ctx.workspace)
+            await self._check_module_path(ctx.workspace, target[0])
+            snapshot = await self._read_module_source(target[0])
+            model_cls = load_model_from_source(
+                resolved_path=snapshot.resolved_path,
+                source=snapshot.source,
+                class_name=target[1],
+                stamp=(snapshot.mtime_ns, snapshot.size),
+            )
+            self._validated_models[target] = model_cls
         token = _ACTIVE_OUTPUT_MODEL.set((model_cls, ctx.partial_output))
         try:
             return await handler(output)

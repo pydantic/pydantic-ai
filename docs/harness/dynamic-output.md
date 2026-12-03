@@ -50,9 +50,9 @@ Structured-output agents normally fix `output_type` before the run starts. When 
 
 `DynamicOutput` exposes three tools:
 
-- `author_output_schema(name, json_schema)`: lint the draft JSON Schema (`jsonschema` meta-schema validation, root `'type': 'object'`, no external `$ref`/`$dynamicRef` or extension keywords, plus non-blocking warnings for missing `title`/`description`/`required`), compile it into a Pydantic v2 `BaseModel` with `datamodel-code-generator` (`untrusted_input=True`), verify the generated AST and import the module, persist it as `<name>.v<version>.py`, mark it `'active'` in `manifest.json`, and return the generated Python source. Lint, codegen, AST, and name errors surface as `ModelRetry`.
+- `author_output_schema(name, json_schema)`: lint the draft JSON Schema (`jsonschema` meta-schema validation, root `'type': 'object'`, no external `$ref`/`$dynamicRef` or extension keywords, plus non-blocking warnings for missing `title`/`description`/`required`), compile it into a Pydantic v2 `BaseModel` with `datamodel-code-generator` (`untrusted_input=True`), verify the generated AST and import the module, persist it as `<name>.v<version>.py`, mark it as the single `'active'` model in `manifest.json` (marking any previously active entry `'inactive'`), and return the generated Python source. Lint, codegen, AST, and name errors surface as `ModelRetry`.
 - `list_output_schemas()`: list every authored version with its status (`active` or `inactive`), class name, module filename, and any load error.
-- `deactivate_output_schema(name)`: mark the named active schema `'inactive'`.
+- `deactivate_output_schema(name)`: mark the single currently active schema `'inactive'` if its name matches `name`.
 
 ## Usage
 
@@ -90,7 +90,7 @@ agent = Agent(
 
 ## Persistence and hand-edits
 
-Every authored version is saved as `<directory>/<name>.v<version>.py` and indexed by a sibling `manifest.json` written atomically (temp file plus `os.replace`). Re-authoring under the same name (case-insensitively normalized to `snake_case`, so `'Grading'` and `'grading'` evolve the same series) creates `v2`, `v3`, and so on without overwriting earlier versions, marking the previous active entry `'inactive'`.
+Every authored version is saved as `<directory>/<name>.v<version>.py` and indexed by a sibling `manifest.json` written atomically (temp file plus `os.replace`). The store holds at most one active output schema at a time: authoring any schema (a new version of the same name or a different name) marks any previously active entry `'inactive'`. Re-authoring under the same name (case-insensitively normalized to `snake_case`, so `'Grading'` and `'grading'` evolve the same series) creates `v2`, `v3`, and so on without overwriting earlier versions.
 
 Because each version is a plain Python module, you can read, diff, and hand-edit it on disk. The in-process module cache is keyed on `(resolved_path, mtime_ns, size)`, so edits are picked up on the next load. If an edited active module fails to import or validate, `last_error` is recorded in `manifest.json` and `OutputModelError` is raised; fixing the file clears `last_error`.
 
@@ -136,7 +136,7 @@ Code generation embeds model-controlled JSON Schema strings into Python source t
 
 - External `$ref` and `$dynamicRef` pointers (anything not starting with `'#'`) and extension keywords (`x-*`, `customTypePath`, `customBasePath`) are rejected at the lint gate before `datamodel-code-generator` runs.
 - `datamodel-code-generator` runs with `untrusted_input=True`, `allow_remote_refs=False`, and `formatters=[Formatter.BUILTIN]`.
-- Generated Python source is verified against a strict declarative AST allowlist (pure typing/Pydantic imports, non-decorated class bodies, allowlisted constructors, allowlisted bare names, checked string annotations, no dunder access or arbitrary calls) before execution.
+- Generated Python source is verified against a strict declarative AST allowlist (per-module export allowlists, non-decorated class bodies, allowlisted constructors, single-step attribute access on local classes or allowlisted module exports, subscripts restricted to annotations, safe `default_factory` / `json_schema_extra` values with callable hooks rejected, checked string annotations, no dunder access or arbitrary calls) before execution.
 
 These checks defend against schema-driven codegen escapes, but in-process Python execution is not a sandbox.
 

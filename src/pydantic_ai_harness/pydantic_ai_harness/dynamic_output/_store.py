@@ -307,9 +307,12 @@ class OutputModelStore:
     ) -> AuthoredOutputModel:
         """Lint, compile, validate, persist, and activate a new version of `name`.
 
-        Raises `ValueError` for an invalid name, `OutputModelError` for blocking lint,
-        code-generation, or load errors, and `UserError` if `manifest.json` cannot be read.
-        Failed drafts do not write a file, bump the version, or deactivate the current model.
+        The store keeps at most one active output model at a time: authoring any schema
+        (whether a new version of the same name or a different name) marks any previously
+        active entry `'inactive'`. Raises `ValueError` for an invalid name, `OutputModelError`
+        for blocking lint, code-generation, or load errors, and `UserError` if `manifest.json`
+        cannot be read. Failed drafts do not write a file, bump the version, or deactivate the
+        current model.
         """
         slug, desired_class = normalize_schema_name(name)
         lint = lint_json_schema(json_schema)
