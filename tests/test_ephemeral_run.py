@@ -496,9 +496,18 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
     assert seen[0] == (['load_capability', 'dangerous_write', 'guarded_write', 'external_exec'], [], 'none')
     assert len(seen) == 2
 
-    # `TestModel` honors `tool_choice='none'` without attempting function tools, for both text and structured output.
+    # `TestModel` honors `tool_choice='none'` and `[]` without attempting function tools, for text and structured output.
     text_via_test = await agent.run_ephemeral('Plain test', model=TestModel(custom_output_text='plain-ok'))
     assert text_via_test.output == 'plain-ok'
+    assert write_calls == []
+
+    empty_choice_agent = Agent(TestModel(call_tools=['dangerous_write'], custom_output_text='empty-choice-ok'))
+    empty_choice_agent.tool_plain(dangerous_write)
+    empty_choice = await empty_choice_agent.run(
+        'Empty choice test',
+        model_settings=lambda _ctx: {'tool_choice': []},
+    )
+    assert empty_choice.output == 'empty-choice-ok'
     assert write_calls == []
 
     structured = await agent.run_ephemeral(
