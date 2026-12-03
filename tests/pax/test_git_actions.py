@@ -33,7 +33,6 @@ from pydantic_ai_pax.runtime.git_actions import (
     push,
     summary,
 )
-from pydantic_ai_pax.runtime.git_command import git_command
 from tests.pax.test_web_sessions import MakeFleet, make_fleet
 
 __all__ = ['make_fleet']
@@ -534,10 +533,8 @@ async def test_run_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         raise TimeoutError
 
     monkeypatch.setattr(anyio, 'run_process', fail_timeout)
-    with pytest.raises(GitError, match=r'^git status did not finish within 5 seconds\.$'):
-        await git_actions._run(  # pyright: ignore[reportPrivateUsage]
-            tmp_path, *git_command('--literal-pathspecs', 'status'), timeout=5
-        )
+    with pytest.raises(GitError, match=r'^git rev-parse did not finish within 60 seconds\.$'):
+        await git_status(tmp_path)
 
 
 async def test_git_status_and_drafts_ignore_config_helpers(repo: Path, tmp_path: Path) -> None:

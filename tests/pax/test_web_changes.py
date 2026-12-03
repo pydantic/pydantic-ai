@@ -491,16 +491,9 @@ def test_changes_route_counts_a_running_turns_writes(make_fleet: MakeFleet, tmp_
 @pytest.mark.skipif(sys.platform == 'win32', reason='probe helpers and hooks are POSIX shell scripts')
 @pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
 async def test_git_scopes_ignore_config_helpers_and_hooks(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_config: bool
+    repo: Path, tmp_path: Path, isolated_git_config: None, via_config: bool
 ) -> None:
     """Changes panel Git calls do not run `core.fsmonitor`, `diff.*.textconv`, or `post-index-change` hooks."""
-    gitconfig = tmp_path / 'global.gitconfig'
-    gitconfig.touch()
-    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(gitconfig))
-    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
-    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
-    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
-
     marker = tmp_path / 'ran.log'
     probe = tmp_path / 'probe.sh'
     probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')

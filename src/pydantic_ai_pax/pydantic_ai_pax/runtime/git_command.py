@@ -6,6 +6,9 @@ import os
 def git_options(*, hooks: bool = False) -> tuple[str, ...]:
     """Git `-c` options that disable `core.fsmonitor`, `log.showSignature`, and (unless `hooks=True`) `core.hooksPath`.
 
+    Diff callers in `web/changes.py` and `runtime/git_actions.py` also pass `--no-textconv` alongside
+    `--no-ext-diff` so `diff.<driver>.textconv` cannot run automatically; repositories using textconv drivers
+    (such as `git-crypt` or `nbdime`) therefore show raw or binary diffs there instead of converted text.
     Clean and smudge `filter.<driver>.*` drivers are intentionally left enabled so Git LFS repositories keep
     working; this is hardening for Pax's automatic Git calls, not a guarantee that repository config cannot
     run programs.

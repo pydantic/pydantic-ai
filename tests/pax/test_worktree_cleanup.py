@@ -1062,13 +1062,9 @@ async def test_exit_picker_accepts_long_details(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.skipif(sys.platform == 'win32', reason='probe helpers and hooks are POSIX shell scripts')
 @pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
 def test_offer_worktree_cleanup_ignores_fsmonitor_and_hooks(
-    repo: Path, checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_config: bool
+    repo: Path, checkout: Path, tmp_path: Path, isolated_git_config: None, via_config: bool
 ) -> None:
     """Exit cleanup probes do not run `core.fsmonitor` or `post-index-change` hooks."""
-    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
-    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
-    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
-    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
     marker = tmp_path / 'ran.log'
     probe = tmp_path / 'probe.sh'
     probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
