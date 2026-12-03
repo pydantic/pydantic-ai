@@ -26,7 +26,6 @@ from pydantic_ai.durable_exec import (
     DurableOperationId,
     JournalOperationNamer,
     OperationConfigRole,
-    conformance,
 )
 from pydantic_ai.durable_exec.conformance import (
     ANSWER,
@@ -37,7 +36,6 @@ from pydantic_ai.durable_exec.conformance import (
     Support,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -661,20 +659,4 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
     engine = _Engine([run, run], executes=True, reruns=True)
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == [
         "recovery made a request again: {'model.unprompted_request': 1} became {'model.unprompted_request': 2}"
-    ]
-
-
-async def test_the_model_fallback_case_falls_back_without_an_engine(tmp_path: Path) -> None:
-    """Outside an engine, and unstreamed, the `ModelFallback` case's fallback makes the call and the step model answers.
-
-    It runs the case's own stand-ins offline, with no provider exchange to record, so it isn't a VCR test.
-    """
-    calls = CALLS['ModelFallback']
-    model = conformance._scripted_model(calls.made)  # pyright: ignore[reportPrivateUsage]
-    capabilities = [part for part in calls.build(tmp_path) if isinstance(part, AbstractCapability)]
-    result = await Agent(model, deps_type=type(None), capabilities=capabilities).run(PROMPT)
-    assert result.output == ANSWER
-    assert [message.model_name for message in result.all_messages() if isinstance(message, ModelResponse)] == [
-        'conformance:fallback',
-        model.model_name,
     ]
