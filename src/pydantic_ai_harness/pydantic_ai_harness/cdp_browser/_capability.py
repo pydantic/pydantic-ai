@@ -138,6 +138,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     alone. `'default'` opens the tab in the browser's default context, so the agent acts with the sign-ins of the
     profile the browser runs on, every tab of the browser is put under the egress guard for the length of the run,
     and the browser's download setting is left as it is. `'default'` requires `cdp_url`.
+
+    Has no effect with `extension`, which cannot create a browser context: the tab opens in the default one, and
+    only the tabs the run opens are guarded.
     """
 
     extension: bool = False

@@ -29,6 +29,8 @@ let retryTimer = null;
 const clients = new Map();
 // tabId: Set<client id> of the clients attached to it
 const attached = new Map();
+// tabId: the promise of the debugger attaching to it, while it does
+const attaching = new Map();
 // session id of a frame or worker Chrome attached to: the tabId it belongs to
 const children = new Map();
 
@@ -166,9 +168,16 @@ async function browserCommand(client, method, params) {
 // `Target.attachedToTarget`, as Chrome does, and returns the session id.
 async function attach(client, tabId) {
   if (!attached.has(tabId)) {
-    // the browser shows "Pydantic AI Browser Control started debugging this browser" while any tab is attached
-    await chrome.debugger.attach({tabId}, PROTOCOL_VERSION);
-    attached.set(tabId, new Set());
+    // one attempt for clients that ask at the same time, as the debugger refuses a second
+    if (!attaching.has(tabId)) {
+      // the browser shows "Pydantic AI Browser Control started debugging this browser" while any tab is attached
+      const attempt = chrome.debugger
+        .attach({tabId}, PROTOCOL_VERSION)
+        .then(() => attached.set(tabId, new Set()))
+        .finally(() => attaching.delete(tabId));
+      attaching.set(tabId, attempt);
+    }
+    await attaching.get(tabId);
   }
   attached.get(tabId).add(client);
   clients.get(client).tabs.add(tabId);

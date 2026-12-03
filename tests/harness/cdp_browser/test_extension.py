@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -70,7 +71,9 @@ class TestInstallExtension:
             ['/fake/uv', 'python', 'find', '--no-project', '>=3.11+gil'],
             [str(wrapper), '--check'],
         ]
-        assert wrapper.read_text().endswith(f'exec "/found/python" -S "{state_dir / "cdp_relay.py"}" "$@"\n')
+        assert wrapper.read_text().endswith(
+            f'exec /found/python -S {shlex.quote(str(state_dir / "cdp_relay.py"))} "$@"\n'
+        )
         assert os.access(wrapper, os.X_OK)
         assert (state_dir / 'cdp_relay.py').read_text() == Path(relay_module.__file__).read_text(encoding='utf-8')
         manifest = json.loads((profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').read_text())
@@ -91,9 +94,9 @@ Then click the extension's toolbar button to check that it is connected.
 
         # Installing again replaces the copy of the extension, with the Python named.
         (state_dir / 'extension' / 'stale.js').write_text('')
-        assert cli(['install-extension', '--browser-dir', str(profile), '--python', '/chosen/python']) == 0
+        assert cli(['install-extension', '--browser-dir', str(profile), '--python', '/a $HOME/python']) == 0
         assert not (state_dir / 'extension' / 'stale.js').exists()
-        assert 'exec "/chosen/python"' in wrapper.read_text()
+        assert "exec '/a $HOME/python' -S" in wrapper.read_text()
 
         assert cli(['uninstall-extension', '--browser-dir', str(profile)]) == 0
         assert not (profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').exists()
@@ -138,6 +141,13 @@ Then click the extension's toolbar button to check that it is connected.
         )
         assert not (tmp_path / 'profile').exists()
 
+    def test_a_directory_that_cannot_be_written(
+        self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str]
+    ):
+        (tmp_path / 'file').write_text('')
+        assert cli(['install-extension', '--browser-dir', str(tmp_path / 'file' / 'profile')]) == 1
+        assert capsys.readouterr().err.startswith('Not installed: [Errno ')
+
     @pytest.mark.parametrize('uv', ['fails', 'missing'])
     def test_without_uv_the_base_interpreter_runs_the_relay(
         self, state_dir: Path, tmp_path: Path, checks: Checks, monkeypatch: pytest.MonkeyPatch, uv: str
@@ -151,7 +161,7 @@ Then click the extension's toolbar button to check that it is connected.
 
             monkeypatch.setattr(shutil, 'which', no_uv)
         assert cli(['install-extension', '--browser-dir', str(tmp_path / 'profile')]) == 0
-        assert f'exec "{getattr(sys, "_base_executable")}"' in (state_dir / 'cdp-relay.sh').read_text()
+        assert f'exec {shlex.quote(getattr(sys, "_base_executable"))} -S' in (state_dir / 'cdp-relay.sh').read_text()
 
 
 @pytest.fixture

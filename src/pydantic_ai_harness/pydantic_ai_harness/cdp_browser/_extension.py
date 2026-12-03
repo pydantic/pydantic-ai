@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -227,7 +228,8 @@ def write_wrapper(directory: Path, python: str) -> Path:
         wrapper.write_text(f'@echo off\r\n"{python}" -S "{relay}" %*\r\n')
     else:
         wrapper = directory / 'cdp-relay.sh'
-        wrapper.write_text(f'#!/bin/sh\n# written by `{INSTALL_COMMAND}`\nexec "{python}" -S "{relay}" "$@"\n')
+        command = f'exec {shlex.quote(python)} -S {shlex.quote(str(relay))} "$@"'
+        wrapper.write_text(f'#!/bin/sh\n# written by `{INSTALL_COMMAND}`\n{command}\n')
         wrapper.chmod(0o755)
     return wrapper
 
