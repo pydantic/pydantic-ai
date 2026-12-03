@@ -90,7 +90,7 @@ def _case_agent(name: str) -> Agent[None, str]:
     assert calls is not None
     directory = Path(tempfile.mkdtemp(prefix=f'harness_durable_tool_io_{name}_'))
     return Agent(
-        one_call_per_response(calls.made),
+        one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*build_case(name, directory), DBOSDurability[None]()],
