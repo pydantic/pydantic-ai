@@ -24,6 +24,7 @@ from ._instrumentation import (
     record_exception,
     response_attributes,
     set_error_status,
+    set_provider_request_id,
     span_include_content,
 )
 from .exceptions import FallbackExceptionGroup, ModelAPIError
@@ -189,6 +190,7 @@ def record_attempt_span(
                 include_content = span_include_content(parent)
                 record_exception(span, failure, include_content=include_content)
                 set_error_status(span, failure, include_content=include_content)
+                set_provider_request_id(span, failure)
             else:
                 span.set_status(Status(StatusCode.ERROR, rejected_status))
         finally:
