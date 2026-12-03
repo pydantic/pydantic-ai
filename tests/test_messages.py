@@ -1622,6 +1622,8 @@ def test_binary_content_identifier_by_field_name(cls: type[BinaryContent], media
     assert replace(item, _identifier='replaced').identifier == 'replaced'
     assert replace(item, identifier='replaced').identifier == 'replaced'
     assert replace(cls(data=b'abc', media_type=media_type), data=b'xyz').identifier == snapshot('66b274')
+    hash_shaped = cls(data=b'abc', media_type=media_type, identifier='abc123')
+    assert replace(hash_shaped, data=b'xyz').identifier == 'abc123'
 
 
 @pytest.mark.parametrize(

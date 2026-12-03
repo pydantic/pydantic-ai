@@ -850,8 +850,13 @@ class BinaryContent:
 
     def __post_init__(self) -> None:
         # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
-        # computes the new hash instead of keeping the old one.
-        if self._identifier and self._identifier == _multi_modal_content_identifier(self.data):
+        # computes the new hash instead of keeping the old one. Only an identifier shaped like that hash is checked.
+        identifier = self._identifier
+        if (
+            identifier
+            and re.fullmatch('[0-9a-f]{6}', identifier)
+            and identifier == _multi_modal_content_identifier(self.data)
+        ):
             self._identifier = None
 
     @staticmethod
