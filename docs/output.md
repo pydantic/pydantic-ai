@@ -499,6 +499,8 @@ Choose `'early'` to end the run the instant an output tool succeeds — function
 
 Choose `'exhaustive'` to run every tool, including additional output tools whose results won't be used. This gives the model full visibility that each tool ran, at the cost of executing output-tool side effects that are ultimately discarded.
 
+A call that is skipped this way gets a return with [`outcome='skipped'`][pydantic_ai.messages.BaseToolReturnPart.outcome], whose content says the tool wasn't executed. The model sees it as an ordinary result, and it isn't an error outcome, so you and [UI adapters](ui/overview.md) can tell skipped calls from executed ones by the field instead of matching the text.
+
 When *every* output tool fails, function tools run and the run continues under all three strategies: there is no result to end on, so the output failures go back to the model as retries and the function tools the model also asked for are run, letting it react to both on the next round.
 
 !!! note "Native, prompted, and image output alongside tool calls"

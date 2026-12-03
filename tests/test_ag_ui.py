@@ -3828,10 +3828,11 @@ def test_dump_load_roundtrip_native_tool_search() -> None:
         # assertion below can only hold from 0.1.11 on; `'failed'` also rides `ToolMessage.error`.
         pytest.param('denied', 'failed', marks=requires_ag_ui('0.1.11')),
         pytest.param('interrupted', 'success', marks=requires_ag_ui('0.1.11')),
+        pytest.param('skipped', 'success', marks=requires_ag_ui('0.1.11')),
     ],
 )
 def test_dump_load_roundtrip_non_success_outcome(
-    outcome: Literal['failed', 'denied', 'interrupted'], old_outcome: Literal['success', 'failed']
+    outcome: Literal['failed', 'denied', 'interrupted', 'skipped'], old_outcome: Literal['success', 'failed']
 ) -> None:
     """A tool return keeps its non-`'success'` outcome through dump/load on >= 0.1.11.
 
@@ -8015,16 +8016,18 @@ async def test_stream_skipped_tool_returns_roundtrip(frontend_tool: bool) -> Non
 
     reloaded = AGUIAdapter.load_messages(_client_messages_from_tool_events(events))
 
-    def tool_returns(messages: list[ModelMessage]) -> list[tuple[str, Any]]:
+    def tool_returns(messages: list[ModelMessage]) -> list[tuple[str, Any, str]]:
         return [
-            (part.tool_call_id, part.content) for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
+            (part.tool_call_id, part.content, part.outcome)
+            for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
         ]
 
+    # The `'skipped'` outcome rides the live stream's `encrypted_value` carrier, so the reloaded history matches.
     assert tool_returns(reloaded) == tool_returns(server_history)
     assert tool_returns(server_history) == snapshot(
         [
-            ('call-output', 'Final result processed.'),
-            ('call-weather', 'Tool not executed - a final result was already processed.'),
+            ('call-output', 'Final result processed.', 'success'),
+            ('call-weather', 'Tool not executed - a final result was already processed.', 'skipped'),
         ]
     )
 

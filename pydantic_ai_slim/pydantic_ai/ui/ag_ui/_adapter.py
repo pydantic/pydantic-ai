@@ -1066,7 +1066,7 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
     # serializes to the provider.
     encrypted_tool_kind = parse_encrypted_tool_kind(tool_msg.encrypted_value) if context.use_encrypted_value else None
     tool_kind = encrypted_tool_kind or context.tool_kinds.get(tool_call_id)
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success'
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] = 'success'
     encrypted_outcome = parse_encrypted_outcome(tool_msg.encrypted_value) if context.use_encrypted_value else None
     retry = None
     if encrypted_outcome is not None:

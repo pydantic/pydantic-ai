@@ -2561,7 +2561,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     timestamp: datetime = field(default_factory=_now_utc)
     """The timestamp, when the tool returned."""
 
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success'
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] = 'success'
     """The outcome of the tool call.
 
     - `'success'`: The tool executed successfully.
@@ -2579,12 +2579,15 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
       still counts against the tool's retry budget. An output tool's validation failure lands here
       too; output that had no call to answer is a
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] instead.
+    - `'skipped'`: The agent loop did not execute the call because a final result was already processed,
+      e.g. an extra output tool call, or a function tool call under `end_strategy='early'`. The content is
+      a short note saying so, which the model sees as an ordinary result.
 
     `'failed'` and `'retried'` are mapped to a provider's native error channel (e.g. Anthropic
     `is_error`, Bedrock `status='error'`) — see
     [`ERROR_OUTCOMES`][pydantic_ai.messages.ERROR_OUTCOMES]. A denial is a deliberate policy decision
-    rather than a runtime error, while an interruption means no result was produced. Both are sent as
-    ordinary results; their content tells the model what happened without suggesting a transient tool
+    rather than a runtime error, while an interruption means no result was produced, and a skipped call
+    was never run. All three are sent as ordinary results; their content tells the model what happened without suggesting a transient tool
     failure.
     """
 
