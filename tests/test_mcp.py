@@ -1336,8 +1336,8 @@ class TestMCPToolsetIntegration:
     ):
         """A server's sampling requests are the run's own model requests, counted in its usage and checked against its limits.
 
-        A request the limits refuse fails the tool call. When the limit is on the run's totals, the run stops at its next
-        model request, which the same limit refuses; a per-request limit leaves the run to go on.
+        A request the limits refuse fails the tool call. A crossed `request_limit` or `total_tokens_limit` also refuses
+        the run's next model request; a per-request limit leaves the run to go on.
         """
         sampled: list[str] = []
 
@@ -1438,6 +1438,7 @@ class TestMCPToolsetIntegration:
             with pytest.raises(UsageLimitExceeded, match='output_tokens_limit of 50'):
                 await agent.run('Hello', usage_limits=UsageLimits(output_tokens_limit=50), usage=usage)
         assert sampled == snapshot(['sampled', 'sampled'])
+        # The run's own next request still goes out: check_before_request doesn't read output_tokens (#16021).
         assert usage == snapshot(RunUsage(output_tokens=82, input_tokens=4, requests=4, tool_calls=1))
 
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
