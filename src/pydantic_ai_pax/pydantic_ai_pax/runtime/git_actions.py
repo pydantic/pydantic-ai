@@ -331,7 +331,7 @@ async def _pull_request_problem(remote: str | None, *, branch: str | None, on_de
         return 'origin is not a GitHub remote.'
     if on_default:
         return f'{branch} is the default branch: open a pull request from another branch.'
-    if gh_cli.gh_command() is None:
+    if await to_thread.run_sync(gh_cli.gh_command) is None:
         return f'The GitHub CLI (gh) is not installed. {gh_cli.INSTALL}'
     try:
         token = await to_thread.run_sync(gh_cli.gh_token, host)
@@ -479,7 +479,7 @@ async def open_pull_request(workspace: Path, *, title: str, body: str) -> str:
         await _git(
             root, 'push', '--set-upstream', 'origin', f'refs/heads/{status.branch}', timeout=LONG_TIMEOUT, hooks=True
         )
-    gh = gh_cli.gh_command()
+    gh = await to_thread.run_sync(gh_cli.gh_command)
     assert gh is not None  # `pull_request` said why otherwise.
     ran = await _run(
         root,
