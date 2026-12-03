@@ -5392,8 +5392,8 @@ class CapabilityEventWorkflow:
 async def test_durability_capability_event_reaches_event_stream_handler_activity(client: Client) -> None:
     """A capability event emitted workflow-side reaches the handler activity as a typed event.
 
-    This is the one emission path Temporal supports today: hooks run in workflow code, so the event
-    reaches the run's event stream and is dispatched to the durability handler in its own activity,
+    Hooks run in workflow code, so the event reaches the run's event stream directly, rather than being
+    carried in an activity's result, and is dispatched to the durability handler in its own activity,
     where it has to survive the payload round trip rather than degrading to `UnknownCapabilityEvent`.
 
     Class identity survives too. The sandbox re-executes application modules, so the workflow side

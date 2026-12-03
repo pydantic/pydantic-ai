@@ -58,6 +58,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -81,7 +82,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.images import ImageGenerator, TestImageGenerationModel
-from pydantic_ai.messages import InstructionBaselinePart, InstructionDeltaPart, ModelMessagesTypeAdapter
+from pydantic_ai.messages import CustomEvent, InstructionBaselinePart, InstructionDeltaPart, ModelMessagesTypeAdapter
 from pydantic_ai.models import (
     Model,
     ModelRequestParameters,
@@ -3612,11 +3613,11 @@ def test_temporal_run_context_excludes_agent():
 
 
 def test_temporal_run_context_enqueue_raises_inside_activity():
-    """`ctx.enqueue()` inside a Temporal activity raises the shared durable explanation.
+    """`ctx.enqueue()` inside a Temporal activity whose result doesn't carry it raises the shared durable explanation.
 
-    `pending_messages` isn't serialized across the activity boundary, so any code running
-    activity-side (a tool, a `process_tool_call` hook, an `event_stream_handler`) is in a
-    durable unit whose result is replayed without re-running it; an enqueue would be dropped.
+    `pending_messages` isn't serialized across the activity boundary, so code running activity-side is in a
+    durable unit whose result is replayed without re-running it. A tool call's activity records the message in
+    its result for the workflow to queue; any other activity, such as an `event_stream_handler`'s, would drop it.
     """
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
     serialized = TemporalRunContext.serialize_run_context(ctx)
@@ -3626,6 +3627,10 @@ def test_temporal_run_context_enqueue_raises_inside_activity():
         reconstructed.enqueue('later')
     # An empty enqueue stays a no-op, matching a normal run.
     assert reconstructed.enqueue() is None
+
+    with recording_unit_side_effects() as effects:
+        enqueue_id = reconstructed.enqueue('later')
+    assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
 
 
 def test_temporal_run_context_serializes_usage():
@@ -4818,8 +4823,19 @@ class EnqueueGuardHandlerWorkflow:
 @workflow.defn
 class EnqueueGuardToolWorkflow:
     @workflow.run
-    async def run(self) -> None:
-        await _enqueue_tool_agent.run('run', deps=Deps(country='test'))
+    async def run(self) -> list[str]:
+        result = await _enqueue_tool_agent.run('run', deps=Deps(country='test'))
+        return _user_prompts(result.all_messages())
+
+
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
 
 @workflow.defn
@@ -5038,7 +5054,8 @@ async def test_temporal_event_stream_handler_reads_dispatch_snapshots(client: Cl
     )
 
 
-async def test_temporal_tool_rejects_enqueue(client: Client) -> None:
+async def test_temporal_tool_enqueue_is_carried_to_the_workflow(client: Client) -> None:
+    """A message a tool enqueues inside its activity rides the activity's result and reaches the model, as in a plain run."""
     _enqueue_guard_tool_queue[:] = ['later']
     async with Worker(
         client,
@@ -5046,16 +5063,108 @@ async def test_temporal_tool_rejects_enqueue(client: Client) -> None:
         workflows=[EnqueueGuardToolWorkflow],
         plugins=[AgentPlugin(_enqueue_tool_agent)],
     ):
-        with workflow_activity_raises(UserError, _ENQUEUE_GUARD_ERROR):
-            await client.execute_workflow(
-                EnqueueGuardToolWorkflow.run,
-                id=EnqueueGuardToolWorkflow.__name__,
-                task_queue=TASK_QUEUE,
-            )
+        prompts = await client.execute_workflow(
+            EnqueueGuardToolWorkflow.run,
+            id=EnqueueGuardToolWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert prompts == ['run', 'later']
+    assert not _enqueue_guard_tool_queue
 
     _enqueue_guard_tool_queue[:] = ['later']
-    await _enqueue_tool_agent.run('run', deps=Deps(country='test'))
+    result = await _enqueue_tool_agent.run('run', deps=Deps(country='test'))
+    assert _user_prompts(result.all_messages()) == ['run', 'later']
     assert not _enqueue_guard_tool_queue
+
+
+@dataclass(kw_only=True)
+class TemporalToolProgressEvent(CustomEvent, name='temporal_tool_progress'):
+    done: int
+
+
+_enqueue_and_emit_tool_runs: list[str | None] = []
+_enqueue_and_emit_observed: list[tuple[list[str], list[str]]] = []
+
+
+async def _enqueue_and_emit_tool(ctx: RunContext[None]) -> str:
+    _enqueue_and_emit_tool_runs.append(ctx.tool_name)
+    ctx.enqueue('Summarize the sync.')
+    await ctx.emit(TemporalToolProgressEvent(done=2))
+    return 'synced'
+
+
+_enqueue_and_emit_agent = Agent(
+    TestModel(custom_output_text='summarized'),
+    name='temporal_tool_enqueue_and_emit',
+    deps_type=type(None),
+    tools=[_enqueue_and_emit_tool],
+    capabilities=[TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class EnqueueAndEmitToolWorkflow:
+    @workflow.run
+    async def run(self) -> tuple[list[str], list[str]]:
+        async with _enqueue_and_emit_agent.run_stream_events('Sync the repo') as stream:
+            events = [event async for event in stream]
+        final = events[-1]
+        assert isinstance(final, AgentRunResultEvent)
+        observed = (
+            _user_prompts(final.result.all_messages()),
+            [
+                f'progress:{event.done}:{event.tool_name}'
+                if isinstance(event, TemporalToolProgressEvent)
+                else type(event).__name__
+                for event in events
+                if isinstance(event, TemporalToolProgressEvent | FunctionToolCallEvent | FunctionToolResultEvent)
+            ],
+        )
+        # Unsandboxed, so this reaches the test's list on the first run and on the replay alike.
+        _enqueue_and_emit_observed.append(observed)
+        return observed
+
+
+async def test_temporal_tool_enqueue_and_emit_are_reapplied_on_replay(client: Client) -> None:
+    """What a tool enqueues and emits inside its activity is applied workflow-side, so a replay reproduces it.
+
+    The activity's result carries the message and the event, and the workflow queues and emits them when the
+    activity returns, before the tool's result event. Replaying the history doesn't run the tool again but sees the
+    same message and event, from the recorded result.
+    """
+    _enqueue_and_emit_tool_runs.clear()
+    _enqueue_and_emit_observed.clear()
+    workflow_id = f'{EnqueueAndEmitToolWorkflow.__name__}-{uuid.uuid4()}'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[EnqueueAndEmitToolWorkflow],
+        plugins=[AgentPlugin(_enqueue_and_emit_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            EnqueueAndEmitToolWorkflow.run,
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+
+    expected = (
+        ['Sync the repo', 'Summarize the sync.'],
+        ['FunctionToolCallEvent', 'progress:2:_enqueue_and_emit_tool', 'FunctionToolResultEvent'],
+    )
+    assert output == expected
+    assert _enqueue_and_emit_tool_runs == ['_enqueue_and_emit_tool']
+
+    _enqueue_and_emit_observed.clear()
+    replay = await Replayer(
+        workflows=[EnqueueAndEmitToolWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _enqueue_and_emit_observed == [expected]
+    assert _enqueue_and_emit_tool_runs == ['_enqueue_and_emit_tool']
 
 
 async def test_temporal_non_streaming_model_request_rejects_enqueue(client: Client) -> None:

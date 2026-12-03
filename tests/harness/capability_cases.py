@@ -575,8 +575,14 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning.read_plan',
                     'capability__planning.read_plan',
                 ),
+                temporal=(
+                    'capability__planning__read_plan',
+                    'toolset__planning__call_tool',
+                    'capability__planning__read_plan',
+                    'toolset__planning__call_tool',
+                    'capability__planning__read_plan',
+                ),
                 requests=('plan.set_items', 'plan.add_item'),
-                # Its run fails under Temporal (`DURABLE_TEMPORAL` exempts it, #7971), so nothing is recorded there.
             ),
         ),
     ),

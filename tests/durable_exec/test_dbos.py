@@ -3898,7 +3898,11 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The MCP step path guards enqueue too: a `process_tool_call=` hook receives the run context."""
+    """The `DBOSAgent` wrapper's MCP step path guards enqueue: a `process_tool_call=` hook receives the run context.
+
+    Unlike the `DBOSDurability` capability's steps, the wrapper's step result doesn't carry what the
+    call enqueues, so the message would be dropped on recovery.
+    """
     mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
 
     async def enqueue_call_tool(
@@ -3930,12 +3934,23 @@ async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch
     assert len(outside_context.pending_messages or []) == 1
 
 
-async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None:
-    """`ctx.enqueue()` inside a step-wrapped dynamic tool raises instead of silently dropping.
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
-    Recovery replays the recorded step output without re-executing the tool, so in-step
-    enqueued messages would be lost. Outside a workflow the step degrades to a plain call
-    and enqueueing keeps working.
+
+async def test_dbos_dynamic_tool_enqueue_in_workflow_reaches_the_model(dbos: DBOS) -> None:
+    """`ctx.enqueue()` inside a step-wrapped dynamic tool is carried in the step's recorded result.
+
+    The workflow queues the message when the step returns. Recovery, which replays the recorded step
+    output without re-executing the tool, should deliver it too, but that isn't pinned here, since a
+    real DBOS recovery would need the process killed mid-workflow. Outside a workflow the step
+    degrades to a plain call and the message is queued directly.
     """
 
     async def enqueue(ctx: RunContext[object]) -> str:
@@ -3951,13 +3966,11 @@ async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None
     )
 
     @DBOS.workflow()
-    async def run_workflow() -> None:
-        await agent.run('run')
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
 
-    with pytest.raises(UserError, match='enqueued messages would be dropped'):
-        await run_workflow()
-
-    await agent.run('run')
+    assert await run_workflow() == ['run', 'later']
+    assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
 
 
 @dataclass(kw_only=True)
@@ -4526,14 +4539,13 @@ async def test_dbos_emission_handler_cleanup(dbos: DBOS, error_type: type[BaseEx
 
 @pytest.mark.parametrize('durable_handler', [False, True])
 async def test_dbos_step_emit_is_allowed(dbos: DBOS, durable_handler: bool) -> None:
-    """`ctx.emit()` from inside a step is allowed, unlike `ctx.enqueue()`.
+    """`ctx.emit()` from inside a step the tool opens itself reaches the stream as the step runs.
 
-    Enqueueing is rejected because a replayed step drops the message and changes what the model
-    sees; an emitted event only notifies observers, so it's a side effect of running the step, like
-    a log line. That costs re-delivery on recovery, which replays the step's recorded output without
-    re-running the body -- pinned for the equivalent Prefect cache hit in
-    `test_prefect_task_wrapped_tool_emit_is_not_replayed`, since a real DBOS recovery would need the
-    process killed mid-workflow.
+    Unlike a step the durability capability opens for a tool call, whose recorded result carries what
+    the tool emits so recovery emits it again, a step the user opens records only its own output. An
+    event emitted there is a side effect of running the step, like a log line, so recovery, which
+    replays the step's recorded output without re-running the body, doesn't deliver it again. That
+    isn't pinned here, since a real DBOS recovery would need the process killed mid-workflow.
     """
     observed: list[str] = []
     handled: list[str] = []

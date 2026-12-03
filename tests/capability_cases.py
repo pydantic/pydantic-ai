@@ -918,9 +918,6 @@ DURABLE_TEMPORAL = Contract(
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
-        'Planning': Exempt(
-            f'its tools emit plan events, which Temporal cannot deliver from an activity yet: {_ISSUES}7971'
-        ),
     },
 )
 """D1: in a Temporal workflow, a case's calls schedule the activities its `durable_steps.temporal` lists, and a

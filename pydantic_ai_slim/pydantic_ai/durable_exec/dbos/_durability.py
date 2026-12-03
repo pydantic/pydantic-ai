@@ -38,7 +38,7 @@ from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
     holds_tool_instance_defaults,
-    wrap_tool_call_result,
+    record_tool_call_result,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
@@ -381,7 +381,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             payload = await _call_child_workflow(
                 call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
             )
-            return self._unwrap_tool_result(payload)
+            # The child workflow rebuilds its run context, so its tool delivered no events live here.
+            return await self._recorded_tool_result(payload, ctx, run_here=set())
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
             toolset,
@@ -413,7 +414,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             provide_run_deadline(ctx.deadline) if ctx.deadline is not None else nullcontext(),
             self._tool_run_context_scope(ctx) as durable_ctx,
         ):
-            return await wrap_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
+            return await record_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
 
     def _toolset_base_config(self, kind: ToolsetKind) -> StepConfig:
         return self._mcp_step_config
