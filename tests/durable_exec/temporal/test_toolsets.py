@@ -2823,19 +2823,21 @@ async def ambient_run_id() -> str:
     return ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
 
 
-ambient_context_agent = Agent(
-    FunctionModel(_ambient_context_model),
-    name='ambient_run_context',
-    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-)
-ambient_context_agent.tool_plain(ambient_run_id)
-
-
-@ambient_context_agent.toolset(id='ambient_dynamic')
 def ambient_dynamic_toolset(ctx: RunContext[None]) -> AbstractToolset[None]:
     toolset = FunctionToolset[None](id='ambient_dynamic_tools')
     toolset.tool_plain(name='ambient_run_id_dynamic')(ambient_run_id)
     return toolset
+
+
+ambient_context_agent = Agent(
+    FunctionModel(_ambient_context_model),
+    deps_type=type(None),
+    name='ambient_run_context',
+    # A dynamic toolset has to be registered at construction to run under Temporal.
+    toolsets=[DynamicToolset(ambient_dynamic_toolset, id='ambient_dynamic')],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+ambient_context_agent.tool_plain(ambient_run_id)
 
 
 @workflow.defn

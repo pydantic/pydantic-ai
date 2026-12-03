@@ -1614,6 +1614,18 @@ def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[No
         _CURRENT_RUN_CONTEXT.reset(token)
 
 
+def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:
+    """Make `run_context` the current run context and return the one it replaced.
+
+    For a scope that can be closed in a different `Context` than it was entered in, where
+    `set_current_run_context`'s `reset` raises:
+    restore by swapping the returned context back in.
+    """
+    previous = _CURRENT_RUN_CONTEXT.get()
+    _CURRENT_RUN_CONTEXT.set(run_context)
+    return previous
+
+
 _CURRENT_REQUEST_ATTEMPT: ContextVar[int] = ContextVar('pydantic_ai.current_request_attempt', default=1)
 """The [`attempt`][pydantic_ai.models.ModelRequestContext.attempt] at the request step a model is called for.
 

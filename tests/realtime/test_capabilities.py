@@ -659,7 +659,7 @@ async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None
             seen['before_tool_execute'] = current_run_id()
             return args
 
-    agent = Agent(tools=[lookup], capabilities=[Probe()])
+    agent = Agent(deps_type=type(None), tools=[lookup], capabilities=[Probe()])
     model = _RecordingModel(
         connection_events=[ToolCall(tool_call_id='tc_1', tool_name='lookup', args='{"query": "hi"}'), ResponseDone()]
     )
