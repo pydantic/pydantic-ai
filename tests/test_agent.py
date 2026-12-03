@@ -4000,25 +4000,30 @@ def test_structured_dict_validate_allows_property_names_that_look_like_keywords(
 
 
 def test_output_type_structured_dict_checks_patterns_in_linear_time_through_a_root_reference():
-    """A `$ref` to the schema's root keeps the linear-time `pattern` check, even with a top-level `$schema`.
+    """A `$ref` to the schema's root keeps the linear-time `pattern` engine, even with a top-level `$schema`.
 
-    `jsonschema` used to switch to its stock validator, which uses Python's `re`, on following such a reference, so
-    `^(a+)+$` took exponential time on a long non-matching value. It validates directly, as a model request can't
+    `jsonschema` used to switch to its stock validator, which uses Python's backtracking `re`, on following such a
+    reference. The engines differ on `$`: Python's also matches before a trailing newline, the linear-time engine's
+    doesn't, so `'a\\n'` against `^a$` shows which one checked a value. It validates directly, as a model request can't
     carry a schema that references its own root, so this is a unit test.
     """
-    Node = StructuredDict(
-        {
-            '$schema': 'https://json-schema.org/draft/2020-12/schema',
-            'type': 'object',
-            'properties': {'child': {'$ref': '#'}, 'value': {'type': 'string', 'pattern': '^(a+)+$'}},
-        },
-        validate=True,
+    adapter = TypeAdapter(
+        StructuredDict(
+            {
+                '$schema': 'https://json-schema.org/draft/2020-12/schema',
+                'type': 'object',
+                'properties': {'child': {'$ref': '#'}, 'value': {'type': 'string', 'pattern': '^a$'}},
+            },
+            validate=True,
+        )
     )
-    adapter = TypeAdapter(Node)
 
-    assert adapter.validate_python({'child': {'value': 'aaa'}}) == {'child': {'value': 'aaa'}}
+    assert adapter.validate_python({'child': {'value': 'a'}}) == {'child': {'value': 'a'}}
     with pytest.raises(ValidationError, match='does not match'):
-        adapter.validate_python({'child': {'value': 'a' * 5_000 + '!'}})
+        adapter.validate_python({'value': 'a\n'})
+    # Through the reference, the same engine checks it.
+    with pytest.raises(ValidationError, match='does not match'):
+        adapter.validate_python({'child': {'value': 'a\n'}})
 
 
 def test_output_type_structured_dict_explains_any_of_mismatches():
