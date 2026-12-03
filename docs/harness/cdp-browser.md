@@ -103,7 +103,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
-| `overlay` | `False` | Show a cursor and a labelled box where each command acts, for a person watching a headed browser (see [Overlay](#overlay)). |
+| `overlay` | `False` | Show a cursor and a labelled box where each command acts, for a person watching; needs `headless=False` (see [Overlay](#overlay)). |
 | `driver` | `None` | A decision model, or a `CDPDriver`, that adds the `drive` tool (see [Driving toward a goal](#driving-toward-a-goal)). |
 
 ## Driving toward a goal
@@ -124,24 +124,26 @@ agent = Agent(
 Each step reads the page's visible text and interactive controls, and the decision model picks one action: click,
 type into a field, choose an option, scroll, press Enter, or stop as done or stuck. The action runs over CDP on the
 same tab, under the same egress policy, as `browser_cdp`, and a `browser_cdp` call waits while a `drive` is running.
-`drive` sends its own fixed set of commands (`Page.getFrameTree`, `Page.createIsolatedWorld`, `Page.navigate`,
-`Page.stopLoading`, `Runtime.callFunctionOn`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and
-`Input.insertText`) whatever `allowed_methods` lists, and its models choose only among the actions those
-implement. A `url` passed to `drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
+A `url` passed to `drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
+
+`drive` sends its own fixed set of commands whatever `allowed_methods` lists: `Page.getFrameTree`,
+`Page.createIsolatedWorld`, `Page.navigate`, `Page.stopLoading`, `Page.handleJavaScriptDialog`,
+`Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and
+`Input.insertText`. Its models choose only among the actions those commands implement.
+
 A language model is asked only to write the text for a field, and to choose between close candidates when the
-decision model reports it is unsure; `text_model` and `tiebreak_model` default to the run's own model.
-Unsure means the top choice's probability is under `tiebreak_below` (0.5) or leads the runner-up by less than
-`tiebreak_margin` (0.2); calibrate both for the decision model you use. A model reused from the run gets the
-run's model settings. While `drive`
+decision model reports it is unsure. `text_model` and `tiebreak_model` default to the run's own model, which then
+gets the run's model settings. Unsure means the top choice's probability is under `tiebreak_below` (0.5), or leads
+the runner-up by less than `tiebreak_margin` (0.2); calibrate both for the decision model you use. While `drive`
 runs, an `alert` is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog
 is dismissed.
 
 `drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the page
-text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on; a
-browser or model error ends it with an `error` report instead of failing the run. A `UserError`, such as an
-unknown model name, fails the run. `max_steps` is from 1 to 40, on `CDPDriver` and on the tool call. Every model request counts toward
-the run's usage and request limit, and the drive stops as `stuck` when the limit leaves no room for another request
-plus the one the outer model needs to read the report.
+text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on. A
+browser or model error ends it with an `error` report instead of failing the run, while a `UserError`, such as an
+unknown model name, fails the run. `max_steps` is from 1 to 40, on `CDPDriver` and on the tool call. Every model
+request counts toward the run's usage and request limit, and the drive stops as `stuck` when the limit leaves no
+room for another request plus the one the outer model needs to read the report.
 
 Page text and control labels are untrusted. The driver's instructions tell its models to treat them as data, but a
 page can still influence what they pick, as it can for any model that reads it.
@@ -149,9 +151,11 @@ page can still influence what they pick, as it can for any model that reads it.
 ## Overlay
 
 `overlay=True` adds a script to every page of the tab that moves a cursor to where each command acts and draws a
-labelled box around the element, pausing each interaction briefly so a person watching a headed browser can follow
-it. It is hidden while `Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so
-the page's own scripts can see it.
+labelled box around the element, pausing each interaction briefly so a person watching can follow it. It needs
+`headless=False`: with a headless browser it raises `UserError`, since nobody could see it. It is hidden while
+`Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts
+can see it. The overlay sends its own commands whatever `allowed_methods` lists: `Runtime.addBinding`,
+`Page.addScriptToEvaluateOnNewDocument`, `Runtime.evaluate` and `DOM.getContentQuads`.
 
 ## Two of them
 

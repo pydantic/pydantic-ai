@@ -107,8 +107,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     overlay: bool = False
     """Show a moving cursor and a labelled box on the element each interaction acts on, for someone watching.
 
-    Meant for a headed browser (`headless=False`). The overlay is a script added to every page in the tab, and each
-    interaction waits briefly so it can be seen.
+    Needs `headless=False`, since only a window shows it. The overlay is a script added to every page in the tab, and
+    each interaction waits briefly so it can be seen.
     """
 
     driver: CDPDriver | DriverModel | None = None
@@ -134,6 +134,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
+            )
+        if self.overlay and self.headless:
+            raise UserError(
+                'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
         # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)

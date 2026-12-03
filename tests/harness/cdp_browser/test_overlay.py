@@ -12,6 +12,7 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _overlay as overlay_module
@@ -40,6 +41,10 @@ async def _run(*turns: list[dict[str, object]]) -> None:
 
 
 class TestOverlay:
+    def test_a_headless_browser_refuses_the_overlay(self) -> None:
+        with pytest.raises(UserError, match='set headless=False'):
+            CDPBrowser(overlay=True)
+
     async def test_it_shows_each_command_and_hides_for_screenshots(self, chrome: FakeChrome) -> None:
         await _run([NAVIGATE], [FOCUS], [CLICK], [EVALUATE], [NAVIGATE], [SCREENSHOT])
         assert {'arm', 'at', 'disarm', 'place', 'hide', 'show'} <= set(chrome.overlay_ops)

@@ -81,7 +81,7 @@ class TestCDPDriver:
         def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart(content='ok')])
 
-        cap: CDPBrowser[None] = CDPBrowser.from_spec(overlay=True)
+        cap: CDPBrowser[None] = CDPBrowser.from_spec(headless=False, overlay=True)
         await Agent(FunctionModel(model), capabilities=[cap]).run('go')
         assert any(
             m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
@@ -364,11 +364,11 @@ class TestCDPDriver:
             for _, m, p in chrome.received
         )
 
-        # `overlay=True` installs it, headless or not.
+        # `overlay=True` installs it.
         chrome.received.clear()
         await Agent(
             outer_agent_model('Check'),
-            capabilities=[CDPBrowser(headless=True, overlay=True, driver=choice_model(['done']))],
+            capabilities=[CDPBrowser(headless=False, overlay=True, driver=choice_model(['done']))],
         ).run('go')
         assert any(
             m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
@@ -424,6 +424,7 @@ class TestCDPDriver:
             outer_agent_model('Select UK, scroll, press enter, then stuck'),
             capabilities=[
                 CDPBrowser(
+                    headless=False,
                     overlay=True,
                     driver=choice_model(['select_1_0', 'scroll_down', 'scroll_up', 'press_enter', 'stuck']),
                 )

@@ -242,7 +242,7 @@ class PageDriver:
             raise CDPError(f'Could not create isolated world: {world!r}')
         return ctx_id
 
-    async def _call_function(self, op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+    async def _call_function(self, op: str, arg: int | None, value: str | None) -> dict[str, object]:
         if self._context_id is None:
             self._context_id = await self._resolve_context_id()
         return await self.tab.send(
@@ -250,22 +250,22 @@ class PageDriver:
             {
                 'executionContextId': self._context_id,
                 'functionDeclaration': DRIVER_JS,
-                'arguments': [{'value': op}, {'value': element_id}, {'value': value}],
+                'arguments': [{'value': op}, {'value': arg}, {'value': value}],
                 'returnByValue': True,
             },
         )
 
     async def _call_js(
-        self, op: str, answer: type[_AnswerT], element_id: int | None = None, value: str | None = None
+        self, op: str, answer: type[_AnswerT], arg: int | None = None, value: str | None = None
     ) -> _AnswerT:
         """Run one `_driver.js` op in the isolated world and validate its answer."""
         with anyio.fail_after(OP_TIMEOUT_SECONDS):
             try:
-                call_res = await self._call_function(op, element_id, value)
+                call_res = await self._call_function(op, arg, value)
             except CDPError:
                 # A navigation destroys the isolated world, so retry once in a fresh one.
                 self._context_id = None
-                call_res = await self._call_function(op, element_id, value)
+                call_res = await self._call_function(op, arg, value)
         if 'exceptionDetails' in call_res:
             raise CDPError(f'Driver JS error in {op!r}: {call_res["exceptionDetails"]!r}')
         result_obj = call_res.get('result')
@@ -275,7 +275,7 @@ class PageDriver:
     async def _page_text(self) -> PageText:
         try:
             # One character over the cap, so the report can tell the text was cut.
-            return await self._call_js('text', PageText, element_id=self.config.max_page_chars + 1)
+            return await self._call_js('text', PageText, arg=self.config.max_page_chars + 1)
         except BROWSER_ERRORS:
             return PageText()
 
@@ -327,14 +327,14 @@ class PageDriver:
 
     async def _click_element(self, el: Element, failed: str) -> None:
         """Click the middle of an element, dismissing a cookie banner first when one covers it."""
-        hit = await self._call_js('locate', LocateResult, element_id=el.id)
+        hit = await self._call_js('locate', LocateResult, arg=el.id)
         if hit.error == 'covered' and hit.consent:
             consent = await self._call_js('consent', ConsentResult)
             if consent.x is not None and consent.y is not None:
                 await self._click_point(consent.x, consent.y)
                 self._history.append(f'Dismissed cookie banner ({consent.label or "button"})')
                 await anyio.sleep(CONSENT_PAUSE_SECONDS)
-                hit = await self._call_js('locate', LocateResult, element_id=el.id)
+                hit = await self._call_js('locate', LocateResult, arg=el.id)
         if hit.error or hit.x is None or hit.y is None:
             raise _StepFailed(failed, hit.detail or hit.error or 'could not locate the control')
         await self._click_point(hit.x, hit.y)
@@ -445,7 +445,7 @@ class PageDriver:
         failed = f'Type into "{el.label}" failed'
         entry = await self._write_text(snapshot, el, failed)
         await self._click_element(el, failed)
-        prep = await self._call_js('prepare', OpResult, element_id=el.id)
+        prep = await self._call_js('prepare', OpResult, arg=el.id)
         if prep.error:
             raise _StepFailed(failed, prep.detail or prep.error)
         await self._input('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Backspace'})
@@ -458,7 +458,7 @@ class PageDriver:
         return f'Typed {shown} into "{el.label}"{suffix}'
 
     async def _select(self, el: Element, opt: Option) -> str:
-        res = await self._call_js('select', OpResult, element_id=el.id, value=opt.value)
+        res = await self._call_js('select', OpResult, arg=el.id, value=opt.value)
         if res.error:
             raise _StepFailed(f'Select "{opt.label}" failed', res.detail or res.error)
         return f'Selected "{opt.label}" in "{el.label}"'
@@ -477,7 +477,7 @@ class PageDriver:
                 await self._press_enter()
                 return 'Pressed Enter'
             case _:
-                await self._call_js('scroll', OpResult, element_id=step.direction)
+                await self._call_js('scroll', OpResult, arg=step.direction)
                 return 'Scrolled down' if step.direction > 0 else 'Scrolled up'
 
     async def _finish(self, status: ReportStatus, detail: str | None = None) -> tuple[ReportStatus, str]:
