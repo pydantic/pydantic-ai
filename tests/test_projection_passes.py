@@ -299,7 +299,7 @@ async def test_passes_read_only_what_they_declare(pass_case: _PassCase, case: Ma
 async def test_every_pass_changes_some_case():
     """Each pass changes at least one case in `PASS_CASES` on some target, so the check above runs its real path."""
     installed = [case for case in HISTORY_CASE_TARGETS if not any(mark.mark.args[0] for mark in case.marks)]
-    if len(installed) < len(HISTORY_CASE_TARGETS):  # pragma: no cover
+    if len(installed) < len(HISTORY_CASE_TARGETS):  # pragma: lax no cover
         pytest.skip('needs every target installed')
     pass_inputs = [await _PassInput.build(pass_case) for pass_case in PASS_CASES]
     changing = {
