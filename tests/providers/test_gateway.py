@@ -185,7 +185,9 @@ _GATEWAY_ENV = (
         ),
     ],
 )
-async def test_gateway_api_key_from_environment(env: TestEnv, variables: dict[str, str], expected_key: str):
+async def test_gateway_api_key_from_environment(
+    monkeypatch: pytest.MonkeyPatch, variables: dict[str, str], expected_key: str
+):
     """The Gateway key comes from `PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`, else `LOGFIRE_API_KEY`.
 
     The key's region still picks the base URL, so a Logfire key reaches its own region's Gateway.
@@ -193,9 +195,9 @@ async def test_gateway_api_key_from_environment(env: TestEnv, variables: dict[st
     targets, and a recording of the Gateway's auth wouldn't show the header the hook adds.
     """
     for name in _GATEWAY_ENV:
-        env.remove(name)
+        monkeypatch.delenv(name, raising=False)
     for name, value in variables.items():
-        env.set(name, value)
+        monkeypatch.setenv(name, value)
 
     async with httpx2.AsyncClient() as http_client:
         provider = gateway_provider('openai', http_client=http_client)
@@ -579,32 +581,32 @@ def test_infer_base_url_no_region():
     ],
 )
 def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
-    env: TestEnv, logfire_key: str, variables: dict[str, str], base_url: str | None
+    monkeypatch: pytest.MonkeyPatch, logfire_key: str, variables: dict[str, str], base_url: str | None
 ):
     """A key from `LOGFIRE_API_KEY` only goes to the Gateway of its own region, never to a custom base URL."""
     for name in _GATEWAY_ENV:
-        env.remove(name)
-    env.set('LOGFIRE_API_KEY', logfire_key)
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', logfire_key)
     for name, value in variables.items():
-        env.set(name, value)
+        monkeypatch.setenv(name, value)
     with pytest.raises(UserError, match=re.escape('A custom Pydantic AI Gateway base URL needs')):
         gateway_provider('openai', base_url=base_url)
 
 
-def test_gateway_logfire_api_key_with_its_own_region_base_url(env: TestEnv):
+def test_gateway_logfire_api_key_with_its_own_region_base_url(monkeypatch: pytest.MonkeyPatch):
     """Setting the base URL to the key's own regional Gateway still uses `LOGFIRE_API_KEY`."""
     for name in _GATEWAY_ENV:
-        env.remove(name)
-    env.set('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
     provider = gateway_provider('openai', base_url='https://gateway-us.pydantic.dev/proxy/')
     assert provider.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
 
 
-def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(env: TestEnv):
+def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(monkeypatch: pytest.MonkeyPatch):
     """With a Gateway key set, a custom base URL is fine: `LOGFIRE_API_KEY` isn't read."""
     for name in _GATEWAY_ENV:
-        env.remove(name)
-    env.set('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
-    env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
     provider = gateway_provider('openai', base_url='https://proxy.example.com')
     assert provider.base_url == 'https://proxy.example.com/openai/'
