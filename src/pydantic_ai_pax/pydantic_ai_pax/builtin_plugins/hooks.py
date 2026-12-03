@@ -208,14 +208,14 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             else nullcontext(INVALID_SPAN)
         )
         with span_context as span:
-            done = await self._refusal(command, argv, args or {}, event) or await self._spawn(
+            done = await self._refusal(command, argv, args=args or {}, event=event) or await self._spawn(
                 argv, payload, cwd=workspace, timeout=command.timeout, event=event
             )
             self._report(span, event, shown, done, tool=tool, timeout=command.timeout, content=content)
         return done
 
     async def _refusal(
-        self, command: HookCommand, argv: str | list[str], args: Mapping[str, object], event: HookEvent
+        self, command: HookCommand, argv: str | list[str], *, args: Mapping[str, object], event: HookEvent
     ) -> HookRun | None:
         """The refusal of a command that does not run as filled, or `None` to run it.
 

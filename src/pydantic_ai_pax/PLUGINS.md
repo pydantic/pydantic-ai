@@ -587,7 +587,7 @@ subdirectory you start Pax in. Each command gets a JSON object on stdin:
 Exit code `0` means go on. A `before_tool` command that exits with `2` stops the
 call: the tool does not run, and the model gets the command's stderr as the
 tool's result, so it can adjust. Any other non-zero exit, a command that cannot
-start, and a timeout are printed as a warning, and the run goes on. The one
+start, and a timeout are printed as a warning, and the run goes on. One
 exception is a tool argument the OS cannot pass to a command, such as one with a
 NUL byte or one past the OS's length limit: it stops a `before_tool` call too,
 so the model cannot skip a guard that way. On Windows, a list command whose
