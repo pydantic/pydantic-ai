@@ -1422,11 +1422,13 @@ class Summaries(AbstractCapability):
 agent = Agent(TestModel(), capabilities=[Summaries()])
 ```
 
-Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly.
+Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds.
 
 A [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] override may return a fresh instance — the operation dispatches on whichever instance the run is using, from `before_run` and from per-request hooks alike. The replacement has to keep the capability's `id`, since that is what dispatch and worker-side recovery resolve it by; Pydantic AI raises a `UserError` at the start of the run if a bound capability's ID is no longer present. Dispatch is established once `for_run()` has returned, so an operation called from inside `for_run()` itself runs directly rather than durably.
 
 An operation can also be called from a tool the capability contributes. Where the engine already runs the tool in its own activity, step, or task, as Temporal, Prefect, and AWS Lambda do, the operation runs directly inside it, under that unit's timeout, retry, and cache configuration rather than its own, since that unit records the result. Where the tool runs in workflow code, as function tools do under DBOS, the operation is its own unit. Either way the work is recorded once, so a capability whose tools do I/O can route that I/O through an operation and stay durable on every engine.
+
+A `before_model_request` or `prepare_model_request` hook that runs as a durable operation can be given copies of the messages, as they may cross the durable boundary, but its [history changes](#steering-messages-and-reminders) are kept as in a plain run, on the first run and on replay: what it changes in place on the messages and parts it was given, and in `before_model_request`, what it appends to `request_context.messages`. The request it returns holds the history's own messages and parts wherever the hook kept them, so a request-only copy stays a copy, as [compaction](#request-only-changes-and-compaction) expects.
 
 A `prepare_model_request`, `after_model_request` or `on_model_request_error` hook that runs as a durable operation can still raise [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to ask for another attempt. The model to attempt has to be named by a string, such as a model registered with the durability capability's `models`, since a model instance can't cross the durable boundary.
 
@@ -1792,7 +1794,16 @@ agent = Agent.from_spec(
 )
 ```
 
-Users register custom capability types via the `custom_capability_types` parameter on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file].
+Users register custom capability types via the `custom_capability_types` parameter on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file], or point a [`CapabilityNamespace`](../agent-spec.md#custom-capabilities-in-specs) at their `module:attribute` target, their module, or an entry point group that lists them.
+
+To let users load your capabilities by name without importing them, register each one in the `pydantic_ai.capabilities` [entry point](https://packaging.python.org/en/latest/specifications/entry-points/) group, under the name a spec uses for it:
+
+```toml {title="pyproject.toml"}
+[project.entry-points."pydantic_ai.capabilities"]
+RateLimit = "my_package.capabilities:RateLimit"
+```
+
+`CapabilityNamespace(entry_points='pydantic_ai.capabilities')` then resolves `- RateLimit: {rpm: 30}` in any spec, importing `my_package.capabilities` only when a spec uses it.
 
 Override [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] when the constructor takes types that can't be represented in YAML/JSON. The spec fields should mirror the dataclass fields, but with serializable types:
 

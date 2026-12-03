@@ -45,6 +45,7 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
     GitHubCredential,
@@ -267,6 +268,9 @@ class _ReachedDisplay:
             raise UnsupportedActionError('This display cannot report the pointer position.')
         display = self._display
         return await self._call(display.cursor_position)
+
+    def take_restart(self) -> bool:
+        return isinstance(self._display, SupportsRestartReporting) and self._display.take_restart()
 
 
 class _Reached(WorkspaceBackend, SupportsCommands):

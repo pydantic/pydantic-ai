@@ -358,9 +358,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     _durable_unsupported_reason: ClassVar[str | None] = None
     """Why this capability cannot run under durable execution, or `None` when it can.
 
-    Internal, in-tree only. A capability that sets it refuses a durability capability in its own
-    `for_agent`. The deprecated wrapper agents (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`) add no
-    durability capability for it to find, so they read this to refuse the capability when they wrap the agent.
+    Internal, in-tree only. A capability that sets it refuses durable execution itself, for example a durability
+    capability in its own `for_agent`. The deprecated wrapper agents (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`)
+    add no durability capability for it to find, so they read this to refuse the capability when they wrap the agent,
+    or when it is passed to a run inside their workflow or flow.
     """
 
     @property
