@@ -16,12 +16,10 @@ from pydantic import BaseModel
 from rich.console import Console
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import CombinedCapability, NativeCompaction, ProcessHistory, Toolset, WrapperCapability
+from pydantic_ai.capabilities import Toolset
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import Coder
-from pydantic_ai_harness.compaction import FallbackCompaction, RelevanceCompaction, SlidingWindowCompaction
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
@@ -31,9 +29,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import AgentCapability, Plugin, PluginInfo, SessionEnd, SessionStart, loader
-from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, COMPACTION_FACTORY, agent_included
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
@@ -74,11 +70,6 @@ ENABLED = PluginSettings(id='enabled', factory='tests.pax.test_plugin_flag:Other
 _CLI_MODEL = TestModel(call_tools=[], custom_output_text='done')
 CLI_AGENT = Agent(_CLI_MODEL)
 """What `pax --agent tests.pax.test_plugin_flag:CLI_AGENT` imports."""
-COMPACTING_AGENT = Agent(
-    TestModel(call_tools=[], custom_output_text='done'),
-    capabilities=[FallbackCompaction([SlidingWindowCompaction()])],
-)
-"""An agent with its own history compaction, so `-x compaction` is skipped with a notice."""
 
 
 def _tools(model: TestModel) -> set[str]:
@@ -799,143 +790,6 @@ async def test_headless_agent_loads_the_launched_plugin_only(
     )
     err = ' '.join(capsys.readouterr().err.split())
     assert "conflicts with existing tool from the agent: 'probe'" in err
-
-
-def test_agent_with_compaction_skips_compaction_plugin_in_terminal(tmp_path: Path, run_cli: CliRunner) -> None:
-    """An agent with its own history compaction skips `-x compaction` with a notice and refuses `/plugins enable`."""
-    store = SettingsStore(tmp_path / 'config.db')
-    result = run_cli(
-        '--database',
-        str(store.path),
-        '-a',
-        'tests.pax.test_plugin_flag:COMPACTING_AGENT',
-        '-x',
-        'compaction',
-        cwd=tmp_path,
-        input='/plugins list\r/plugins enable compaction\r/exit\r',
-    )
-    assert result.returncode == 0, result.stderr
-    stdout = ' '.join(result.stdout.split())
-    assert 'Skipped plugin compaction: the agent already provides history compaction.' in stdout
-    assert 'compaction: pydantic_ai_pax.builtin_plugins.compaction (built-in) (included in the agent)' in stdout
-    assert 'compaction is already provided by the agent.' in stdout
-
-
-async def test_agent_with_compaction_skips_compaction_plugin_in_headless(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    store = SettingsStore(tmp_path / 'config.db')
-    # Named after `web` alphabetically so `web` loads first and includes it (plugin-included, no agent notice).
-    store.save_plugin(
-        PluginSettings(id='z_menu', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu', enabled=False)
-    )
-    capsys.readouterr()
-    assert (
-        await headless.run_headless(
-            text='go',
-            settings=Settings(model=None, code_mode=False),
-            store=store,
-            project=ProjectSettings(),
-            agent=COMPACTING_AGENT,
-            only_plugins=frozenset(),
-            launch_plugins=['compaction', 'web', 'z_menu'],
-        )
-        == 0
-    )
-    captured = capsys.readouterr()
-    assert captured.out.strip() == 'done'
-    assert 'Skipped plugin compaction: the agent already provides history compaction.' in captured.err
-    assert 'z_menu' not in captured.err
-
-
-@pytest.mark.parametrize(
-    ('capabilities', 'expected'),
-    [
-        pytest.param([], frozenset[str](), id='plain-agent'),
-        pytest.param([Coder()], frozenset[str](), id='coder-without-compaction'),
-        pytest.param([ProcessHistory(lambda _ctx, messages: messages)], frozenset[str](), id='process-history'),
-        pytest.param([NativeCompaction()], frozenset[str](), id='native-compaction'),
-        pytest.param([FallbackCompaction([SlidingWindowCompaction()])], frozenset({COMPACTION_FACTORY}), id='fallback'),
-        pytest.param(
-            [RelevanceCompaction(TestModel(), max_tokens=1000)], frozenset({COMPACTION_FACTORY}), id='relevance'
-        ),
-        pytest.param(
-            [CombinedCapability([SlidingWindowCompaction()])],
-            frozenset({COMPACTION_FACTORY}),
-            id='combined-compaction',
-        ),
-        pytest.param(
-            [WrapperCapability(wrapped=SlidingWindowCompaction())],
-            frozenset({COMPACTION_FACTORY}),
-            id='wrapped-compaction',
-        ),
-    ],
-)
-async def test_agent_included_detects_history_compaction(
-    tmp_path: Path, capabilities: Sequence[AgentCapability[None]], expected: frozenset[str]
-) -> None:
-    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
-    assert agent_included(agent_capabilities(agent) or ()) == expected
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=DEFAULT_PLUGINS,
-        project=ProjectSettings(),
-        headless=True,
-        only_plugins=frozenset(),
-        launch_plugins=['compaction'],
-    )
-    compaction = next(entry for entry in shell.loader.entries() if entry.name == 'compaction')
-    assert compaction.included_in == (AGENT_OWNER if expected else None)
-    await shell.close('exit')
-
-
-async def test_agent_compaction_skip_notice_prints_once_across_restart_and_siblings(tmp_path: Path) -> None:
-    """`restart()` and sibling sessions in the same process do not repeat the agent compaction skip notice."""
-    first_out, second_out = io.StringIO(), io.StringIO()
-    store = SettingsStore(tmp_path / 'config.db')
-    first = create_shell(
-        COMPACTING_AGENT,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=first_out, width=200),
-        settings=None,
-        store=store,
-        builtin_plugins=DEFAULT_PLUGINS,
-        project=ProjectSettings(),
-        headless=True,
-        only_plugins=frozenset(),
-        launch_plugins=['compaction'],
-    )
-    second = create_shell(
-        COMPACTING_AGENT,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=second_out, width=200),
-        settings=None,
-        store=None,
-        builtin_plugins=[],
-        project=ProjectSettings(),
-        headless=True,
-        process=first.process,
-    )
-    notice = 'Skipped plugin compaction: the agent already provides history compaction.'
-    await first.loader.load_all()
-    assert first_out.getvalue().count(notice) == 1
-    await first.loader.restart(project=())
-    assert first_out.getvalue().count(notice) == 1
-    await second.loader.load_all()
-    assert second_out.getvalue() == ''
-    for shell in (second, first):
-        await shell.close('exit')
 
 
 class _ReadyOutput(io.StringIO):

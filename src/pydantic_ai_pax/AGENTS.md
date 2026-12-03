@@ -269,10 +269,10 @@ both run by default). While the including plugin is loaded, the
 loader keeps the included ones unloaded and refuses to enable or configure them, and `/plugins`
 greys their rows out. Their saved `enabled` flag is untouched, so turning the
 including plugin off loads them again. Add a row there; do not special-case ids.
-`agent_included` extends the same `included_in` mechanism to a supplied agent's
-own capabilities (`the agent` as owner): when the agent binds a harness history
-compaction strategy (`_AGENT_HISTORY_COMPACTION`, walked via shared `binds`),
-startup skips `compaction` once per process with `agent_skip_notice` and
+`AGENT_INCLUDED` and `agent_included` extend the same `included_in` mechanism to
+a supplied agent's own capabilities (`the agent` as owner): when the agent binds
+a capability class listed in `AGENT_INCLUDED` (walked via shared `binds`),
+startup skips the matching plugin once per process with `agent_skip_notice` and
 `/plugins` greys it out and refuses to enable it.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`

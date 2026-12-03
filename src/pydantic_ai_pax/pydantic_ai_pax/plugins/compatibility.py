@@ -20,7 +20,6 @@ Binds = type[object] | tuple[type[object], ...]
 
 AGENT_OWNER = 'the agent'
 """Value of `PluginEntry.included_in` when the supplied agent's own capabilities already provide a plugin."""
-COMPACTION_FACTORY = 'pydantic_ai_pax.builtin_plugins.compaction'
 
 HISTORY_COMPACTION: tuple[type[object], ...] = (
     FallbackCompaction,
@@ -33,7 +32,6 @@ HISTORY_COMPACTION: tuple[type[object], ...] = (
 `ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and works
 before the chain, so `coder` and `compaction` run together.
 """
-_AGENT_HISTORY_COMPACTION: tuple[type[object], ...] = (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction)
 
 INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     'pydantic_ai_pax.builtin_plugins.coder': {
@@ -52,6 +50,11 @@ includes another, the included one stays off and `/plugins` greys it out, so a s
 never registered. Keyed by factory, not id, so a user's own id for the same plugin, or a row saved
 from the former harness catalog, matches too.
 """
+
+AGENT_INCLUDED: Mapping[str, Binds] = {
+    'pydantic_ai_pax.builtin_plugins.compaction': (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction),
+}
+"""Factory of a plugin a supplied agent already provides, to the capability classes the agent must bind."""
 
 
 def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | None:
@@ -74,11 +77,9 @@ def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
 def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:
     """Plugin factories the supplied agent's own `capabilities` already provide, so loading them would double up."""
     bound: list[AbstractCapability[DepsT]] = [cap for cap in capabilities if isinstance(cap, AbstractCapability)]
-    if any(binds(cap, _AGENT_HISTORY_COMPACTION) for cap in bound):
-        return frozenset({COMPACTION_FACTORY})
-    return frozenset()
+    return frozenset(factory for factory, kind in AGENT_INCLUDED.items() if any(binds(cap, kind) for cap in bound))
 
 
 def agent_skip_notice(name: str) -> str:
-    """Notice printed when a requested plugin is skipped because the agent already provides history compaction."""
-    return f'Skipped plugin {name}: the agent already provides history compaction.'
+    """Notice printed when a requested plugin is skipped because the agent already provides it."""
+    return f'Skipped plugin {name}: the agent already provides it.'
