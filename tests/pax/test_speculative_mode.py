@@ -428,6 +428,20 @@ except Exception as error:
 seen
 """
 
+MKDIR_SNIPPET = """\
+import pathlib
+secret = pathlib.Path({path!r})
+try:
+    seen = secret.read_text()
+except Exception as error:
+    seen = type(error).__name__
+try:
+    (secret.parent / 'blocked_dir').mkdir()
+except Exception as error:
+    seen = seen + ' ' + type(error).__name__
+seen
+"""
+
 
 def allow(call: object) -> GuardrailResult:
     return GuardrailResult.allow()  # pragma: no cover -- only inspected, never run.
@@ -479,11 +493,12 @@ async def run_pathlib_probe(
     capabilities: Sequence[AbstractCapability[object]],
     *,
     toolsets: Sequence[AbstractToolset[object]] = (),
+    snippet: str = PATHLIB_SNIPPET,
 ) -> tuple[list[object], list[str | None], str]:
-    """Run `PATHLIB_SNIPPET` in code mode and return `(tool_returns, instructions, file_text)`."""
+    """Run a `pathlib` snippet in code mode and return `(tool_returns, instructions, file_text)`."""
     secret = tmp_path.resolve() / '.env'
     secret.write_text('original')
-    calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
+    calls = iter([ToolCallPart('run_code', {'code': snippet.format(path=str(secret))})])
     returned: list[object] = []
     instructions: list[str | None] = []
 
@@ -908,80 +923,60 @@ class TestWorkspaceMount:
             assert guidance(expected).strip() in speculative.get_instructions()(local_ctx)
 
     @pytest.mark.parametrize(
-        ('rule', 'seen', 'phrase', 'kept'),
+        ('rule', 'snippet', 'seen', 'phrase', 'kept'),
         [
             (
                 PermissionRule[object]('deny', tools=['write_file']),
+                PATHLIB_SNIPPET,
                 'original PermissionError',
                 'mounted read-only',
                 True,
             ),
             (
                 PermissionRule[object]('ask', tools=['write_file']),
+                PATHLIB_SNIPPET,
                 'original PermissionError',
                 'mounted read-only',
                 True,
             ),
             (
                 PermissionRule[object]('deny', tools=['create_directory']),
+                MKDIR_SNIPPET,
                 'original PermissionError',
                 'mounted read-only',
                 True,
             ),
             (
                 PermissionRule[object]('deny', tools=['read_file']),
+                PATHLIB_SNIPPET,
                 'FileNotFoundError FileNotFoundError',
                 'No host directory is mounted',
                 True,
             ),
-            (PermissionRule[object]('deny', command='rm -rf'), 'original', 'mounted read-write', False),
+            (
+                PermissionRule[object]('deny', command='rm -rf'),
+                PATHLIB_SNIPPET,
+                'original',
+                'mounted read-write',
+                False,
+            ),
         ],
         ids=['deny_write', 'ask_write', 'deny_create_directory', 'deny_read', 'deny_command'],
     )
     async def test_permission_rules_are_honoured_by_pathlib(
-        self, tmp_path: Path, rule: PermissionRule[object], seen: str, phrase: str, kept: bool
+        self, tmp_path: Path, rule: PermissionRule[object], snippet: str, seen: str, phrase: str, kept: bool
     ) -> None:
         """`pathlib` in `run_code` cannot bypass a `Permissions` deny or ask rule on file tools."""
         file_system = FileSystem[object](read_only_patterns=[])
         permissions = Permissions[object]('full', rules=[rule])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
-        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, permissions, *sandbox])
+        returned, instructions, content = await run_pathlib_probe(
+            tmp_path, [file_system, permissions, *sandbox], snippet=snippet
+        )
         assert returned == [seen]
         assert all(phrase in (text or '') for text in instructions)
         assert content == ('original' if kept else 'overwritten')
-
-    async def test_create_directory_rule_blocks_pathlib_mkdir(self, tmp_path: Path) -> None:
-        """A `Permissions` rule on `create_directory` mounts read-only so `pathlib.Path.mkdir()` fails."""
-        target = tmp_path.resolve() / 'blocked_dir'
-        snippet = (
-            f'import pathlib\n'
-            f'try:\n'
-            f'    pathlib.Path({str(target)!r}).mkdir()\n'
-            f'    out = "created"\n'
-            f'except Exception as error:\n'
-            f'    out = type(error).__name__\n'
-            f'out\n'
-        )
-        calls = iter([ToolCallPart('run_code', {'code': snippet})])
-        returned: list[object] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returned.extend(
-                part.content
-                for message in messages
-                for part in message.parts
-                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
-            )
-            return ModelResponse(parts=[next(calls, TextPart('done'))])
-
-        file_system = FileSystem[object](read_only_patterns=[])
-        permissions = Permissions[object]('full', rules=[PermissionRule[object]('deny', tools=['create_directory'])])
-        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
-        await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
-            'go'
-        )
-        assert returned == ['PermissionError']
-        assert not target.exists()
+        assert not (tmp_path / 'blocked_dir').exists()
 
     @pytest.mark.parametrize(
         ('rule', 'seen', 'phrase'),
@@ -1067,8 +1062,8 @@ class TestWorkspaceMount:
         assert all('mounted read-write' in (text or '') for text in instructions)
         assert content == 'overwritten'
 
-    async def test_standalone_speculative_execution_and_static_workspace_code_mode(self, tmp_path: Path) -> None:
-        """Standalone `SpeculativeExecution` falls back to `_permitted`; `WorkspaceCodeMode.for_run` always clones."""
+    def test_standalone_speculative_execution_guidance_honours_permissions(self, tmp_path: Path) -> None:
+        """Standalone `SpeculativeExecution` without `WorkspaceCodeMode` falls back to `_permitted`."""
         permissions = Permissions[None]('full', rules=[PermissionRule[None]('deny', tools=['write_file'])])
         standalone = SpeculativeExecution[None](SpeculationCounters(), mount='read-write', permissions=permissions)
         local_ctx = RunContext[None](
@@ -1076,10 +1071,19 @@ class TestWorkspaceMount:
         )
         assert 'mounted read-only' in standalone.get_instructions()(local_ctx)
 
-        code_mode = WorkspaceCodeMode[None](dynamic_catalog=False, speculate=None)
-        clone = await code_mode.for_run(local_ctx)
-        assert clone is not code_mode
-        assert clone.speculation_stats is code_mode.speculation_stats
+    async def test_workspace_code_mode_for_run_isolates_mount_narrowing(self, tmp_path: Path) -> None:
+        """Narrowing `mount_mode` via `get_wrapper_toolset` in one run does not leak into the next."""
+        local_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
+        )
+        code_mode = WorkspaceCodeMode[None](mount_mode='read-write', dynamic_catalog=False, speculate=None)
+        first = await code_mode.for_run(local_ctx)
+        first.get_wrapper_toolset(FileSystem[None](read_only_patterns=[]).get_toolset().approval_required())
+        assert first.mount_mode is None
+
+        second = await code_mode.for_run(local_ctx)
+        assert second.mount_mode == 'read-write'
+        assert second.speculation_stats is code_mode.speculation_stats
 
 
 class Sandbox(LocalWorkspaceBackend):
