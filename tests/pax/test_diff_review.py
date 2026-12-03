@@ -9,6 +9,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
+from anyio import to_thread
 from inline_snapshot import snapshot
 
 from pydantic_ai_pax.builtin_plugins.web.changes import session_changes
@@ -288,8 +289,8 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable hook script')
-async def test_isolated_review_operations_do_not_execute_git_hooks(repo: Path) -> None:
-    """`/diffs` snapshots and checkpoint ref updates disable `core.hooksPath` so checkout hooks never run."""
+async def test_isolated_review_operations_do_not_execute_git_hooks_or_filters(repo: Path) -> None:
+    """`/diffs` snapshots and checkpoint ref updates disable Git hooks and clean/process filter drivers."""
     hooks = repo / 'evil_hooks'
     hooks.mkdir()
     marker = repo / 'hook_executed'
@@ -298,6 +299,9 @@ async def test_isolated_review_operations_do_not_execute_git_hooks(repo: Path) -
         script.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
     git(repo, 'config', 'core.hooksPath', str(hooks))
+    (repo / '.gitattributes').write_text('*.py filter=evil\n')
+    git(repo, 'config', 'filter.evil.clean', f'sh -c "touch {marker}; cat"')
+    git(repo, 'config', 'filter.evil.required', 'true')
     (repo / 'a.py').write_text('def a():\n    return 77\n')
 
     bundle = await load_review_bundle(repo, conversation_id='hook-1', persistent=True)
@@ -306,14 +310,15 @@ async def test_isolated_review_operations_do_not_execute_git_hooks(repo: Path) -
     assert not marker.exists()
 
 
-async def test_oversized_untracked_files_are_listed_without_hashing_into_git(
+async def test_oversized_untracked_files_appear_in_all_views_without_hashing_into_git(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Untracked files above `MAX_UNTRACKED_BYTES` are shown as too large and never hashed into `.git/objects`."""
+    """Untracked files above `MAX_UNTRACKED_BYTES` are shown in every view as too large and never hashed into `.git/objects`."""
     git(repo, 'switch', '-q', '-c', 'feat-big')
     (repo / 'a.py').write_text('def a():\n    return 2\n')
     git(repo, 'add', 'a.py')
     git(repo, 'commit', '-q', '-m', 'branch commit')
+    await save_checkpoint(repo, conversation_id='big-1', persistent=True)
     (repo / 'small.py').write_text('x = 1\n')
     huge_payload = 'BIG_UNTRACKED_BLOB_' * 12 + '\n'
     (repo / 'huge.dat').write_text(huge_payload)
@@ -321,14 +326,42 @@ async def test_oversized_untracked_files_are_listed_without_hashing_into_git(
     monkeypatch.setattr(module, 'MAX_UNTRACKED_BYTES', 64)
 
     bundle = await load_review_bundle(repo, conversation_id='big-1', persistent=True)
-    for view in (bundle.uncommitted, bundle.all):
+    for view in (bundle.uncommitted, bundle.all, bundle.since_review):
         by_path = {f.path: f for f in view.files}
         assert by_path['small.py'].status == 'A' and by_path['small.py'].lines
         assert by_path['huge.dat'].status == 'A' and by_path['huge.dat'].note == 'Too large to diff.'
         assert by_path['huge.dat'].uncommitted is True
+    assert initial_scope(bundle) == 'since_review'
     # Confirm `huge.dat`'s blob was never written into `.git/objects`.
     check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', huge_oid], capture_output=True, check=False)
     assert check.returncode != 0
+
+
+async def test_vanished_untracked_file_between_listing_and_snapshot_does_not_fail(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient untracked file deleted between `git ls-files` and snapshotting is skipped cleanly."""
+    transient = repo / 'ephemeral.tmp'
+    transient.write_text('temp\n')
+    (repo / 'keep_new.py').write_text('ok = 1\n')
+    real_git = git_diff.git
+
+    async def git_with_vanishing_file(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float = git_diff.GIT_TIMEOUT,
+        isolated: bool = False,
+    ) -> str:
+        result = await real_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
+        if args and args[0] == 'ls-files':
+            await to_thread.run_sync(transient.unlink)
+        return result
+
+    monkeypatch.setattr(git_diff, 'git', git_with_vanishing_file)
+    bundle = await load_review_bundle(repo, conversation_id='race-1', persistent=True)
+    assert [f.path for f in bundle.uncommitted.files] == ['keep_new.py']
 
 
 async def test_uncommitted_badge_survives_display_cap_and_snapshot_excludes_concurrent_edits(
@@ -643,15 +676,6 @@ def test_parse_unified_diff_anchors_context_and_prompt_formatting() -> None:
     )
     assert anchor_for_entry('app.py', hunk_then_meta, 1) == NoteAnchor(path='app.py', side='file')
 
-    # `initial_scope` falls back to `uncommitted` when `all` is empty and `uncommitted` has files.
-    only_uncommitted = module.ReviewBundle(
-        repo_root=Path('.'),
-        all=module.DiffSnapshot(scope='all'),
-        uncommitted=module.DiffSnapshot(scope='uncommitted', files=(module.ReviewedFile(path='a.py', status='M'),)),
-        since_review=module.DiffSnapshot(scope='since_review'),
-    )
-    assert initial_scope(only_uncommitted) == 'uncommitted'
-
     assert diff_context_lines(entries, 0, radius=1) == ('@@ -10,4 +10,5 @@ def run():', ' x = 1', '-old = 2')
     assert diff_context_lines(entries, 4, radius=1) == (
         '+new = 2',
@@ -674,7 +698,7 @@ def test_parse_unified_diff_anchors_context_and_prompt_formatting() -> None:
         ),
         ReviewNote(anchor=NoteAnchor(path='app.py', side='file'), text='Add module docstring.'),
         ReviewNote(
-            anchor=NoteAnchor(path='app.py', side='outdated', line=99),
+            anchor=NoteAnchor(path='app.py', side='new', line=99, outdated=True),
             text='Re-check after refactor.',
             context=('-old_line = 0', '+new_line = 0'),
         ),
@@ -706,6 +730,16 @@ Keep backwards compatibility.
 \\ No newline at end of file
 ````
 Use single quotes here.""")
+
+
+def test_initial_scope_falls_back_to_uncommitted_when_all_is_empty() -> None:
+    only_uncommitted = module.ReviewBundle(
+        repo_root=Path('.'),
+        all=module.DiffSnapshot(scope='all'),
+        uncommitted=module.DiffSnapshot(scope='uncommitted', files=(module.ReviewedFile(path='a.py', status='M'),)),
+        since_review=module.DiffSnapshot(scope='since_review'),
+    )
+    assert initial_scope(only_uncommitted) == 'uncommitted'
 
 
 def test_editor_args_formats_line_numbers_by_editor() -> None:

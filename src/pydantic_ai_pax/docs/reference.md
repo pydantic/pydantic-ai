@@ -3590,9 +3590,10 @@ checkpoint in memory until the conversation is saved, cleared, or closed.
 
 Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **Enter** to save or
 **Esc** to cancel. Pressing **Ctrl+N** on a file heading or from the file list attaches a
-file-level note; saving an empty note (or pressing **Backspace**/**Delete** on an inline note row)
-removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your notes to the
-prompt draft with each `path:line` anchor and surrounding diff context, ready to edit or send.
+file-level note; saving an empty note (press **Enter** on an inline note row, clear it, and press
+**Enter**) removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your
+notes to the prompt draft with each `path:line` anchor and surrounding diff context, ready to edit
+or send.
 
 Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
 `k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,

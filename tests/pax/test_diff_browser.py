@@ -340,21 +340,23 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     v1_diff, _ = parse_unified_diff(
         '--- a/src/app.py\n'
         '+++ b/src/app.py\n'
-        '@@ -10,3 +10,4 @@ def f():\n'
-        ' def f():\n'
+        '@@ -10,4 +10,5 @@ def f():\n'
         '-    return 1\n'
+        ' def f():\n'
         '+    x = compute()\n'
         '+    return x\n'
+        ' # end\n'
     )
     # Version 2: 2 lines inserted above, shifting `+    x = compute()` from line 11 to line 13 with same context.
     v2_diff, _ = parse_unified_diff(
         '--- a/src/app.py\n'
         '+++ b/src/app.py\n'
-        '@@ -10,3 +12,4 @@ def f():\n'
-        ' def f():\n'
+        '@@ -10,4 +12,5 @@ def f():\n'
         '-    return 1\n'
+        ' def f():\n'
         '+    x = compute()\n'
         '+    return x\n'
+        ' # end\n'
     )
     # Version 3: line 13 replaced by unrelated code (context no longer matches) and baseline changed.
     v3_diff, _ = parse_unified_diff(
@@ -390,48 +392,61 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
         output=StringIO(),
         editor_cmd=lambda: ['nvim'],
     )
-    # Add a file note, an old-side note on `-    return 1` (line 11), and a new-side note on `+    x = compute()` (line 11).
+    # Add a file note, a hunk-header note (line 10), an old-side note on `-    return 1` (also line 10),
+    # and a new-side note on `+    x = compute()` (line 11).
     browser.handle_key('ctrl-n')
     for ch in 'Top note':
         browser.handle_key(ch)
     browser.handle_key(Key.ENTER)
-    for _ in range(4):
-        browser.handle_key(Key.DOWN)  # file note, hunk, context, remove
+    browser.handle_key(Key.DOWN)  # file note
+    browser.handle_key(Key.DOWN)  # hunk header (`line=10, side='hunk'`)
+    browser.handle_key('ctrl-n')
+    for ch in 'Hunk summary note':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    browser.handle_key(Key.DOWN)  # hunk note row
+    browser.handle_key(Key.DOWN)  # `-    return 1` (`line=10, side='old'`)
     browser.handle_key('ctrl-n')
     for ch in 'Why remove 1?':
         browser.handle_key(ch)
     browser.handle_key(Key.ENTER)
-    browser.handle_key(Key.DOWN)  # note row
-    browser.handle_key(Key.DOWN)  # `+    x = compute()` (line 11)
+    browser.handle_key(Key.DOWN)  # remove note row
+    browser.handle_key(Key.DOWN)  # context `def f():`
+    browser.handle_key(Key.DOWN)  # `+    x = compute()` (`line=11, side='new'`)
     browser.handle_key('ctrl-n')
-    for ch in 'Cache compute()':
+    for ch in 'Cache compute() so repeated calls stay fast across wraps':
         browser.handle_key(ch)
     browser.handle_key(Key.ENTER)
 
-    # First reload: `+    x = compute()` shifted from line 11 to line 13; note follows it cleanly!
+    # First reload: `+    x = compute()` shifted from line 11 to line 13; hunk header text changed so its note
+    # becomes outdated while `-    return 1` stays live at line 10.
     browser.reload()
     assert NoteAnchor(path='src/app.py', side='new', line=13) in browser.notes
-    assert NoteAnchor(path='src/app.py', side='old', line=11, baseline='base-1') in browser.notes
+    assert NoteAnchor(path='src/app.py', side='old', line=10, baseline='base-1') in browser.notes
+    assert NoteAnchor(path='src/app.py', side='hunk', line=10, baseline='base-1', outdated=True) in browser.notes
 
-    # Second reload: line 13 now holds unrelated code and baseline changed -> both line notes become outdated.
+    # Second reload: line 13 holds unrelated code and baseline changed -> old (line 10) and new (line 13) also
+    # become outdated without colliding with the already-outdated hunk (line 10), and long outdated text wraps cleanly.
     browser.reload()
-    outdated_notes = [note for note in browser.ordered_notes() if note.anchor.side == 'outdated']
-    assert len(outdated_notes) == 2
-    rendered = plain_frame(browser.frame(width=100, height=24))
+    outdated_notes = [note for note in browser.ordered_notes() if note.anchor.outdated]
+    assert len(outdated_notes) == 3
+    rendered = plain_frame(browser.frame(width=100, height=26))
     assert 'Outdated note: Cache compute()' in rendered
+    assert 'across wraps' in rendered
     assert 'Outdated note: Why remove 1?' in rendered
+    assert 'Outdated note: Hunk summary note' in rendered
     exported = format_notes_for_prompt(browser.ordered_notes())
-    assert '`src/app.py` (outdated):' in exported
+    assert exported.count('`src/app.py` (outdated):') == 3
     assert '`src/app.py:13`' not in exported
 
-    # Opening editor from an outdated note row omits the stale line number, and another reload preserves outdated notes.
+    # Opening editor from an outdated note row omits the stale line number, and another reload preserves all 4 notes.
     browser.handle_key(Key.HOME)
     browser.handle_key(Key.DOWN)  # file note
     browser.handle_key(Key.DOWN)  # first outdated note
     req = browser.handle_key('ctrl-e')
     assert isinstance(req, OpenInEditor) and req.line is None
     browser.reload()
-    assert len(browser.notes) == 3
+    assert len(browser.notes) == 4
 
 
 def test_note_input_clips_long_prefix_so_cursor_and_text_stay_visible(tmp_path: Path) -> None:
@@ -582,7 +597,8 @@ def test_line_anchored_and_file_notes_crud_and_close_output(tmp_path: Path) -> N
     assert browser.notice == 'Removed note on src/weather/forecast.py.'
     assert len(browser.notes) == 1
 
-    # Add a second note from the files pane, then delete via Backspace on its note row.
+    # Add a second note from the files pane; bare Backspace in browse mode does not drop it,
+    # while opening it with Enter and saving empty removes it cleanly.
     browser.handle_key(Key.TAB)
     browser.handle_key(Key.DOWN)
     browser.handle_key('ctrl-n')
@@ -593,6 +609,10 @@ def test_line_anchored_and_file_notes_crud_and_close_output(tmp_path: Path) -> N
     browser.handle_key(Key.ENTER)
     browser.handle_key(Key.DOWN)
     browser.handle_key(Key.BACKSPACE)
+    assert len(browser.notes) == 2
+    browser.handle_key(Key.ENTER)
+    browser.handle_key('ctrl-u')
+    browser.handle_key(Key.ENTER)
     assert len(browser.notes) == 1
 
     # Closing with Esc returns the surviving ReviewNote with path:line and diff context.

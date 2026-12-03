@@ -27,7 +27,7 @@ from pydantic_ai_pax.runtime.git_diff import FileStatus, GitDiffFile, GitError
 
 DiffScope = Literal['all', 'uncommitted', 'since_review']
 DiffLineKind = Literal['hunk', 'add', 'remove', 'context', 'meta']
-NoteSide = Literal['file', 'new', 'old', 'hunk', 'outdated']
+NoteSide = Literal['file', 'new', 'old', 'hunk']
 
 MAX_DIFF_LINES = 2_000
 """Parsed diff entries kept per file before clipping."""
@@ -114,11 +114,13 @@ class NoteAnchor:
     """1-based line number, or `0` for a file-level note."""
     baseline: str = ''
     """Diff baseline identifying which left-hand tree an `old` or `hunk` note belongs to."""
+    outdated: bool = False
+    """True when the diff around this note changed on reload so it no longer attaches to a live line."""
 
     @property
     def label(self) -> str:
         """Compact location shown in UI prompts and formatted notes (`path` or `path:line`)."""
-        if self.side in ('file', 'outdated') or self.line <= 0:
+        if self.side == 'file' or self.outdated or self.line <= 0:
             return self.path
         return f'{self.path}:{self.line}'
 
@@ -251,7 +253,7 @@ def sort_notes(notes: Iterable[ReviewNote]) -> tuple[ReviewNote, ...]:
             notes,
             key=lambda note: (
                 note.anchor.path,
-                0 if note.anchor.side == 'file' else 1 if note.anchor.side == 'outdated' else 2,
+                0 if note.anchor.side == 'file' else 1 if note.anchor.outdated else 2,
                 note.anchor.line,
                 note.anchor.side,
                 note.anchor.baseline,
@@ -268,7 +270,7 @@ def format_notes_for_prompt(notes: Sequence[ReviewNote]) -> str:
 
 def _format_note_block(note: ReviewNote) -> str:
     anchor = note.anchor
-    suffix = ' (removed)' if anchor.side == 'old' else ' (outdated)' if anchor.side == 'outdated' else ''
+    suffix = ' (outdated)' if anchor.outdated else ' (removed)' if anchor.side == 'old' else ''
     heading = f'`{anchor.label}`{suffix}:'
     body = note.text.strip()
     if not note.context:
@@ -347,17 +349,37 @@ async def save_checkpoint(
         return oid
 
 
-def _partition_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) -> tuple[list[str], tuple[str, ...]]:
-    """Split untracked paths into `(snapshot_paths, oversized_paths)` without following symlinks."""
-    small: list[str] = []
+def _oversized_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) -> tuple[str, ...]:
+    """Return untracked regular files larger than `max_bytes` without following symlinks; skip vanished paths."""
     oversized: list[str] = []
     for rel in paths:
-        st = (root / rel).lstat()
+        try:
+            st = (root / rel).lstat()
+        except FileNotFoundError:
+            continue
         if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
             oversized.append(rel)
-        else:
-            small.append(rel)
-    return small, tuple(oversized)
+    return tuple(oversized)
+
+
+async def _filter_disable_args(root: Path) -> tuple[str, ...]:
+    """Return `-c` flags disabling every configured Git clean/process/smudge/required filter driver."""
+    raw = await git_diff.try_git(
+        root,
+        'config',
+        '--name-only',
+        '-z',
+        '--get-regexp',
+        r'^filter\..*\.(clean|process|smudge|required)$',
+        timeout=git_diff.GIT_TIMEOUT,
+        isolated=True,
+    )
+    if not raw:
+        return ()
+    args: list[str] = []
+    for key in sorted({item for item in raw.split('\0') if item}):
+        args.extend(('-c', f'{key}={"false" if key.endswith(".required") else ""}'))
+    return tuple(args)
 
 
 async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[str, ...]]:
@@ -366,25 +388,18 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[str, ...]]:
         root, 'ls-files', '-z', '--others', '--exclude-standard', timeout=timeout, isolated=True
     )
     untracked = [path for path in raw_untracked.split('\0') if path]
-    small_untracked, oversized = (
-        await to_thread.run_sync(partial(_partition_untracked, root, untracked, max_bytes=MAX_UNTRACKED_BYTES))
+    oversized = (
+        await to_thread.run_sync(partial(_oversized_untracked, root, untracked, max_bytes=MAX_UNTRACKED_BYTES))
         if untracked
-        else ([], ())
+        else ()
     )
+    filter_args = await _filter_disable_args(root)
+    pathspecs = ('--', '.', *(f':(exclude,top,literal){path}' for path in oversized)) if oversized else ()
     async with git_diff.temp_index(root, intent_to_add=False, timeout=timeout, isolated=True) as index:
-        await git_diff.git(root, 'add', '-u', '--', ':/', index=index, timeout=timeout, isolated=True)
-        if small_untracked:
-            for batch in git_diff.batch_paths(small_untracked):
-                await git_diff.git(
-                    root,
-                    'add',
-                    '--',
-                    *(f':(top,literal){path}' for path in batch),
-                    index=index,
-                    timeout=timeout,
-                    isolated=True,
-                )
-        tree_oid = (await git_diff.git(root, 'write-tree', index=index, timeout=timeout, isolated=True)).strip()
+        await git_diff.git(root, *filter_args, 'add', '-A', *pathspecs, index=index, timeout=timeout, isolated=True)
+        tree_oid = (
+            await git_diff.git(root, *filter_args, 'write-tree', index=index, timeout=timeout, isolated=True)
+        ).strip()
     return tree_oid, oversized
 
 
@@ -451,8 +466,10 @@ def _merge_oversized(
 ) -> tuple[tuple[ReviewedFile, ...], int]:
     if not oversized:
         return tuple(files), omitted
-    extra = [ReviewedFile(path=path, status='A', note='Too large to diff.', uncommitted=True) for path in oversized]
-    combined = sorted([*files, *extra], key=lambda item: item.path)
+    by_path = {item.path: item for item in files}
+    for path in oversized:
+        by_path[path] = ReviewedFile(path=path, status='A', note='Too large to diff.', uncommitted=True)
+    combined = sorted(by_path.values(), key=lambda item: item.path)
     kept = combined[:max_files]
     return tuple(kept), omitted + (len(combined) - len(kept))
 
@@ -486,7 +503,11 @@ async def _load_views(
             max_files=git_diff.MAX_FILES,
         )
     since_snapshot = await _since_review_snapshot(
-        root, checkpoint_oid=checkpoint_oid, snapshot_oid=snapshot_oid, uncommitted_paths=uncommitted_paths
+        root,
+        checkpoint_oid=checkpoint_oid,
+        snapshot_oid=snapshot_oid,
+        uncommitted_paths=uncommitted_paths,
+        oversized=oversized,
     )
     return ReviewBundle(
         repo_root=root,
@@ -505,7 +526,12 @@ async def _load_views(
 
 
 async def _since_review_snapshot(
-    root: Path, *, checkpoint_oid: str | None, snapshot_oid: str, uncommitted_paths: frozenset[str]
+    root: Path,
+    *,
+    checkpoint_oid: str | None,
+    snapshot_oid: str,
+    uncommitted_paths: frozenset[str],
+    oversized: Sequence[str],
 ) -> DiffSnapshot:
     if checkpoint_oid is None:
         return DiffSnapshot(
@@ -514,9 +540,15 @@ async def _since_review_snapshot(
             has_checkpoint=False,
         )
     raw_since, since_omitted, _ = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
+    since_files, since_omitted = _merge_oversized(
+        _mark_uncommitted(raw_since, uncommitted_paths),
+        since_omitted,
+        oversized,
+        max_files=git_diff.MAX_FILES,
+    )
     return DiffSnapshot(
         scope='since_review',
-        files=tuple(_mark_uncommitted(raw_since, uncommitted_paths)),
+        files=since_files,
         baseline=checkpoint_oid,
         omitted=since_omitted,
         has_checkpoint=True,

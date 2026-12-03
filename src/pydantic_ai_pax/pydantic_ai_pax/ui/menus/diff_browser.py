@@ -256,7 +256,7 @@ class DiffBrowser:
         return key, self._renderer
 
     def _note_wrap_width(self, diff_width: int) -> int:
-        return max(12, diff_width - 14)
+        return max(12, diff_width - 20)
 
     def _rebuild_rows(self, *, keep_position: bool, diff_width: int | None = None) -> None:
         prev_row = self._current_row() if keep_position else None
@@ -301,9 +301,7 @@ class DiffBrowser:
                 seen_anchors.add(anchor)
 
     def _outdated_anchors(self, path: str) -> list[NoteAnchor]:
-        return [
-            note.anchor for note in self.ordered_notes() if note.anchor.path == path and note.anchor.side == 'outdated'
-        ]
+        return [note.anchor for note in self.ordered_notes() if note.anchor.path == path and note.anchor.outdated]
 
     def _append_note_rows(self, rows: list[_DiffRow], anchor: NoteAnchor, wrap_width: int) -> None:
         note = self.notes.get(anchor)
@@ -377,14 +375,16 @@ class DiffBrowser:
             return
         updated: dict[NoteAnchor, ReviewNote] = {}
         for anchor, note in self.notes.items():
-            if anchor.side in ('file', 'outdated'):
+            if anchor.side == 'file' or anchor.outdated:
                 updated[anchor] = note
                 continue
             matched = self._match_note_anchor(anchor, note)
             if matched is not None and matched not in updated:
                 updated[matched] = ReviewNote(anchor=matched, text=note.text, context=note.context)
             else:
-                outdated = NoteAnchor(path=anchor.path, side='outdated', line=anchor.line, baseline=anchor.baseline)
+                outdated = NoteAnchor(
+                    path=anchor.path, side=anchor.side, line=anchor.line, baseline=anchor.baseline, outdated=True
+                )
                 updated[outdated] = ReviewNote(anchor=outdated, text=note.text, context=note.context)
         self.notes = updated
 
@@ -627,8 +627,7 @@ class DiffBrowser:
         bar = _colored('┃', role=theme.WARNING, bold=True)
         if row.note_line_index == 0:
             assert row.anchor is not None
-            side = row.anchor.side
-            tag = 'File note:' if side == 'file' else 'Outdated note:' if side == 'outdated' else 'Note:'
+            tag = 'File note:' if row.anchor.side == 'file' else 'Outdated note:' if row.anchor.outdated else 'Note:'
             return f'{cursor_mark}  {bar} {_colored(tag, role=theme.WARNING, bold=True)} {_safe(row.text)}'
         return f'{cursor_mark}  {bar}       {_safe(row.text)}'
 
@@ -784,8 +783,6 @@ class DiffBrowser:
                 self._refresh_action()
             case 'ctrl-e' | 'e':
                 return self._request_editor()
-            case Key.BACKSPACE | Key.DELETE:
-                self._delete_note_under_cursor()
             case _:
                 pass
         return None
@@ -973,15 +970,6 @@ class DiffBrowser:
         self.notice = f'Saved note on {anchor.label}.'
         self._rebuild_rows(keep_position=True)
 
-    def _delete_note_under_cursor(self) -> None:
-        row = self._current_row()
-        if self.focus == 'diff' and row is not None and row.kind == 'note' and row.anchor in self.notes:
-            anchor = row.anchor
-            assert anchor is not None
-            del self.notes[anchor]
-            self.notice = f'Removed note on {anchor.label}.'
-            self._rebuild_rows(keep_position=True)
-
     def _handle_note_key(self, key: str) -> None:
         if key in (Key.ESCAPE, 'ctrl-c'):
             self.editing_anchor = None
@@ -1160,7 +1148,7 @@ class DiffBrowser:
         assert row is not None
         if row.entry is not None:
             return row.entry.new_line or row.entry.old_line
-        if row.anchor is not None and row.anchor.side != 'outdated' and row.anchor.line > 0:
+        if row.anchor is not None and not row.anchor.outdated and row.anchor.line > 0:
             return row.anchor.line
         return None
 
