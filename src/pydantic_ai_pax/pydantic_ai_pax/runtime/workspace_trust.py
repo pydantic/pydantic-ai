@@ -17,6 +17,7 @@ untrusted folder's agents still load as before. TODO: a `/sandbox` conversation'
 plugin, which doesn't take this decision yet.
 """
 
+import contextlib
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,11 +35,11 @@ _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
 _APPROVED_SEPARATELY = (
-    (PROJECT_FILE, '/project approve, /plugins enable'),
-    (Path('.clai') / 'mcp_servers.json', '/mcp trust'),
-    (Path('.mcp.json'), '/mcp trust'),
+    (PROJECT_FILE, '/project approve, /plugins enable', PROJECT_FILE.as_posix()),
+    (Path('.clai') / 'mcp_servers.json', '/mcp trust', 'MCP servers'),
+    (Path('.mcp.json'), '/mcp trust', 'MCP servers'),
 )
-"""Repository files that wait for their own approval, trusted or not."""
+"""Repository files that wait for their own approval, trusted or not: `(path, command, prompt label)`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -222,26 +223,43 @@ class RepositoryFiles:
     """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
 
 
+def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str, ...], tuple[str, ...]]:
+    """Scan `directory` up to the repository root once, returning full `RepositoryFiles` and prompt labels."""
+    start = directory.resolve()
+    trusted: list[str] = []
+    approved: list[tuple[str, str]] = []
+    agents: list[str] = []
+    prompt_found: list[str] = []
+    prompt_separate: list[str] = []
+    for folder in repository_directories(start):
+        # Each folder contributes its first instruction file, as `repo_context` loads it.
+        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
+        if name is not None:
+            trusted.append(_label(folder / name, start))
+            prompt_found.append(name)
+        skills = _folders(folder, _SKILL_FOLDERS, start)
+        if skills:
+            prompt_found.append('skills')
+        found_agents = _folders(folder, _AGENT_FOLDERS, start)
+        trusted += [*skills, *found_agents]
+        agents += found_agents
+        for sub, how, label in _APPROVED_SEPARATELY:
+            if os.path.isfile(folder / sub):
+                approved.append((_label(folder / sub, start), how))
+                prompt_separate.append(label)
+    return (
+        RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents)),
+        tuple(dict.fromkeys(prompt_found)),
+        tuple(dict.fromkeys(prompt_separate)),
+    )
+
+
 def repository_files(directory: Path) -> RepositoryFiles:
     """The `RepositoryFiles` of the folders from `directory` up to the repository root, as `repo_context` reads them.
 
     Only names are checked, never contents.
     """
-    start = directory.resolve()
-    trusted: list[str] = []
-    approved: list[tuple[str, str]] = []
-    agents: list[str] = []
-    for folder in repository_directories(start):
-        # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
-        trusted += [] if name is None else [_label(folder / name, start)]
-        found = _folders(folder, _AGENT_FOLDERS, start)
-        trusted += [*_folders(folder, _SKILL_FOLDERS, start), *found]
-        agents += found
-        approved += [
-            (_label(folder / sub, start), how) for sub, how in _APPROVED_SEPARATELY if os.path.isfile(folder / sub)
-        ]
-    return RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents))
+    return _scan_repository_files(directory)[0]
 
 
 def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
@@ -252,8 +270,36 @@ def _label(path: Path, start: Path) -> str:
     return Path(os.path.relpath(path, start)).as_posix()
 
 
+def display_path(path: Path) -> str:
+    """Abbreviate `$HOME` to `~` and strip terminal controls from `path`."""
+    shown = str(path)
+    with contextlib.suppress(ValueError, RuntimeError):
+        shown = str(Path('~', path.relative_to(Path.home())))
+    return terminal_text(shown, keep='')
+
+
+def _join_list(items: Sequence[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    return f'{", ".join(items[:-1])} and {items[-1]}'
+
+
+def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
+    """One dim detail line for the trust prompt, naming what answering No leaves untrusted."""
+    _, found, separately = _scan_repository_files(directory)
+    parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
+    if separately:
+        verb = 'needs' if separately == (PROJECT_FILE.as_posix(),) else 'need'
+        parts.append(f'{_join_list(separately)} still {verb} approval')
+    if not trust.scope.remembered:
+        parts.append('asked again next session')
+    elif not separately:
+        parts.append('/trust changes it')
+    return '; '.join(parts) + '.'
+
+
 def describe(trust: WorkspaceTrust, directory: Path) -> str:
-    """What trusting the folder covers and changes, for the trust prompt and `/trust`."""
+    """What trusting the folder covers and changes, for `/trust`."""
     scope = trust.scope
     covers = 'this repository and its worktrees' if scope.repository else 'this folder and its subfolders'
     lines = [f'{terminal_text(str(scope.key), keep="")}: {covers}.']
@@ -308,6 +354,6 @@ def undecided_notice(trust: WorkspaceTrust | None) -> str | None:
     if trust is None or trust.decided:
         return None
     return (
-        f'{terminal_text(str(trust.scope.key), keep="")} is untrusted, as you have not decided whether to trust it. '
-        'Start Pax there and answer its question, or enter /trust yes, to trust it.'
+        f'{display_path(trust.scope.key)} is untrusted. '
+        'Start Pax there and answer Yes, or enter /trust yes, to trust it.'
     )

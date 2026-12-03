@@ -51,7 +51,12 @@ def _suite_build(name: str, directory: Path) -> list[AbstractCapability[None]]:
 def suite_cases(contract: Contract) -> dict[str, Calls]:
     """The public cases `contract` applies to, for the suite to run: the public `CALLS` and the test-only ones."""
     return {
-        name: Calls(case.calls.made, build=partial(_suite_build, name), follow_ups=case.calls.follow_ups)
+        name: Calls(
+            case.calls.made,
+            build=partial(_suite_build, name),
+            follow_ups=case.calls.follow_ups,
+            model_profile=case.calls.model_profile,
+        )
         for name, case in CASES.items()
         if name in PUBLIC and contract.applies(name, case) and case.calls is not None
     }

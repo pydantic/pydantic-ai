@@ -4,70 +4,18 @@ no cache.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-import yaml
-from pydantic import BaseModel, Field
 
-GITHUB = Path(__file__).parents[1]
+sys.path.insert(0, str(Path(__file__).parent))
 
-# Actions a job with write permissions may use, with the inputs that turn their caches off. Add an action only after
-# reading whether it restores a cache.
-CACHE_INPUTS: dict[str, dict[str, str]] = {
-    'CodSpeedHQ/action': {'cache-instruments': 'false'},
-    'actions/checkout': {},
-    'actions/create-github-app-token': {},
-    'actions/download-artifact': {},
-    'actions/github-script': {},
-    'actions/setup-node': {'cache': '', 'package-manager-cache': 'false'},
-    'actions/setup-python': {'cache': ''},
-    'actions/upload-artifact': {},
-    'anthropics/claude-code-action': {},
-    'astral-sh/setup-uv': {'enable-cache': 'false'},
-    'github/gh-aw-actions/setup': {},
-    'github/gh-aw-actions/setup-cli': {},
-    'lycheeverse/lychee-action': {},
-    'peter-evans/create-issue-from-file': {},
-    'pypa/gh-action-pypi-publish': {},
-    'slackapi/slack-github-action': {},
-}
+from workflow_caches import GITHUB, Job, Step, Workflow, load, possible_caches as _caches
 
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
-
-
-class Step(BaseModel):
-    uses: str = ''
-    options: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
-
-    @property
-    def action(self) -> str:
-        return self.uses.partition('@')[0]
-
-
-class Job(BaseModel):
-    uses: str = ''
-    permissions: dict[str, str] | str | None = None
-    steps: list[Step] = []
-
-
-class Workflow(BaseModel):
-    permissions: dict[str, str] | str | None = None
-    jobs: dict[str, Job]
-
-
-class CompositeRuns(BaseModel):
-    steps: list[Step]
-
-
-class CompositeAction(BaseModel):
-    runs: CompositeRuns
-
-
-def _load(path: Path) -> object:
-    return yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
 
 
 def _has_write(permissions: dict[str, str] | str | None) -> bool:
@@ -79,25 +27,10 @@ def _has_write(permissions: dict[str, str] | str | None) -> bool:
 
 def _jobs_with_write_permissions() -> Iterator[tuple[tuple[str, str], Job]]:
     for path in sorted((GITHUB / 'workflows').glob('*.yml')):
-        workflow = Workflow.model_validate(_load(path))
+        workflow = Workflow.model_validate(load(path))
         for name, job in workflow.jobs.items():
             if _has_write(workflow.permissions if job.permissions is None else job.permissions):
                 yield (path.name, name), job
-
-
-def _caches(steps: list[Step]) -> Iterator[str]:
-    """What keeps `steps` from being known to restore no cache."""
-    for step in steps:
-        if step.action.startswith('./'):
-            action = CompositeAction.model_validate(_load(GITHUB.parent / step.action / 'action.yml'))
-            yield from _caches(action.runs.steps)
-        elif step.action and step.action not in CACHE_INPUTS:
-            yield f'{step.action} is not in CACHE_INPUTS'
-        else:
-            for name, off in CACHE_INPUTS.get(step.action, {}).items():
-                value = step.options.get(name, '')
-                if value != off:
-                    yield f'{step.action} needs `{name}` {off!r}, not {value!r}'
 
 
 def test_jobs_with_write_permissions_build_from_clean_caches():
@@ -158,6 +91,10 @@ def test_has_write(permissions: dict[str, str] | str | None, has_write: bool):
         pytest.param(Step(uses='CodSpeedHQ/action@sha'), id='instruments default'),
         pytest.param(Step(uses='./.github/actions/build-clai2-web-ui'), id='local action default'),
         pytest.param(Step(uses='./.github/actions/setup-douwebot-tools'), id='local action with a cache step'),
+        pytest.param(
+            Step.model_validate({'uses': './.github/actions/setup-uv', 'with': {'enable-cache': 'false'}}),
+            id='local action with its cache off',
+        ),
     ],
 )
 def test_a_step_that_may_restore_a_cache_is_reported(step: Step):
