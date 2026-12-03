@@ -112,7 +112,7 @@ With `injection_errors='ignore'` (the default), a store failure skips automatic 
 
 ## Changing your instructions between runs
 
-`Memory`'s guidance is fixed text, sent after the agent's own `instructions` and before its instruction functions. On some models, a rule you change between runs of a conversation, such as a new language or a tightened policy, is weakened when it sits in `instructions` ahead of that guidance: the model keeps following the earlier version. Put such a rule in its own instruction function instead, so its current version comes after `Memory`'s guidance. In our measurements, a changed rule in its own instruction function was followed about as reliably as with `Memory` off, and moving `Memory`'s guidance instead did no better.
+`Memory`'s guidance is fixed text, sent after the agent's own `instructions` and before its instruction functions. On some models, a rule you change between runs of a conversation, such as a new language or a tightened policy, is weakened when it sits in `instructions` ahead of that guidance: the model keeps following the earlier version. Put such a rule in its own instruction function instead, so its current version comes after `Memory`'s guidance. In our measurements, a changed rule in its own instruction function was followed about as reliably as with `Memory` off, and moving `Memory`'s guidance instead did no better. Give it `on_change='append'` too, as [appending instruction changes](../agent.md#appending-instruction-changes) recommends for operator state that changes partway through a conversation: each change is added to the conversation where it happens, instead of rewriting the instructions the earlier replies were given under.
 
 For example:
 
@@ -126,7 +126,7 @@ settings = {'language': 'English'}
 agent = Agent('{{ anthropic:large }}', capabilities=[Memory(InMemoryMemoryStore())], defer_model_check=True)
 
 
-@agent.instructions(name='language')
+@agent.instructions(name='language', on_change='append')
 def language() -> str:
     return f'Reply only in {settings["language"]}.'
 ```

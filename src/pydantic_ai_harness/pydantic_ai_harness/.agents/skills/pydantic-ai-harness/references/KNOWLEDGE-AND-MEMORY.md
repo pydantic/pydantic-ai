@@ -91,7 +91,8 @@ Gotchas:
   `LocalWorkspace` capability). With a read-only run workspace, write/delete tools are hidden.
 - Put a rule that changes between runs of a conversation in its own `@agent.instructions` function, not in
   `instructions=`, so its current version comes after `Memory`'s guidance; ahead of it, some models keep
-  following the earlier version.
+  following the earlier version. Give it `on_change='append'`, the recommended mode for operator state that
+  changes partway through a conversation.
 - Writes use optimistic compare-and-swap plus an idempotency id derived from run and tool call;
   a stale write returns a conflict to the model instead of overwriting. Custom stores must
   implement `MemoryStore` mutations atomically.
