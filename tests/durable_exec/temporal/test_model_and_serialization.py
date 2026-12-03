@@ -48,6 +48,7 @@ from pydantic_ai import (
     UserPromptPart,
     WebSearchTool,
     WebSearchUserLocation,
+    _run_user,
 )
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
@@ -2647,6 +2648,35 @@ async def test_temporal_model_cancel_suspended_response_outside_workflow():
     response = ModelResponse(parts=[TextPart('paused')], state='suspended')
     await temporal_model.cancel_suspended_response(response)
     assert cancelled == [response]
+
+
+async def test_temporal_cancel_activity_cancels_as_the_runs_user():
+    """The cancel activity binds the serialized run's `user_id`, as the request activities do, so a cancel sent
+    through the Gateway carries the end user; a payload without a run context has no user."""
+    seen: list[str | None] = []
+
+    class RecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            seen.append(_run_user.resolve_user_id(None))
+
+    temporal_model = TemporalModel(
+        RecordingModel(),
+        activity_name_prefix='test__cancel_user_id',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='cancel-user', user_id='u-1')
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['u-1', None]
 
 
 @dataclass
