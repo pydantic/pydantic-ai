@@ -1244,6 +1244,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'decision_boolean_threshold',
         'decision_route_threshold',
         'extra_body',
+        'first_event_timeout',
         'framing_announcement',
         'frequency_penalty',
         'google_cached_content',
@@ -1264,6 +1265,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'huggingface_logprobs',
         'huggingface_top_logprobs',
         'logit_bias',
+        'max_retries',
         'max_tokens',
         'mcp_model_preferences',
         'mistral_prompt_cache_key',
@@ -1305,6 +1307,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'openrouter_usage',
         'parallel_tool_calls',
         'presence_penalty',
+        'request_timeout',
         'seed',
         'service_tier',
         'snowflake_reasoning',
@@ -1312,6 +1315,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'temperature',
         'thinking',
         'thinking_summary',
+        'timeout',
         'top_k',
         'top_p',
         'typesafe_boolean_threshold',
@@ -1459,26 +1463,14 @@ class TestCompaction:
         [
             pytest.param(
                 None,
-                ModelSettings(
-                    extra_headers={'x-tenant': 'acme'},
-                    timeout=15.0,
-                    request_timeout=10.0,
-                    first_event_timeout=5.0,
-                    max_retries=2,
-                ),
-                ModelSettings(
-                    extra_headers={'x-tenant': 'acme'},
-                    timeout=15.0,
-                    request_timeout=10.0,
-                    first_event_timeout=5.0,
-                    max_retries=2,
-                ),
-                id='inherits-transport',
+                ModelSettings(extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(extra_headers={'x-tenant': 'acme'}),
+                id='inherits-extra-headers',
             ),
             pytest.param(
-                ModelSettings(timeout=3.0),
-                ModelSettings(timeout=15.0, extra_headers={'x-tenant': 'acme'}),
-                ModelSettings(timeout=3.0, extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(extra_headers={'x-tenant': 'summary'}),
+                ModelSettings(extra_headers={'x-tenant': 'run'}),
+                ModelSettings(extra_headers={'x-tenant': 'summary'}),
                 id='summary-settings-override',
             ),
             pytest.param(
@@ -1495,6 +1487,10 @@ class TestCompaction:
                     seed=42,
                     max_tokens=256,
                     stop_sequences=['END'],
+                    timeout=15.0,
+                    request_timeout=10.0,
+                    first_event_timeout=5.0,
+                    max_retries=2,
                     service_tier='priority',
                     tool_choice=ToolOrOutput(function_tools=['lookup']),
                     parallel_tool_calls=False,
@@ -1677,6 +1673,13 @@ class TestCompaction:
         )
         assert await _run_summary_settings(run_settings) == [expected, run_settings]
 
+    @pytest.mark.parametrize(
+        'run_model_settings',
+        [
+            pytest.param(None, id='from-primary-model-settings'),
+            pytest.param(ModelSettings(extra_headers={'X-Tenant': 'acme'}), id='from-run-settings'),
+        ],
+    )
     @pytest.mark.parametrize('wrap_primary', [False, True], ids=['bare', 'wrapped'])
     @pytest.mark.parametrize(
         ('summary_settings', 'expected_fallback'),
@@ -1690,7 +1693,11 @@ class TestCompaction:
         ],
     )
     async def test_summary_does_not_leak_primary_model_settings_to_summary_fallback(
-        self, summary_settings: ModelSettings | None, expected_fallback: ModelSettings, wrap_primary: bool
+        self,
+        summary_settings: ModelSettings | None,
+        expected_fallback: ModelSettings,
+        wrap_primary: bool,
+        run_model_settings: ModelSettings | None,
     ):
         """Inherited settings stay scoped to the primary model so a summary fallback keeps its own credentials."""
         primary_observed: list[ModelSettings | None] = []
@@ -1709,9 +1716,8 @@ class TestCompaction:
             fallback_observed.append(info.model_settings)
             return ModelResponse(parts=[TextPart(content='Fallback summary.')])
 
-        base_primary = FunctionModel(
-            primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary-key'})
-        )
+        primary_defaults = ModelSettings(extra_headers={'X-Api-Key': 'primary-key'})
+        base_primary = FunctionModel(primary_respond, settings=primary_defaults)
         primary_model: Model = WrapperModel(base_primary) if wrap_primary else base_primary
         fallback_model = FunctionModel(
             fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback-key'})
@@ -1724,12 +1730,15 @@ class TestCompaction:
         )
         agent = Agent(primary_model, capabilities=[comp])
 
-        await agent.run('latest', message_history=[_user('first'), _assistant('response')])
-
-        expected_primary_summary = merge_model_settings(
-            ModelSettings(extra_headers={'X-Api-Key': 'primary-key'}), summary_settings
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=run_model_settings,
         )
-        assert primary_observed == [expected_primary_summary, ModelSettings(extra_headers={'X-Api-Key': 'primary-key'})]
+
+        expected_primary_run = merge_model_settings(primary_defaults, run_model_settings)
+        expected_primary_summary = merge_model_settings(expected_primary_run, summary_settings)
+        assert primary_observed == [expected_primary_summary, expected_primary_run]
         assert fallback_observed == [expected_fallback]
 
     def test_every_core_model_setting_is_classified_for_summary_inheritance(self):
@@ -1784,7 +1793,7 @@ class TestCompaction:
     async def test_summary_follows_the_settings_a_capability_sets_on_the_request(self, reroute: bool):
         """A capability ahead of compaction that changes the request's settings changes the summary's too."""
         request_model, observed_settings = _settings_recorder()
-        request_settings = ModelSettings(extra_headers={'x-tenant': 'capability-tenant'}, timeout=12.0)
+        request_settings = ModelSettings(extra_headers={'x-tenant': 'capability-tenant'})
 
         class SetRequest(AbstractCapability[None]):
             async def before_model_request(

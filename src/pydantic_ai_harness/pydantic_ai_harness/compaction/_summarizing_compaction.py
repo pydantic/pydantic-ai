@@ -703,10 +703,10 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     These merge over defaults carried by `model`, allowing the summary call to use a
     policy that differs from the running agent without mutating the model. When `model` is
     `None`, they also merge over allowlisted data-handling, safety, metadata, residency, and
-    transport settings from the request being compacted (such as `openai_store=False`,
-    `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`,
-    `extra_headers`, and timeouts), plus explicit tools-off `tool_choice` normalized to
-    `'none'`, scoped to the originating model. Output-shaping, reasoning, enabled tool, and
+    header settings from the request being compacted (such as `openai_store=False`,
+    `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
+    `extra_headers`), plus explicit tools-off `tool_choice` normalized to `'none'`, scoped
+    to the originating model. Output-shaping, timeout, retry, reasoning, enabled tool, and
     server-side conversation settings are not inherited.
     """
 
@@ -1179,8 +1179,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
 
 # Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
-# attribution/metadata, residency/routing, and transport settings. Output-shaping, reasoning,
-# tool, and server-side conversation settings stay scoped to the outer run.
+# attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
+# reasoning, tool, and server-side conversation settings stay scoped to the outer run.
 _INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
     {
         # Storage opt-outs, retention limits, and provider data-handling policy.
@@ -1203,12 +1203,8 @@ _INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'google_safety_settings',
         'google_model_armor_config',
         'google_interactions_safety_settings',
-        # Transport and resilience.
+        # Tenant, routing, and gateway governance headers.
         'extra_headers',
-        'timeout',
-        'request_timeout',
-        'first_event_timeout',
-        'max_retries',
     }
 )
 
@@ -1224,7 +1220,7 @@ def _unwrap_model(model: AbstractModel) -> AbstractModel:
 
 
 def _inherit_run_model_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
-    """Copy allowlisted data-handling and transport settings from the run for a `model=None` summary."""
+    """Copy allowlisted data-handling settings from the run for a `model=None` summary."""
     if not ctx_settings:
         return None
     # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.

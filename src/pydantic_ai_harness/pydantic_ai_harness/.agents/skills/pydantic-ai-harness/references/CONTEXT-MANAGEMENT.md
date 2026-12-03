@@ -173,11 +173,11 @@ message is dropped: an oversized message has its tool output cut instead. The sp
 `compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
 `model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
-and transport settings from the request being compacted (such as `openai_store`,
-`openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, `extra_headers`,
-and timeouts, plus explicit tools-off `tool_choice` normalized to `'none'`; output, reasoning,
-enabled tool, and conversation-state settings are not inherited); a non-text model (for example a
-decision model) needs `model=` set or the first compaction raises `UserError`.
+and header settings from the request being compacted (such as `openai_store`,
+`openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
+`extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
+retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
+(for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `incremental=True` (update the previous summary rather than
 re-summarize), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
