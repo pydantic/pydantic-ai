@@ -45,6 +45,7 @@ INCLUDED_PATHS: dict[str, tuple[str, ...]] = {
         'pydantic_ai_pax/plugins/keys.py',
         'pydantic_ai_pax/plugins/menus.py',
         'pydantic_ai_pax/plugins/sign_in.py',
+        'pydantic_ai_pax/runtime/auxiliary_usage.py',
         'pydantic_ai_pax/runtime/session.py',
         'pydantic_ai_pax/ui/prompt/line_input.py',
         'pydantic_ai_pax/ui/rendering/rendering.py',

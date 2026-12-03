@@ -1,6 +1,7 @@
 """The declarative plugin API: subclass `Plugin` and override what it contributes, as with `AbstractCapability`."""
 
 import importlib
+import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -19,11 +20,12 @@ from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
@@ -41,6 +43,12 @@ from pydantic_ai_pax.plugins.menus import (
     FieldSource,
     Option,
     SettingsMenu,
+)
+from pydantic_ai_pax.runtime.auxiliary_usage import (
+    AuxiliaryUsage as AuxiliaryUsage,
+    has_recorded_usage,
+    merge_auxiliary_usage,
+    usage_from_messages,
 )
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
@@ -64,6 +72,7 @@ __all__ = (
     'COMPLETION_LIMIT',
     'AccountUsage',
     'Action',
+    'AuxiliaryUsage',
     'ChoicePreview',
     'CloseMenu',
     'Command',
@@ -71,6 +80,8 @@ __all__ = (
     'ComposerAnswerer',
     'Conversation',
     'ConversationChanged',
+    'ConversationDeleted',
+    'ConversationDeletedReason',
     'DepsT',
     'Dialogs',
     'FieldRow',
@@ -145,10 +156,12 @@ __all__ = (
 DepsT = DefaultTypeVar('DepsT', default=None)
 ModelT = TypeVar('ModelT', bound=BaseModel)
 ResultT = TypeVar('ResultT')
+_LOGGER = logging.getLogger(__name__)
 _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
+ConversationDeletedReason = Literal['deleted', 'reused']
 
 
 class Conversation(Protocol):
@@ -173,6 +186,21 @@ class Conversation(Protocol):
     @property
     def messages(self) -> list[ModelMessage]:
         """A snapshot of the retained messages."""
+        ...
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Auxiliary model usage (such as compaction summaries or naming) recorded for this conversation."""
+        ...
+
+    async def record_usage(
+        self,
+        source: str,
+        messages: Sequence[ModelMessage],
+        *,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record usage from the `ModelResponse`s in `messages` under `source` without altering retained history."""
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -248,7 +276,10 @@ class SessionCatalog(Protocol):
         ...
 
     async def delete(self, conversation_id: str) -> None:
-        """Delete a saved conversation; raises `ValueError` for the current one or one running elsewhere."""
+        """Delete a saved conversation; raises `ValueError` for the current one or one running elsewhere.
+
+        Plugins hear `on_conversation_deleted` once it is deleted.
+        """
         ...
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
@@ -298,7 +329,7 @@ class SidePanel:
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
 """Where a plugin's declaration came from, as `/plugins` labels it."""
 PluginStatus = Literal['on', 'off', 'idle', 'failed', 'included']
-"""Loaded; turned off; on but not loaded; on but failed to load; kept off because another loaded plugin includes it."""
+"""Loaded; turned off; on but not loaded; on, or named by `pax -x` for this launch, but failed to load; kept off because another loaded plugin includes it."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -683,6 +714,7 @@ class Transcript:
         Without a `conversation_id`, a new random one identifies the transcript.
         """
         self._messages = list(messages)
+        self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self.step_store: StepStore | None = None
         self.model = model
         self.conversation_id = conversation_id or str(uuid4())
@@ -692,6 +724,28 @@ class Transcript:
     def messages(self) -> list[ModelMessage]:
         """A snapshot of the retained messages, like `Session.messages`; edit through `replace_messages`."""
         return list(self._messages)
+
+    @property
+    def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
+        """Auxiliary model usage recorded for this transcript."""
+        return tuple(self._auxiliary_usage.values())
+
+    async def record_usage(
+        self,
+        source: str,
+        messages: Sequence[ModelMessage],
+        *,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Record auxiliary usage from `messages` in memory for this transcript."""
+        if conversation_id is not None and conversation_id != self.conversation_id:
+            return
+        usage, unpriced = usage_from_messages(messages)
+        if not has_recorded_usage(usage):
+            return
+        self._auxiliary_usage[source] = merge_auxiliary_usage(
+            self._auxiliary_usage.get(source), source, usage, unpriced
+        )
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Swap the retained history."""
@@ -737,6 +791,20 @@ class ConversationChanged:
     conversation_id: str
     title: str | None
     """`None` until the conversation's first prompt is saved."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConversationDeleted:
+    """A saved conversation was deleted, or a new conversation claimed an explicit unused ID.
+
+    `reason` is `'deleted'` after a delete in `/resume` (once the browser closes) or `host.sessions.delete`,
+    and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an explicit ID claims an unused ID
+    that may still hold stale plugin state from a conversation deleted outside Pax.
+    """
+
+    conversation_id: str
+    reason: ConversationDeletedReason = 'deleted'
+    """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
 
 
 @dataclass(kw_only=True)
@@ -805,7 +873,8 @@ class InstallProgress:
 
     `installing` comes first, then `output` for each line uv prints, then one of `failed` when uv fails,
     `installed` when Pax must be started again by hand, or `restarting` when Pax is about to exit and
-    start the new build in its place.
+    start the new build in its place. A `clai2` moving to a `pax` another session already installed
+    skips straight to `installed` or `restarting`.
     """
 
     stage: UpdateStage
@@ -998,6 +1067,7 @@ HostEvent = (
     | TurnStart
     | TurnEnd
     | ConversationChanged
+    | ConversationDeleted
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1498,6 +1568,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         """The shell switched conversations, or the current one got a new title."""
 
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1521,6 +1594,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnStart: 'on_turn_start',
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
+    ConversationDeleted: 'on_conversation_deleted',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',
@@ -1596,6 +1670,47 @@ class LoadedPlugin(Generic[DepsT]):
         )
         parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
         return ', '.join(parts) or 'nothing yet'
+
+    def tool_names(self) -> list[str] | None:
+        """The function tools its capabilities declare, by the names the model sees, without running anything.
+
+        `None` when some of the names can't be told before a run, so a list is never missing a tool: a capability
+        or toolset function, built per run; a toolset other than a `FunctionToolset`, such as an MCP server;
+        a wrapper toolset, such as `prefixed()`, that can rename its tools; or a capability whose `get_toolset`
+        fails before `for_agent` binds it, such as `Peers` over an in-memory network.
+        """
+        capabilities: list[AbstractCapability[DepsT]] = []
+        for contributed in self.capabilities:
+            # A capability function builds its capability per run, so its tools aren't known yet.
+            if callable(contributed):
+                return None
+            contributed.apply(capabilities.append)
+        names: list[str] = []
+        return names if all(_declared_tool_names(found, names) for found in capabilities) else None
+
+
+def _declared_tool_names(capability: AbstractCapability[DepsT], names: list[str]) -> bool:
+    """Add the function tools `capability` declares to `names`; `False` if they can't be told before a run."""
+    try:
+        declared = capability.get_toolset()
+    except Exception:
+        # Only informational, so a capability that can't answer before `for_agent` never fails a launch.
+        # The type only: a capability's repr can hold credentials, such as an MCP server's headers.
+        _LOGGER.debug('Could not list the tools of %s before a run', type(capability).__name__, exc_info=True)
+        return False
+    # A toolset function builds its toolset per run, so its tools aren't known yet.
+    return declared is None or (not callable(declared) and _toolset_tool_names(declared, names))
+
+
+def _toolset_tool_names(toolset: AbstractToolset[DepsT], names: list[str]) -> bool:
+    """Add `toolset`'s function tools to `names`; `False` for any toolset that isn't made of `FunctionToolset`s."""
+    if isinstance(toolset, CombinedToolset):
+        return all(_toolset_tool_names(member, names) for member in toolset.toolsets)
+    if not isinstance(toolset, FunctionToolset):
+        # A wrapper can rename its tools, and another toolset, such as an MCP server, lists them only in a run.
+        return False
+    names.extend(name for name in toolset.tools if name not in names)
+    return True
 
 
 def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
