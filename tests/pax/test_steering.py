@@ -125,7 +125,8 @@ async def test_alt_enter_steers_the_typed_draft_ahead_of_the_queue(sequence: str
         assert await live.read() == 'queued follow up'
 
 
-@pytest.mark.parametrize('sequence', ['\x1b[110;5u'])
+# Without the kitty/CSI-u protocol, terminals send Ctrl+N as the raw `\x0e` byte.
+@pytest.mark.parametrize('sequence', ['\x0e', '\x1b[110;5u'])
 async def test_ctrl_n_promotes_oldest_queued_with_nonempty_draft(sequence: str) -> None:
     accepted: list[str] = []
     delivered = anyio.Event()

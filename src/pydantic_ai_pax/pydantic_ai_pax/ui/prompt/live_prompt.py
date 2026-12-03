@@ -611,7 +611,7 @@ class LivePrompt:
             case 'f4':
                 return 'queue actions'
             case 'ctrl-n':
-                return 'promote oldest queued prompt'
+                return 'steer oldest queued prompt'
             case _:
                 return 'edit'
 
@@ -1232,7 +1232,7 @@ class LivePrompt:
                 candidates = [[elapsed, 'Esc to interrupt', *keys], [elapsed, *keys], keys]
                 if self.queued_messages and self.questions.menu is None:
                     # Ctrl+N is the first hint to give way when the row is full.
-                    candidates.insert(0, [elapsed, 'Esc to interrupt', *keys, 'Ctrl+N to promote'])
+                    candidates.insert(0, [elapsed, 'Esc to interrupt', *keys, 'Ctrl+N to steer next'])
             candidates.append(['Esc to interrupt'])
         title = ''
         for parts in candidates:

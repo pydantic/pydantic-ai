@@ -3302,7 +3302,7 @@ unchanged entry, or removes it if cleared; explicit Steer/send is a different ac
 Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
 through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
-promotes the oldest queued follow-up while preserving the draft, and its hint
+steers the oldest queued follow-up while preserving the draft, and its hint
 appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
 without starting another turn, interrupting the current response, or cancelling
