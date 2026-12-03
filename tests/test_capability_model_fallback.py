@@ -1342,11 +1342,12 @@ async def test_response_handlers_judge_a_streamed_response(rejects: bool):
 
 
 @dataclass(init=False)
-class _StreamedRefusalModel(FunctionModel):
-    """Streams a response its provider's content filter ended, which `FunctionModel`'s own streams can't."""
+class _CompletedStreamModel(FunctionModel):
+    """Streams `response` whole, with a finish reason or `state` that `FunctionModel`'s own streams can't set."""
 
-    def __init__(self) -> None:
-        super().__init__(stream_function=nope_stream, model_name='refusing')
+    def __init__(self, response: ModelResponse) -> None:
+        super().__init__(stream_function=nope_stream, model_name=response.model_name)
+        self._response = response
 
     @asynccontextmanager
     async def request_stream(
@@ -1356,10 +1357,9 @@ class _StreamedRefusalModel(FunctionModel):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
-        refusal = ModelResponse(
-            parts=[TextPart('I cannot help with that.')], finish_reason='content_filter', model_name='refusing'
+        yield CompletedStreamedResponse(
+            self._response, model_request_parameters=model_request_parameters, replay_events=True
         )
-        yield CompletedStreamedResponse(refusal, model_request_parameters=model_request_parameters, replay_events=True)
 
 
 async def test_a_streamed_refusal_is_accepted():
@@ -1368,11 +1368,32 @@ async def test_a_streamed_refusal_is_accepted():
     Only the response handlers judge a streamed response, so falling back on a streamed refusal stays a separate
     decision (#13175).
     """
-    agent = Agent(_StreamedRefusalModel(), capabilities=[ModelFallback(FunctionModel(stream_function=success_stream))])
+    refusal = ModelResponse(
+        parts=[TextPart('I cannot help with that.')], finish_reason='content_filter', model_name='refusing'
+    )
+    agent = Agent(
+        _CompletedStreamModel(refusal), capabilities=[ModelFallback(FunctionModel(stream_function=success_stream))]
+    )
     async with agent.run_stream('x') as stream:
         assert await stream.get_output() == 'I cannot help with that.'
     assert stream.response.finish_reason == 'content_filter'
     assert stream.response.failed_attempts is None
+
+
+async def test_response_handlers_judge_a_streamed_response_the_provider_cut_off():
+    """A streamed response the provider cut off is judged once the consumer read it to the end, like any other.
+
+    Its `state` is `'incomplete'`, as is that of a response the consumer stopped reading, but only the latter can't
+    be followed by another attempt.
+    """
+    cut_off = ModelResponse(parts=[TextPart('nope')], state='incomplete', model_name='cut-off')
+    agent = Agent(
+        _CompletedStreamModel(cut_off),
+        capabilities=[ModelFallback(FunctionModel(stream_function=success_stream), fallback_on=reject_nope)],
+    )
+    async with agent.run_stream('x') as stream:
+        assert await stream.get_output() == 'hello'
+    assert [attempt.model_name for attempt in stream.response.failed_attempts or []] == ['cut-off']
 
 
 async def failure_before_first_event_stream(

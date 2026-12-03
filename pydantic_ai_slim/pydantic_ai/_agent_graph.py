@@ -3065,13 +3065,11 @@ async def _after_streamed_model_request(
     run_context: RunContext[Any],
     request_context: ModelRequestContext,
     response: _messages.ModelResponse,
-    *,
-    awaited: bool,
 ) -> _messages.ModelResponse:
     """Run `after_model_request` on a streamed response.
 
     Another attempt streams to the consumer after the rejected response, so a `RetryModelRequest` can only make one
-    when the consumer streamed the response to the end, without cancelling it, and waits for the verdict (`awaited`).
+    when the consumer read the response to the end, without cancelling it, and waits for the verdict.
     """
     try:
         with _after_model_request_load_window(run_context, response):
@@ -3079,12 +3077,12 @@ async def _after_streamed_model_request(
                 run_context, request_context=request_context, response=response
             )
     except exceptions.RetryModelRequest as retry:
-        if awaited:
+        if request_context._stream_read_to_end:  # pyright: ignore[reportPrivateUsage]
             raise
         raise exceptions.UserError(
             '`RetryModelRequest` cannot be raised from `after_model_request` on a streamed response that the '
             'consumer stopped reading or cancelled before it ended: no other attempt can be streamed to it. '
-            "Check `response.state`, which is `'incomplete'` or `'interrupted'` for such a response."
+            "Check `response.state`: such a response is never `'complete'`."
         ) from retry
 
 
@@ -4083,15 +4081,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         start = self._attempt_start
         assert start is not None
+        # A stream the consumer cancelled reached its end too, but the consumer wants no other attempt.
+        request_context._stream_read_to_end = verdict.awaited and response.state != 'interrupted'  # pyright: ignore[reportPrivateUsage]
         try:
-            # A stream the consumer cancelled reached its end too, but the consumer wants no other attempt.
-            return await _after_streamed_model_request(
-                ctx.deps.root_capability,
-                run_context,
-                request_context,
-                response,
-                awaited=verdict.awaited and response.state != 'interrupted',
-            )
+            return await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)
             verdict.reject(

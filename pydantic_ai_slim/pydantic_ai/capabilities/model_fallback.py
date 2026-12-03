@@ -299,7 +299,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if request_context.streaming and response.state in ('incomplete', 'interrupted'):
+        if request_context.streaming and not request_context._stream_read_to_end:  # pyright: ignore[reportPrivateUsage]
             # The consumer stopped reading the stream, or cancelled it, before it ended, so no other attempt can be
             # streamed to it.
             return response

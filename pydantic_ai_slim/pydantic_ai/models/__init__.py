@@ -731,6 +731,12 @@ class ModelRequestContext:
     _serving_wrapper: tuple[Model, Model] | None = field(default=None, repr=False, compare=False)
     """The model a capability's `get_wrapper_model` returned to serve the request, which is entered around it, and
     the model it wraps, whose lifecycle its owner manages."""
+    _stream_read_to_end: bool = field(default=False, repr=False, compare=False)
+    """Whether the consumer read the streamed response `after_model_request` judges to its end, without cancelling it.
+
+    Only then can a [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] follow the response with another
+    attempt's stream.
+    """
     _hooked_messages: list[ModelMessage] | None = field(default=None, repr=False, compare=False)
     """The messages once the request hooks have run, before `prepare_messages` renders them for the model.
 
