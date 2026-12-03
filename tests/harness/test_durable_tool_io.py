@@ -119,10 +119,10 @@ def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[
     return counting_requests(monkeypatch, tmp_path)
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
-async def test_dbos_recovery_does_not_repeat_tool_requests(
+async def _run_and_recover(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
-) -> None:
+) -> tuple[Counter[str], Counter[str], list[str]]:
+    """The requests the case's first run made, those made by then and on recovery, and the steps the run recorded."""
     skip_unless_installed(name, CASES[name].requires)
     calls = CASES[name].calls
     assert calls is not None
@@ -140,10 +140,19 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     # The default 1s result poll would add up to a second on top of the internal queue's own poll.
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
-    recovered = count_requests()
+    return first_run, count_requests(), [step['function_name'] for step in steps]
+
+
+@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
+async def test_dbos_recovery_does_not_repeat_tool_requests(
+    name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
+) -> None:
+    first_run, recovered, steps = await _run_and_recover(name, dbos, count_requests)
+    calls = CASES[name].calls
+    assert calls is not None
     breaks = [] if recovered == first_run else [f'recovery made a request again: {first_run} became {recovered}']
     breaks += journal_breaks(
-        [step['function_name'] for step in steps],
+        steps,
         prefix=f'{_AGENTS[name].name}__',
         model_request='model.request',
         calls=len(calls.made),
@@ -151,6 +160,20 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
         engine='dbos',
     )
     assert_holds(DURABLE_DBOS, name, breaks)
+
+
+# Parametrized, so the browser-use CI job's `-k BrowserUse` selects it.
+@pytest.mark.parametrize('name', ['BrowserUse'])
+async def test_dbos_recovery_sends_the_browser_agents_requests_again(
+    name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
+) -> None:
+    """The break `DURABLE_DBOS` exempts `BrowserUse` for: recovery sends both browser-agent requests again (#14885).
+
+    Once #14885 is fixed this fails, along with the exemption: delete both.
+    """
+    first_run, recovered, _ = await _run_and_recover(name, dbos, count_requests)
+    assert name in DURABLE_DBOS.exempt
+    assert recovered - first_run == Counter({'model.unprompted_request.3': 1, 'model.unprompted_request.4': 1})
 
 
 _SHELL_DIRECTORY = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_shell_'))
