@@ -7,7 +7,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 import anyio
 import pytest
@@ -1445,8 +1445,14 @@ async def _record_topicless_handled(ctx: RunContext[object], stream: AsyncIterab
             _topicless_handled.append(type(event).__name__)
 
 
+class _ContinuesAsNew(Protocol):
+    """A workflow whose first run continues as new: `TopiclessContinueAsNewWorkflow` or `ListenerBoundContinueAsNewWorkflow`."""
+
+    continues_as_new: bool
+
+
 def _continue_as_new_without_stream(ctx: RunContext[object]) -> None:
-    if cast(TopiclessContinueAsNewWorkflow, workflow.instance()).continues_as_new:
+    if cast(_ContinuesAsNew, workflow.instance()).continues_as_new:
         workflow.continue_as_new(args=[False, ctx.messages])
 
 

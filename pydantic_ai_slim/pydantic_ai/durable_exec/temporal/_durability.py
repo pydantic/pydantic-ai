@@ -999,11 +999,8 @@ def _unheard(ctx: RunContext[Any], events: Iterable[AgentStreamEvent]) -> set[in
     Events dispatched immediately, or ahead by `_publish_buffered_events`, already reached their listeners.
     """
     root = ctx.root_capability
-    # An agent run always sets `root_capability`, so only a hand-built `RunContext` has none.
-    if root is None:  # pragma: no cover
-        return set()
     return {
         id(event)
         for event in events
-        if root.listens_to(event) and id(event) not in ctx._pending_immediate_dispatches  # pyright: ignore[reportPrivateUsage]
+        if root is not None and root.listens_to(event) and id(event) not in ctx._pending_immediate_dispatches  # pyright: ignore[reportPrivateUsage]
     }
