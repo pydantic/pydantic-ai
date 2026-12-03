@@ -22,6 +22,7 @@ from anyio import create_task_group, fail_after, open_process, run_process, to_t
 from anyio.abc import ByteReceiveStream
 
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai_pax.runtime.git_command import git_command
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
 FileStatus = Literal['A', 'M', 'D']
@@ -88,12 +89,8 @@ class DiffResult:
     all_paths: frozenset[str] = frozenset()
 
 
-def _git_command(args: Sequence[str], *, isolated: bool) -> list[str]:
-    base = ['git', '--no-optional-locks', '-c', 'core.quotepath=off']
-    if isolated:
-        base.extend(('-c', 'core.fsmonitor=false', '-c', f'core.hooksPath={os.devnull}'))
-    base.extend(args)
-    return base
+def _git_command(args: Sequence[str]) -> list[str]:
+    return git_command('--no-optional-locks', '-c', 'core.quotepath=off', *args)
 
 
 def _git_environment(index: Path | None = None, *, isolated: bool = False) -> dict[str, str]:
@@ -126,7 +123,7 @@ async def run_git(
     With `index`, Git uses that index file instead of the repository's own. When `isolated` is
     true, API-key env vars are filtered, fsmonitor/prompts are disabled, and stdin is closed.
     """
-    command = _git_command(args, isolated=isolated)
+    command = _git_command(args)
     stdin = DEVNULL if isolated and input is None else None
     try:
         with fail_after(timeout):
@@ -176,7 +173,7 @@ async def run_git_bounded(
 
     Returns `(stdout, truncated)`. When `truncated` is true, the subprocess was terminated early.
     """
-    command = _git_command(args, isolated=isolated)
+    command = _git_command(args)
     stdout_result: list[tuple[bytes, bool]] = []
     stderr_result: list[tuple[bytes, bool]] = []
     try:

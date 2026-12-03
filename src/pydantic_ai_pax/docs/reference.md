@@ -10,7 +10,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
-- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Background forks: /fork](#background-forks-fork), [Git worktrees](#git-worktrees), [Reviewing diffs: /diffs](#reviewing-diffs-diffs), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
+- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Reviewing diffs: /diffs](#reviewing-diffs-diffs), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
 - [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
@@ -49,7 +49,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
-| `/fork [@MODEL] PROMPT` | Run a copy of the conversation in the background; `/fork cancel N` stops one |
+| `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
 | `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
@@ -254,25 +254,26 @@ older Pax build ignores a saved value.
 
 Pax treats every folder as untrusted until you say otherwise, as Claude Code does. The
 first time the interactive shell starts in a folder, before any plugin loads or turn runs,
-it asks **Do you trust the files in this folder?** It names what the answer covers and lists
-what it found there: instruction files (`AGENTS.md`, `CLAUDE.md`), skill folders
-(`.agents/skills`, `.claude/skills`), and agent folders (`.agents/agents`, `.claude/agents`,
-`.codex/agents`), from the folder up to the repository root. Only names are checked, never
-contents.
+it asks **Trust `<folder>`? Yes / No** with one dim detail line summarizing what it found
+there: instruction files (`AGENTS.md`, `CLAUDE.md`), skill folders (`.agents/skills`,
+`.claude/skills`), and files waiting for their own approval (`.clai/settings.json`, MCP
+servers), from the folder up to the repository root. Only names are checked, never contents.
 
-- **Yes, I trust this folder**: the folder's files are yours. Their text reaches the model
-  as your own instructions.
-- **No, keep it untrusted** (the default):
+- **Yes**: the folder's files are yours. Their text reaches the model as your own
+  instructions, and the prompt clears with no follow-up banner.
+- **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours. Use it to look at a repository someone
-  else wrote. Dismissing the prompt with <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps
-  the folder untrusted for this session without saving the answer, so Pax asks again next time.
+  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
+  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
+  answer, so Pax asks again next time.
 
-Trust is not a sandbox, and it does not approve anything else in the folder. Project settings
-still wait for `/project approve`, project plugins and hooks for `/plugins enable`, and project
-MCP files for `/mcp trust`, whatever the answer. The question lists the ones it found. Settings a
-project file may apply at once, such as `display.*` or a stricter `run.permissions`, still apply.
+Starting in a folder you already decided about prints no trust prompt or banner. Trust is not
+a sandbox, and it does not approve anything else in the folder. Project settings still wait for
+`/project approve`, project plugins and hooks for `/plugins enable`, and project MCP files for
+`/mcp trust`, whatever the answer. Settings a project file may apply at once, such as
+`display.*` or a stricter `run.permissions`, still apply.
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
@@ -896,7 +897,15 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 `/pr` shows a pull request title and description the model drafts from the
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
-does the same, with a file list and the drafts to edit first. A plugin's own
+does the same, with a file list and the drafts to edit first. Pax's own Git
+calls (the git chip, web Changes and file pickers, `/sandbox` seeding, and
+worktree exit checks) pass `-c core.fsmonitor=false`,
+`-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
+`/commit`, `/push`, and worktree creation still run repository hooks); clean
+and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+`/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
+repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
+unconverted diffs in those views. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
 by them, and Pax says so.
 
@@ -2404,19 +2413,27 @@ not the filesystem the file tools act on there.
   delete and rename files there, which `write_file` cannot do but could already
   replace the content of.
 - **Read-only:** `read_file` registered but `write_file` missing, `read_only`,
-  `read_only_patterns` set, or a `ToolGuardrail` or `ToolCallJudge` (a plugin's
-  or the agent's own) that checks or hides `write_file`, `edit_file`, `shell`,
-  or `run_code`. Any bound `Permissions` in `read-only` mode (the session's,
-  the agent's own, or a plugin's) mounts it read-only for that run.
+  `read_only_patterns` set, a `ToolGuardrail`, `ToolCallJudge`, or `Permissions`
+  ask/deny rule (without a `command` filter) that checks or hides `write_file`,
+  `edit_file`, `create_directory`, `shell`, or `run_code`, or an
+  `.approval_required()` wrapper gating one of those writing tools without
+  `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
+  the agent's own, or a plugin's) also mounts it read-only for that run.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
-  `ToolGuardrail` or `ToolCallJudge` that may check or hide `read_file`, no
-  `FileSystem`, more than one, a supplied agent that does not expose its
-  capabilities, or a plugin that adds a capability function or
-  `DynamicCapability` (which could supply one at run time). So does any
-  `Hooks`, such as a `before_tool` hooks table, and a `ToolCallJudge` over
-  every tool or chosen by metadata or a function: which tools they check can't
-  be read before the run. An `after_tool` table only reports, so it keeps the
-  mount. File access then goes through the file tools only.
+  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
+  `command` filter) that may check or hide `read_file`, an `.approval_required()`
+  wrapper around a toolset containing `read_file`, no `FileSystem`, more than
+  one, a supplied agent that does not expose its capabilities, or a plugin that
+  adds a capability function or `DynamicCapability` (which could supply one at
+  run time). So does any `Hooks`, such as a `before_tool` hooks table, and a
+  `ToolCallJudge` or non-command `Permissions` ask/deny rule over every tool or
+  chosen by metadata or a function: which tools they check can't be read before
+  the run. An `after_tool` table only reports, so it keeps the mount, and an
+  `.approval_required()` wrapper on or inside a dynamic toolset (such as
+  `@agent.toolset` or `Toolset(func)`), on an opaque toolset (such as an MCP
+  server), or applied by a capability ordered outside `CodeMode` isn't
+  inspected, so the mount follows the other rules. File access then goes
+  through the file tools only.
 
 While the model writes:
 
@@ -3395,12 +3412,22 @@ erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. There is no whole-session TTL or media
 garbage collection.
 
-### Background forks: `/fork`
+### Forking a conversation: `/fork`
 
-`/fork` runs a copy of the current conversation in the background, so you can
+`/fork` with no arguments opens a searchable picker listing each turn in the current
+conversation so you can branch into a new independent saved session from any chosen point.
+Pick the current turn to copy the full history, or an earlier turn to copy history up to
+the end of that turn. Pax saves the copy under a new session ID titled with `(fork)`,
+switches into it (replaying the kept history when branching from an earlier turn), and
+leaves the original session untouched and resumable with `/resume`. As with rewind, turns
+that predate compacted or rewritten context are disabled, and files or tool side effects
+are not undone.
+
+`/fork PROMPT` runs a copy of the current conversation in the background, so you can
 keep working while it answers. It follows Code Puppy's `/fork`.
 
 ```text
+/fork                                   pick a turn and switch into a new forked session
 /fork write tests for the parser        fork with the current model
 /fork @openai:gpt-5 review this         fork with another model
 /fork cancel 2                          stop fork #2
@@ -4328,6 +4355,21 @@ asks in the browser about each call that needs approval, such as a call to a
 `requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed reason tells
 the model it was denied. With `web`'s `ask_user` setting off, such calls are denied
 without asking.
+
+If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
+with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
+`capabilities=[LocalWorkspace(root), Coder()]`), passing it with `-a` does not confine
+its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
+`unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
+your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
+supplied agents. When you need confinement, give the agent a
+[sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
+for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
+(on the agent or with [`/permissions`](#permissions)) to require approval or rules for
+`shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/)
+without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file
+tools scoped to `root`.
+
 To pass deps or plugins, write a launcher that calls `chat` (see
 `customization.md`).
 

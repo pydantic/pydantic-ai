@@ -367,6 +367,15 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
         '+    unrelated = 42\n'
         '+    return unrelated\n'
     )
+    # Version 4: line 13 replaced again so a second note added on line 13 also becomes outdated.
+    v4_diff, _ = parse_unified_diff(
+        '--- a/src/app.py\n'
+        '+++ b/src/app.py\n'
+        '@@ -10,2 +12,3 @@ def f():\n'
+        ' def f():\n'
+        '+    final_value = 99\n'
+        '+    return final_value\n'
+    )
 
     def make_ver(lines: tuple[DiffEntry, ...], *, baseline: str) -> ReviewBundle:
         f = ReviewedFile(path='src/app.py', status='M', added=2, removed=1, lines=lines, uncommitted=True)
@@ -381,7 +390,7 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
         [
             make_ver(v2_diff, baseline='base-1'),
             make_ver(v3_diff, baseline='base-2'),
-            make_ver(v3_diff, baseline='base-2'),
+            make_ver(v4_diff, baseline='base-2'),
         ]
     )
     initial = make_ver(v1_diff, baseline='base-1')
@@ -423,7 +432,10 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     browser.reload()
     assert NoteAnchor(path='src/app.py', side='new', line=13) in browser.notes
     assert NoteAnchor(path='src/app.py', side='old', line=10, baseline='base-1') in browser.notes
-    assert NoteAnchor(path='src/app.py', side='hunk', line=10, baseline='base-1', outdated=True) in browser.notes
+    assert any(
+        a.path == 'src/app.py' and a.side == 'hunk' and a.line == 10 and a.baseline == 'base-1' and a.outdated
+        for a in browser.notes
+    )
 
     # Second reload: line 13 holds unrelated code and baseline changed -> old (line 10) and new (line 13) also
     # become outdated without colliding with the already-outdated hunk (line 10), and long outdated text wraps cleanly.
@@ -439,14 +451,30 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     assert exported.count('`src/app.py` (outdated):') == 3
     assert '`src/app.py:13`' not in exported
 
-    # Opening editor from an outdated note row omits the stale line number, and another reload preserves all 4 notes.
+    # Opening editor from an outdated note row omits the stale line number.
     browser.handle_key(Key.HOME)
     browser.handle_key(Key.DOWN)  # file note
     browser.handle_key(Key.DOWN)  # first outdated note
     req = browser.handle_key('ctrl-e')
     assert isinstance(req, OpenInEditor) and req.line is None
+
+    # Adding a second note at `(src/app.py, side='new', line=13)` and reloading again marks it outdated too
+    # without overwriting the earlier outdated note from the exact same path, side, and line.
+    browser.handle_key('/')
+    for ch in 'unrelated = 42':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    browser.handle_key('ctrl-n')
+    for ch in 'Second note on line 13':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
     browser.reload()
-    assert len(browser.notes) == 4
+    closed = browser.handle_key('q')
+    assert isinstance(closed, CloseReview)
+    assert len(closed.notes) == 5
+    exported_texts = [note.text for note in closed.notes]
+    assert 'Cache compute() so repeated calls stay fast across wraps' in exported_texts
+    assert 'Second note on line 13' in exported_texts
 
 
 def test_note_input_clips_long_prefix_so_cursor_and_text_stay_visible(tmp_path: Path) -> None:

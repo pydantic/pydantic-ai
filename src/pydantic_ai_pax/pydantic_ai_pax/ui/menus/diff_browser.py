@@ -254,6 +254,7 @@ class DiffBrowser:
         self.editing_anchor: NoteAnchor | None = None
         self.editing_context: tuple[str, ...] = ()
         self.notes: dict[NoteAnchor, ReviewNote] = {}
+        self._next_outdated_id = 0
         self.notice = self._omitted_notice()
 
         self.selected_path: str | None = None
@@ -428,8 +429,14 @@ class DiffBrowser:
             if matched is not None and matched not in updated:
                 updated[matched] = ReviewNote(anchor=matched, text=note.text, context=note.context)
             else:
+                self._next_outdated_id += 1
                 outdated = NoteAnchor(
-                    path=anchor.path, side=anchor.side, line=anchor.line, baseline=anchor.baseline, outdated=True
+                    path=anchor.path,
+                    side=anchor.side,
+                    line=anchor.line,
+                    baseline=anchor.baseline,
+                    outdated=True,
+                    outdated_id=self._next_outdated_id,
                 )
                 updated[outdated] = ReviewNote(anchor=outdated, text=note.text, context=note.context)
         self.notes = updated

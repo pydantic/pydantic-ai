@@ -116,6 +116,8 @@ class NoteAnchor:
     """Diff baseline identifying which left-hand tree an `old` or `hunk` note belongs to."""
     outdated: bool = False
     """True when the diff around this note changed on reload so it no longer attaches to a live line."""
+    outdated_id: int = 0
+    """Non-zero sequence number distinguishing multiple outdated notes that originated at the same location."""
 
     @property
     def label(self) -> str:
@@ -257,6 +259,7 @@ def sort_notes(notes: Iterable[ReviewNote]) -> tuple[ReviewNote, ...]:
                 note.anchor.line,
                 note.anchor.side,
                 note.anchor.baseline,
+                note.anchor.outdated_id,
             ),
         )
     )

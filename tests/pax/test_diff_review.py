@@ -271,8 +271,8 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     await git_diff.run_git(repo, 'status', isolated=True)
     plain_cmd, plain_env, plain_stdin = captured[0]
     iso_cmd, iso_env, iso_stdin = captured[1]
-    assert 'core.fsmonitor=false' not in plain_cmd and plain_stdin is None
-    assert f'core.hooksPath={os.devnull}' not in plain_cmd
+    assert 'core.fsmonitor=false' in plain_cmd and 'log.showSignature=false' in plain_cmd
+    assert f'core.hooksPath={os.devnull}' in plain_cmd and plain_stdin is None
     assert plain_env['OPENAI_API_KEY'] == 'sk-test-secret'
     assert 'core.fsmonitor=false' in iso_cmd and iso_stdin == subprocess.DEVNULL
     assert f'core.hooksPath={os.devnull}' in iso_cmd
