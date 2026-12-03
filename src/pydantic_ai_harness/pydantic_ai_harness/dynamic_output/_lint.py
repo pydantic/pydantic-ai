@@ -99,7 +99,7 @@ def _check_warnings(schema: Mapping[str, object]) -> list[str]:
     return warnings
 
 
-def lint_json_schema(schema: object) -> SchemaLintResult:
+def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
     """Validate `schema` against JSON Schema rules and `DynamicOutput` structural requirements.
 
     Blocking errors:
@@ -119,11 +119,6 @@ def lint_json_schema(schema: object) -> SchemaLintResult:
         from jsonschema.validators import validator_for
     except ImportError as exc:
         raise ImportError(_INSTALL_HINT) from exc
-
-    if not is_mapping(schema):
-        return SchemaLintResult(errors=('Schema must be a JSON object.',))
-    if not all(isinstance(key, str) for key in schema):
-        return SchemaLintResult(errors=('Schema must be a JSON object with string keys.',))
 
     try:
         plain: object = json.loads(json.dumps(dict(schema), allow_nan=False))

@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib.util
 from collections.abc import Sequence
 from contextvars import ContextVar
-from dataclasses import KW_ONLY, dataclass, replace
+from copy import copy
+from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -15,6 +16,7 @@ from pydantic_core import core_schema
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.output import OutputContext, ToolOutput
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
@@ -23,8 +25,17 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.dynamic_output._codegen import OutputModelError
-from pydantic_ai_harness.dynamic_output._store import AuthoredOutputModel, OutputModelRecord, OutputModelStore
+from pydantic_ai_harness.dynamic_output._store import (
+    AuthoredOutputModel,
+    OutputModelRecord,
+    OutputModelStore,
+    load_model_from_source,
+    load_record,
+    module_path,
+)
 from pydantic_ai_harness.dynamic_output._toolset import (
+    DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY,
+    DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY,
     DYNAMIC_OUTPUT_TOOL_METADATA_KEY,
     DynamicOutputOperations,
     DynamicOutputToolset,
@@ -150,7 +161,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     `deactivate_output_schema`. Authoring lints the JSON Schema, compiles it with
     `datamodel-code-generator` (`untrusted_input=True`) into a plain Pydantic v2 module
     (`<name>.v<version>.py`) indexed by `manifest.json`, verifies the generated AST before
-    execution, returns the generated Python source, and activates the model immediately.
+    execution, returns the generated Python source, and activates the model immediately
+    for this run (isolated per run via `for_run`, while persisting as active for future runs).
 
     To end the same run with the newly authored model, attach `DynamicOutput.placeholder_output_type()`
     (a `ToolOutput[BaseModel]` slot) to the agent's `output_type`:
@@ -160,6 +172,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
 
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import LocalWorkspace
+
     from pydantic_ai_harness import DynamicOutput
 
     dynamic_output = DynamicOutput(directory=Path('.output_models'))
@@ -171,8 +184,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     ```
 
     Only the placeholder slot is touched by `DynamicOutput`; any other output types on the agent
-    are left unchanged. While no authored model is active, `prepare_output_tools` hides the
-    placeholder slot so it cannot be submitted prematurely. Once active, the placeholder tool is
+    are left unchanged. While no authored model is active for the run, `prepare_output_tools` hides
+    the placeholder slot so it cannot be submitted prematurely. Once active, the placeholder tool is
     rewritten to the active model's schema (`by_alias=False`) and `wrap_output_validate` binds
     the active authored `BaseModel` for core's placeholder validator before calling `handler`, so
     validation runs inside the recoverable validation stage and every other capability's
@@ -201,6 +214,15 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     id: str | None = 'dynamic_output'
     """Stable identity for durable execution and duplicate-capability checks."""
 
+    _toolset: DynamicOutputToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """Shared toolset leaf so durable execution sees one registered toolset across per-run clones."""
+
+    _run_record: OutputModelRecord | None = field(default=None, init=False, repr=False, compare=False)
+    """Active output model pinned to this run so concurrent runs over `directory` stay isolated."""
+
+    _run_initialized: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run has captured its starting active record from `manifest.json`."""
+
     @staticmethod
     def placeholder_output_type(*, name: str | None = None) -> ToolOutput[BaseModel]:
         """Return a `ToolOutput[BaseModel]` slot rewritten by `DynamicOutput` once an output schema is active.
@@ -221,6 +243,14 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> DynamicOutput[AgentDepsT]:
+        """Return a per-run clone so active-schema changes in one run cannot affect concurrent runs."""
+        self.get_toolset()
+        clone = copy(self)
+        clone._run_record = None
+        clone._run_initialized = False
+        return clone
+
     @property
     def store(self) -> OutputModelStore:
         """The disk-backed store. Its `active_output_type()` imports modules without checking workspace authority."""
@@ -234,7 +264,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if record is None:
             return None
         await self._check_module_path(ws, record.module_file)
-        return await anyio.to_thread.run_sync(self.store.load_record, record, abandon_on_cancel=True)
+        return await anyio.to_thread.run_sync(load_record, self.store, record, abandon_on_cancel=True)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Check optional dependencies and workspace trust boundary before the run starts."""
@@ -254,6 +284,33 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             _ensure_dependencies()
             await self._check_workspace(ctx.workspace)
         return args
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        """Update this run's pinned active model from authoring/deactivation tool metadata."""
+        if not tool_def.metadata or not tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY):
+            return result
+        raw_result: object = result
+        if not isinstance(raw_result, ToolReturn) or not is_str_keyed_dict(raw_result.metadata):
+            return result
+        if (raw_record := raw_result.metadata.get(DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY)) is not None:
+            self._run_record = OutputModelRecord.model_validate(raw_record)
+            self._run_initialized = True
+        elif (
+            isinstance((slug := raw_result.metadata.get(DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY)), str)
+            and self._run_record is not None
+            and self._run_record.name == slug
+        ):
+            self._run_record = None
+            self._run_initialized = True
+        return result
 
     async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str) -> None:
         for path in dict.fromkeys((written, await workspace.realpath(written))):
@@ -290,15 +347,16 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Toolset providing the schema-authoring tools over this capability's store."""
-        return DynamicOutputToolset[AgentDepsT](
-            self.store,
-            id=self.id,
-            operations=DynamicOutputOperations(
-                author=self._author,
-                list_all=self._list_all,
-                deactivate=self._deactivate,
-            ),
-        )
+        if self._toolset is None:
+            self._toolset = DynamicOutputToolset[AgentDepsT](
+                id=self.id,
+                operations=DynamicOutputOperations(
+                    author=self._author,
+                    list_all=self._list_all,
+                    deactivate=self._deactivate,
+                ),
+            )
+        return self._toolset
 
     async def prepare_output_tools(
         self,
@@ -309,7 +367,10 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if not any(_is_placeholder_tool(td) for td in tool_defs):
             return tool_defs
         await self._check_workspace(ctx.workspace)
-        record = await self._active_record()
+        if not self._run_initialized:
+            self._run_record = await self._active_record()
+            self._run_initialized = True
+        record = self._run_record
         if record is None:
             return [td for td in tool_defs if not _is_placeholder_tool(td)]
         await self._check_module_path(ctx.workspace, record.module_file)
@@ -350,7 +411,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         await self._check_workspace(ctx.workspace)
         await self._check_module_path(ctx.workspace, target[0])
         snapshot = await self._read_module_source(target[0])
-        model_cls = self.store.load_model_from_source(
+        model_cls = load_model_from_source(
             resolved_path=snapshot.resolved_path,
             source=snapshot.source,
             class_name=target[1],
@@ -368,7 +429,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
 
     @durable_operation('absolute_module_path')
     async def _absolute_module_path(self, module_file: str) -> str:
-        path = self.store.module_path(module_file)
+        path = module_path(Path(self.directory), module_file)
         return str(await anyio.to_thread.run_sync(path.absolute))
 
     @durable_operation('author')
@@ -391,12 +452,12 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return await anyio.to_thread.run_sync(self._snapshot_module_source, module_file, abandon_on_cancel=True)
 
     def _snapshot_module_source(self, module_file: str) -> _ModuleSourceSnapshot:
-        path = self.store.module_path(module_file)
+        path = module_path(Path(self.directory), module_file)
         try:
             resolved = path.resolve()
             stat = resolved.stat()
             source = resolved.read_text(encoding='utf-8')
-        except OSError as exc:  # pragma: no cover
+        except (OSError, UnicodeDecodeError) as exc:  # pragma: no cover
             raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
         return _ModuleSourceSnapshot(
             resolved_path=str(resolved),
@@ -414,7 +475,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return await anyio.to_thread.run_sync(self._read_output_schema, record, abandon_on_cancel=True)
 
     def _read_output_schema(self, record: OutputModelRecord) -> _ActiveOutputToolSpec:
-        model_cls = self.store.load_record(record)
+        model_cls = load_record(self.store, record)
         schema: dict[str, object] = dict(model_cls.model_json_schema(by_alias=False))
         raw_description = schema.pop('description', None)
         description = raw_description.strip() if isinstance(raw_description, str) and raw_description.strip() else None

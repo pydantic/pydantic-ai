@@ -36,7 +36,7 @@ from pydantic_ai_harness.dynamic_output._codegen import (
 )
 from pydantic_ai_harness.dynamic_output._lint import lint_json_schema
 
-OutputModelStatus = Literal['draft', 'active', 'inactive']
+OutputModelStatus = Literal['active', 'inactive']
 """Lifecycle status of an authored output model version in `manifest.json`."""
 
 _DIRECTORY_LOCKS: dict[Path, threading.Lock] = {}
@@ -142,6 +142,121 @@ def _load_model_from_bytes(
     return model_cls
 
 
+def module_path(directory: Path, module_file: str) -> Path:
+    """Resolve `module_file` directly under `directory`, rejecting path traversal and non-`.py` names."""
+    path = directory / module_file
+    if path.parent != directory or path.suffix != '.py':
+        raise OutputModelError(f'Module file {module_file!r} is not a `.py` file in the directory.')
+    return path
+
+
+def load_model_from_source(
+    *,
+    resolved_path: str,
+    source: str,
+    class_name: str,
+    stamp: tuple[int, int],
+) -> type[BaseModel]:
+    """Compile and cache `class_name` from already-read module `source` with no filesystem I/O."""
+    resolved = Path(resolved_path)
+    cache_key = (resolved, class_name)
+    with _MODEL_CACHE_GUARD:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+
+    model_cls = _load_model_from_bytes(
+        source.encode('utf-8'),
+        file=resolved,
+        class_name=class_name,
+        keep=True,
+        resolved_str=resolved_path,
+    )
+    with _MODEL_CACHE_GUARD:
+        _MODEL_CACHE[cache_key] = (stamp, model_cls)
+    return model_cls
+
+
+def load_model_type(directory: Path, module_file: str, class_name: str) -> type[BaseModel]:
+    """Load `class_name` from `module_file` under `directory`, caching by `(resolved_path, mtime_ns, size)`."""
+    path = module_path(directory, module_file)
+    try:
+        resolved = path.resolve()
+        stat = resolved.stat()
+        source = resolved.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
+
+    return load_model_from_source(
+        resolved_path=str(resolved),
+        source=source,
+        class_name=class_name,
+        stamp=(stat.st_mtime_ns, stat.st_size),
+    )
+
+
+def _load_manifest(directory: Path, *, for_update: bool = False) -> _Manifest:
+    """Read `manifest.json`; unreadable manifests read as empty, or raise `UserError` when `for_update=True`."""
+    path = directory / 'manifest.json'
+    if not path.exists():
+        return _Manifest()
+    try:
+        return _Manifest.model_validate_json(path.read_text(encoding='utf-8'))
+    except (OSError, ValidationError, ValueError) as exc:
+        if for_update:
+            raise UserError(
+                f'The dynamic output manifest {str(path)!r} cannot be read ({type(exc).__name__}), '
+                'so it was left unchanged. Repair or remove it before updating output schemas.'
+            ) from exc
+        return _Manifest()
+
+
+def _save_manifest(directory: Path, manifest: _Manifest) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix='manifest.', suffix='.json.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
+            tmp.write(manifest.model_dump_json(indent=2))
+        os.replace(tmp_name, directory / 'manifest.json')
+    except BaseException:
+        os.unlink(tmp_name)
+        raise
+
+
+def _record_load_error(directory: Path, loaded: OutputModelRecord, digest: str | None, error: str | None) -> None:
+    with _directory_lock(directory):
+        manifest = _load_manifest(directory)
+        # Loop falls through without saving only if another thread replaced the entry mid-load.
+        for index, record in enumerate(manifest.models):  # pragma: no branch
+            if record == loaded and _source_digest(directory, record) == digest:
+                manifest.models[index] = record.model_copy(
+                    update={'last_error': error, 'updated_at': datetime.now(UTC)}
+                )
+                _save_manifest(directory, manifest)
+                return
+
+
+def load_record(store: OutputModelStore, record: OutputModelRecord) -> type[BaseModel]:
+    """Load `record` from `store`, recording or clearing `last_error` in `manifest.json`."""
+    digest = _source_digest(store.directory, record)
+    try:
+        model_cls = load_model_type(store.directory, record.module_file, record.class_name)
+    except OutputModelError as exc:
+        if record.last_error != str(exc):
+            _record_load_error(store.directory, record, digest, str(exc))
+        raise
+    if record.last_error is not None:
+        _record_load_error(store.directory, record, digest, None)
+    return model_cls
+
+
+def _source_digest(directory: Path, record: OutputModelRecord) -> str | None:
+    try:
+        return hashlib.sha256(module_path(directory, record.module_file).read_bytes()).hexdigest()
+    except (OutputModelError, OSError):
+        return None
+
+
 class OutputModelRecord(BaseModel):
     """Manifest entry for one persisted version of an authored output model."""
 
@@ -173,51 +288,12 @@ class OutputModelStore:
 
     directory: Path
 
-    @property
-    def _manifest_path(self) -> Path:
-        return self.directory / 'manifest.json'
-
-    def module_path(self, module_file: str) -> Path:
-        """Resolve `module_file` directly under `directory`, rejecting path traversal and non-`.py` names."""
-        path = self.directory / module_file
-        if path.parent != self.directory or path.suffix != '.py':
-            raise OutputModelError(f'Module file {module_file!r} is not a `.py` file in the directory.')
-        return path
-
-    def _load_manifest(self, *, for_update: bool = False) -> _Manifest:
-        """Read `manifest.json`; unreadable manifests read as empty, or raise `UserError` when `for_update=True`."""
-        path = self._manifest_path
-        if not path.exists():
-            return _Manifest()
-        try:
-            return _Manifest.model_validate_json(path.read_text(encoding='utf-8'))
-        except (OSError, ValidationError, ValueError) as exc:
-            if for_update:
-                raise UserError(
-                    f'The dynamic output manifest {str(path)!r} cannot be read ({type(exc).__name__}), '
-                    'so it was left unchanged. Repair or remove it before updating output schemas.'
-                ) from exc
-            return _Manifest()
-
-    def _save_manifest(self, manifest: _Manifest) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=self.directory, prefix='manifest.', suffix='.json.tmp')
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
-                tmp.write(manifest.model_dump_json(indent=2))
-            os.replace(tmp_name, self._manifest_path)
-        except BaseException:
-            os.unlink(tmp_name)
-            raise
-
     def author(
         self,
         name: str,
         json_schema: Mapping[str, object],
-        *,
-        activate: bool = True,
     ) -> AuthoredOutputModel:
-        """Lint, compile, validate, and persist a new version of `name`.
+        """Lint, compile, validate, persist, and activate a new version of `name`.
 
         Raises `ValueError` for an invalid name, `OutputModelError` for blocking lint,
         code-generation, or load errors, and `UserError` if `manifest.json` cannot be read.
@@ -229,7 +305,7 @@ class OutputModelStore:
             raise OutputModelError('; '.join(lint.errors))
 
         source = generate_pydantic_model(json_schema, class_name=desired_class)
-        self._load_manifest(for_update=True)
+        _load_manifest(self.directory, for_update=True)
         self.directory.mkdir(parents=True, exist_ok=True)
 
         staging = Path(tempfile.mkdtemp(dir=self.directory, prefix='.candidate-'))
@@ -242,64 +318,34 @@ class OutputModelStore:
             actual_class_name = root_cls.__name__
 
             with _directory_lock(self.directory):
-                manifest = self._load_manifest(for_update=True)
+                manifest = _load_manifest(self.directory, for_update=True)
                 version = max((r.version for r in manifest.models if r.name == slug), default=0) + 1
                 module_file = f'{slug}.v{version}.py'
                 target = self.directory / module_file
                 now = datetime.now(UTC)
-                if activate:
-                    for existing in manifest.models:
-                        if existing.status == 'active':
-                            existing.status = 'inactive'
-                            existing.updated_at = now
+                for existing in manifest.models:
+                    if existing.status == 'active':
+                        existing.status = 'inactive'
+                        existing.updated_at = now
                 record = OutputModelRecord(
                     name=slug,
                     version=version,
                     module_file=module_file,
                     class_name=actual_class_name,
-                    status='active' if activate else 'draft',
+                    status='active',
                     created_at=now,
                     updated_at=now,
                 )
                 manifest.models.append(record)
                 os.replace(candidate, target)
                 try:
-                    self._save_manifest(manifest)
+                    _save_manifest(self.directory, manifest)
                 except BaseException:
                     target.unlink(missing_ok=True)
                     raise
                 return AuthoredOutputModel(record=record, source=source, warnings=list(lint.warnings))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-
-    def activate(self, name: str, *, version: int | None = None) -> OutputModelRecord:
-        """Activate a persisted version of `name` (latest version when `version` is `None`)."""
-        slug, _ = normalize_schema_name(name)
-        manifest = self._load_manifest(for_update=True)
-        target_record = self._find_record(manifest, slug, version)
-        if target_record is None:
-            suffix = f' v{version}' if version is not None else ''
-            raise OutputModelError(f'No output schema {slug!r}{suffix} found in store.')
-
-        # Validate that the file loads cleanly outside the directory lock before flipping active status.
-        self.load_model_type(target_record.module_file, target_record.class_name)
-
-        with _directory_lock(self.directory):
-            manifest = self._load_manifest(for_update=True)
-            locked_target = self._find_record(manifest, slug, target_record.version)
-            # Only reachable if another thread removes the entry between validation and acquiring the lock.
-            if locked_target is None:  # pragma: no cover
-                raise OutputModelError(f'Output schema {slug!r} v{target_record.version} was removed.')
-            now = datetime.now(UTC)
-            for existing in manifest.models:
-                if existing.status == 'active' and existing is not locked_target:
-                    existing.status = 'inactive'
-                    existing.updated_at = now
-            locked_target.status = 'active'
-            locked_target.last_error = None
-            locked_target.updated_at = now
-            self._save_manifest(manifest)
-            return locked_target
 
     def deactivate(self, name: str | None = None) -> bool:
         """Mark the active output schema (or the named active schema) as `'inactive'`.
@@ -313,7 +359,7 @@ class OutputModelStore:
             except ValueError:
                 return False
         with _directory_lock(self.directory):
-            manifest = self._load_manifest(for_update=True)
+            manifest = _load_manifest(self.directory, for_update=True)
             now = datetime.now(UTC)
             deactivated = False
             for record in manifest.models:
@@ -322,82 +368,17 @@ class OutputModelStore:
                     record.updated_at = now
                     deactivated = True
             if deactivated:
-                self._save_manifest(manifest)
+                _save_manifest(self.directory, manifest)
             return deactivated
 
     def list_all(self) -> list[OutputModelRecord]:
         """Return every manifest entry in insertion order."""
-        return self._load_manifest().models
+        return _load_manifest(self.directory).models
 
     def active_record(self) -> OutputModelRecord | None:
         """Return the currently active manifest entry, or `None` when none is active."""
-        active = [record for record in self._load_manifest().models if record.status == 'active']
+        active = [record for record in _load_manifest(self.directory).models if record.status == 'active']
         return active[-1] if active else None
-
-    def load_model_from_source(
-        self,
-        *,
-        resolved_path: str,
-        source: str,
-        class_name: str,
-        stamp: tuple[int, int],
-    ) -> type[BaseModel]:
-        """Compile and cache `class_name` from already-read module `source` with no filesystem I/O."""
-        resolved = Path(resolved_path)
-        cache_key = (resolved, class_name)
-        with _MODEL_CACHE_GUARD:
-            cached = _MODEL_CACHE.get(cache_key)
-            if cached is not None and cached[0] == stamp:
-                return cached[1]
-
-        model_cls = _load_model_from_bytes(
-            source.encode('utf-8'),
-            file=resolved,
-            class_name=class_name,
-            keep=True,
-            resolved_str=resolved_path,
-        )
-        with _MODEL_CACHE_GUARD:
-            _MODEL_CACHE[cache_key] = (stamp, model_cls)
-        return model_cls
-
-    def load_model_type(self, module_file: str, class_name: str) -> type[BaseModel]:
-        """Load `class_name` from `module_file`, caching by `(resolved_path, mtime_ns, size)`.
-
-        Runs the module code in this process without checking workspace authority; call only on a
-        directory whose contents you trust.
-        """
-        path = self.module_path(module_file)
-        try:
-            resolved = path.resolve()
-            stat = resolved.stat()
-            source = resolved.read_text(encoding='utf-8')
-        except OSError as exc:
-            raise OutputModelError(f'Output model file {str(path)!r} could not be read: {exc}') from exc
-
-        return self.load_model_from_source(
-            resolved_path=str(resolved),
-            source=source,
-            class_name=class_name,
-            stamp=(stat.st_mtime_ns, stat.st_size),
-        )
-
-    def load_record(self, record: OutputModelRecord) -> type[BaseModel]:
-        """Load the model for `record`, recording or clearing `last_error` in `manifest.json`.
-
-        Runs the module code in this process without checking workspace authority; call only after
-        checking authority on `directory` and `record.module_file`.
-        """
-        digest = self._source_digest(record)
-        try:
-            model_cls = self.load_model_type(record.module_file, record.class_name)
-        except OutputModelError as exc:
-            if record.last_error != str(exc):
-                self._record_load_error(record, digest, str(exc))
-            raise
-        if record.last_error is not None:
-            self._record_load_error(record, digest, None)
-        return model_cls
 
     def active_output_type(self) -> type[BaseModel] | None:
         """Load and return the currently active `type[BaseModel]`, or `None` if none is active.
@@ -410,29 +391,4 @@ class OutputModelStore:
         `DynamicOutput.active_output_type(workspace)` when checking a workspace trust boundary.
         """
         record = self.active_record()
-        return self.load_record(record) if record is not None else None
-
-    @staticmethod
-    def _find_record(manifest: _Manifest, slug: str, version: int | None) -> OutputModelRecord | None:
-        matches = [r for r in manifest.models if r.name == slug and (version is None or r.version == version)]
-        if not matches:
-            return None
-        return max(matches, key=lambda r: r.version)
-
-    def _source_digest(self, record: OutputModelRecord) -> str | None:
-        try:
-            return hashlib.sha256(self.module_path(record.module_file).read_bytes()).hexdigest()
-        except (OutputModelError, OSError):
-            return None
-
-    def _record_load_error(self, loaded: OutputModelRecord, digest: str | None, error: str | None) -> None:
-        with _directory_lock(self.directory):
-            manifest = self._load_manifest()
-            # Loop falls through without saving only if another thread replaced the entry mid-load.
-            for index, record in enumerate(manifest.models):  # pragma: no branch
-                if record == loaded and self._source_digest(record) == digest:
-                    manifest.models[index] = record.model_copy(
-                        update={'last_error': error, 'updated_at': datetime.now(UTC)}
-                    )
-                    self._save_manifest(manifest)
-                    return
+        return load_record(self, record) if record is not None else None

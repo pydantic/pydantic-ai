@@ -1,21 +1,26 @@
-"""Dynamic output toolset: tools for the model to author, list, and deactivate output schemas."""
+"""Dynamic output toolset: internal tools for the model to author, list, and deactivate output schemas."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-import anyio.to_thread
-
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
-from pydantic_ai_harness.dynamic_output._codegen import OutputModelError
-from pydantic_ai_harness.dynamic_output._store import AuthoredOutputModel, OutputModelRecord, OutputModelStore
+from pydantic_ai_harness.dynamic_output._codegen import OutputModelError, normalize_schema_name
+from pydantic_ai_harness.dynamic_output._store import AuthoredOutputModel, OutputModelRecord
 
 DYNAMIC_OUTPUT_TOOL_METADATA_KEY = 'dynamic_output_tool'
 """Marks this toolset's tools, under whatever name a wrapper gives them, for `DynamicOutput` to check."""
+
+DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY = 'dynamic_output_authored_record'
+"""Metadata key carrying the authored `OutputModelRecord` back to `DynamicOutput.after_tool_execute`."""
+
+DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY = 'dynamic_output_deactivated_name'
+"""Metadata key carrying the normalized schema name deactivated by `deactivate_output_schema`."""
 
 
 @dataclass(frozen=True)
@@ -28,21 +33,15 @@ class DynamicOutputOperations:
 
 
 class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
-    """Exposes `author_output_schema`, `list_output_schemas`, and `deactivate_output_schema`.
-
-    `DynamicOutput` passes `operations` so each store read and write runs as a durable operation
-    recorded once under durable execution instead of repeating on replay.
-    """
+    """Exposes `author_output_schema`, `list_output_schemas`, and `deactivate_output_schema`."""
 
     def __init__(
         self,
-        store: OutputModelStore,
         *,
         id: str | None = None,
-        operations: DynamicOutputOperations | None = None,
+        operations: DynamicOutputOperations,
     ) -> None:
         super().__init__(id=id)
-        self._store = store
         self._operations = operations
         self.add_function(
             self.author_output_schema,
@@ -60,11 +59,11 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
         )
 
-    async def author_output_schema(self, name: str, json_schema: dict[str, object]) -> str:
+    async def author_output_schema(self, name: str, json_schema: dict[str, object]) -> ToolReturn[str]:
         """Author or evolve a structured output schema from JSON Schema.
 
         The draft schema is lint-checked, compiled into a Pydantic v2 model, validated,
-        persisted as `<name>.v<version>.py`, and activated immediately as the run's output type.
+        persisted as `<name>.v<version>.py`, and activated immediately for this run.
         Reusing a name creates a new version (`v2`, `v3`, ...) without overwriting earlier versions.
 
         Args:
@@ -72,11 +71,8 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             json_schema: JSON Schema object (`"type": "object"`) describing the desired output shape.
         """
         try:
-            if self._operations is not None:
-                authored = raise_retry(await self._operations.author(name, json_schema))
-            else:
-                authored = await anyio.to_thread.run_sync(self._store.author, name, json_schema, abandon_on_cancel=True)
-        except (ValueError, OutputModelError) as exc:
+            authored = raise_retry(await self._operations.author(name, json_schema))
+        except (ValueError, OutputModelError) as exc:  # pragma: no cover
             raise ModelRetry(str(exc)) from exc
 
         record = authored.record
@@ -89,14 +85,14 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             warning_lines = '\n'.join(f'- {warning}' for warning in authored.warnings)
             sections.append(f'Warnings:\n{warning_lines}')
         sections.append(f'Generated Pydantic model:\n```python\n{authored.source.rstrip()}\n```')
-        return '\n\n'.join(sections)
+        return ToolReturn(
+            return_value='\n\n'.join(sections),
+            metadata={DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY: record.model_dump(mode='json')},
+        )
 
     async def list_output_schemas(self) -> str:
         """List all authored output schema versions, with their status, class name, and any error."""
-        if self._operations is not None:
-            records = await self._operations.list_all()
-        else:
-            records = await anyio.to_thread.run_sync(self._store.list_all, abandon_on_cancel=True)
+        records = await self._operations.list_all()
         if not records:
             return 'No output schemas authored yet.'
         lines: list[str] = []
@@ -107,16 +103,26 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             )
         return '\n'.join(lines)
 
-    async def deactivate_output_schema(self, name: str) -> str:
+    async def deactivate_output_schema(self, name: str) -> ToolReturn[str] | str:
         """Deactivate the active output schema matching `name`.
 
         Args:
             name: Name of the active output schema to deactivate.
         """
-        if self._operations is not None:
-            deactivated = await self._operations.deactivate(name)
-        else:
-            deactivated = await anyio.to_thread.run_sync(self._store.deactivate, name, abandon_on_cancel=True)
+        deactivated = await self._operations.deactivate(name)
+        slug: str | None = None
+        try:
+            slug, _ = normalize_schema_name(name)
+        except ValueError:
+            pass
         if deactivated:
-            return f'Output schema {name!r} deactivated; no authored output schema is currently active.'
+            return ToolReturn(
+                return_value=f'Output schema {name!r} deactivated; no authored output schema is currently active.',
+                metadata={DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY: slug},
+            )
+        if slug is not None:
+            return ToolReturn(
+                return_value=f'No active output schema named {name!r}.',
+                metadata={DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY: slug},
+            )
         return f'No active output schema named {name!r}.'

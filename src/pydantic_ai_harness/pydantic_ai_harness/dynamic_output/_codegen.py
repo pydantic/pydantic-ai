@@ -7,6 +7,7 @@ import json
 import keyword
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 _NAME_RE = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,63}')
 
@@ -18,7 +19,6 @@ _ALLOWED_IMPORT_MODULES = frozenset(
         'decimal',
         'enum',
         'ipaddress',
-        'pathlib',
         'pydantic',
         'pydantic.networks',
         'pydantic.types',
@@ -28,6 +28,29 @@ _ALLOWED_IMPORT_MODULES = frozenset(
     }
 )
 """Pure typing/data modules permitted in `datamodel-code-generator` output."""
+
+_DISALLOWED_IMPORT_SYMBOLS = frozenset({'ImportString'})
+"""Symbols inside allowed modules that can perform dynamic module imports."""
+
+_SAFE_BUILTIN_NAMES = frozenset(
+    {
+        'None',
+        'True',
+        'False',
+        'bool',
+        'bytes',
+        'dict',
+        'float',
+        'frozenset',
+        'int',
+        'list',
+        'object',
+        'set',
+        'str',
+        'tuple',
+    }
+)
+"""Safe builtin names permitted as bare `ast.Name` loads in generated Pydantic modules."""
 
 _ALLOWED_CALL_NAMES = frozenset(
     {
@@ -84,6 +107,12 @@ class OutputModelError(Exception):
     """Raised when an authored output schema fails linting, code generation, or loading."""
 
 
+@dataclass(frozen=True)
+class _AstScope:
+    allowed_names: frozenset[str]
+    local_classes: frozenset[str]
+
+
 def _is_word_boundary(name: str, index: int) -> bool:
     prev = name[index - 1]
     if prev.islower() or prev.isdigit():
@@ -124,53 +153,119 @@ def normalize_schema_name(name: str) -> tuple[str, str]:
     return slug, class_name
 
 
-def _check_import(stmt: ast.Import | ast.ImportFrom) -> None:
-    if isinstance(stmt, ast.Import):
-        for alias in stmt.names:
-            if alias.name not in _ALLOWED_IMPORT_MODULES:
-                raise OutputModelError(f'Generated module imports disallowed module {alias.name!r}.')
-        return
-    if stmt.level != 0 or stmt.module not in _ALLOWED_IMPORT_MODULES:
-        raise OutputModelError(f'Generated module imports from disallowed module {stmt.module!r}.')
-    for alias in stmt.names:
-        if alias.name == '*' or (alias.name.startswith('__') and stmt.module != '__future__'):
-            raise OutputModelError(f'Generated module imports disallowed symbol {alias.name!r}.')
-
-
 def _is_dunder(name: str) -> bool:
     return name.startswith('__') and name.endswith('__')
 
 
-def _check_call(node: ast.Call, local_classes: frozenset[str]) -> None:
-    allowed = _ALLOWED_CALL_NAMES | local_classes
+def _check_import(stmt: ast.Import | ast.ImportFrom) -> set[str]:
+    bound: set[str] = set()
+    if isinstance(stmt, ast.Import):
+        for alias in stmt.names:
+            if alias.name not in _ALLOWED_IMPORT_MODULES:
+                raise OutputModelError(f'Generated module imports disallowed module {alias.name!r}.')
+            bound.add(alias.asname or alias.name.split('.')[0])
+        return bound
+    if stmt.level != 0 or stmt.module not in _ALLOWED_IMPORT_MODULES:
+        raise OutputModelError(f'Generated module imports from disallowed module {stmt.module!r}.')
+    for alias in stmt.names:
+        if (
+            alias.name == '*'
+            or alias.name in _DISALLOWED_IMPORT_SYMBOLS
+            or (alias.name.startswith('__') and stmt.module != '__future__')
+        ):
+            raise OutputModelError(f'Generated module imports disallowed symbol {alias.name!r}.')
+        bound.add(alias.asname or alias.name)
+    return bound
+
+
+def _collect_top_level_targets(stmt: ast.stmt) -> set[str]:
+    if isinstance(stmt, ast.ClassDef):
+        return {stmt.name}
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return {stmt.target.id}
+    if isinstance(stmt, ast.Assign):
+        return {target.id for target in stmt.targets if isinstance(target, ast.Name)}
+    return set()
+
+
+def _collect_scope(tree: ast.Module) -> _AstScope:
+    local_classes = frozenset(stmt.name for stmt in tree.body if isinstance(stmt, ast.ClassDef))
+    allowed = set(_SAFE_BUILTIN_NAMES)
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            allowed.update(_check_import(stmt))
+        else:
+            allowed.update(_collect_top_level_targets(stmt))
+    return _AstScope(allowed_names=frozenset(allowed), local_classes=local_classes)
+
+
+def _is_named_type(expr: ast.expr, target_name: str) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id == target_name
+    return isinstance(expr, ast.Attribute) and expr.attr == target_name
+
+
+def _check_string_annotation(text: str, scope: _AstScope, *, allow_str_annotation: bool) -> None:
+    if not allow_str_annotation:
+        raise OutputModelError('Generated module contains nested string annotation.')
+    try:
+        parsed = ast.parse(text, mode='eval')
+    except SyntaxError as exc:
+        raise OutputModelError(f'Generated module contains invalid string annotation: {exc}') from exc
+    _check_expr(parsed.body, scope, in_annotation=True, allow_str_annotation=False)
+
+
+def _check_call(node: ast.Call, scope: _AstScope) -> None:
+    allowed = _ALLOWED_CALL_NAMES | scope.local_classes
     func = node.func
     if isinstance(func, ast.Name):
-        if func.id not in allowed:
+        if func.id not in allowed or func.id not in scope.allowed_names:
             raise OutputModelError(f'Generated module calls disallowed symbol {func.id!r}.')
     elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.attr in allowed:
-        if _is_dunder(func.value.id):
-            raise OutputModelError(f'Generated module references disallowed name {func.value.id!r}.')
+        _check_expr(func.value, scope)
     else:
         raise OutputModelError('Generated module contains a disallowed call expression.')
     for arg in node.args:
-        _check_expr(arg, local_classes)
+        _check_expr(arg, scope)
     for kw in node.keywords:
         if kw.arg is None or _is_dunder(kw.arg):
             raise OutputModelError('Generated module contains disallowed call keyword arguments.')
-        _check_expr(kw.value, local_classes)
+        _check_expr(kw.value, scope)
 
 
-def _check_dict(node: ast.Dict, local_classes: frozenset[str]) -> None:
+def _check_dict(node: ast.Dict, scope: _AstScope, *, values_in_annotation: bool = False) -> None:
     for key, value in zip(node.keys, node.values, strict=True):
         if key is None:
             raise OutputModelError('Generated module contains disallowed dict unpacking.')
-        _check_expr(key, local_classes)
-        _check_expr(value, local_classes)
+        _check_expr(key, scope)
+        _check_expr(value, scope, in_annotation=values_in_annotation)
+
+
+def _check_subscript(
+    node: ast.Subscript,
+    scope: _AstScope,
+    *,
+    in_annotation: bool,
+    allow_str_annotation: bool,
+) -> None:
+    _check_expr(node.value, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
+    if in_annotation and _is_named_type(node.value, 'Literal'):
+        _check_expr(node.slice, scope, in_annotation=False)
+        return
+    if (
+        in_annotation
+        and _is_named_type(node.value, 'Annotated')
+        and isinstance(node.slice, ast.Tuple)
+        and node.slice.elts
+    ):
+        _check_expr(node.slice.elts[0], scope, in_annotation=True, allow_str_annotation=allow_str_annotation)
+        for meta in node.slice.elts[1:]:
+            _check_expr(meta, scope, in_annotation=False)
+        return
+    _check_expr(node.slice, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
 
 
 def _expr_children(node: ast.expr) -> tuple[ast.expr, ...] | None:
-    if isinstance(node, ast.Subscript):
-        return (node.value, node.slice)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         return (node.left, node.right)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
@@ -180,67 +275,93 @@ def _expr_children(node: ast.expr) -> tuple[ast.expr, ...] | None:
     return None
 
 
-def _check_expr(node: ast.expr, local_classes: frozenset[str]) -> None:
+def _check_leaf_expr(
+    node: ast.Constant | ast.Name | ast.Attribute,
+    scope: _AstScope,
+    *,
+    in_annotation: bool,
+    allow_str_annotation: bool,
+) -> None:
     if isinstance(node, ast.Constant):
+        if in_annotation and isinstance(node.value, str):
+            _check_string_annotation(node.value, scope, allow_str_annotation=allow_str_annotation)
         return
     if isinstance(node, ast.Name):
-        if _is_dunder(node.id):
+        if _is_dunder(node.id) or node.id not in scope.allowed_names:
             raise OutputModelError(f'Generated module references disallowed name {node.id!r}.')
         return
-    if isinstance(node, ast.Attribute):
-        if _is_dunder(node.attr):
-            raise OutputModelError(f'Generated module accesses disallowed attribute {node.attr!r}.')
-        _check_expr(node.value, local_classes)
+    if _is_dunder(node.attr):
+        raise OutputModelError(f'Generated module accesses disallowed attribute {node.attr!r}.')
+    _check_expr(node.value, scope)
+
+
+def _check_expr(
+    node: ast.expr,
+    scope: _AstScope,
+    *,
+    in_annotation: bool = False,
+    allow_str_annotation: bool = True,
+) -> None:
+    if isinstance(node, (ast.Constant, ast.Name, ast.Attribute)):
+        _check_leaf_expr(node, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
+        return
+    if isinstance(node, ast.Subscript):
+        _check_subscript(node, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
         return
     if isinstance(node, ast.Call):
-        _check_call(node, local_classes)
+        _check_call(node, scope)
         return
     if isinstance(node, ast.Dict):
-        _check_dict(node, local_classes)
+        _check_dict(node, scope)
         return
     children = _expr_children(node)
     if children is None:
         raise OutputModelError(f'Generated module contains disallowed expression `{type(node).__name__}`.')
     for child in children:
-        _check_expr(child, local_classes)
+        _check_expr(child, scope, in_annotation=in_annotation, allow_str_annotation=allow_str_annotation)
 
 
-def _check_target_name(target: ast.expr, *, allow_annotations: bool = False) -> None:
+def _check_target_name(target: ast.expr, *, allow_annotations: bool = False) -> str:
     if not isinstance(target, ast.Name):
         raise OutputModelError('Generated module contains a disallowed assignment target.')
     if _is_dunder(target.id) and not (allow_annotations and target.id == '__annotations__'):
         raise OutputModelError('Generated module contains a disallowed assignment target.')
+    return target.id
 
 
 def _check_assignment(
     stmt: ast.Assign | ast.AnnAssign,
-    local_classes: frozenset[str],
+    scope: _AstScope,
     *,
     allow_annotations: bool = False,
 ) -> None:
     if isinstance(stmt, ast.AnnAssign):
         _check_target_name(stmt.target)
-        _check_expr(stmt.annotation, local_classes)
+        _check_expr(stmt.annotation, scope, in_annotation=True)
         if stmt.value is not None:
-            _check_expr(stmt.value, local_classes)
+            _check_expr(stmt.value, scope)
         return
-    for target in stmt.targets:
-        _check_target_name(target, allow_annotations=allow_annotations)
-    _check_expr(stmt.value, local_classes)
+    target_names = [_check_target_name(target, allow_annotations=allow_annotations) for target in stmt.targets]
+    if '__annotations__' in target_names:
+        if not isinstance(stmt.value, ast.Dict):
+            raise OutputModelError('Generated module `__annotations__` assignment must be a dict literal.')
+        _check_dict(stmt.value, scope, values_in_annotation=True)
+        return
+    _check_expr(stmt.value, scope)
 
 
-def _check_class_def(stmt: ast.ClassDef, local_classes: frozenset[str]) -> None:
+def _check_class_def(stmt: ast.ClassDef, scope: _AstScope) -> None:
     if stmt.decorator_list or stmt.keywords:
         raise OutputModelError(f'Generated class {stmt.name!r} has disallowed decorators or class keywords.')
     for base in stmt.bases:
-        _check_expr(base, local_classes)
+        _check_expr(base, scope, in_annotation=True)
     for item in stmt.body:
         if isinstance(item, ast.Pass):
             continue
         if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
             continue
         if isinstance(item, (ast.Assign, ast.AnnAssign)):
-            _check_assignment(item, local_classes, allow_annotations=True)
+            _check_assignment(item, scope, allow_annotations=True)
             continue
         raise OutputModelError(f'Generated class {stmt.name!r} contains disallowed statement `{type(item).__name__}`.')
 
@@ -257,20 +378,19 @@ def _is_model_rebuild_call(expr: ast.expr, local_classes: frozenset[str]) -> boo
     )
 
 
-def _check_top_level_stmt(stmt: ast.stmt, local_classes: frozenset[str]) -> None:
+def _check_top_level_stmt(stmt: ast.stmt, scope: _AstScope) -> None:
     if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-        _check_import(stmt)
         return
     if isinstance(stmt, ast.ClassDef):
-        _check_class_def(stmt, local_classes)
+        _check_class_def(stmt, scope)
         return
     if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-        _check_assignment(stmt, local_classes)
+        _check_assignment(stmt, scope)
         return
     if isinstance(stmt, ast.Expr):
         if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
             return
-        if _is_model_rebuild_call(stmt.value, local_classes):
+        if _is_model_rebuild_call(stmt.value, scope.local_classes):
             return
     raise OutputModelError(f'Generated module contains disallowed statement `{type(stmt).__name__}`.')
 
@@ -279,16 +399,17 @@ def validate_generated_ast(source: str) -> None:
     """Verify `source` stays within the declarative Pydantic model AST subset before execution.
 
     Defends against code-generation escaping or extension bugs by rejecting arbitrary imports,
-    decorators, functions, dunder attribute access, and non-allowlisted calls before `exec`.
+    decorators, functions, dunder attribute access, arbitrary bare names, unsafe string
+    annotations, and non-allowlisted calls before `exec`.
     """
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise OutputModelError(f'Generated module has invalid Python syntax: {exc}') from exc
 
-    local_classes = frozenset(stmt.name for stmt in tree.body if isinstance(stmt, ast.ClassDef))
+    scope = _collect_scope(tree)
     for stmt in tree.body:
-        _check_top_level_stmt(stmt, local_classes)
+        _check_top_level_stmt(stmt, scope)
 
 
 def generate_pydantic_model(schema: Mapping[str, object], *, class_name: str) -> str:
@@ -312,7 +433,7 @@ def generate_pydantic_model(schema: Mapping[str, object], *, class_name: str) ->
 
     try:
         schema_json = json.dumps(dict(schema), allow_nan=False)
-    except (TypeError, ValueError, RecursionError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:  # pragma: no cover
         raise OutputModelError(f'Schema is not valid JSON: {exc}') from exc
 
     try:

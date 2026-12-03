@@ -1,10 +1,10 @@
 """Unit and integration tests for `pydantic_ai_harness.DynamicOutput`.
 
 Not VCR cassette tests: `TestSchemaLint`, `TestCodegen`, and `TestOutputModelStore` exercise local
-schema linting, code generation, AST checks, and disk persistence directly and make no model requests,
-so there is nothing for a cassette to record. `TestDynamicOutputToolset` and `TestDynamicOutput` drive
+schema linting, code generation, AST checks, and disk persistence through `OutputModelStore` and make
+no model requests, so there is nothing for a cassette to record. `TestDynamicOutput` drives
 deterministic `FunctionModel` / `TestModel` runs to verify tool schemas, retries, workspace authority,
-and hook composition without provider-specific wire behavior.
+per-run concurrency isolation, and hook composition without provider-specific wire behavior.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
+import anyio
 import anyio.to_thread
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -24,7 +25,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai import Agent, DeferredToolRequests, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import Authority, ToolReturnPart
+from pydantic_ai.messages import Authority, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import NativeOutput, OutputContext, PromptedOutput
@@ -38,13 +39,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness import DynamicOutput, GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.dynamic_output import (
-    DynamicOutputToolset,
-    OutputModelError,
-    OutputModelStore,
-    generate_pydantic_model,
-    lint_json_schema,
-)
+from pydantic_ai_harness.dynamic_output import OutputModelError, OutputModelStore
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -103,46 +98,38 @@ class _FixedModel(BaseModel):
 
 
 class TestSchemaLint:
-    def test_valid_schema_has_no_errors_or_warnings(self) -> None:
-        result = lint_json_schema(_GRADING_SCHEMA)
-        assert result.ok
-        assert result.errors == ()
-        assert result.warnings == ()
+    def test_valid_schema_has_no_warnings(self, tmp_path: Path) -> None:
+        authored = OutputModelStore(tmp_path).author('Grading', _GRADING_SCHEMA)
+        assert authored.warnings == []
 
-    def test_missing_metadata_produces_non_blocking_warnings(self) -> None:
-        result = lint_json_schema({'type': 'object', 'properties': {'name': {'type': 'string'}}})
-        assert result.ok
-        assert result.errors == ()
-        assert len(result.warnings) == 3
-        assert any('title' in w for w in result.warnings)
-        assert any('description' in w for w in result.warnings)
-        assert any('required' in w for w in result.warnings)
-
-    def test_empty_properties_does_not_warn_about_required(self) -> None:
-        result = lint_json_schema({'title': 'Empty', 'description': 'No fields.', 'type': 'object', 'properties': {}})
-        assert result.ok
-        assert result.warnings == ()
-
-    def test_rejects_non_object_root_type(self) -> None:
-        result = lint_json_schema({'type': 'array', 'items': {'type': 'string'}})
-        assert not result.ok
-        assert any("'type': 'object'" in e for e in result.errors)
-
-    def test_rejects_invalid_meta_schema(self) -> None:
-        result = lint_json_schema({'type': 'object', 'properties': 'not-a-dict'})
-        assert not result.ok
-        assert any('Invalid JSON Schema' in e for e in result.errors)
-
-    def test_rejects_non_mapping_and_non_json_values(self) -> None:
-        assert not lint_json_schema(['not', 'a', 'mapping']).ok
-
-        non_finite = lint_json_schema(
-            {'type': 'object', 'properties': {'x': {'type': 'number', 'minimum': float('nan')}}}
+    def test_missing_metadata_produces_non_blocking_warnings(self, tmp_path: Path) -> None:
+        authored = OutputModelStore(tmp_path).author(
+            'Minimal', {'type': 'object', 'properties': {'name': {'type': 'string'}}}
         )
-        assert not non_finite.ok
-        assert any('not valid JSON' in e for e in non_finite.errors)
+        assert len(authored.warnings) == 3
+        assert any('title' in w for w in authored.warnings)
+        assert any('description' in w for w in authored.warnings)
+        assert any('required' in w for w in authored.warnings)
 
-        assert not lint_json_schema({1: 'bad'}).ok
+    def test_empty_properties_does_not_warn_about_required(self, tmp_path: Path) -> None:
+        authored = OutputModelStore(tmp_path).author(
+            'Empty', {'title': 'Empty', 'description': 'No fields.', 'type': 'object', 'properties': {}}
+        )
+        assert authored.warnings == []
+
+    def test_rejects_non_object_root_type(self, tmp_path: Path) -> None:
+        with pytest.raises(OutputModelError, match="'type': 'object'"):
+            OutputModelStore(tmp_path).author('Bad', {'type': 'array', 'items': {'type': 'string'}})
+
+    def test_rejects_invalid_meta_schema(self, tmp_path: Path) -> None:
+        with pytest.raises(OutputModelError, match='Invalid JSON Schema'):
+            OutputModelStore(tmp_path).author('Bad', {'type': 'object', 'properties': 'not-a-dict'})
+
+    def test_rejects_non_json_values(self, tmp_path: Path) -> None:
+        with pytest.raises(OutputModelError, match='not valid JSON'):
+            OutputModelStore(tmp_path).author(
+                'Bad', {'type': 'object', 'properties': {'x': {'type': 'number', 'minimum': float('nan')}}}
+            )
 
     @pytest.mark.parametrize(
         'bad_schema',
@@ -153,12 +140,11 @@ class TestSchemaLint:
             {'type': 'object', 'properties': {'x': {'type': 'string', 'x-import': 'os.system'}}},
         ],
     )
-    def test_rejects_extension_and_codegen_keywords(self, bad_schema: dict[str, object]) -> None:
-        result = lint_json_schema(bad_schema)
-        assert not result.ok
-        assert any('extension keywords are not allowed' in e for e in result.errors)
+    def test_rejects_extension_and_codegen_keywords(self, tmp_path: Path, bad_schema: dict[str, object]) -> None:
+        with pytest.raises(OutputModelError, match='extension keywords are not allowed'):
+            OutputModelStore(tmp_path).author('Bad', bad_schema)
 
-    def test_allows_property_names_and_defaults_matching_extension_keywords(self) -> None:
+    def test_allows_property_names_and_defaults_matching_extension_keywords(self, tmp_path: Path) -> None:
         schema: dict[str, object] = {
             'title': 'AllowedPropertyNames',
             'description': 'Property names and data defaults are not schema keywords.',
@@ -169,9 +155,8 @@ class TestSchemaLint:
             },
             'required': ['customTypePath'],
         }
-        result = lint_json_schema(schema)
-        assert result.ok
-        assert result.errors == ()
+        authored = OutputModelStore(tmp_path).author('Allowed', schema)
+        assert authored.warnings == []
 
     @pytest.mark.parametrize(
         'ref',
@@ -182,16 +167,14 @@ class TestSchemaLint:
             'local_file.json',
         ],
     )
-    def test_rejects_external_refs_and_dynamic_refs(self, ref: str) -> None:
-        via_ref = lint_json_schema({'type': 'object', 'properties': {'a': {'$ref': ref}}})
-        assert not via_ref.ok
-        assert any('External references are not allowed' in e for e in via_ref.errors)
+    def test_rejects_external_refs_and_dynamic_refs(self, tmp_path: Path, ref: str) -> None:
+        with pytest.raises(OutputModelError, match='External references are not allowed'):
+            OutputModelStore(tmp_path).author('BadRef', {'type': 'object', 'properties': {'a': {'$ref': ref}}})
 
-        via_dynamic_ref = lint_json_schema({'type': 'object', 'anyOf': [{'$dynamicRef': ref}]})
-        assert not via_dynamic_ref.ok
-        assert any('$dynamicRef' in e for e in via_dynamic_ref.errors)
+        with pytest.raises(OutputModelError, match=r'\$dynamicRef'):
+            OutputModelStore(tmp_path).author('BadDynRef', {'type': 'object', 'anyOf': [{'$dynamicRef': ref}]})
 
-    def test_allows_local_refs_and_data_keywords(self) -> None:
+    def test_allows_local_refs_and_data_keywords(self, tmp_path: Path) -> None:
         schema: dict[str, object] = {
             'title': 'WithLocalRef',
             'description': 'Uses local $defs and a default dict containing $ref.',
@@ -204,49 +187,50 @@ class TestSchemaLint:
             },
             'required': ['item'],
         }
-        result = lint_json_schema(schema)
-        assert result.ok
-        assert result.errors == ()
+        authored = OutputModelStore(tmp_path).author('WithLocalRef', schema)
+        assert authored.warnings == []
 
-    def test_missing_jsonschema_dependency_raises_install_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_missing_jsonschema_dependency_raises_install_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setitem(sys.modules, 'jsonschema', None)
         monkeypatch.setitem(sys.modules, 'jsonschema.exceptions', None)
         monkeypatch.setitem(sys.modules, 'jsonschema.validators', None)
         with pytest.raises(ImportError, match=r'pydantic-ai-harness\[dynamic-output\]'):
-            lint_json_schema(_GRADING_SCHEMA)
+            OutputModelStore(tmp_path).author('Grading', _GRADING_SCHEMA)
 
 
 class TestCodegen:
-    def test_deterministic_generation_and_snake_case_fields(self) -> None:
-        first = generate_pydantic_model(_GRADING_SCHEMA, class_name='Grading')
-        second = generate_pydantic_model(_GRADING_SCHEMA, class_name='Grading')
+    def test_deterministic_generation_and_snake_case_fields(self, tmp_path: Path) -> None:
+        first = OutputModelStore(tmp_path / 'a').author('Grading', _GRADING_SCHEMA).source
+        second = OutputModelStore(tmp_path / 'b').author('Grading', _GRADING_SCHEMA).source
         assert first == second
         assert 'class Grading(BaseModel):' in first
         assert 'student_name:' in first
         assert 'populate_by_name=True' in first
         assert 'timestamp' not in first.lower()
 
-    def test_broken_internal_ref_raises_output_model_error(self) -> None:
+    def test_broken_internal_ref_raises_output_model_error(self, tmp_path: Path) -> None:
         broken: dict[str, object] = {'type': 'object', 'properties': {'item': {'$ref': '#/$defs/DoesNotExist'}}}
         with pytest.raises(OutputModelError, match='Code generation failed'):
-            generate_pydantic_model(broken, class_name='Broken')
+            OutputModelStore(tmp_path).author('Broken', broken)
 
-    def test_non_json_schema_raises_output_model_error(self) -> None:
-        with pytest.raises(OutputModelError, match='not valid JSON'):
-            generate_pydantic_model({'type': 'object', 'default': object()}, class_name='Bad')
-
-    def test_empty_codegen_output_raises_output_model_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_empty_codegen_output_raises_output_model_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         def empty_generate(*_args: object, **_kwargs: object) -> str:
             return ''
 
         monkeypatch.setattr(datamodel_code_generator, 'generate', empty_generate)
         with pytest.raises(OutputModelError, match='produced no Python source'):
-            generate_pydantic_model(_GRADING_SCHEMA, class_name='Empty')
+            OutputModelStore(tmp_path).author('Empty', _GRADING_SCHEMA)
 
-    def test_missing_codegen_dependency_raises_install_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_missing_codegen_dependency_raises_install_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setitem(sys.modules, 'datamodel_code_generator', None)
         with pytest.raises(ImportError, match=r'pydantic-ai-harness\[dynamic-output\]'):
-            generate_pydantic_model(_GRADING_SCHEMA, class_name='Grading')
+            OutputModelStore(tmp_path).author('Grading', _GRADING_SCHEMA)
 
     @pytest.mark.parametrize(
         ('raw', 'expected_slug', 'expected_class'),
@@ -265,24 +249,20 @@ class TestCodegen:
         authored = OutputModelStore(tmp_path).author(raw, _GRADING_SCHEMA)
         assert (authored.record.name, authored.record.class_name) == (expected_slug, expected_class)
 
-    def test_codegen_blocks_custom_type_path_even_without_lint(self) -> None:
-        malicious: dict[str, object] = {
-            'type': 'object',
-            'properties': {'x': {'type': 'string', 'customTypePath': 'subprocess.getoutput'}},
-        }
-        with pytest.raises(OutputModelError, match='Code generation failed'):
-            generate_pydantic_model(malicious, class_name='Malicious')
-
-    def test_generate_accepts_declarative_pydantic_constructs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_author_accepts_declarative_pydantic_constructs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         valid_source = (
             '"""Module docstring."""\n'
             'from __future__ import annotations\n'
             'import datetime\n'
             'import pydantic\n'
+            'import typing\n'
             'from typing import Annotated, Literal, cast\n'
             'from pydantic import BaseModel, ConfigDict, Field\n'
             '\n'
             'AliasType = int | str\n'
+            'TaggedAlias: int = 1\n'
             '\n'
             'class Empty(BaseModel):\n'
             '    """Empty model."""\n'
@@ -291,11 +271,14 @@ class TestCodegen:
             'class Full(BaseModel):\n'
             '    model_config = ConfigDict(extra="allow", populate_by_name=True)\n'
             '    __annotations__ = {"__pydantic_extra__": dict[str, int]}\n'
-            '    x: Annotated[int, pydantic.Field(ge=-10, le=+10)] = -1\n'
+            '    x: Annotated[int, pydantic.Field(ge=-10, le=+10, description="not python!")] = -1\n'
+            '    kind: Literal["not python syntax!"] = "not python syntax!"\n'
+            '    qual_kind: typing.Literal["also not python!"] = "also not python!"\n'
             '    tags: tuple[str, ...] = ("a",)\n'
-            '    items: list[str] = ["a"]\n'
+            '    items: list[str] = Field(default_factory=list)\n'
             '    unique: set[str] = {"a"}\n'
             '    when: datetime.date | None = None\n'
+            '    forward: "Empty | None" = None\n'
             '    child: Empty = cast("Empty", {})\n'
             '    bare: int\n'
             '\n'
@@ -306,48 +289,102 @@ class TestCodegen:
             return valid_source
 
         monkeypatch.setattr(datamodel_code_generator, 'generate', fake_generate)
-        assert generate_pydantic_model(_GRADING_SCHEMA, class_name='Full') == valid_source
+        authored = OutputModelStore(tmp_path).author('Full', _GRADING_SCHEMA)
+        assert authored.source == valid_source
+        assert authored.record.class_name == 'Full'
 
     @pytest.mark.parametrize(
         ('source', 'match'),
         [
             ('class Broken(:\n', 'invalid Python syntax'),
             ('import os\n', 'disallowed module'),
+            ('import pathlib\n', 'disallowed module'),
             ('from os import system\n', 'disallowed module'),
             ('from . import helper\n', 'disallowed module'),
             ('from typing import *\n', 'disallowed symbol'),
             ('from typing import __all__\n', 'disallowed symbol'),
+            ('from pydantic import ImportString\n', 'disallowed symbol'),
             ('def evil():\n    pass\n', 'disallowed statement'),
             ('print("hi")\n', 'disallowed statement'),
-            ('@dec\nclass A(BaseModel):\n    pass\n', 'disallowed decorators'),
-            ('class A(BaseModel, metaclass=type):\n    pass\n', 'disallowed decorators'),
-            ('class A(BaseModel):\n    def evil(self):\n        pass\n', 'disallowed statement'),
+            ('from pydantic import BaseModel\n@dec\nclass A(BaseModel):\n    pass\n', 'disallowed decorators'),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel, metaclass=type):\n    pass\n',
+                'disallowed decorators',
+            ),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n    def evil(self):\n        pass\n',
+                'disallowed statement',
+            ),
             ('x = eval("1")\n', 'disallowed symbol'),
             ('x = __builtins__.Field()\n', 'disallowed name'),
+            ('x = unknown_mod.Field()\n', 'disallowed name'),
             ('x = (1)(2)\n', 'disallowed call'),
-            ('x = Field(**payload)\n', 'disallowed call keyword'),
-            ('x = Field(__class__=1)\n', 'disallowed call keyword'),
+            ('from pydantic import Field\nx = Field(**payload)\n', 'disallowed call keyword'),
+            ('from pydantic import Field\nx = Field(__class__=1)\n', 'disallowed call keyword'),
+            ('from pydantic import Field\nx = Field(default_factory=breakpoint)\n', 'disallowed name'),
+            ('from pydantic import Field\nx = Field(default_factory=exit)\n', 'disallowed name'),
             ('x = __builtins__\n', 'disallowed name'),
-            ('x = Field.__class__\n', 'disallowed attribute'),
+            ('from pydantic import BaseModel\nclass A(BaseModel):\n    x: UnknownType\n', 'disallowed name'),
+            ('from pydantic import Field\nx = Field.__class__\n', 'disallowed attribute'),
             ('x = {**other}\n', 'disallowed dict unpacking'),
             ('x = lambda: 1\n', 'disallowed expression'),
             ('x = 1 + 2\n', 'disallowed expression'),
             ('a.b = 1\n', 'disallowed assignment target'),
             ('__annotations__ = {}\n', 'disallowed assignment target'),
             ('a.b: int = 1\n', 'disallowed assignment target'),
-            ('class A(BaseModel):\n    __name__ = "x"\n', 'disallowed assignment target'),
-            ('class A(BaseModel):\n    __annotations__: dict[str, int] = {}\n', 'disallowed assignment target'),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n    __name__ = "x"\n',
+                'disallowed assignment target',
+            ),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n    __annotations__: dict[str, int] = {}\n',
+                'disallowed assignment target',
+            ),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n    __annotations__ = 123\n',
+                'must be a dict literal',
+            ),
+            (
+                "from pydantic import BaseModel\nclass A(BaseModel):\n    x: \"__import__('os').system('id')\"\n",
+                'disallowed call',
+            ),
+            (
+                "from pydantic import BaseModel\nclass A(BaseModel):\n    x: list[\"__import__('os').system('id')\"]\n",
+                'disallowed call',
+            ),
+            (
+                'from typing import Annotated\nfrom pydantic import BaseModel, Field\n'
+                'class A(BaseModel):\n    x: Annotated["__import__(\'os\').system(\'id\')", Field(description="ok")]\n',
+                'disallowed call',
+            ),
+            (
+                "from pydantic import RootModel\nclass A(RootModel[\"__import__('os').system('id')\"]):\n    pass\n",
+                'disallowed call',
+            ),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n'
+                '    __annotations__ = {"__pydantic_extra__": "__import__(\'os\').system(\'id\')"}\n',
+                'disallowed call',
+            ),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n    x: "\'int\'"\n',
+                'nested string annotation',
+            ),
+            (
+                'from pydantic import BaseModel\nclass A(BaseModel):\n    x: "not valid syntax ("\n',
+                'invalid string annotation',
+            ),
         ],
     )
-    def test_generate_rejects_disallowed_ast_constructs(
-        self, monkeypatch: pytest.MonkeyPatch, source: str, match: str
+    def test_author_rejects_disallowed_ast_constructs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, match: str
     ) -> None:
         def fake_generate(*_args: object, **_kwargs: object) -> str:
             return source
 
         monkeypatch.setattr(datamodel_code_generator, 'generate', fake_generate)
         with pytest.raises(OutputModelError, match=match):
-            generate_pydantic_model(_GRADING_SCHEMA, class_name='Unsafe')
+            OutputModelStore(tmp_path).author('Unsafe', _GRADING_SCHEMA)
 
 
 class TestOutputModelStore:
@@ -414,7 +451,7 @@ class TestOutputModelStore:
         assert store.active_record() == v1.record
         assert len(store.list_all()) == 1
 
-    def test_draft_and_activate_and_deactivate_lifecycle(self, tmp_path: Path) -> None:
+    def test_author_and_deactivate_lifecycle(self, tmp_path: Path) -> None:
         store = OutputModelStore(tmp_path)
         assert store.active_output_type() is None
         assert store.deactivate() is False
@@ -424,31 +461,13 @@ class TestOutputModelStore:
         assert v1.record.name == 'student_grade'
         assert v1.record.class_name == 'StudentGrade'
 
-        v2_draft = store.author('student_grade', _GRADING_V2_SCHEMA, activate=False)
-        assert v2_draft.record.status == 'draft'
-        active = store.active_record()
-        assert active is not None and active.version == 1
-
-        activated = store.activate('StudentGrade', version=2)
-        assert activated.version == 2
-        assert activated.status == 'active'
-        assert [(r.version, r.status) for r in store.list_all()] == [(1, 'inactive'), (2, 'active')]
-
-        # Activating latest without version= picks v2 again cleanly.
-        assert store.activate('student_grade').version == 2
-
-        with pytest.raises(OutputModelError, match='No output schema'):
-            store.activate('missing')
-        with pytest.raises(OutputModelError, match='No output schema'):
-            store.activate('student_grade', version=99)
-
         assert store.deactivate('other') is False
         assert store.deactivate('StudentGrade') is True
         assert store.active_record() is None
         assert store.active_output_type() is None
 
         # Deactivating with name=None deactivates whichever schema is active.
-        store.activate('student_grade', version=1)
+        store.author('student_grade', _GRADING_V2_SCHEMA)
         assert store.deactivate() is True
         assert store.active_record() is None
 
@@ -504,6 +523,17 @@ class TestOutputModelStore:
         with pytest.raises(OutputModelError, match='must produce an object JSON schema'):
             store.active_output_type()
 
+        # Invalid UTF-8 bytes in active module are wrapped as OutputModelError and recorded in last_error.
+        module_path.write_bytes(b'\xff\xfe')
+        with pytest.raises(OutputModelError, match='could not be read'):
+            store.active_output_type()
+        utf8_record = store.active_record()
+        assert (
+            utf8_record is not None
+            and utf8_record.last_error is not None
+            and 'could not be read' in utf8_record.last_error
+        )
+
         # Restoring valid source clears last_error.
         module_path.write_text(original, encoding='utf-8')
         restored = store.active_output_type()
@@ -535,8 +565,6 @@ class TestOutputModelStore:
 
         with pytest.raises(UserError, match='cannot be read'):
             store.author('Grading', _GRADING_SCHEMA)
-        with pytest.raises(UserError, match='cannot be read'):
-            store.activate('Grading')
         with pytest.raises(UserError, match='cannot be read'):
             store.deactivate('Grading')
         assert (tmp_path / 'manifest.json').read_text(encoding='utf-8') == '{not-json'
@@ -621,37 +649,117 @@ class TestOutputModelStore:
         assert sys.modules[first.__module__] is original_module
 
 
-class TestDynamicOutputToolset:
-    async def test_direct_toolset_author_list_deactivate_and_retry(self, tmp_path: Path) -> None:
-        store = OutputModelStore(tmp_path)
-        toolset = DynamicOutputToolset[None](store, id='dynamic_output')
-
-        assert await toolset.list_output_schemas() == 'No output schemas authored yet.'
-        assert await toolset.deactivate_output_schema('grading') == "No active output schema named 'grading'."
-
-        # Missing metadata produces warnings in the tool return alongside fenced Python source.
-        minimal: dict[str, object] = {'type': 'object', 'properties': {'score': {'type': 'integer'}}}
-        authored_text = await toolset.author_output_schema('Grading', minimal)
-        assert "Authored output schema 'grading' v1" in authored_text
-        assert 'Warnings:' in authored_text
-        assert '```python' in authored_text
-        assert 'class Grading(BaseModel):' in authored_text
-
-        listed = await toolset.list_output_schemas()
-        assert '- grading v1 [active] `Grading` (grading.v1.py)' in listed
-
-        # Invalid schema surfaces as ModelRetry rather than failing the run.
-        with pytest.raises(ModelRetry, match="'type': 'object'"):
-            await toolset.author_output_schema('Bad', {'type': 'string'})
-        with pytest.raises(ModelRetry, match='Invalid output schema name'):
-            await toolset.author_output_schema('bad-name', _GRADING_SCHEMA)
-
-        deactivated = await toolset.deactivate_output_schema('Grading')
-        assert 'deactivated' in deactivated
-        assert '[inactive]' in await toolset.list_output_schemas()
-
-
 class TestDynamicOutput:
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_concurrent_runs_over_shared_directory_stay_isolated(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        both_started = anyio.Event()
+        a_authored = anyio.Event()
+        b_deactivated = anyio.Event()
+        started_count = 0
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal started_count
+            first_part = messages[0].parts[0]
+            assert isinstance(first_part, UserPromptPart)
+            prompt = str(first_part.content)
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            if prompt == 'run_a':
+                if step == 0:
+                    assert info.output_tools == []
+                    started_count += 1
+                    if started_count == 2:
+                        both_started.set()
+                    await both_started.wait()
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': _GRADING_SCHEMA})
+                        ]
+                    )
+                if step == 1:
+                    a_authored.set()
+                    await b_deactivated.wait()
+                    # Run B deactivated Grading on disk, but Run A's own in-flight slot stays active.
+                    assert [t.name for t in info.output_tools] == ['final_result']
+                    return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Alice', 'grade': 9})])
+            else:
+                if step == 0:
+                    assert info.output_tools == []
+                    started_count += 1
+                    if started_count == 2:
+                        both_started.set()
+                    await both_started.wait()
+                    await a_authored.wait()
+                    return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
+                if step == 1:
+                    # Run A authored Grading on disk, but Run B's in-flight placeholder stays hidden.
+                    assert info.output_tools == []
+                    b_deactivated.set()
+                    return ModelResponse(parts=[TextPart('B stayed isolated.')])
+            raise AssertionError(f'Unexpected step {step} for {prompt}')  # pragma: no cover
+
+        shared_cap = DynamicOutput(directory=store_dir)
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), shared_cap],
+            output_type=[str, DynamicOutput.placeholder_output_type()],
+        )
+
+        results: dict[str, str | BaseModel] = {}
+
+        async def run_one(prompt: str) -> None:
+            results[prompt] = (await agent.run(prompt)).output
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_one, 'run_a')
+            tg.start_soon(run_one, 'run_b')
+
+        assert isinstance(results['run_a'], BaseModel)
+        assert type(results['run_a']).__name__ == 'Grading'
+        assert results['run_a'].model_dump() == {'student_name': 'Alice', 'grade': 9}
+        assert results['run_b'] == 'B stayed isolated.'
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_same_run_deactivate_hides_placeholder_and_exercises_tool_messages(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        minimal: dict[str, object] = {'type': 'object', 'properties': {'score': {'type': 'integer'}}}
+        seen_tools: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_tools.append([t.name for t in info.output_tools])
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            if step == 0:
+                return ModelResponse(parts=[ToolCallPart('list_output_schemas', {})])
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'bad-name!'})])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'missing'})])
+            if step == 3:
+                return ModelResponse(
+                    parts=[ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': minimal})]
+                )
+            if step == 4:
+                return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
+            return ModelResponse(parts=[TextPart('deactivated cleanly')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
+            output_type=[str, DynamicOutput.placeholder_output_type()],
+        )
+        result = await agent.run('exercise warnings and same-run deactivation')
+        assert result.output == 'deactivated cleanly'
+        assert seen_tools == [[], [], [], [], ['final_result'], []]
+        returns = [
+            str(part.content) for msg in result.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert returns[0] == 'No output schemas authored yet.'
+        assert returns[1] == "No active output schema named 'bad-name!'."
+        assert returns[2] == "No active output schema named 'missing'."
+        assert 'Warnings:' in returns[3]
+        assert '```python' in returns[3]
+        assert 'deactivated' in returns[4]
+
     @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
     async def test_same_run_author_activate_retry_and_typed_output(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'

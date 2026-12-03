@@ -632,10 +632,11 @@ agent = Agent(
 Gotchas: layers on tool output mode only via `placeholder_output_type()` (`NativeOutput` and `PromptedOutput`
 have no output tools to rewrite). Only the placeholder slot is hidden (while inactive) or rewritten (once
 active, with `by_alias=False`, clearing `outer_typed_dict_key` and `strict`); any other output types on the
-agent stay untouched, and `wrap_output_validate` binds the authored model around core's placeholder validator
-before calling `handler` so other capabilities' `before_output_validate`, `on_output_validate_error`,
-`after_output_validate`, and output-process hooks remain intact. Re-authoring under the same name creates
-`v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up via a
+agent stay untouched, active-schema state is isolated per run via `for_run` so concurrent runs over one
+directory do not overwrite each other's in-flight output slot, and `wrap_output_validate` binds the authored
+model around core's placeholder validator before calling `handler` so other capabilities'
+`before_output_validate`, `on_output_validate_error`, `after_output_validate`, and output-process hooks
+remain intact. Re-authoring under the same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up via a
 `(resolved_path, mtime_ns, size)` cache. Trust boundary matches `CapabilityCreation`: runs, authoring tools,
 `prepare_output_tools`, `wrap_output_validate`, and `await dynamic_output.active_output_type(workspace)`
 require a writable `LocalWorkspace` giving `directory` and each selected `.py` module (and its symlink target)

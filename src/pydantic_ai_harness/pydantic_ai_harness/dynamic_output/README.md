@@ -52,7 +52,7 @@ Structured-output agents normally fix `output_type` before the run starts. When 
 `DynamicOutput` exposes three tools:
 
 - `author_output_schema(name, json_schema)`: lint the draft JSON Schema (`jsonschema` meta-schema validation, root `'type': 'object'`, no external `$ref`/`$dynamicRef` or extension keywords, plus non-blocking warnings for missing `title`/`description`/`required`), compile it into a Pydantic v2 `BaseModel` with `datamodel-code-generator` (`untrusted_input=True`), verify the generated AST and import the module, persist it as `<name>.v<version>.py`, mark it `'active'` in `manifest.json`, and return the generated Python source. Lint, codegen, AST, and name errors surface as `ModelRetry`.
-- `list_output_schemas()`: list every authored version with its status (`draft`, `active`, or `inactive`), class name, module filename, and any load error.
+- `list_output_schemas()`: list every authored version with its status (`active` or `inactive`), class name, module filename, and any load error.
 - `deactivate_output_schema(name)`: mark the named active schema `'inactive'`.
 
 To end the same run with the newly authored model, attach `DynamicOutput.placeholder_output_type()` (a `ToolOutput[BaseModel]` slot) to the agent's `output_type`:
@@ -84,6 +84,7 @@ agent = Agent(
 - While no authored model is active, `prepare_output_tools` hides the placeholder tool so it cannot be submitted prematurely.
 - Once a model is active, `prepare_output_tools` rewrites the placeholder tool using `model_json_schema(by_alias=False)` (clearing `outer_typed_dict_key` and `strict`) so the model sees the exact `snake_case` field names from the generated module.
 - When the model calls the rewritten placeholder tool, `DynamicOutput.wrap_output_validate` binds the active authored `BaseModel` for the placeholder's validator and delegates to `handler`. Validation therefore runs inside core's recoverable validation stage, so validation errors turn into normal core output retries and every other capability's `before_output_validate`, `on_output_validate_error`, `after_output_validate`, and output-process hooks continue to run.
+- Active-schema state is isolated per run via `for_run`: each run reads `manifest.json` once at its start, and subsequent `author_output_schema` or `deactivate_output_schema` calls update only that run's in-flight output slot while persisting the latest active entry for future runs.
 - `DynamicOutput` layers on tool output mode via `placeholder_output_type()`. It does not rewrite `NativeOutput` or `PromptedOutput`, which have no output tools.
 
 ## Persistence and hand-edits
@@ -92,7 +93,7 @@ Every authored version is saved as `<directory>/<name>.v<version>.py` and indexe
 
 Because each version is a plain Python module, you can read, diff, and hand-edit it on disk. The in-process module cache is keyed on `(resolved_path, mtime_ns, size)`, so edits are picked up on the next load. If an edited active module fails to import or validate, `last_error` is recorded in `manifest.json` and `OutputModelError` is raised; fixing the file clears `last_error`.
 
-An unreadable `manifest.json` is treated as empty on reads, while writes (`author`, `activate`, `deactivate`) raise `UserError` instead of replacing it. Concurrent updates in one process share a per-directory lock; separate processes are not coordinated.
+An unreadable `manifest.json` is treated as empty on reads, while writes (`author`, `deactivate`) raise `UserError` instead of replacing it. Concurrent updates in one process share a per-directory lock; separate processes are not coordinated.
 
 To reuse the active model in another agent without attaching `DynamicOutput`:
 
@@ -134,7 +135,7 @@ Code generation embeds model-controlled JSON Schema strings into Python source t
 
 - External `$ref` and `$dynamicRef` pointers (anything not starting with `'#'`) and extension keywords (`x-*`, `customTypePath`, `customBasePath`) are rejected at the lint gate before `datamodel-code-generator` runs.
 - `datamodel-code-generator` runs with `untrusted_input=True`, `allow_remote_refs=False`, and `formatters=[Formatter.BUILTIN]`.
-- Generated Python source is verified against a strict declarative AST allowlist (pure typing/Pydantic imports, non-decorated class bodies, allowlisted constructors, no dunder access or arbitrary calls) before execution.
+- Generated Python source is verified against a strict declarative AST allowlist (pure typing/Pydantic imports, non-decorated class bodies, allowlisted constructors, allowlisted bare names, checked string annotations, no dunder access or arbitrary calls) before execution.
 
 These checks defend against schema-driven codegen escapes, but in-process Python execution is not a sandbox.
 
