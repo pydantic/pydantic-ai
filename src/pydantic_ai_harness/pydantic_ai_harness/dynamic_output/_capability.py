@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import importlib.util
-import warnings
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio.to_thread
-from pydantic import BaseModel
-from pydantic.json_schema import JsonSchemaValue
+from pydantic import BaseModel, ConfigDict
 
-from pydantic_ai import _utils
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.output import OutputContext, StructuredDict
+from pydantic_ai.output import OutputContext, ToolOutput
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
@@ -33,28 +30,38 @@ from pydantic_ai_harness.dynamic_output._toolset import (
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities.abstract import RawOutput, ValidatedToolArgs, WrapOutputValidateHandler
+    from pydantic_ai.capabilities.abstract import ValidatedToolArgs
     from pydantic_ai.messages import ToolCallPart
 
-_REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
-"""Metadata key placed on the rewritten output tool definition, pinning `(module_file, class_name)`."""
+_PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
+"""Schema marker identifying `DynamicOutput.placeholder_output_type()` without relying on tool position."""
 
-_PLACEHOLDER_MARKER = '_is_dynamic_output_placeholder'
+_REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
+"""Metadata key placed on rewritten placeholder tool definitions, pinning `(module_file, class_name)`."""
 
 _DEFAULT_GUIDANCE = (
     'You can author and evolve your structured output schema at runtime with '
     '`author_output_schema(name, json_schema)`. Provide a valid JSON Schema object (`"type": "object"`) '
-    'with a clear `title`, `description`, `properties`, and `required` fields; external `$ref` pointers are '
-    'not allowed. The schema is linted, compiled into a Pydantic v2 model, returned as Python source, and '
-    'activated immediately as your output tool for this run. Re-authoring under the same name saves a new '
-    'version (`v2`, `v3`, ...) rather than overwriting earlier versions; prefer small, backward-compatible '
-    'evolutions over rewrites. Use `list_output_schemas` and `deactivate_output_schema` to inspect or '
-    'deactivate authored schemas.'
+    'with a clear `title`, `description`, `properties`, and `required` fields; external `$ref` pointers and '
+    'extension keywords are not allowed. The schema is linted, compiled into a Pydantic v2 model, returned as '
+    'Python source, and activated immediately as your dynamic output tool for this run. Re-authoring under the '
+    'same name saves a new version (`v2`, `v3`, ...) rather than overwriting earlier versions; prefer small, '
+    'backward-compatible evolutions over rewrites. Use `list_output_schemas` and `deactivate_output_schema` to '
+    'inspect or deactivate authored schemas.'
 )
 
 
+class DynamicOutputPlaceholder(BaseModel):
+    """Permissive `BaseModel` slot rewritten by `DynamicOutput` once an output schema is active."""
+
+    model_config = ConfigDict(
+        extra='allow',
+        json_schema_extra={_PLACEHOLDER_SCHEMA_MARKER: True},
+    )
+
+
 class _ActiveOutputToolSpec(BaseModel):
-    """Serializable projection of the active authored model used to rewrite the output tool."""
+    """Serializable projection of the active authored model used to rewrite the placeholder tool."""
 
     module_file: str
     class_name: str
@@ -76,6 +83,10 @@ def _ensure_dependencies() -> None:
         )
 
 
+def _is_placeholder_tool(tool_def: ToolDefinition) -> bool:
+    return tool_def.parameters_json_schema.get(_PLACEHOLDER_SCHEMA_MARKER) is True
+
+
 def _target_from_output_context(output_context: OutputContext) -> tuple[str, str] | None:
     tool_def = output_context.tool_def
     if tool_def is None or not tool_def.metadata:
@@ -95,13 +106,12 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
 
     Exposes `author_output_schema(name, json_schema)`, `list_output_schemas`, and
     `deactivate_output_schema`. Authoring lints the JSON Schema, compiles it with
-    `datamodel-code-generator` into a plain Pydantic v2 module (`<name>.v<version>.py`)
-    indexed by `manifest.json`, returns the generated Python source, and activates the
-    model immediately: `prepare_output_tools` rewrites the run's output tool definition
-    in place, and output validation returns an instance of the authored `BaseModel`.
+    `datamodel-code-generator` (`untrusted_input=True`) into a plain Pydantic v2 module
+    (`<name>.v<version>.py`) indexed by `manifest.json`, verifies the generated AST before
+    execution, returns the generated Python source, and activates the model immediately.
 
     To end the same run with the newly authored model, attach `DynamicOutput.placeholder_output_type()`
-    as the agent's structured output slot:
+    (a `ToolOutput[BaseModel]` slot) to the agent's `output_type`:
 
     ```python
     from pathlib import Path
@@ -118,17 +128,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     )
     ```
 
-    While no authored model is active, `prepare_output_tools` drops all output tools so
-    the placeholder cannot be submitted prematurely. Once a schema is authored, the
-    first output tool is rewritten to match the model (dropping any extra structured
-    output tool branches with a `UserWarning`). Incompatible with `NativeOutput` and
-    `PromptedOutput`, which have no output tools to rewrite.
+    Only the placeholder slot is touched by `DynamicOutput`; any other output types on the agent
+    are left unchanged. While no authored model is active, `prepare_output_tools` hides the
+    placeholder slot so it cannot be submitted prematurely. Once active, the placeholder tool is
+    rewritten to the active model's schema (`by_alias=False`) and `after_output_validate` returns
+    an instance of that authored `BaseModel`, matching the `BaseModel` static type while keeping
+    every other capability's output-validation hooks intact.
 
-    Because generated and hand-edited `.py` modules in `directory` are imported into
-    the agent's own process, a run refuses to start unless its workspace is a writable
-    `LocalWorkspace` giving `directory` `'operator'` authority. Use
-    `await dynamic_output.active_output_type(workspace)` to load the active model into
-    another agent with the same workspace check.
+    Because generated and hand-edited `.py` modules in `directory` are imported into the agent's
+    own process, runs, authoring tools, `prepare_output_tools`, output validation, and
+    `await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace`
+    granting `'operator'` authority to `directory` and to each selected module file (and its
+    resolved symlink target).
     """
 
     directory: Path
@@ -147,25 +158,28 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     """Stable identity for durable execution and duplicate-capability checks."""
 
     @staticmethod
-    def placeholder_output_type() -> type[JsonSchemaValue]:
-        """Return a permissive `StructuredDict` output type acting as the rewrite slot for `DynamicOutput`.
+    def placeholder_output_type(*, name: str | None = None) -> ToolOutput[BaseModel]:
+        """Return a `ToolOutput[BaseModel]` slot rewritten by `DynamicOutput` once an output schema is active.
 
         Include it in `Agent(..., output_type=[str, DynamicOutput.placeholder_output_type()])` (or as the
-        sole `output_type`) so an output tool exists for `prepare_output_tools` to rewrite once the agent
-        authors a schema.
+        sole `output_type`). Its static type is `BaseModel`, matching the authored `BaseModel` instance
+        returned at runtime, and `ToolOutput` guarantees tool output mode even on providers that default
+        to native structured output.
         """
-        placeholder = StructuredDict(
-            {'type': 'object', 'additionalProperties': True},
-            name='DynamicOutputPlaceholder',
+        return ToolOutput(
+            DynamicOutputPlaceholder,
+            name=name,
             description='Placeholder output slot rewritten once an output schema is active.',
         )
-        setattr(placeholder, _PLACEHOLDER_MARKER, True)
-        return placeholder
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Run innermost so `after_output_validate` turns placeholder dicts into authored models before other hooks."""
+        return CapabilityOrdering(position='innermost')
 
     @property
     def store(self) -> OutputModelStore:
@@ -173,9 +187,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         return OutputModelStore(Path(self.directory))
 
     async def active_output_type(self, workspace: WorkspaceBackend) -> type[BaseModel] | None:
-        """Return the active authored `type[BaseModel]` after verifying `workspace` allows loading from `directory`."""
-        await self._check_workspace(workspace if isinstance(workspace, Workspace) else Workspace(workspace))
-        return await anyio.to_thread.run_sync(self.store.active_output_type, abandon_on_cancel=True)
+        """Return the active authored `type[BaseModel]` after verifying `workspace` grants operator authority."""
+        ws = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+        await self._check_workspace(ws)
+        record = await anyio.to_thread.run_sync(self.store.active_record, abandon_on_cancel=True)
+        if record is None:
+            return None
+        await self._check_module_path(ws, record.module_file)
+        return await anyio.to_thread.run_sync(
+            self.store._load_record,  # pyright: ignore[reportPrivateUsage]
+            record,
+            abandon_on_cancel=True,
+        )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Check optional dependencies and workspace trust boundary before the run starts."""
@@ -196,6 +219,17 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
             await self._check_workspace(ctx.workspace)
         return args
 
+    async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str) -> None:
+        for path in dict.fromkeys((written, await workspace.realpath(written))):
+            authority = await workspace.authority_of(path)
+            if authority != 'operator':
+                raise UserError(
+                    f"`DynamicOutput` executes Python modules in its {label} as the operator's, but "
+                    f"{path!r} has `'{authority}'` authority in the workspace. Point `directory` at a "
+                    "location controlled by the operator and give it `'operator'` authority with "
+                    "`path_authority`, which a directory outside the workspace's working directory needs too."
+                )
+
     async def _check_workspace(self, workspace: Workspace) -> None:
         """Raise unless the workspace is local, writable, and grants `'operator'` authority to `directory`."""
         if workspace.ref is None or workspace.ref.provider != 'local' or workspace.read_only:
@@ -206,15 +240,12 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
                 "or a `LocalWorkspace('.')` capability, not a sandbox or a read-only workspace."
             )
         written = await self._absolute_directory()
-        for directory in dict.fromkeys((written, await workspace.realpath(written))):
-            authority = await workspace.authority_of(directory)
-            if authority != 'operator':
-                raise UserError(
-                    f"`DynamicOutput` executes Python modules in its `directory` as the operator's, but "
-                    f"{directory!r} has `'{authority}'` authority in the workspace. Point `directory` at a "
-                    "location controlled by the operator and give it `'operator'` authority with "
-                    "`path_authority`, which a directory outside the workspace's working directory needs too."
-                )
+        await self._check_operator_path(workspace, written, label='`directory`')
+
+    async def _check_module_path(self, workspace: Workspace, module_file: str) -> None:
+        """Verify the specific selected module file (and its symlink target) also holds `'operator'` authority."""
+        written = await self._absolute_module_path(module_file)
+        await self._check_operator_path(workspace, written, label='module file')
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Static, cache-stable guidance on the output-schema authoring tools."""
@@ -238,60 +269,34 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
-        """Hide output tools until a model is active; once active, rewrite the first output tool in place."""
-        if not tool_defs:
-            return []
+        """Hide placeholder output tools until active; rewrite only placeholder tools, leaving all others intact."""
+        if not any(_is_placeholder_tool(td) for td in tool_defs):
+            return tool_defs
         await self._check_workspace(ctx.workspace)
-        spec = await self._active_output_schema()
-        if spec is None:
-            return []
-        if len(tool_defs) > 1:
-            dropped = ', '.join(repr(td.name) for td in tool_defs[1:])
-            warnings.warn(
-                f'`DynamicOutput` rewrites only the first output tool (`{tool_defs[0].name}`) and dropped '
-                f'additional output tools ({dropped}).',
-                UserWarning,
-                stacklevel=2,
-            )
-        first = tool_defs[0]
+        record = await self._active_record()
+        if record is None:
+            return [td for td in tool_defs if not _is_placeholder_tool(td)]
+        await self._check_module_path(ctx.workspace, record.module_file)
+        spec = await self._load_output_schema(record)
+        return [self._rewrite_placeholder(td, spec) if _is_placeholder_tool(td) else td for td in tool_defs]
+
+    @staticmethod
+    def _rewrite_placeholder(tool_def: ToolDefinition, spec: _ActiveOutputToolSpec) -> ToolDefinition:
         description = spec.description or f'Return structured output matching `{spec.class_name}`.'
         metadata = {
-            **(first.metadata or {}),
+            **(tool_def.metadata or {}),
             _REWRITTEN_OUTPUT_METADATA_KEY: {
                 'module_file': spec.module_file,
                 'class_name': spec.class_name,
             },
         }
-        return [
-            replace(
-                first,
-                description=description,
-                parameters_json_schema=spec.json_schema,
-                outer_typed_dict_key=None,
-                strict=None,
-                metadata=metadata,
-            )
-        ]
-
-    async def wrap_output_validate(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        output_context: OutputContext,
-        output: RawOutput,
-        handler: WrapOutputValidateHandler,
-    ) -> Any:
-        """Validate rewritten non-placeholder output tools directly against the authored model."""
-        target = _target_from_output_context(output_context)
-        if target is None or getattr(output_context.output_type, _PLACEHOLDER_MARKER, False):
-            return await handler(output)
-        return await anyio.to_thread.run_sync(
-            self._validate_raw_output,
-            target,
-            output,
-            ctx.partial_output,
-            ctx.validation_context,
-            abandon_on_cancel=True,
+        return replace(
+            tool_def,
+            description=description,
+            parameters_json_schema=spec.json_schema,
+            outer_typed_dict_key=None,
+            strict=None,
+            metadata=metadata,
         )
 
     async def after_output_validate(
@@ -301,14 +306,17 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         output_context: OutputContext,
         output: Any,
     ) -> Any:
-        """Validate parsed placeholder dicts into instances of the active authored `BaseModel`."""
+        """Validate parsed placeholder output into an instance of the active authored `BaseModel`."""
         target = _target_from_output_context(output_context)
-        if target is None or not getattr(output_context.output_type, _PLACEHOLDER_MARKER, False):
+        if target is None or not isinstance(output, DynamicOutputPlaceholder):
             return output
+        await self._check_workspace(ctx.workspace)
+        await self._check_module_path(ctx.workspace, target[0])
+        raw_fields = dict(output.model_extra or {})
         return await anyio.to_thread.run_sync(
             self._validate_python_output,
             target,
-            output,
+            raw_fields,
             ctx.partial_output,
             ctx.validation_context,
             abandon_on_cancel=True,
@@ -317,7 +325,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     def _validate_python_output(
         self,
         target: tuple[str, str],
-        value: object,
+        value: dict[str, Any],
         partial: bool,
         validation_context: object,
     ) -> BaseModel:
@@ -333,39 +341,14 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         assert isinstance(validated, BaseModel)
         return validated
 
-    def _validate_raw_output(
-        self,
-        target: tuple[str, str],
-        raw: RawOutput,
-        partial: bool,
-        validation_context: object,
-    ) -> BaseModel:
-        model_cls = self.store.load_model_type(target[0], target[1])
-        allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if partial else 'off'
-        validator = model_cls.__pydantic_validator__
-        if isinstance(raw, str):
-            text = _utils.strip_markdown_fences(raw)
-            validated: object = validator.validate_json(
-                text or '{}',
-                allow_partial=allow_partial,
-                context=validation_context,
-                by_name=True,
-                by_alias=True,
-            )
-        else:
-            validated = validator.validate_python(
-                raw,
-                allow_partial=allow_partial,
-                context=validation_context,
-                by_name=True,
-                by_alias=True,
-            )
-        assert isinstance(validated, BaseModel)
-        return validated
-
     @durable_operation('absolute_directory')
     async def _absolute_directory(self) -> str:
         return str(await anyio.to_thread.run_sync(Path(self.directory).absolute))
+
+    @durable_operation('absolute_module_path')
+    async def _absolute_module_path(self, module_file: str) -> str:
+        path = self.store._module_path(module_file)  # pyright: ignore[reportPrivateUsage]
+        return str(await anyio.to_thread.run_sync(path.absolute))
 
     @durable_operation('author')
     async def _author(self, name: str, json_schema: dict[str, object]) -> AuthoredOutputModel | RetryRequest:
@@ -382,15 +365,16 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     async def _deactivate(self, name: str) -> bool:
         return await anyio.to_thread.run_sync(self.store.deactivate, name, abandon_on_cancel=True)
 
-    @durable_operation('active_output_schema')
-    async def _active_output_schema(self) -> _ActiveOutputToolSpec | None:
-        return await anyio.to_thread.run_sync(self._read_active_output_schema, abandon_on_cancel=True)
+    @durable_operation('active_record')
+    async def _active_record(self) -> OutputModelRecord | None:
+        return await anyio.to_thread.run_sync(self.store.active_record, abandon_on_cancel=True)
 
-    def _read_active_output_schema(self) -> _ActiveOutputToolSpec | None:
-        loaded = self.store._load_active()  # pyright: ignore[reportPrivateUsage]
-        if loaded is None:
-            return None
-        record, model_cls = loaded
+    @durable_operation('load_output_schema')
+    async def _load_output_schema(self, record: OutputModelRecord) -> _ActiveOutputToolSpec:
+        return await anyio.to_thread.run_sync(self._read_output_schema, record, abandon_on_cancel=True)
+
+    def _read_output_schema(self, record: OutputModelRecord) -> _ActiveOutputToolSpec:
+        model_cls = self.store._load_record(record)  # pyright: ignore[reportPrivateUsage]
         schema: dict[str, object] = dict(model_cls.model_json_schema(by_alias=False))
         raw_description = schema.pop('description', None)
         description = raw_description.strip() if isinstance(raw_description, str) and raw_description.strip() else None

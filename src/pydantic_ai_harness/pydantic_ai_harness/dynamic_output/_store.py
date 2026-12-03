@@ -371,11 +371,8 @@ class OutputModelStore:
         loaded = self._load_active()
         return loaded[1] if loaded is not None else None
 
-    def _load_active(self) -> tuple[OutputModelRecord, type[BaseModel]] | None:
-        """Return the active manifest record together with its loaded `BaseModel` subclass."""
-        record = self.active_record()
-        if record is None:
-            return None
+    def _load_record(self, record: OutputModelRecord) -> type[BaseModel]:
+        """Load the model for `record`, recording or clearing `last_error` in `manifest.json`."""
         digest = self._source_digest(record)
         try:
             model_cls = self.load_model_type(record.module_file, record.class_name)
@@ -385,7 +382,14 @@ class OutputModelStore:
             raise
         if record.last_error is not None:
             self._record_load_error(record, digest, None)
-        return record, model_cls
+        return model_cls
+
+    def _load_active(self) -> tuple[OutputModelRecord, type[BaseModel]] | None:
+        """Return the active manifest record together with its loaded `BaseModel` subclass."""
+        record = self.active_record()
+        if record is None:
+            return None
+        return record, self._load_record(record)
 
     @staticmethod
     def _find_record(manifest: _Manifest, slug: str, version: int | None) -> OutputModelRecord | None:

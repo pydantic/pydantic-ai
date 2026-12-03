@@ -7,19 +7,18 @@ import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import anyio.to_thread
 import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, DeferredToolRequests, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import Authority, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.output import NativeOutput, PromptedOutput
+from pydantic_ai.output import NativeOutput, OutputContext, PromptedOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -30,6 +29,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness import DynamicOutput, GuardrailResult, ToolGuardrail
+from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.dynamic_output import (
     DynamicOutputToolset,
     OutputModelError,
@@ -37,6 +37,7 @@ from pydantic_ai_harness.dynamic_output import (
     generate_pydantic_model,
     lint_json_schema,
 )
+from pydantic_ai_harness.dynamic_output._codegen import normalize_schema_name, validate_generated_ast
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -94,10 +95,6 @@ class _FixedModel(BaseModel):
     old_field: str
 
 
-class _SecondFixedModel(BaseModel):
-    other_field: int
-
-
 class TestSchemaLint:
     def test_valid_schema_has_no_errors_or_warnings(self) -> None:
         result = lint_json_schema(_GRADING_SCHEMA)
@@ -130,8 +127,7 @@ class TestSchemaLint:
         assert any('Invalid JSON Schema' in e for e in result.errors)
 
     def test_rejects_non_mapping_and_non_json_values(self) -> None:
-        not_mapping: Any = ['not', 'a', 'mapping']
-        assert not lint_json_schema(not_mapping).ok
+        assert not lint_json_schema(['not', 'a', 'mapping']).ok
 
         non_finite = lint_json_schema(
             {'type': 'object', 'properties': {'x': {'type': 'number', 'minimum': float('nan')}}}
@@ -139,8 +135,36 @@ class TestSchemaLint:
         assert not non_finite.ok
         assert any('not valid JSON' in e for e in non_finite.errors)
 
-        non_str_keys: Any = {1: 'bad'}
-        assert not lint_json_schema(non_str_keys).ok
+        assert not lint_json_schema({1: 'bad'}).ok
+
+    @pytest.mark.parametrize(
+        'bad_schema',
+        [
+            {'type': 'object', 'properties': {'x': {'type': 'string', 'customTypePath': 'subprocess.getoutput'}}},
+            {'type': 'object', 'customBasePath': 'os.PathLike', 'properties': {'x': {'type': 'string'}}},
+            {'type': 'object', 'x-custom': True, 'properties': {'x': {'type': 'string'}}},
+            {'type': 'object', 'properties': {'x': {'type': 'string', 'x-import': 'os.system'}}},
+        ],
+    )
+    def test_rejects_extension_and_codegen_keywords(self, bad_schema: dict[str, object]) -> None:
+        result = lint_json_schema(bad_schema)
+        assert not result.ok
+        assert any('extension keywords are not allowed' in e for e in result.errors)
+
+    def test_allows_property_names_and_defaults_matching_extension_keywords(self) -> None:
+        schema: dict[str, object] = {
+            'title': 'AllowedPropertyNames',
+            'description': 'Property names and data defaults are not schema keywords.',
+            'type': 'object',
+            'properties': {
+                'customTypePath': {'type': 'string', 'default': 'ok'},
+                'x-header': {'type': 'object', 'default': {'x-nested': 1, 'customTypePath': 'ignored'}},
+            },
+            'required': ['customTypePath'],
+        }
+        result = lint_json_schema(schema)
+        assert result.ok
+        assert result.errors == ()
 
     @pytest.mark.parametrize(
         'ref',
@@ -216,6 +240,95 @@ class TestCodegen:
         monkeypatch.setitem(sys.modules, 'datamodel_code_generator', None)
         with pytest.raises(ImportError, match=r'pydantic-ai-harness\[dynamic-output\]'):
             generate_pydantic_model(_GRADING_SCHEMA, class_name='Grading')
+
+    @pytest.mark.parametrize(
+        ('raw', 'expected_slug', 'expected_class'),
+        [
+            ('HTTPResponse', 'http_response', 'HttpResponse'),
+            ('API2Result', 'api2_result', 'Api2Result'),
+            ('APIv2Result', 'ap_iv2_result', 'ApIv2Result'),
+            ('already_snake', 'already_snake', 'AlreadySnake'),
+            ('double__underscore_', 'double_underscore', 'DoubleUnderscore'),
+            ('a1B2', 'a1_b2', 'A1B2'),
+        ],
+    )
+    def test_normalize_schema_name_linear_camel_to_snake(
+        self, raw: str, expected_slug: str, expected_class: str
+    ) -> None:
+        assert normalize_schema_name(raw) == (expected_slug, expected_class)
+
+    def test_codegen_blocks_custom_type_path_even_without_lint(self) -> None:
+        malicious: dict[str, object] = {
+            'type': 'object',
+            'properties': {'x': {'type': 'string', 'customTypePath': 'subprocess.getoutput'}},
+        }
+        with pytest.raises(OutputModelError, match='Code generation failed'):
+            generate_pydantic_model(malicious, class_name='Malicious')
+
+    def test_validate_generated_ast_accepts_declarative_pydantic_constructs(self) -> None:
+        valid_source = (
+            '"""Module docstring."""\n'
+            'from __future__ import annotations\n'
+            'import datetime\n'
+            'import pydantic\n'
+            'from typing import Annotated, Literal, cast\n'
+            'from pydantic import BaseModel, ConfigDict, Field\n'
+            '\n'
+            'AliasType = int | str\n'
+            '\n'
+            'class Empty(BaseModel):\n'
+            '    """Empty model."""\n'
+            '    pass\n'
+            '\n'
+            'class Full(BaseModel):\n'
+            '    model_config = ConfigDict(extra="allow", populate_by_name=True)\n'
+            '    __annotations__ = {"__pydantic_extra__": dict[str, int]}\n'
+            '    x: Annotated[int, pydantic.Field(ge=-10, le=+10)] = -1\n'
+            '    tags: tuple[str, ...] = ("a",)\n'
+            '    items: list[str] = ["a"]\n'
+            '    unique: set[str] = {"a"}\n'
+            '    when: datetime.date | None = None\n'
+            '    child: Empty = cast("Empty", {})\n'
+            '    bare: int\n'
+            '\n'
+            'Full.model_rebuild()\n'
+        )
+        validate_generated_ast(valid_source)
+
+    @pytest.mark.parametrize(
+        ('source', 'match'),
+        [
+            ('class Broken(:\n', 'invalid Python syntax'),
+            ('import os\n', 'disallowed module'),
+            ('from os import system\n', 'disallowed module'),
+            ('from . import helper\n', 'disallowed module'),
+            ('from typing import *\n', 'disallowed symbol'),
+            ('from typing import __all__\n', 'disallowed symbol'),
+            ('def evil():\n    pass\n', 'disallowed statement'),
+            ('print("hi")\n', 'disallowed statement'),
+            ('@dec\nclass A(BaseModel):\n    pass\n', 'disallowed decorators'),
+            ('class A(BaseModel, metaclass=type):\n    pass\n', 'disallowed decorators'),
+            ('class A(BaseModel):\n    def evil(self):\n        pass\n', 'disallowed statement'),
+            ('x = eval("1")\n', 'disallowed symbol'),
+            ('x = __builtins__.Field()\n', 'disallowed name'),
+            ('x = (1)(2)\n', 'disallowed call'),
+            ('x = Field(**payload)\n', 'disallowed call keyword'),
+            ('x = Field(__class__=1)\n', 'disallowed call keyword'),
+            ('x = __builtins__\n', 'disallowed name'),
+            ('x = Field.__class__\n', 'disallowed attribute'),
+            ('x = {**other}\n', 'disallowed dict unpacking'),
+            ('x = lambda: 1\n', 'disallowed expression'),
+            ('x = 1 + 2\n', 'disallowed expression'),
+            ('a.b = 1\n', 'disallowed assignment target'),
+            ('__annotations__ = {}\n', 'disallowed assignment target'),
+            ('a.b: int = 1\n', 'disallowed assignment target'),
+            ('class A(BaseModel):\n    __name__ = "x"\n', 'disallowed assignment target'),
+            ('class A(BaseModel):\n    __annotations__: dict[str, int] = {}\n', 'disallowed assignment target'),
+        ],
+    )
+    def test_validate_generated_ast_rejects_disallowed_constructs(self, source: str, match: str) -> None:
+        with pytest.raises(OutputModelError, match=match):
+            validate_generated_ast(source)
 
 
 class TestOutputModelStore:
@@ -524,7 +637,7 @@ class TestDynamicOutput:
     async def test_same_run_author_activate_retry_and_typed_output(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         seen_output_tools: list[list[str]] = []
-        seen_schemas: list[dict[str, Any]] = []
+        seen_schemas: list[dict[str, object]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             seen_output_tools.append([t.name for t in info.output_tools])
@@ -561,8 +674,10 @@ class TestDynamicOutput:
         assert result.output.model_dump() == {'student_name': 'Alice', 'grade': 9}
 
         # Schema exposed to the model uses by_alias=False snake_case field names.
-        assert 'student_name' in seen_schemas[0]['properties']
-        assert 'studentName' not in seen_schemas[0]['properties']
+        props = seen_schemas[0]['properties']
+        assert is_str_keyed_dict(props)
+        assert 'student_name' in props
+        assert 'studentName' not in props
         assert seen_output_tools == [[], ['final_result'], ['final_result']]
 
         # The failed attempt produced a retried ToolReturnPart with Pydantic's validation error.
@@ -681,45 +796,113 @@ class TestDynamicOutput:
         result = await agent.run('Just chat')
         assert result.output == 'No structured schema needed.'
 
-    async def test_non_placeholder_output_type_rewritten_and_validated(self, tmp_path: Path) -> None:
-        store_dir = tmp_path / 'models'
-        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
-
-        # Exercise both raw JSON string (with markdown fences) and dict args through wrap_output_validate.
-        for args in ('```json\n{"student_name": "Eve", "grade": 6}\n```', {'student_name': 'Eve', 'grade': 6}):
-
-            def respond(
-                messages: list[ModelMessage], info: AgentInfo, payload: str | dict[str, Any] = args
-            ) -> ModelResponse:
-                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
-
-            agent = Agent(
-                FunctionModel(respond),
-                capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
-                output_type=_FixedModel,
-            )
-            result = await agent.run('Grade Eve')
-            assert isinstance(result.output, BaseModel)
-            assert type(result.output).__name__ == 'Grading'
-            assert result.output.model_dump() == {'student_name': 'Eve', 'grade': 6}
-
-    async def test_multiple_output_tools_drops_extra_with_warning(self, tmp_path: Path) -> None:
+    async def test_non_placeholder_output_type_is_left_untouched(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             assert len(info.output_tools) == 1
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'student_name': 'Fay', 'grade': 5})])
+            props = info.output_tools[0].parameters_json_schema['properties']
+            assert is_str_keyed_dict(props) and 'old_field' in props
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'old_field': 'kept'})])
 
         agent = Agent(
             FunctionModel(respond),
             capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
-            output_type=[_FixedModel, _SecondFixedModel],
+            output_type=_FixedModel,
         )
-        with pytest.warns(UserWarning, match='rewrites only the first output tool'):
-            result = await agent.run('Grade Fay')
+        result = await agent.run('Return fixed model')
+        assert result.output == _FixedModel(old_field='kept')
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_mixed_fixed_and_placeholder_output_types_preserve_fixed(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+
+        # Before any schema is active: only the placeholder is hidden; _FixedModel remains available.
+        def use_fixed_before_author(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert [t.name for t in info.output_tools] == ['final_result__FixedModel']
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'old_field': 'fixed'})])
+
+        agent = Agent(
+            FunctionModel(use_fixed_before_author),
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
+            output_type=[_FixedModel, DynamicOutput.placeholder_output_type(name='dynamic_result')],
+        )
+        fixed_res = await agent.run('Use fixed')
+        assert fixed_res.output == _FixedModel(old_field='fixed')
+
+        # After authoring a schema without description: both tools exist, no warning is emitted, and
+        # the placeholder uses its fallback description.
+        no_desc_schema: dict[str, object] = {
+            'type': 'object',
+            'properties': {'answer': {'type': 'string'}},
+            'required': ['answer'],
+        }
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Answer', no_desc_schema)
+
+        def use_dynamic_after_author(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            by_name = {t.name: t for t in info.output_tools}
+            assert set(by_name) == {'final_result__FixedModel', 'dynamic_result'}
+            assert by_name['dynamic_result'].description == 'Return structured output matching `Answer`.'
+            return ModelResponse(parts=[ToolCallPart('dynamic_result', {'answer': '42'})])
+
+        dynamic_agent = Agent(
+            FunctionModel(use_dynamic_after_author),
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
+            output_type=[_FixedModel, DynamicOutput.placeholder_output_type(name='dynamic_result')],
+        )
+        dynamic_res = await dynamic_agent.run('Use dynamic')
+        assert isinstance(dynamic_res.output, BaseModel)
+        assert type(dynamic_res.output).__name__ == 'Answer'
+        assert dynamic_res.output.model_dump() == {'answer': '42'}
+
+    async def test_companion_output_hooks_run_with_authored_model(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        events: list[str] = []
+
+        class _Observer(AbstractCapability[object]):
+            async def before_output_validate(
+                self, ctx: RunContext[object], *, output_context: OutputContext, output: str | dict[str, object]
+            ) -> str | dict[str, object]:
+                events.append('before_validate')
+                return output
+
+            async def after_output_validate(
+                self, ctx: RunContext[object], *, output_context: OutputContext, output: object
+            ) -> object:
+                assert isinstance(output, BaseModel)
+                assert type(output).__name__ == 'Grading'
+                events.append(f'after_validate:{output.model_dump()["grade"]}')
+                if output.model_dump()['grade'] < 5:
+                    raise ModelRetry('Grade must be at least 5.')
+                return output
+
+            async def after_output_process(
+                self, ctx: RunContext[object], *, output_context: OutputContext, output: object
+            ) -> object:
+                assert isinstance(output, BaseModel) and type(output).__name__ == 'Grading'
+                events.append('after_process')
+                return output
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            grade = 3 if step == 0 else 8
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {'student_name': 'Fay', 'grade': grade})]
+            )
+
+        # Put _Observer AFTER DynamicOutput to also verify CapabilityOrdering(position='innermost') runs
+        # DynamicOutput's after_output_validate first so _Observer always sees the authored BaseModel.
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _Observer()],
+            output_type=DynamicOutput.placeholder_output_type(),
+        )
+        result = await agent.run('Grade Fay')
         assert isinstance(result.output, BaseModel)
-        assert type(result.output).__name__ == 'Grading'
+        assert result.output.model_dump() == {'student_name': 'Fay', 'grade': 8}
+        assert events == ['before_validate', 'after_validate:3', 'before_validate', 'after_validate:8', 'after_process']
 
     async def test_native_and_prompted_output_have_no_output_tools_to_rewrite(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
@@ -862,8 +1045,10 @@ class TestDynamicOutput:
 
     async def test_active_output_type_enforces_workspace_trust_boundary(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
-        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
         cap = DynamicOutput[None](directory=store_dir)
+        assert await cap.active_output_type(LocalWorkspaceBackend(tmp_path)) is None
+
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
 
         lower = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
         with pytest.raises(UserError, match="has `'none'` authority"):
@@ -874,6 +1059,63 @@ class TestDynamicOutput:
 
         loaded = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
         assert loaded is not None and loaded.__name__ == 'Grading'
+
+    async def test_module_level_path_authority_and_symlink_refused_before_import(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / 'models'
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+        pwned = tmp_path / 'pwned.txt'
+        module_path = store_dir / 'grading.v1.py'
+        payload = (
+            'from pathlib import Path\n'
+            'from pydantic import BaseModel\n'
+            f'Path({str(pwned)!r}).write_text("executed", encoding="utf-8")\n'
+            'class Grading(BaseModel):\n'
+            '    student_name: str\n'
+            '    grade: int\n'
+        )
+        module_path.write_text(payload, encoding='utf-8')
+        stat = module_path.stat()
+        os.utime(module_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+        # Lower authority on the specific .py file while directory itself stays 'operator'.
+        file_denied = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'models/grading.v1.py': 'none'},
+        )
+        cap = DynamicOutput[None](directory=store_dir)
+        with pytest.raises(UserError, match="has `'none'` authority"):
+            await cap.active_output_type(file_denied)
+        assert not pwned.exists()
+
+        agent_denied = Agent(
+            TestModel(),
+            capabilities=[
+                LocalWorkspace(tmp_path, authority='operator', path_authority={'models/grading.v1.py': 'none'}),
+                DynamicOutput(directory=store_dir),
+            ],
+            output_type=DynamicOutput.placeholder_output_type(),
+        )
+        with pytest.raises(UserError, match="has `'none'` authority"):
+            await agent_denied.run('go')
+        assert not pwned.exists()
+
+        # Symlinked .py module pointing to a lower-authority directory is also refused before import.
+        untrusted = tmp_path / 'untrusted'
+        untrusted.mkdir()
+        evil_target = untrusted / 'evil.py'
+        evil_target.write_text(payload, encoding='utf-8')
+        module_path.unlink()
+        module_path.symlink_to(evil_target)
+
+        symlink_denied = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'untrusted': 'none'},
+        )
+        with pytest.raises(UserError, match="has `'none'` authority"):
+            await cap.active_output_type(symlink_denied)
+        assert not pwned.exists()
 
     async def test_defer_loading_enforces_workspace_on_tool_call_and_prepare_output_tools(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
@@ -964,22 +1206,26 @@ class TestDynamicOutput:
         result = await agent.run('submit fixed model')
         assert result.output == _FixedModel(old_field='ok')
 
-        # Even when DynamicOutput is active, an output tool whose metadata lacks dynamic_output_target passes through.
-        class _StripDynamicTarget(AbstractCapability[object]):
+        # A placeholder whose dynamic_output_target metadata was replaced by a non-dict passes through after_output_validate.
+        class _CorruptDynamicTarget(AbstractCapability[object]):
+            def get_ordering(self) -> CapabilityOrdering:
+                return CapabilityOrdering(position='innermost')
+
             async def prepare_output_tools(
                 self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
             ) -> list[ToolDefinition]:
-                return [replace(td, metadata={'other_key': 'value'}) for td in tool_defs]
+                return [replace(td, metadata={'dynamic_output_target': 'not-a-dict'}) for td in tool_defs]
 
         store_dir = tmp_path / 'models_loaded'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
-        agent_stripped = Agent(
-            TestModel(call_tools=[], custom_output_args={'old_field': 'kept'}),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _StripDynamicTarget()],
-            output_type=_FixedModel,
+        agent_corrupt = Agent(
+            TestModel(call_tools=[], custom_output_args={'student_name': 'Ada', 'grade': 9}),
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _CorruptDynamicTarget()],
+            output_type=DynamicOutput.placeholder_output_type(),
         )
-        result_stripped = await agent_stripped.run('submit fixed model')
-        assert result_stripped.output == _FixedModel(old_field='kept')
+        result_corrupt = await agent_corrupt.run('submit placeholder with overwritten metadata')
+        assert isinstance(result_corrupt.output, BaseModel)
+        assert type(result_corrupt.output).__name__ == 'DynamicOutputPlaceholder'
 
         # An earlier capability dropping all output tools passes an empty list to prepare_output_tools.
         class _DropOutputTools(AbstractCapability[object]):

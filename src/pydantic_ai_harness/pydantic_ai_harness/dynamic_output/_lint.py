@@ -1,8 +1,8 @@
 """JSON Schema lint gate for `DynamicOutput`.
 
 Checks draft schemas before `datamodel-code-generator` sees them: meta-schema validity
-via `jsonschema`, blocking structural and reference-safety rules, and non-blocking warnings
-for missing documentation or required-field metadata.
+via `jsonschema`, blocking structural, reference-safety, and extension-keyword rules,
+and non-blocking warnings for missing documentation or required-field metadata.
 """
 
 from __future__ import annotations
@@ -21,6 +21,9 @@ _SCHEMA_MAP_KEYWORDS = frozenset(
     {'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependencies'}
 )
 """Keywords whose values map arbitrary names to subschemas."""
+
+_FORBIDDEN_EXTENSION_KEYWORDS = frozenset({'customTypePath', 'customBasePath'})
+"""Codegen extension keywords that can influence imports or base classes in generated Python."""
 
 _INSTALL_HINT = '`jsonschema` is required for `DynamicOutput`. Install `pydantic-ai-harness[dynamic-output]`.'
 
@@ -63,20 +66,32 @@ def _subschemas(schema: Mapping[object, object]) -> Iterator[object]:
             yield value
 
 
-def _find_external_refs(root: object) -> list[str]:
-    """Find any `$ref` or `$dynamicRef` values that do not point inside the same document."""
-    external: list[str] = []
+def _scan_schema_node(
+    node: Mapping[object, object],
+    external_refs: list[str],
+    forbidden_keys: list[str],
+) -> None:
+    for ref_keyword in ('$ref', '$dynamicRef'):
+        ref = node.get(ref_keyword)
+        if isinstance(ref, str) and not ref.startswith('#'):
+            external_refs.append(f'{ref_keyword}={ref!r}')
+    for key in node:
+        if isinstance(key, str) and (key in _FORBIDDEN_EXTENSION_KEYWORDS or key.startswith('x-')):
+            forbidden_keys.append(repr(key))
+
+
+def _find_unsafe_keywords(root: object) -> tuple[list[str], list[str]]:
+    """Find external `$ref`/`$dynamicRef` pointers and forbidden extension keywords in schema nodes."""
+    external_refs: list[str] = []
+    forbidden_keys: list[str] = []
     stack: list[object] = [root]
     while stack:
         current = stack.pop()
         if not is_mapping(current):
             continue
-        for keyword in ('$ref', '$dynamicRef'):
-            ref = current.get(keyword)
-            if isinstance(ref, str) and not ref.startswith('#'):
-                external.append(f'{keyword}={ref!r}')
+        _scan_schema_node(current, external_refs, forbidden_keys)
         stack.extend(_subschemas(current))
-    return external
+    return external_refs, forbidden_keys
 
 
 def _check_warnings(schema: Mapping[str, object]) -> list[str]:
@@ -94,7 +109,7 @@ def _check_warnings(schema: Mapping[str, object]) -> list[str]:
     return warnings
 
 
-def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
+def lint_json_schema(schema: object) -> SchemaLintResult:
     """Validate `schema` against JSON Schema rules and `DynamicOutput` structural requirements.
 
     Blocking errors:
@@ -102,6 +117,7 @@ def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
     - Invalid JSON Schema per `jsonschema`'s meta-schema validator.
     - Root `type` is not `'object'`.
     - Any external `$ref` or `$dynamicRef` (anything not starting with `'#'`).
+    - Vendor or codegen extension keywords (`x-*`, `customTypePath`, `customBasePath`) on schema nodes.
 
     Non-blocking warnings:
     - Missing or blank root `title`.
@@ -121,7 +137,6 @@ def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
         return SchemaLintResult(errors=(f'Schema is not valid JSON: {exc}',))
 
     assert is_str_keyed_dict(plain)
-
     errors: list[str] = []
 
     validator_cls: Any = validator_for(plain)
@@ -134,10 +149,13 @@ def lint_json_schema(schema: Mapping[str, object]) -> SchemaLintResult:
     if plain.get('type') != 'object':
         errors.append("Root schema must have `'type': 'object'`.")
 
-    external_refs = _find_external_refs(plain)
+    external_refs, forbidden_keys = _find_unsafe_keywords(plain)
     if external_refs:
         joined = ', '.join(external_refs)
         errors.append(f'External references are not allowed (only local `#...` pointers are supported): {joined}.')
+    if forbidden_keys:
+        joined = ', '.join(dict.fromkeys(forbidden_keys))
+        errors.append(f'Schema extension keywords are not allowed: {joined}.')
 
     warnings = _check_warnings(plain)
     return SchemaLintResult(errors=tuple(errors), warnings=tuple(warnings))
