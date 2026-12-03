@@ -257,6 +257,7 @@ Abilities the provider executes natively, and connections to any MCP server.
 |---|---|---|
 | [MCP](https://ai.pydantic.dev/capabilities/mcp/) | Core | Connect any MCP server's tools; local by default, provider-native connectors opt-in |
 | [Image Generation](https://ai.pydantic.dev/capabilities/image-generation/) | Core | Generate and edit images; provider-native where supported, sub-agent fallback elsewhere |
+| [Convert Files](pydantic_ai_harness/convert_files/) | Harness | Convert images in a format the model rejects, such as HEIC, AVIF, or BMP, into JPEG or PNG for each request |
 
 ### Integrations
 

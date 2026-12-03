@@ -36,7 +36,7 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
 from pydantic_ai.capabilities import HandleDeferredToolCalls
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
@@ -324,12 +324,30 @@ async def diverge() -> str:
     raise DBOSUnexpectedStepError('wf', 1, 'v2', 'v1')
 
 
+async def misconfigured() -> str:
+    """Fail with a configuration error."""
+    raise UserError('misconfigured')
+
+
 outside_workflow_agent = Agent(
     FunctionModel(_replay_model),
     name='code_mode_dbos_outside_workflow_agent',
-    toolsets=[FunctionToolset(tools=[diverge], id='diverge')],
+    toolsets=[FunctionToolset(tools=[diverge, misconfigured], id='diverge')],
     capabilities=[CodeMode(), DBOSDurability()],
 )
+
+
+misconfigured_agent = Agent(
+    FunctionModel(_replay_model),
+    name='code_mode_dbos_misconfigured_agent',
+    toolsets=[FunctionToolset(tools=[misconfigured], id='misconfigured')],
+    capabilities=[CodeMode(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+def run_misconfigured_agent(prompt: str) -> str:
+    return misconfigured_agent.run_sync(prompt).output
 
 
 def _submit_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
@@ -610,10 +628,22 @@ def test_elapsed_time_limit_is_off_in_dbos_workflow(dbos_instance: DBOS) -> None
     assert output == 'done: 1000000'
 
 
-def test_snippet_still_catches_the_error_outside_a_workflow(dbos_instance: DBOS) -> None:
+@pytest.mark.parametrize('tool_name', ['diverge', 'misconfigured'])
+def test_snippet_still_catches_the_error_outside_a_workflow(dbos_instance: DBOS, tool_name: str) -> None:
     """Outside a workflow `DBOSDurability` is transparent, so the snippet handles the error as before."""
-    assert outside_workflow_agent.run_sync('diverge').output == 'final answer'
+    assert outside_workflow_agent.run_sync(tool_name).output == 'final answer'
     assert _replay_model_calls[-1] == ['caught']
+
+
+def test_user_error_in_nested_call_fails_the_workflow(dbos_instance: DBOS) -> None:
+    """A `UserError` from a sandboxed call fails the workflow, as it does for a native tool call.
+
+    It must not reach the sandbox, where a `try/except` would hide it and the run would succeed.
+    """
+    _replay_model_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UserError, match='misconfigured'):
+        run_misconfigured_agent('misconfigured')
+    assert _replay_model_calls == [[]]
 
 
 def test_code_mode_submits_final_output_in_dbos_workflow(dbos_instance: DBOS) -> None:

@@ -171,6 +171,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
@@ -555,6 +556,43 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         UserError, match='Workspaces are not supported inside a Prefect flow through the deprecated wrapper agent'
     ):
         await run_agent()
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await run_agent()
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello')
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with simple_prefect_agent.override(
+            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+        ):
+            await run_agent()
 
 
 async def test_prefect_agent_rejects_cancellation_token() -> None:
