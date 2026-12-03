@@ -168,8 +168,8 @@ class TestRecordedCheckpoints:
         result = await absurd.fetch_task_result(spawned['task_id'])
         assert result is not None and result.state == 'completed'
         assert result.result == EXPECTED_OUTPUT
-        # Only the `ModelRetry` call re-runs: it is never checkpointed.
-        assert executions == (['report_finding:retry'] if CASES[case] else [])
+        # The `ModelRetry` call is checkpointed too, so nothing re-runs.
+        assert executions == []
 
     async def test_fresh_run_writes_the_same_checkpoints(self, case: str, absurd: AsyncAbsurd) -> None:
         _register(absurd, _agent(CASES[case], []))

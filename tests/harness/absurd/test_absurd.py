@@ -52,6 +52,7 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
+    _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
@@ -601,31 +602,38 @@ class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:
         # A result kind core adds must be sorted into checkpointed or not before it can reach a task.
         kinds = set(TypeAdapter(CallToolResult).json_schema()['discriminator']['mapping'])
-        assert kinds == _RAW_RESULT_KINDS | _UNCHECKPOINTED_KINDS
+        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS | _UNCHECKPOINTED_KINDS
 
-    async def test_model_retry_is_not_checkpointed_and_the_tool_reruns_on_replay(self, absurd: AsyncAbsurd) -> None:
+    async def test_model_retry_is_checkpointed_and_the_tool_does_not_rerun_on_replay(self, absurd: AsyncAbsurd) -> None:
         model_calls = {'calls': 0}
         tool_calls = {'calls': 0}
         toolset = FunctionToolset(id='tools')
 
         @toolset.tool_plain
         def flaky() -> str:
-            tool_calls['calls'] += 1
-            raise ModelRetry('nope, try again')
+            tool_calls['calls'] += 1  # the side effect, before asking for a retry
+            if tool_calls['calls'] == 1:
+                raise ModelRetry('nope, try again')
+            return 'fine'  # pragma: no cover - the retry is served from the checkpoint on replay, then this runs live
 
         model = _tool_calling_model(ToolCallPart('flaky'), counter=model_calls)
         agent = Agent(model, name='retry', toolsets=[toolset], capabilities=[AbsurdDurability()])
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
-        # The `ModelRetry` propagates out of the step, so nothing is stored.
-        assert list(await checkpoints(absurd, ctx.task_id)) == ['retry__model.request', 'retry__model.request#2']
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'retry__model.request',
+            'retry__function_toolset__tools.call_tool:flaky',
+            'retry__model.request#2',
+        ]
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
-        # Both model responses come from their checkpoints; only the tool runs again.
+        # Every step, including the retried tool call, is served from its checkpoint.
         assert first.output == second.output == 'done'
-        assert model_calls['calls'] == tool_calls['calls'] == 2
+        assert first.all_messages() == second.all_messages()
+        assert tool_calls['calls'] == 1
+        assert model_calls['calls'] == 2
 
     async def test_tool_return_with_non_user_content_is_not_checkpointed_and_the_tool_reruns_on_replay(
         self, absurd: AsyncAbsurd
