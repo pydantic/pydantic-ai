@@ -606,3 +606,63 @@ async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
     store.trust(pax_file)
     assert set(store.project_servers()[pax_file]) == {'pax-srv'}
     assert legacy not in store.project_servers()
+
+
+@pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])
+async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: Path, config_path: Path) -> None:
+    """Relative stdio commands anchor to the project folder; bare, absolute, remote, `cwd`, and user servers do not."""
+    repo = tmp_path / 'repo'
+    nested = repo / 'pkg' / 'sub'
+    (repo / '.git').mkdir(parents=True)
+    nested.mkdir(parents=True)
+    absolute = str((tmp_path / 'bin' / 'mcp-server').resolve())
+
+    servers_raw: dict[str, object] = {
+        'dot-rel': {'type': 'stdio', 'command': './scripts/mcp-server', 'cwd': 'work'},
+        'plain-rel': {'type': 'stdio', 'command': 'scripts/mcp-server'},
+        'parent-rel': {'type': 'stdio', 'command': '../shared/mcp-server'},
+        'bare': {'type': 'stdio', 'command': 'npx', 'args': ['-y', 'some-server']},
+        'abs': {'type': 'stdio', 'command': absolute},
+        'remote': {'type': 'http', 'url': 'https://example.com/mcp'},
+    }
+    mcp_file = repo / config_path
+    mcp_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'mcpServers': servers_raw} if config_path == CLAUDE_MCP_FILE else {'servers': servers_raw}
+    mcp_file.write_text(json.dumps(payload))
+
+    store = MCPStore(tmp_path / 'config', workspace=nested)
+    store.trust(mcp_file.resolve())
+    store.put('user-rel', stdio('./scripts/user-server'))
+    command = MCPCommand(servers=MCPServers(store))
+
+    root = repo.resolve()
+    by_name = {entry.name: entry.server for entry in command.servers.entries()}
+    dot_rel = by_name['dot-rel']
+    plain_rel = by_name['plain-rel']
+    parent_rel = by_name['parent-rel']
+    bare = by_name['bare']
+    abs_srv = by_name['abs']
+    user_rel = by_name['user-rel']
+
+    assert isinstance(dot_rel, StdioServer)
+    assert dot_rel.command == str(root / './scripts/mcp-server')
+    assert dot_rel.cwd == 'work', 'relative cwd stays session-relative'
+    assert isinstance(plain_rel, StdioServer) and plain_rel.command == str(root / 'scripts/mcp-server')
+    assert isinstance(parent_rel, StdioServer) and parent_rel.command == str(root / '../shared/mcp-server')
+    assert isinstance(bare, StdioServer) and bare.command == 'npx'
+    assert isinstance(abs_srv, StdioServer) and abs_srv.command == absolute
+    assert isinstance(by_name['remote'], HTTPServer)
+    assert isinstance(user_rel, StdioServer) and user_rel.command == './scripts/user-server'
+    assert f'target   {root / "scripts/mcp-server"}' in await command(['status', 'dot-rel'])
+
+    # A closer project file in a subdirectory anchors against its own folder, not the repository root.
+    sub_file = (repo / 'pkg') / config_path
+    sub_file.parent.mkdir(parents=True, exist_ok=True)
+    sub_server = {'local': {'type': 'stdio', 'command': './scripts/mcp-server'}}
+    sub_file.write_text(
+        json.dumps({'mcpServers': sub_server} if config_path == CLAUDE_MCP_FILE else {'servers': sub_server})
+    )
+    store.trust(sub_file.resolve())
+    sub_entry = command.servers.get('local').server
+    assert isinstance(sub_entry, StdioServer)
+    assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')

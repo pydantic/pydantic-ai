@@ -598,14 +598,23 @@ class TurnUsage:
 
 
 @dataclass(frozen=True, kw_only=True)
+class AuxiliaryUsageEntry:
+    """One auxiliary source row (such as `compaction` or `naming`), as `/usage` lists it."""
+
+    source: str
+    usage: TurnUsage
+
+
+@dataclass(frozen=True, kw_only=True)
 class UsageReport:
-    """What `/usage` and `/cost` report about the retained history, from the same `session_usage`."""
+    """What `/usage` and `/cost` report about the retained history and auxiliary requests, from `session_usage`."""
 
     turns: list[TurnUsage]
     total: TurnUsage
     unpriced: list[str]
     """The models without price data, whose responses no cost counts."""
     unmeasured_requests: int = 0
+    auxiliary: list[AuxiliaryUsageEntry] = field(default_factory=list[AuxiliaryUsageEntry])
 
 
 def turn_usage(usage: RunUsage) -> TurnUsage:
@@ -627,6 +636,9 @@ def usage_report(usage: SessionUsage) -> UsageReport:
         total=turn_usage(usage.total),
         unpriced=list(usage.unpriced),
         unmeasured_requests=usage.total.unmeasured_requests,
+        auxiliary=[
+            AuxiliaryUsageEntry(source=entry.source, usage=turn_usage(entry.usage)) for entry in usage.auxiliary
+        ],
     )
 
 

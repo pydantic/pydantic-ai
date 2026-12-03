@@ -6,7 +6,6 @@ proxy would send it to GitHub.
 """
 
 import base64
-import importlib.machinery
 import io
 import itertools
 import json
@@ -21,6 +20,7 @@ import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -474,6 +474,36 @@ class TestSeed:
         del ref
         with pytest.raises(ValueError, match=r'Could not copy the checkout into the sandbox: .*missing\.git'):
             await seed(backend, await to_thread.run_sync(snapshot, checkout))
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+    @pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+    async def test_snapshot_and_seed_ignore_fsmonitor_and_hooks(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, via_config: bool
+    ) -> None:
+        marker = tmp_path / 'ran.log'
+        probe = tmp_path / 'probe.sh'
+        probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        git(checkout, 'config', 'core.fsmonitor', str(probe))
+        if via_config:
+            hooks_dir = tmp_path / 'hooks'
+            hooks_dir.mkdir()
+            git(checkout, 'config', 'core.hooksPath', str(hooks_dir))
+        else:
+            hooks_dir = checkout / '.git' / 'hooks'
+        for name in ('post-index-change', 'reference-transaction'):
+            hook = hooks_dir / name
+            hook.write_text(f'#!/bin/sh\necho "{name}" >> "{marker}"\nexit 0\n', encoding='utf-8')
+            hook.chmod(0o755)
+
+        taken = await to_thread.run_sync(snapshot, checkout)
+        assert taken.changed
+        assert not marker.exists(), f'snapshot ran a helper or hook: {marker.read_text()}'
+
+        ref, backend = await provider.create(github=None)
+        await seed(backend, taken)
+        assert not marker.exists(), f'seed ran a helper or hook: {marker.read_text()}'
+        assert (provider.folder(ref) / 'README.md').read_text(encoding='utf-8') == 'hello, edited\n'
 
 
 def test_a_saved_key_is_trimmed_and_a_malformed_one_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1222,7 +1252,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 
     control = FakeE2B()
     module = control.module
-    module.__spec__ = importlib.machinery.ModuleSpec('e2b', None)
+    module.__spec__ = ModuleSpec('e2b', None)
     module.E2B = lambda api_key: control.client(api_key)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, 'e2b', module)
     monkeypatch.setattr('pydantic_ai_harness.e2b_sandbox._backend.e2b', module)
@@ -1903,7 +1933,7 @@ async def fake_modal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncI
 
     control = FakeModal()
     control.host_root = tmp_path.resolve()
-    control.module.__spec__ = importlib.machinery.ModuleSpec('modal', None)
+    control.module.__spec__ = ModuleSpec('modal', None)
     monkeypatch.setitem(sys.modules, 'modal', control.module)
     yield control
     for made in control.sandboxes:
@@ -2879,18 +2909,31 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(local_provider.sys, 'platform', 'linux')
     assert 'needs smolmachines' in (smol_p.missing(desktop=True) or '')
 
-    fake_display = FakeDisplay()
+    class _RestartingDisplay(FakeDisplay):
+        def __init__(self) -> None:
+            super().__init__()
+            self.restarted = False
+
+        def take_restart(self) -> bool:
+            restarted, self.restarted = self.restarted, False
+            return restarted
+
+    fake_display = _RestartingDisplay()
     inner_backend = FakeSandboxBackend(
         WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=fake_display
     )
     reached = local_provider._Reached(inner_backend)  # pyright: ignore[reportPrivateUsage]
     display = reached.display
-    assert display is not None and display is reached.display
+    assert isinstance(display, local_provider._ReachedDisplay) and display is reached.display  # pyright: ignore[reportPrivateUsage]
     assert isinstance(display, SupportsZoom) and isinstance(display, SupportsCursorPosition)
     assert reached.reached is False
     assert await display.display_size() == (1280, 800)
     assert reached.reached is True
+    assert display.take_restart() is False
+    fake_display.restarted = True
     assert await display.screenshot() == PNG_A
+    assert display.take_restart() is True
+    assert display.take_restart() is False
     await display.act(Click(x=1, y=2))
     assert await display.zoom(Region(left=0, top=0, right=10, bottom=10)) == PNG_A
     assert await display.cursor_position() == Point(x=100, y=200)
@@ -2910,8 +2953,9 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     )
     min_reached = local_provider._Reached(min_backend)  # pyright: ignore[reportPrivateUsage]
     min_display = min_reached.display
-    assert min_display is not None
+    assert isinstance(min_display, local_provider._ReachedDisplay)  # pyright: ignore[reportPrivateUsage]
     assert isinstance(min_display, SupportsZoom) and isinstance(min_display, SupportsCursorPosition)
+    assert min_display.take_restart() is False
     with pytest.raises(WorkspaceUnavailableError):
         await min_display.display_size()
     assert min_reached.reached is False
