@@ -180,6 +180,11 @@ async function attach(client, tabId) {
     await attaching.get(tabId);
   }
   attached.get(tabId).add(client);
+  if (!clients.has(client)) {
+    // the client disconnected while the debugger was attaching, so nothing else would let go of the tab
+    await release(client, tabId);
+    throw new Error('the client disconnected');
+  }
   clients.get(client).tabs.add(tabId);
   const info = targetInfo(await chrome.tabs.get(tabId));
   const params = {sessionId: sessionId(tabId), targetInfo: info, waitingForDebugger: false};

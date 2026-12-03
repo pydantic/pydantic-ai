@@ -141,7 +141,7 @@ Then click the extension's toolbar button to check that it is connected.
         )
         assert not (tmp_path / 'profile').exists()
 
-    def test_a_directory_that_cannot_be_written(
+    def test_a_browser_directory_under_a_file(
         self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str]
     ):
         (tmp_path / 'file').write_text('')

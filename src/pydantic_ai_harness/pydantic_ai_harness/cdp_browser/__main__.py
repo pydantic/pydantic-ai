@@ -47,7 +47,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         extension, browsers = install(browser_dirs, python)
     except (ExtensionError, OSError) as e:
-        # An `OSError` is a write the system refused, as macOS does for the browsers' directories over SSH.
+        # An `OSError` is a file or directory that could not be written.
         print(f'Not installed: {e}', file=sys.stderr)
         return 1
     print(f'Relay registered with {", ".join(browsers)}.')
