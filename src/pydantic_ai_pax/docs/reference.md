@@ -73,7 +73,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
 | `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
-| `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent; see [Your own agent](#your-own-agent) |
+| `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
 | `--minimal` | Load only the `coder`, `ask_user`, and `persistence` plugins for this launch; see [Startup](#startup) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
@@ -100,7 +100,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | Setting | Default | What it does |
 |---|---|---|
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
-| `run.request_limit` | `10000` | Most model requests one prompt may make before the turn stops. |
+| `run.request_limit` | `10000` | Most model requests one prompt may make; with the `coder` plugin on, the main run uses its last allowed request for a final answer instead of raising (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
@@ -221,6 +221,33 @@ function that supplies none leaves the launch directory in use. Commands get
 Pax's environment minus LLM provider API keys. To keep the file tools inside the
 launch directory, set **Unrestricted filesystem** to `false` in
 `/plugins configure coder`. Shell commands are not restricted either way.
+
+### Verifying edits
+
+To have the agent check its work before it finishes, set **Require verification** to `true`
+in `/plugins configure coder` (`require_verification`, off by default). The `coder` plugin
+then adds harness [`RequireVerification`](../../../docs/harness/require-verification.md)
+with its defaults. An edit is a `write_file` or `edit_file` call to a file other than
+`*.md`, `*.mdx`, or `*.rst`, or a `shell` command that changes files, such as `sed -i`,
+`ruff format`, `git checkout`, or a `>` redirect. A check is a foreground `shell` command
+such as `pytest`, `uv run pyright`, `ruff check`, `npm test`, `cargo test`, or `make lint`,
+not piped or followed by another command, and it passes when it exits with `0`. Both count
+when the agent calls `shell` from code mode's `run_code` too.
+
+When the agent answers after an edit and no check passed since, Pax adds this to the
+conversation and the agent continues, with its tools:
+
+```text
+You edited code, but no verification has passed since your last edit. Run the relevant tests, lint, type checks, or build now, each as its own foreground command whose output is not piped or followed by another command, so its exit status shows whether it passed. If verification cannot run, explain the concrete blocker instead of claiming the work is verified.
+```
+
+This happens at most twice per turn, and not again when the agent answers it without
+calling a tool, such as to explain why it cannot verify. The turn then ends with the
+agent's last answer, so a turn whose checks keep failing still finishes. Each time costs at
+least one more model request. A turn without edits is unaffected, and nothing is added while
+the setting is off. The instruction is appended to the history like any message, so the
+prompt cache before it is kept. The setting is tagged `coder-require-verification`, so an
+older Pax build ignores a saved value.
 
 ### Folder trust
 
@@ -2549,6 +2576,24 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
 model's server. `/set run.decision_model null` turns all three off.
 
+### Planning: a todo plan per conversation
+
+The built-in `planning` plugin is off by default: `/plugins enable planning` turns it on. It binds harness
+[`Planning`](../../../docs/harness/planning.md), which gives the model plan tools (`write_plan`, `read_plan`,
+`add_task`, `update_task_status`, `update_task_statuses`, and `remove_task`) and a short note in its instructions,
+so every request carries them; that is why it starts off. Each plan tool that changes the plan returns it, so the
+model sees its latest plan in the conversation.
+
+The plan belongs to the saved conversation. Pax keeps it in `plan.db`, beside `sessions.db`, so `/resume` and
+`--resume` bring it back; deleting a conversation while `planning` is enabled removes its plan, and reusing an
+explicit `--session-id` clears any stale plan left under that ID. `/new` starts with no plan, and so does
+a fork (`/fork`, `--fork-session`, or a busy conversation resumed as a copy); the model is told on its next request
+that it has no plan. A run under another conversation, such as a delegated task, keeps its plan in memory for that
+run only.
+
+After a plan tool changes the plan, Pax draws it under the tool's row: `✓` done, `◼` in progress (by the step's
+present-tense label when it has one), `◻` pending, `✗` cancelled, and `!` blocked. The web UI does not draw it yet.
+
 ### Compacting the conversation
 
 The built-in `compaction` plugin is on by default, with or without `coder`.
@@ -2698,7 +2743,8 @@ In code mode (`run.code_mode`, on by default) the model calls tools from inside 
 Pax compares the `run_code` calls themselves: running the same code again counts, but calling one
 tool the same way from code that differs each time does not.
 
-A note does not stop a model that ignores it; `run.request_limit` does. A tool polled on purpose
+A note does not stop a model that ignores it; `run.request_limit` does (ending the main run with a
+final answer when the `coder` plugin is on). A tool polled on purpose
 until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
 `/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
 your own declaration of the harness capability under the same id, with the settings from its
@@ -4195,6 +4241,7 @@ See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for attribution.
 pax --agent pydantic_ai.main:my_cool_agent
 pax -a my_agents:reviewer -p "Review the staged diff"
 pax -a my_agents:reviewer --web
+pax --agent agent.yml
 ```
 
 `--agent MODULE:ATTR` (short form `-a`) chats with an existing Pydantic AI `Agent`
@@ -4204,7 +4251,25 @@ resolves without installing it. It does so only when nothing installed has the
 module's top-level name. A module there whose top-level name is also installed
 resolves against the installed package instead, so it usually fails with "module
 not found". `ATTR` must
-name an instance, not a class; the agent runs with `deps=None`. For that session
+name an instance, not a class; the agent runs with `deps=None`. An agent whose
+`deps_type` is `None`, `object`, `Any`, or a union that includes `None` (such as
+`Deps | None`) runs as is; any other `deps_type` is refused at launch, before any
+model request, naming the type.
+
+A path ending in `.yaml`, `.yml`, or `.json` is an
+[agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
+`AgentSpec.from_file` and `Agent.from_spec`, as `clai --agent` loads one. A spec whose
+`deps_schema` declares `required` properties is refused at launch, like an agent whose
+`deps_type` needs deps. For example, `agent.yml`:
+
+```yaml
+model: anthropic:claude-sonnet-4-6
+instructions: Review code changes for bugs and unclear names.
+```
+
+Pax names the file in the error when it is missing or not a valid spec.
+
+For that session
 only, no plugins load: no built-ins (including the stock coder tools), no saved or
 drop-in user plugins, and no project plugins, and `/plugins` reports that they are
 off. Nothing saved changes, so plain `pax` loads plugins as before. The agent

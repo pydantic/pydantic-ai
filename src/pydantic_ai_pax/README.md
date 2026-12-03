@@ -165,7 +165,9 @@ remove it. Changes apply from your next prompt, with no restart.
 These are on from the start:
 
 - `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured delegate model menu), and Agent Skills. Separately enable a read-only `Review`
+  a configured delegate model menu), and Agent Skills. A turn that reaches `run.request_limit` in the
+  main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
+  child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
@@ -178,10 +180,10 @@ These are on from the start:
 - `notifications`: a desktop notification when a turn finishes
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
-Turn on more when you need them, such as `github`, `linear`, `notion`, `slack`,
-`google_workspace`, and `logfire_mcp`. `pax --minimal` starts with only `coder`,
-`ask_user`, and `persistence`, for one launch. At startup, Pax names each plugin it
-doesn't ship and the tools it adds.
+Turn on more when you need them, such as `planning` (a todo list the model keeps for the
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, and `logfire_mcp`.
+`pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
+startup, Pax names each plugin it doesn't ship and the tools it adds.
 
 To install a plugin, clone it from Git, name a plugin or a harness capability by its import
 path, or drop a file in `~/.config/pydantic-ai-pax/plugins/`:
@@ -447,7 +449,8 @@ closes; it stays saved, so click it to pick it up again. See
 ## Pax in your own code
 
 - `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent; add `--web` to chat with it in your browser.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
+  [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.

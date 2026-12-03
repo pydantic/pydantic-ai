@@ -1343,6 +1343,43 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert 'CLAI_RELAUNCH_WEB' not in os.environ, 'no web UI to hand over'
 
 
+def test_cli_execs_the_new_build_with_resolved_agent_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative `--agent` spec path is resolved at launch so `/update` finds it from a `--worktree` checkout."""
+    spec = tmp_path / 'agent.yml'
+    spec.write_text('model: test\n', encoding='utf-8')
+    other = tmp_path / 'worktree'
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '--agent', 'agent.yml'])
+
+    async def chat(*args: object, **kwargs: object) -> None:
+        monkeypatch.chdir(other)
+        raise Relaunch(executable='/b/pax', session_id='new')
+
+    execs: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(app, 'chat', chat)
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append((path, argv))
+
+    monkeypatch.setattr(os, 'execv', execv)
+    cli_module.run()
+    assert execs == [
+        (
+            '/b/pax',
+            [
+                '/b/pax',
+                '--agent',
+                str(spec.resolve()),
+                '--database',
+                str((tmp_path / 'config.db').resolve()),
+                '--resume',
+                'new',
+            ],
+        )
+    ]
+
+
 WEB_TOKEN = 'k' * 43
 
 
