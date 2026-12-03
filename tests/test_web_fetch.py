@@ -1922,3 +1922,14 @@ async def test_unusable_meta_charset_falls_back_to_utf8(charset: str):
         result = await web_fetch_tool().function(url='https://example.com')
 
     assert result['content'] == 'café'
+
+
+async def test_meta_charset_after_the_first_kilobyte_is_ignored():
+    """Only the first 1024 bytes are searched, as the HTML spec places the declaration there."""
+    body = b'<html><head>' + b' ' * 1024 + '<meta charset="latin-1"></head><body><p>café</p></body></html>'.encode()
+    response = _html_response(body)
+    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
+        mock_download.return_value = response
+        result = await web_fetch_tool().function(url='https://example.com')
+
+    assert result['content'] == 'café'

@@ -222,6 +222,7 @@ class WebFetchLocalTool:
 
 
 _HTML_MEDIA_TYPES = frozenset({'', 'text/html', 'application/xhtml+xml'})
+_DECLARED_CHARSET_PREFIX_BYTES = 1024
 
 
 def _decode_text(response: httpx2.Response, media_type: str) -> str:
@@ -243,7 +244,9 @@ def _declared_charset(content: bytes) -> str | None:
     The page's own declaration is a hint, unlike the server's header: one naming an unknown codec, or one that isn't
     a text encoding (`rot_13`), is ignored rather than failing the fetch.
     """
-    declared = EncodingDetector.find_declared_encoding(content, is_html=True)
+    # The HTML spec puts the declaration in the first 1024 bytes. The detector would otherwise scan a share of the
+    # whole body with a regex that backtracks on input like repeated `<meta `, so its cost grows with the page.
+    declared = EncodingDetector.find_declared_encoding(content[:_DECLARED_CHARSET_PREFIX_BYTES], is_html=True)
     if declared is None:
         return None
     try:
