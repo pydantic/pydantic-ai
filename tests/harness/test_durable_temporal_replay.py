@@ -1,8 +1,10 @@
 """Every capability case's calls, run in a Temporal workflow: `DURABLE_TEMPORAL`, half of D1.
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
-construction, and what can go wrong is around it: an id-less toolset, which Temporal refuses, and workflow code
-(hooks, instructions, workflow-side tools) that doesn't replay the way it ran. Each case in
+construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
+doesn't replay the way it ran. Every case's toolsets now carry an `id`, so an id-less toolset, which Temporal
+refuses when the agent is built, would fail the module-scoped fixture and so every case in this module, not just
+its own. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
@@ -24,7 +26,6 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -55,6 +56,7 @@ from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+from pydantic_ai.exceptions import UserError
 
 # No 3.14 skip, unlike the sandboxed Temporal suites: the sandbox is what fails there, and this module runs unsandboxed.
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
@@ -111,7 +113,7 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
         assert case.calls is not None
         try:
             _AGENTS[name] = Agent(
-                streaming_one_call_per_response(case.calls.made),
+                streaming_one_call_per_response(case.calls.made, case.calls.model_profile),
                 name=f'{name}_agent',
                 deps_type=type(None),
                 capabilities=[

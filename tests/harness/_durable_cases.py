@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.memory import InMemoryMemoryStore
@@ -60,12 +61,13 @@ UNPROMPTED_REQUEST = 'model.unprompted_request'
 """What `REQUESTS` counts a request without `PROMPT` under: a nested run's, or one after compaction dropped it."""
 
 
-def one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel:
+def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
     """A model that makes the calls in order, one per response, then answers; call `i` gets the ID `call_{i}`.
 
     It doesn't stream, so a run makes one model request per call and one to answer. A request whose first message
     isn't the run's `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the
-    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again.
+    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the
+    model's profile, for a case whose capability reads it.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -79,7 +81,7 @@ def one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel:
         name, args = made[step]
         return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call_{step}')])
 
-    return FunctionModel(respond)
+    return FunctionModel(respond, profile=profile)
 
 
 def installed(name: str) -> bool:
@@ -188,9 +190,9 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     return snapshot
 
 
-def streaming_one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel:
+def streaming_one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
     """`one_call_per_response` that also streams, which a run with an event listener needs."""
-    respond = one_call_per_response(made).function
+    respond = one_call_per_response(made, profile).function
     assert respond is not None
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -203,7 +205,7 @@ def streaming_one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel
                 assert isinstance(part, ToolCallPart)
                 yield {0: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
 
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(respond, stream_function=stream, profile=profile)
 
 
 _EVENTS: dict[str, list[str]] = {}

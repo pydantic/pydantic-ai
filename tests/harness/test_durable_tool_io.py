@@ -46,7 +46,7 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, ID_LESS_TOOLSETS, SCENARIO_RUNS, Scenario
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario, engine_support
 from ._contracts import CASES, assert_cell_holds, contract_cases
 from ._durable_cases import (
     assert_scenario_cell,
@@ -101,17 +101,23 @@ def _case_agent(name: str) -> Agent[None, str]:
     assert calls is not None
     directory = Path(tempfile.mkdtemp(prefix=f'harness_durable_tool_io_{name}_'))
     return Agent(
-        streaming_one_call_per_response(calls.made),
+        streaming_one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*build_case(name, directory), DBOSDurability[None]()],
     )
 
 
-_AGENTS: dict[str, Agent[None, str]] = {
-    name: _case_agent(name) for name, case in CASES.items() if DURABLE_DBOS.applies(name, case) and installed(name)
-}
+_AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, for every case `DURABLE_DBOS` applies to whose dependency is installed."""
+_REFUSED: dict[str, str] = {}
+"""Why DBOS refused the agent of each case it did, when the agent was built."""
+for _name, _case in CASES.items():
+    if DURABLE_DBOS.applies(_name, _case) and installed(_name):
+        try:
+            _AGENTS[_name] = _case_agent(_name)
+        except UserError as _error:
+            _REFUSED[_name] = str(_error)
 
 
 def _workflow(agent: Agent[None, str]) -> Callable[[], Awaitable[str]]:
@@ -137,6 +143,10 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     skip_unless_installed(name, CASES[name].requires)
     calls = CASES[name].calls
     assert calls is not None
+    if (refusal := _REFUSED.get(name)) is not None:
+        # A capability that refuses the engine raises when the agent is built, which its `refused` cell names.
+        assert_cell_holds('dbos', DURABLE_DBOS, name, [f'DBOS refuses the agent: {refusal}'])
+        return
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
         try:
@@ -394,7 +404,7 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     [
         name
         for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and name not in ID_LESS_TOOLSETS
+        if DURABLE_TEMPORAL.applies(name, case) and engine_support(name, 'temporal').level != 'refused'
     ],
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:

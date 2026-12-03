@@ -435,7 +435,9 @@ Pydantic AI tools can also attach [AG-UI events](https://docs.ag-ui.com/concepts
 [`ToolReturn`](../tools-advanced.md#advanced-tool-returns) object with a
 [`BaseEvent`](https://docs.ag-ui.com/sdk/python/core/events#baseevent) (or a list of events) as `metadata`.
 Unlike emitted events, these are stored with the tool result in the message history; the trade-off is that they are sent when the tool returns rather than while it runs.
-Only the event stream sends them: [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] doesn't write them, and an event that has been through JSON, such as when a [durable execution](../durable_execution/overview.md) engine journals the tool result, comes back as a plain `dict` and isn't sent.
+Only the event stream sends them: [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] doesn't write them.
+An event that has been through JSON, such as when a [durable execution](../durable_execution/overview.md) engine journals the tool result, comes back as a plain `dict`: the adapter validates a metadata `dict` with a `type` key back into a `STATE_SNAPSHOT`, `STATE_DELTA` or `CUSTOM` event, or, when [`ag_ui_version`][pydantic_ai.ui.ag_ui.AGUIAdapter.ag_ui_version] is 0.1.19 or later, an `ACTIVITY_SNAPSHOT` or `ACTIVITY_DELTA` event. Any other event type isn't sent once it has been through JSON.
+So a `dict` in `metadata` that validates as one of these events is sent as that event, even if your application wrote it as a plain `dict`.
 
 ```python {title="ag_ui_tool_events.py"}
 from dataclasses import replace
