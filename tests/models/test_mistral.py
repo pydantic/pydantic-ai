@@ -3702,7 +3702,7 @@ By following these steps, you can ensure a safe crossing.\
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl in MistralModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
     with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
@@ -3736,7 +3736,7 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in MistralModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
     with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
@@ -3839,7 +3839,7 @@ async def test_parameterized_media_type_text_file_inlined() -> None:
 
 
 async def test_document_url_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl PDF in MistralModel."""
+    """Test that force_download=True calls _download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
     with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
@@ -3873,7 +3873,7 @@ async def test_document_url_force_download() -> None:
 
 
 async def test_document_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for DocumentUrl PDF in MistralModel."""
+    """Test that force_download=False does not call _download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
     with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:

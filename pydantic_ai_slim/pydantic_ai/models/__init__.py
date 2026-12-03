@@ -4309,8 +4309,8 @@ async def download_item(
     - Private/internal IP addresses are blocked by default
     - Cloud metadata endpoints (169.254.169.254) are always blocked
     - Hostnames are resolved before requests to prevent DNS rebinding
-    - Response bodies are limited to 50 MiB, and the files one model, image generation or realtime request downloads
-      to 500 MiB in total
+    - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
+      for one realtime session's seeded history or tool result, to 500 MiB in total
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 

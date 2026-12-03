@@ -4298,7 +4298,7 @@ async def test_image_url_input_invalid_mime_type(allow_model_requests: None, ant
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl."""
+    """Test that force_download=True calls _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
@@ -4333,7 +4333,7 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl."""
+    """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
@@ -4362,7 +4362,7 @@ async def test_image_url_no_force_download() -> None:
 
 
 async def test_document_url_pdf_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (PDF)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (PDF)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
@@ -4397,7 +4397,7 @@ async def test_document_url_pdf_force_download() -> None:
 
 
 async def test_document_url_text_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (text/plain)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (text/plain)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))

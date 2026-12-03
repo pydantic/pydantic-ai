@@ -468,7 +468,7 @@ async def test_openrouter_video_url_force_download() -> None:
 
 
 async def test_openrouter_video_url_no_force_download() -> None:
-    """Test that `force_download=False` does not call `download_item` for `VideoUrl`."""
+    """Test that `force_download=False` does not call `_download_item` for `VideoUrl`."""
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 

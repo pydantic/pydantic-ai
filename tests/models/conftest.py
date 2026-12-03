@@ -220,7 +220,7 @@ def serve_text_files(monkeypatch: pytest.MonkeyPatch, sizes: dict[str, int]) -> 
     return in_flight
 
 
-def serve_images(monkeypatch: pytest.MonkeyPatch) -> list[ImageUrl]:
+def serve_images(monkeypatch: pytest.MonkeyPatch, *, force_download: bool = False) -> list[ImageUrl]:
     """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
     mock_downloads(
         monkeypatch,
@@ -228,7 +228,7 @@ def serve_images(monkeypatch: pytest.MonkeyPatch) -> list[ImageUrl]:
             200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
         ),
     )
-    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png') for i in range(3)]
+    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png', force_download=force_download) for i in range(3)]
 
 
 class InfAsString(BaseModel):

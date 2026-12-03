@@ -2232,7 +2232,7 @@ async def test_xai_image_input(allow_model_requests: None):
 
 
 async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=True calls download_item for ImageUrl in XaiModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2274,7 +2274,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
 
 
 async def test_xai_image_url_no_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in XaiModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
