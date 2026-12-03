@@ -40,6 +40,24 @@ async def test_basic_graph_builder():
     assert state.counter == 1
 
 
+async def test_generated_decision_id_skips_explicit_step_ids():
+    graph = GraphBuilder(input_type=int, output_type=int)
+
+    @graph.step(node_id='decision')
+    async def increment(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    @graph.step(node_id='decision_2')
+    async def double(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs * 2
+
+    route = graph.decision().branch(graph.match(int).to(double))
+    graph.add_edge(graph.start_node, increment)
+    graph.add_edge(increment, route)
+    graph.add_edge(double, graph.end_node)
+    assert await graph.build().run(inputs=20) == 42
+
+
 async def test_sequential_steps():
     """Test multiple sequential steps in a graph."""
     g = GraphBuilder(state_type=SimpleState, output_type=int)

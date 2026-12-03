@@ -2231,12 +2231,19 @@ def _build_placeholder_node_id_remapping(nodes: dict[NodeID, AnyNode]) -> dict[N
     """
     counter = Counter[str]()
     remapping: dict[NodeID, NodeID] = {}
+    occupied = set(nodes)
     for node_id in nodes.keys():
         replaced_node_id = replace_placeholder_id(node_id)
         if replaced_node_id == node_id:
             continue
-        counter[replaced_node_id] = count = counter[replaced_node_id] + 1
-        remapping[node_id] = NodeID(f'{replaced_node_id}_{count}' if count > 1 else replaced_node_id)
+        while True:
+            counter[replaced_node_id] += 1
+            count = counter[replaced_node_id]
+            candidate = NodeID(f'{replaced_node_id}_{count}' if count > 1 else replaced_node_id)
+            if candidate not in occupied:
+                break
+        occupied.add(candidate)
+        remapping[node_id] = candidate
     return remapping
 
 
