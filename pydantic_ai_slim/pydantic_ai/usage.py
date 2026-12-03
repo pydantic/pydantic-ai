@@ -551,6 +551,11 @@ class UsageLimits:
     The request count is tracked by Pydantic AI, and the request limit is checked at the start of each step of the
     agent loop. Token counts are provided in responses from the model, and the token limits are checked after each response.
 
+    The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage
+    the run carries in. A run given `conversation=` or `usage=` counts on from that usage, so the limits cover the
+    earlier runs as well as this one. A run given only `message_history=` starts from zero. To limit what each turn of
+    a conversation adds, see [Limiting each turn of a conversation](../agent.md#limiting-each-turn-of-a-conversation).
+
     Each of the limits can be set to `None` to disable that limit.
     """
 

@@ -10,6 +10,17 @@ Pydantic AI is model-agnostic: switch an agent between OpenAI, Anthropic, Gemini
 
 To keep an agent running when a provider fails, give it other models to fall back to with the [`ModelFallback`](../capabilities/model-fallback.md) capability: see [Fallback Model](#fallback-model).
 
+## Choosing a model {#choosing-a-model}
+
+Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a model. It lists every model you can use with Pydantic AI, with each provider's price, benchmark scores including Pydantic AI's own agent benchmarks, and the model string to pass to [`Agent`][pydantic_ai.Agent]. Its [model selector](https://pydantic.dev/models/select/) takes a description of your agent, or its code, and recommends up to five models for it.
+
+Don't let your coding agent choose the model:
+
+- A coding agent knows the models that existed when its training data was collected, months before you run it. So it suggests old models, which usually cost more and are less capable than the newer models that replaced them.
+- Models are trained to know more about their own developer's models than about anyone else's, so a coding agent leans towards models from the company that trained it.
+
+Have it ask the registry instead. The [Pydantic AI skill](../coding-agent-skills.md) tells a coding agent to call the registry's API; for an agent without it, the registry has its own [agent skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md), [API and MCP server](https://pydantic.dev/models/usage/).
+
 ## Provider directory
 
 Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to select a provider by its prefix. Some routes require an explicit model or client instead; each setup guide shows the available options.
@@ -25,6 +36,8 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Microsoft Azure / Foundry](azure.md) | Cloud platform | `azure:`, `azure-responses:`; Anthropic client |
 | [Alibaba Cloud / Qwen (DashScope)](compatible-apis.md#alibaba-cloud-model-studio-dashscope) | Cloud platform; model developer | `alibaba:` |
 | [Cerebras](cerebras.md) | Inference platform | `cerebras:` |
+| [Cloudflare Workers AI](cloudflare.md) | Inference platform, with separate embedding and image interfaces | `cloudflare:` |
+| [Cloudflare Workers AI decisions](cloudflare.md#decisions) | [Decision model](decision.md) | `cloudflare-decisions:` |
 | [Cohere](cohere.md) | Model developer | `cohere:` |
 | [Crusoe](crusoe.md) | Inference platform | `crusoe:` |
 | [DeepSeek](deepseek.md) | Model developer | `deepseek:`; explicit Responses model |
@@ -453,7 +466,7 @@ that OpenAI and Anthropic send to say whether retrying may help. A status a
 [retrying transport](../retries.md#error-handling) gave up on carries its body and headers too.
 
 When [OpenAI](openai.md), [Anthropic](anthropic.md), the [Google Gemini API](google.md),
-[Amazon Bedrock](bedrock.md), or [Groq](groq.md) reports that a requested model identifier is
+[Amazon Bedrock](bedrock.md), [Groq](groq.md), or [Mistral](mistral.md) reports that a requested model identifier is
 unavailable, Pydantic AI adds a close known match to the error message when one exists. The
 suggestion is also available as
 [`suggested_model_id`][pydantic_ai.exceptions.ModelHTTPError.suggested_model_id]. This is
