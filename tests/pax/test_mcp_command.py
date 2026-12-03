@@ -587,17 +587,23 @@ def test_oauth_toggle_restores_a_short_timeout(tmp_path: Path) -> None:
 async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, which still loads when `.pax/` is absent."""
+    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, and revoking clears shadowed legacy trust too."""
     repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
     legacy = repo / '.clai' / 'mcp_servers.json'
     legacy.parent.mkdir(parents=True)
-    legacy.write_text(json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}}))
+    legacy_json = json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}})
+    legacy.write_text(legacy_json)
     monkeypatch.chdir(repo)
 
     store = MCPStore(tmp_path / 'config')
+    command = MCPCommand(servers=MCPServers(store))
     assert store.project_files() == [legacy]
     store.trust(legacy)
     assert set(store.project_servers()[legacy]) == {'legacy-srv'}
+    assert store.revoke(legacy) == [legacy]
+    assert store.project_servers() == {}
+    store.trust(legacy)
 
     pax_file = repo / PROJECT_MCP_FILE
     pax_file.parent.mkdir(parents=True)
@@ -606,6 +612,24 @@ async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
     store.trust(pax_file)
     assert set(store.project_servers()[pax_file]) == {'pax-srv'}
     assert legacy not in store.project_servers()
+
+    # Revoking trust while `.pax/` shadows `.clai/` clears both approvals, so deleting `.pax/` does not re-enable `.clai/`.
+    result = await command(['trust', 'revoke'])
+    assert str(pax_file) in result and str(legacy) in result
+    pax_file.unlink()
+    assert store.project_servers() == {}
+
+    # A nested `.pax/` shadowing an ancestor `.clai/` also clears the ancestor approval on `/mcp trust revoke`.
+    store.trust(legacy)
+    nested = repo / 'sub'
+    nested_pax = nested / PROJECT_MCP_FILE
+    nested_pax.parent.mkdir(parents=True)
+    nested_pax.write_text(json.dumps({'servers': {'sub-srv': {'type': 'http', 'url': 'https://sub.example/mcp'}}}))
+    nested_store = MCPStore(tmp_path / 'config', workspace=nested)
+    nested_command = MCPCommand(servers=MCPServers(nested_store))
+    await nested_command(['trust', 'revoke'])
+    nested_pax.unlink()
+    assert nested_store.project_servers() == {}
 
 
 @pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])

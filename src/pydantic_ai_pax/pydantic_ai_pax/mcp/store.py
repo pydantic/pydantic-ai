@@ -141,9 +141,10 @@ class MCPStore:
         self.save(data.model_copy(update={'trusted_projects': trusted}))
 
     def revoke(self, *paths: Path) -> list[Path]:
-        """Withdraw acceptance; the paths that had it."""
+        """Withdraw acceptance for `paths` and any shadowed `.pax`/`.clai` alias; the paths that had it."""
         data = self.load()
-        revoked = [path for path in paths if _key(path) in data.trusted_projects]
+        expanded = dict.fromkeys(alias for path in paths for alias in _pax_mcp_aliases(path))
+        revoked = [path for path in expanded if _key(path) in data.trusted_projects]
         if revoked:
             keys = {_key(path) for path in revoked}
             trusted = {k: v for k, v in data.trusted_projects.items() if k not in keys}
@@ -195,6 +196,15 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
         else server
         for name, server in servers.items()
     }
+
+
+def _pax_mcp_aliases(path: Path) -> tuple[Path, ...]:
+    """`path` plus its same-folder `.pax`/`.clai` sibling when `path` names a Pax project MCP file."""
+    for candidate in PAX_MCP_FILES:
+        if path.parts[-len(candidate.parts) :] == candidate.parts:
+            root = path.parents[len(candidate.parts) - 1]
+            return tuple(dict.fromkeys((path, *(root / other for other in PAX_MCP_FILES))))
+    return (path,)
 
 
 def _key(path: Path) -> str:

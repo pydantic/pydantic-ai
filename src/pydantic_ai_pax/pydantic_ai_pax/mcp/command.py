@@ -10,9 +10,11 @@ from anyio import to_thread
 
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai_pax.config.project_settings import find_project_file
 from pydantic_ai_pax.mcp.form import Editor, edit_form, edit_in_editor, install_form
 from pydantic_ai_pax.mcp.runtime import MCPServers, ServerEntry, State, capability_id, not_owned, sign_in
 from pydantic_ai_pax.mcp.settings import references, target
+from pydantic_ai_pax.mcp.store import PAX_MCP_FILES
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.plugins.sign_in import sign_in_now, sign_out_now
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
@@ -303,7 +305,12 @@ class MCPCommand:
             names = ', '.join(name for servers in store.project_servers().values() for name in servers) or 'none'
             return f'Trusted {listed}. Servers loaded: {names}. Any edit to a file requires trusting it again.'
         if action == 'revoke':
-            revoked = store.revoke(*paths)
+            revoked = store.revoke(*_revoke_targets(store.workspace, paths))
             await self.servers.sync()
             return f'Revoked trust in {", ".join(map(str, revoked))}.' if revoked else f'Not trusted: {listed}.'
         return '\n'.join(f'{path}: {store.trust_state(path)}' for path in paths)
+
+
+def _revoke_targets(workspace: Path, paths: Sequence[Path]) -> list[Path]:
+    found = (find_project_file(workspace, name) for name in PAX_MCP_FILES)
+    return list(dict.fromkeys([*paths, *(path for path in found if path is not None)]))
