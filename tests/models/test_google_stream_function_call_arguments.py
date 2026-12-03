@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -75,8 +75,8 @@ async def _stream_chunks(
 ) -> AsyncIterator[ModelResponseStreamEvent]:
     """Yield the model stream's events, stubbing the transport boundary and capturing request configs and the final response."""
 
-    async def generate_content_stream(*args: Any, **kwargs: Any) -> AsyncIterator[GenerateContentResponse]:
-        capture.append(cast(dict[str, Any], kwargs.get('config', args[-1] if args else None)))
+    async def generate_content_stream(**kwargs: Any) -> AsyncIterator[GenerateContentResponse]:
+        capture.append(kwargs['config'])
 
         async def _chunks() -> AsyncIterator[GenerateContentResponse]:
             for chunk in chunks:
@@ -229,7 +229,7 @@ async def test_google_model_iter_stream_function_call_arguments_gating(
 
 
 async def test_google_model_iter_stream(allow_model_requests: None, vertex_model: GoogleModel):
-    """Sequential streamed calls never share a vendor part identity; the default path is unchanged."""
+    """Sequential streamed calls never share a vendor part identity."""
     chunks = [
         _OPENING_CHUNK,
         _fragment_chunk([{'json_path': '$.body', 'string_value': 'One', 'will_continue': False}]),
@@ -253,6 +253,32 @@ async def test_google_model_iter_stream(allow_model_requests: None, vertex_model
     assert [(call.tool_call_id, call.args_as_dict()) for call in responses[0].tool_calls] == [
         ('call-1', {'body': 'One'}),
         ('call-2', {'body': 'Two'}),
+    ]
+
+
+async def test_google_model_iter_stream_without_the_flag_takes_complete_args(allow_model_requests: None):
+    """Without the flag, a function call arrives with its complete `args`, as before, under one `PartStartEvent`."""
+    client = Client(vertexai=True, project='test-project', location='us-central1')
+    model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client))
+    chunks: list[dict[str, Any]] = [
+        {
+            'candidates': [
+                {
+                    'content': {
+                        'parts': [{'functionCall': {'id': 'call-1', 'name': 'save_doc', 'args': {'body': 'One'}}}],
+                        'role': 'model',
+                    },
+                    'finishReason': 'STOP',
+                }
+            ]
+        }
+    ]
+    responses: list[ModelResponse] = []
+    events = [event async for event in _stream_chunks(model, chunks, [], responses)]
+
+    assert [part.tool_call_id for part in _tool_call_starts(events)] == ['call-1']
+    assert [(call.tool_call_id, call.args_as_dict()) for call in responses[0].tool_calls] == [
+        ('call-1', {'body': 'One'})
     ]
 
 
@@ -320,11 +346,13 @@ async def test_google_model_iter_stream_function_call_arguments_close_completes_
     ],
 )
 def test_parse_google_json_path(json_path: str, segments: list[str | int], closes_array: bool):
+    """Unit (not VCR): pins each path form on its own. The streaming tests above cover the same forms end to end."""
     assert _parse_google_json_path(json_path) == (segments, closes_array)
 
 
 @pytest.mark.parametrize('json_path', ['body', '$[x]', "$['unterminated", r"$['bad\q']", '$.a[*]'])
 def test_parse_google_json_path_rejects_unsupported_syntax(json_path: str):
+    """Unit (not VCR): no provider response sends these paths, so a recording can't reach the error branches."""
     with pytest.raises(UnexpectedModelBehavior, match='Unsupported JSONPath'):
         _parse_google_json_path(json_path)
 
