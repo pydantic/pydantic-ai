@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
+    NativeToolReturnPart,
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
     SystemPromptPart,
@@ -299,6 +300,45 @@ _SAME_TURN_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
             ),
             ThinkingPart(content=_REASONING, provider_name='anthropic'),
             TextPart(content='I found get_weather.'),
+        ],
+        provider_name='anthropic',
+    ),
+]
+# A late result of another native tool: late results are found by id, not by result type, so a
+# `bash_code_execution_tool_result` opening the response splits off like the tool-search result above.
+_LATE_BASH_CODE_EXECUTION_RESULT_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='Run `date`, and also call get_time.')]),
+    ModelResponse(
+        parts=[
+            NativeToolCallPart(
+                tool_name=CodeExecutionTool.kind,
+                args={'command': 'date'},
+                tool_call_id='srvtoolu_02',
+                provider_name='anthropic',
+                provider_details={'anthropic_tool_name': 'bash_code_execution'},
+            ),
+            ToolCallPart('get_time', {}, 'toolu_02'),
+        ],
+        provider_name='anthropic',
+    ),
+    ModelRequest(parts=[ToolReturnPart('get_time', '12:00', 'toolu_02')]),
+    ModelResponse(
+        parts=[
+            NativeToolReturnPart(
+                tool_name=CodeExecutionTool.kind,
+                content={
+                    'type': 'bash_code_execution_result',
+                    'stdout': 'Thu Dec  3 12:00:00 UTC 2026\n',
+                    'stderr': '',
+                    'return_code': 0,
+                    'content': [],
+                },
+                tool_call_id='srvtoolu_02',
+                provider_name='anthropic',
+                provider_details={'anthropic_tool_name': 'bash_code_execution'},
+            ),
+            ThinkingPart(content=_REASONING, provider_name='anthropic'),
+            TextPart(content='It is 12:00.'),
         ],
         provider_name='anthropic',
     ),
@@ -957,6 +997,71 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
                         {'text': 'I found get_weather.', 'type': 'text'},
                     ],
                 },
+            ]
+        ),
+        marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+    ),
+    Case(
+        'anthropic-late-bash-code-execution-result',
+        _anthropic_outbound,
+        _LATE_BASH_CODE_EXECUTION_RESULT_HISTORY,
+        carrying_roles={'user'},
+        expected=snapshot(
+            [
+                {'role': 'user', 'content': [{'text': 'Run `date`, and also call get_time.', 'type': 'text'}]},
+                {
+                    'role': 'assistant',
+                    'content': [
+                        {
+                            'id': 'srvtoolu_02',
+                            'type': 'server_tool_use',
+                            'name': 'bash_code_execution',
+                            'input': {'command': 'date'},
+                        },
+                        {'id': 'toolu_02', 'type': 'tool_use', 'name': 'get_time', 'input': {}},
+                    ],
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'toolu_02',
+                            'type': 'tool_result',
+                            'content': [{'text': '12:00', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [
+                        {
+                            'tool_use_id': 'srvtoolu_02',
+                            'type': 'bash_code_execution_tool_result',
+                            'content': {
+                                'type': 'bash_code_execution_result',
+                                'stdout': 'Thu Dec  3 12:00:00 UTC 2026\n',
+                                'stderr': '',
+                                'return_code': 0,
+                                'content': [],
+                            },
+                        }
+                    ],
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'text': """\
+<assistant_thinking>
+Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
+</assistant_thinking>\
+""",
+                            'type': 'text',
+                        }
+                    ],
+                },
+                {'role': 'assistant', 'content': [{'text': 'It is 12:00.', 'type': 'text'}]},
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
