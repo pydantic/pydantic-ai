@@ -131,6 +131,24 @@ def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
     return agent
 
 
+def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str]:
+    """An agent whose tool keeps a nested tool's return part in its `ToolReturn.metadata`, as `CodeMode` does."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gen_image', {})])
+        return ModelResponse(parts=[TextPart('a kiwi')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)], name='agent')
+
+    @agent.tool_plain
+    def gen_image() -> ToolReturn:
+        part = ToolReturnPart('draw', IMAGE, tool_call_id='nested', metadata={'thumbnail': IMAGE})
+        return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
+
+    return agent
+
+
 def image_output_agent(settings: InstrumentationSettings) -> Agent[None, BinaryImage]:
     """An agent whose own output is an image."""
 
@@ -304,6 +322,37 @@ CASES = [
                     }
                 ],
                 'metadata': {'img': REDACTED_IMAGE_PART},
+                'tools': None,
+                'kind': 'tool-return',
+            }
+        ),
+    ),
+    Case(
+        id='tool_return_part_in_tool_return_metadata',
+        build=tool_return_part_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=snapshot(
+            {
+                'return_value': 'stored',
+                'content': None,
+                'metadata': {
+                    'tool_returns': {
+                        'nested': {
+                            'tool_name': 'draw',
+                            'content': REDACTED_IMAGE,
+                            'tool_call_id': 'nested',
+                            'tool_kind': None,
+                            'ui_visibility': None,
+                            'metadata': {'thumbnail': REDACTED_IMAGE},
+                            'timestamp': IsStr(),
+                            'outcome': 'success',
+                            'retry': None,
+                            'part_kind': 'tool-return',
+                            'content_file_digests': [],
+                        }
+                    }
+                },
                 'tools': None,
                 'kind': 'tool-return',
             }

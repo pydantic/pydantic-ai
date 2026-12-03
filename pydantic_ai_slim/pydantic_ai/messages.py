@@ -2589,10 +2589,12 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
 
     A JSON round trip, such as [storing message history](../message-history.md#storing-and-loading-messages-to-json)
     or a durable execution engine journaling a tool result, keeps its value but not its type: an object comes back
-    as a `dict`. The exception is the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks), which the Vercel AI
-    adapter validates back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
-    matches a chunk's fields exactly is sent to the frontend as that chunk, even when the application stored it as
-    a plain `dict`. This covers `metadata` only, not provider data such as a native tool return's
+    as a `dict`. The exceptions are the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks) and the
+    [AG-UI state and custom events, and from AG-UI 0.1.19 activity events](../ui/ag-ui.md#events), which those
+    adapters validate back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
+    validates as one of them is sent to the frontend as that chunk or event, even when the application stored it as
+    a plain `dict`. A chunk must match its fields exactly, while an AG-UI event, like AG-UI's own event classes, also
+    sends any extra keys. This covers `metadata` only, not provider data such as a native tool return's
     `provider_details`.
     """
 

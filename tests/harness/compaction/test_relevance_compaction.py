@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, get_type_hints
 
 import httpx2
@@ -11,7 +11,8 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelRequestContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -36,6 +37,7 @@ from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.system_one import SystemOneProvider
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
@@ -52,6 +54,7 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
 from ...conftest import try_import
+from .._recording_durability import SerializedContextDurability
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -267,6 +270,37 @@ class TestRelevanceCompaction:
         assert 'junk c' in prompts[0]
         assert 'KEEP a' not in prompts[0]
 
+    @pytest.mark.parametrize('durable', [False, True], ids=['inline', 'durable'])
+    async def test_summarizer_on_run_model_inherits_allowlisted_run_settings(self, durable: bool) -> None:
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=SummarizingCompaction(),
+            max_tokens=2_000,
+            target_tokens=1_500,
+            keep_tokens=10,
+        )
+        capabilities: list[AbstractCapability[None]] = [compaction]
+        if durable:
+            capabilities.append(SerializedContextDurability())
+        agent = Agent(
+            FunctionModel(respond), name='relevance_summary_settings', deps_type=type(None), capabilities=capabilities
+        )
+        run_settings = ModelSettings(extra_headers={'x-tenant': 'acme'}, temperature=1.0)
+
+        await agent.run(
+            'next please',
+            message_history=_history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')[:-1],
+            model_settings=run_settings,
+        )
+
+        assert observed_settings == [ModelSettings(extra_headers={'x-tenant': 'acme'}), run_settings]
+
     async def test_summary_input_is_bounded(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(
@@ -330,7 +364,12 @@ class TestRelevanceCompaction:
 
         class _Recorded(RelevanceCompaction[None]):
             async def _summarize(
-                self, ctx: RunContext[None], messages: list[ModelMessage], previous_summary: str | None
+                self,
+                ctx: RunContext[None],
+                messages: list[ModelMessage],
+                previous_summary: str | None,
+                *,
+                inherited_settings: Mapping[str, object] | None = None,
             ) -> str:
                 return 'recorded summary'
 
@@ -1166,3 +1205,22 @@ async def test_a_subagent_report_step_is_dropped_where_a_user_prompt_step_is_kep
     result = await compact_now(compaction, history, model=TestModel())
 
     assert any('answer answer' in label for label in _shape(result)) is from_user
+
+
+async def test_judge_capabilities_observe_judge_requests() -> None:
+    """`judge_capabilities` attach to the internal judge agent and survive `with_focus`."""
+    seen: list[str | None] = []
+
+    class Recorder(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            seen.append(ctx.conversation_id)
+            return response
+
+    compaction = RelevanceCompaction(
+        _Judge().model, max_tokens=1_000, keep_tokens=10, judge_capabilities=(Recorder(),)
+    ).with_focus('keep errors')
+    await compact_now(compaction, _history('a ', 'b '), model=TestModel(), conversation_id='conv-1')
+
+    assert seen and all(cid == 'conv-1' for cid in seen)

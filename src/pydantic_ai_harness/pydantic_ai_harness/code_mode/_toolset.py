@@ -83,7 +83,12 @@ from pydantic_ai_harness._monty_exec import (
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, renamed_duration_limit, warn_argument_renamed
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    renamed_duration_limit,
+    stacklevel_past_positional_shim,
+    warn_argument_renamed,
+)
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -180,7 +185,8 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
         'The positional form will be removed in the next breaking release.',
         category=HarnessDeprecationWarning,
-        stacklevel=4,  # this function, `__post_init__`, the dataclass `__init__`, then the caller
+        # this function, `__post_init__`, the dataclass `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
     )
     callback: Callable[..., object] = os_access
 
@@ -214,12 +220,23 @@ def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resour
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
-def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
-    """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
-    return tuple(
-        error_type
-        for capability in _active_durability(ctx)
-        for error_type in capability.engine_spec.nondeterminism_error_types
+def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
+    """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
+
+    The errors the run's durable engine fails a diverged replay with, and `UserError`: a configuration
+    error the model can't fix, such as an engine refusing to wait for an external event, fails the run as
+    it does for a direct tool call, rather than reaching the model as a retry a `try/except` can hide.
+    """
+    capabilities = _active_durability(ctx)
+    if not capabilities:
+        return ()
+    return (
+        UserError,
+        *(
+            error_type
+            for capability in capabilities
+            for error_type in capability.engine_spec.nondeterminism_error_types
+        ),
     )
 
 
@@ -1480,7 +1497,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         from pydantic_ai_harness.code_mode._capability import CodeMode  # imports this module
 
         capability = self.capability
-        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability.id, 'monty_turn') is None:
+        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability, 'monty_turn') is None:
             return None
         if self.monty_sandbox is None or self.os_access is not None:
             return None
@@ -1642,7 +1659,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         in_workflow = in_temporal_workflow()
         configured = _resolve_resource_limits(self.resource_limits)
         limits = _replay_safe_limits(configured, replayed=in_workflow or in_durable_execution(ctx))
-        reraise = _nondeterminism_error_types(ctx)
+        reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, in_temporal_workflow=in_workflow):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
