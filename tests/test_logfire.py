@@ -6158,3 +6158,47 @@ async def test_gateway_requests_carry_the_runs_end_user() -> None:
         None,
     ]
     assert all('X-Injected' not in r.headers for r in requests)
+
+
+async def test_a_runs_gateway_requests_carry_its_user_id_when_streamed(allow_model_requests: None) -> None:
+    # Mocked transport, not VCR: what's asserted is the header the Gateway hook adds as the request leaves,
+    # and a streamed request opens lazily while the caller iterates, outside the node that bound the user.
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.gateway import gateway_provider
+
+    chunks = [
+        {'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hi'}, 'finish_reason': None}]},
+        {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+    ]
+    stream_body = ''.join(
+        f'data: {json.dumps({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5", **c})}\n\n'
+        for c in chunks
+    )
+    completion = {
+        'id': 'c',
+        'object': 'chat.completion',
+        'created': 0,
+        'model': 'gpt-5',
+        'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'hi'}, 'finish_reason': 'stop'}],
+    }
+    end_user_ids: list[str | None] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        end_user_ids.append(request.headers.get('X-Pydantic-End-User-Id'))
+        if json.loads(request.content).get('stream'):
+            return httpx2.Response(
+                200, text=stream_body + 'data: [DONE]\n\n', headers={'content-type': 'text/event-stream'}
+            )
+        return httpx2.Response(200, json=completion)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = gateway_provider(
+            'openai', http_client=http_client, api_key='gw-key', base_url='https://gateway.example.com/proxy'
+        )
+        agent = Agent(OpenAIChatModel('gpt-5', provider=provider))
+        async with agent.run_stream('hi', user_id='u-1') as result:
+            assert await result.get_output() == 'hi'
+        await agent.run('hi', user_id='u-2')
+        await agent.run('hi')
+
+    assert end_user_ids == ['u-1', 'u-2', None]
