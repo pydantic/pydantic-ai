@@ -26,11 +26,6 @@ def delegate_each(agent_names: Sequence[str], calls: list[str]) -> FunctionModel
     return FunctionModel(delegating_each(agent_names, calls))
 
 
-def delegating(agent_name: str, calls: list[str]) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
-    """The function behind `delegate_once`, for a test that wraps it."""
-    return delegating_each((agent_name,), calls)
-
-
 def delegating_each(
     agent_names: Sequence[str], calls: list[str]
 ) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
