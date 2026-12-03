@@ -3304,6 +3304,26 @@ async def _read_left_attempts(
         pass
 
 
+async def _stream_until_accepted(
+    stream_attempt: Callable[
+        [ModelRequestContext, _AttemptBaseline, _FailedAttempts],
+        Awaitable[tuple[ModelRequestContext, _messages.ModelResponse | None]],
+    ],
+    request_context: ModelRequestContext,
+    baseline: _AttemptBaseline,
+) -> _messages.ModelResponse:
+    """Stream attempts at a request step until the hooks accept a response, each after the one they rejected.
+
+    `stream_attempt` streams one attempt to the consumer and returns the request context the next attempt starts from,
+    with the response, or `None` when the hooks asked for another attempt.
+    """
+    failed = _FailedAttempts()
+    response: _messages.ModelResponse | None = None
+    while response is None:
+        request_context, response = await stream_attempt(request_context, baseline, failed)
+    return response
+
+
 async def _next_opened_stream(
     handoff: _StreamHandoff, verdict: _HandlerVerdict, wrap_task: asyncio.Task[Any]
 ) -> OpenedStream | None:
@@ -3559,14 +3579,15 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 copy_tool_definitions=ctx.deps.root_capability._has_prepare_model_request,  # pyright: ignore[reportPrivateUsage]
                 native_tool_factories=self._native_tool_factories,
             )
-            return await _stream_attempt(req_ctx, baseline, _FailedAttempts())
+            return await _stream_until_accepted(_stream_attempt, req_ctx, baseline)
 
         async def _stream_attempt(
             req_ctx: ModelRequestContext, baseline: _AttemptBaseline, failed: _FailedAttempts
-        ) -> _messages.ModelResponse:
+        ) -> tuple[ModelRequestContext, _messages.ModelResponse | None]:
             """Stream an attempt at the request to the consumer, then pass the hooks' verdict on its response.
 
-            A hook's verdict can ask for another attempt, whose stream the consumer reads next (`_judge_streamed`).
+            Returns the request context the next attempt starts from, and the response, or `None` when the verdict asked
+            for another attempt (`_judge_streamed`).
             """
             nonlocal _handler_response, _handler_usage_recorded, _stream_cut_short, time_to_first_chunk
             nonlocal _interrupted_response, _pending, described_attempts
@@ -3635,7 +3656,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
             accounted_responses.append(response)
             capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
-            return await self._judge_streamed(
+            return req_ctx, await self._judge_streamed(
                 ctx,
                 run_context,
                 req_ctx,
@@ -3645,7 +3666,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 baseline=baseline,
                 failed=failed,
                 verdict=handler_verdict,
-                next_attempt=lambda: _stream_attempt(req_ctx, baseline, failed),
             )
 
         def _tracked_handler(req_ctx: ModelRequestContext) -> Awaitable[_messages.ModelResponse]:
@@ -4069,14 +4089,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         baseline: _AttemptBaseline,
         failed: _FailedAttempts,
         verdict: _HandlerVerdict,
-        next_attempt: Callable[[], Awaitable[_messages.ModelResponse]],
-    ) -> _messages.ModelResponse:
+    ) -> _messages.ModelResponse | None:
         """Run `after_model_request` on `response`, which the consumer streamed as `streamed`, and act on its verdict.
 
         A [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] on a response the consumer read to the end
         rejects it for another attempt, as for a request that isn't streamed: the attempt is recorded as failed, the
-        stream reports the rejection, and `next_attempt` streams the next attempt to the consumer after it. Giving up on
-        a fallback chain is reported the same way, before the `FallbackExceptionGroup` ends the request.
+        stream reports the rejection, and `None` is returned for the caller to stream the next attempt after it. Giving
+        up on a fallback chain is reported the same way, before the `FallbackExceptionGroup` ends the request.
         """
         start = self._attempt_start
         assert start is not None
@@ -4098,7 +4117,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
             baseline.rewind_suspended()
             await self._start_next_attempt(ctx, request_context, retry)
-            return await next_attempt()
+            return None
         except exceptions.FallbackExceptionGroup as unrecovered:
             attempts = len(failed.log.attempts)
             failed.record_exhausted(request_context, response, start, unrecovered)
