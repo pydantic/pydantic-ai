@@ -18,6 +18,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai_pax.config.credential_store import write_private
+from pydantic_ai_pax.config.hooks import project_program
 from pydantic_ai_pax.config.project_settings import find_project_file
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
 from pydantic_ai_pax.paths import config_dir
@@ -109,9 +110,9 @@ class MCPStore:
         """The nearest copy of each `PROJECT_MCP_FILES` name between the workspace and the git root."""
         return list(self._project_files())
 
-    def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
-        found = ((find_project_file(self.workspace, name), model) for name, model in _FORMATS.items())
-        return {path: model for path, model in found if path is not None}
+    def _project_files(self) -> dict[Path, tuple[Path, type[ProjectFile | ClaudeProjectFile]]]:
+        found = ((find_project_file(self.workspace, name), name, model) for name, model in _FORMATS.items())
+        return {path: (path.parents[len(name.parts) - 1], model) for path, name, model in found if path is not None}
 
     def trust_state(self, path: Path) -> TrustState:
         """Whether the file's current bytes are the ones the user accepted."""
@@ -156,13 +157,21 @@ class MCPStore:
             return f'Cannot read it: {exc}'
 
     def project_servers(self) -> dict[Path, Servers]:
-        """Each trusted project file's servers, in precedence order; absent and untrusted files are left out."""
+        """Each trusted project file's servers, in precedence order; absent and untrusted files are left out.
+
+        A stdio server's relative `command` path (such as `./scripts/mcp-server`) is anchored to the folder
+        holding `.mcp.json` or `.clai`, not the session's subdirectory.
+        """
         accepted = self.load().trusted_projects
-        loaded = ((path, _read_trusted(path, model, accepted)) for path, model in self._project_files().items())
+        loaded = (
+            (path, _read_trusted(path, root, model, accepted)) for path, (root, model) in self._project_files().items()
+        )
         return {path: servers for path, servers in loaded if servers is not None}
 
 
-def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], accepted: dict[str, str]) -> Servers | None:
+def _read_trusted(
+    path: Path, root: Path, model: type[ProjectFile | ClaudeProjectFile], accepted: dict[str, str]
+) -> Servers | None:
     """The file's servers when its bytes are the accepted ones.
 
     The bytes are read once, so the file cannot be swapped between the hash check and parsing.
@@ -176,9 +185,15 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
     if accepted.get(_key(path)) != _digest(content):
         return None
     try:
-        return model.model_validate_json(content).servers
+        servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
+    return {
+        name: server.model_copy(update={'command': command})
+        if isinstance(server, StdioServer) and (command := project_program(server.command, root)) != server.command
+        else server
+        for name, server in servers.items()
+    }
 
 
 def _key(path: Path) -> str:

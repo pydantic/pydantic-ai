@@ -226,7 +226,11 @@ Because a stdio server runs a program, project servers do not load until you run
 `/mcp trust accept`, which accepts every project file found. Trust is
 stored in your `mcp.json`, keyed by each file's path and a SHA-256 of its
 contents: any change to a file unloads its servers until you accept again, and
-a repository cannot trust itself. A symlinked project file or `.clai` folder is
+a repository cannot trust itself. A stdio server whose `command` is a relative
+path (such as `./scripts/mcp-server`) resolves against the folder holding
+`.mcp.json` or `.clai`, while its `cwd` stays relative to the session's folder;
+trust covers the project MCP file's bytes, not the programs it invokes. A
+symlinked project file or `.clai` folder is
 never trusted, so a repository cannot point at a file you trusted elsewhere.
 `/mcp stop` on a project server lasts for the
 session; edit the project file to change it permanently. When a name exists in
