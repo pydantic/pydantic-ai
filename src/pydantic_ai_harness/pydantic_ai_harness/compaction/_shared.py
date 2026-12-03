@@ -866,11 +866,13 @@ def _new_compaction_part(
 ) -> tuple[int, int, CompactionPart] | None:
     """The position of the last `CompactionPart` in *compacted* that *before* doesn't hold, if any."""
     existing = [part for message in before for part in message.parts if isinstance(part, CompactionPart)]
+    # A retained part is usually the same object, so identity settles it without scanning `existing`.
+    retained = {id(part) for part in existing}
     for message_index in range(len(compacted) - 1, -1, -1):
         parts = compacted[message_index].parts
         for part_index in range(len(parts) - 1, -1, -1):
             part = parts[part_index]
-            if isinstance(part, CompactionPart) and part not in existing:
+            if isinstance(part, CompactionPart) and id(part) not in retained and part not in existing:
                 return message_index, part_index, part
     return None
 
