@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,7 +23,11 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
     RUN_OWNER,
@@ -112,6 +116,22 @@ def _durably_unsupported(capability: SubAgents[Any], spec: DurabilityEngineSpec)
     return [name for name, is_set in found.items() if is_set]
 
 
+@positional_args_deprecated(
+    'agents',
+    'models',
+    'agent_folders',
+    'agent_overrides',
+    'tool_resolver',
+    'forward_usage',
+    'inherit_tools',
+    'shared_capabilities',
+    'event_stream_handler',
+    'tool_name',
+    'tool_retries',
+    'contain_errors',
+    'include_self',
+    'max_depth',
+)
 @dataclass
 class SubAgents(AbstractCapability[AgentDepsT]):
     """Let an agent delegate self-contained tasks to named sub-agents.
@@ -145,6 +165,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     per-delegate run controls. See `SubAgent`. These take precedence over any
     disk-loaded agents of the same name."""
 
+    _: KW_ONLY
     models: Mapping[str, Model | KnownModelName | str | ModelOption] = field(
         default_factory=dict[str, 'Model | KnownModelName | str | ModelOption']
     )
@@ -220,9 +241,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     tool_name: str = 'delegate_task'
     """Name of the delegate tool exposed to the model."""
 
-    # Keyword-only on the field rather than through a `KW_ONLY` marker: a marker applies to every
-    # field after it, which would take `tool_retries` and `contain_errors` off the positional
-    # contract they already have.
     id: str | None = field(default='sub_agents', kw_only=True)
     """Fixed, since an agent exposes a single delegate tool. Durable execution requires one.
 
@@ -392,7 +410,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'explicit sub-agents, use `include_self=True` to delegate to a fresh run of the agent with all '
                 'of its tools and capabilities, or use `tool_resolver` to give disk-loaded agents tools.',
                 category=HarnessDeprecationWarning,
-                stacklevel=3,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
