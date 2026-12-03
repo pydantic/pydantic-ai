@@ -2853,6 +2853,7 @@ class TestMultipleToolCalls:
                 1: DeltaToolCall('regular_tool', '{"x": 1}', tool_call_id='call-regular'),
                 2: DeltaToolCall('deferred_tool', '{"x": 2}', tool_call_id='call-deferred'),
                 3: DeltaToolCall('final_result', '{"value": "other"}', tool_call_id='call-output-2'),
+                4: DeltaToolCall('deferred_tool', '{"x": 3}', tool_call_id='call-deferred-2'),
             }
 
         agent = Agent(
@@ -2897,7 +2898,55 @@ class TestMultipleToolCalls:
                     'call-deferred',
                     'Tool not executed - a final result was already processed.',
                 ),
+                ('FunctionToolCallEvent', 'call-deferred-2', None),
+                (
+                    'FunctionToolResultEvent',
+                    'call-deferred-2',
+                    'Tool not executed - a final result was already processed.',
+                ),
             ]
+        )
+        # Each skipped deferred call also gets its stub return in the history, so no call is left unanswered.
+        assert event_stream.all_messages()[-1] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id='call-output',
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Output tool not used - a final result was already processed.',
+                        tool_call_id='call-output-2',
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                    ToolReturnPart(
+                        tool_name='regular_tool',
+                        content='Tool not executed - a final result was already processed.',
+                        tool_call_id='call-regular',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                    ToolReturnPart(
+                        tool_name='deferred_tool',
+                        content='Tool not executed - a final result was already processed.',
+                        tool_call_id='call-deferred',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                    ToolReturnPart(
+                        tool_name='deferred_tool',
+                        content='Tool not executed - a final result was already processed.',
+                        tool_call_id='call-deferred-2',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                ],
+                timestamp=IsNow(tz=datetime.UTC),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
         )
 
     @pytest.mark.parametrize('output_mode', ['native', 'prompted'])
@@ -4775,6 +4824,31 @@ class TestMultipleToolCalls:
         # The streamed output is committed and not suppressed, so the run ends in a single round.
         assert output.value == 'committed'
         assert rounds == 1
+        # The history records the output as processed, not as set aside for the retry.
+        assert result.all_messages()[-1] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='flaky_tool',
+                        content='not yet',
+                        tool_call_id=IsStr(),
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
+                    ),
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                ],
+                timestamp=IsNow(tz=datetime.UTC),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
+        )
 
     async def test_exhaustive_function_tool_retry_does_not_suppress_committed_output(self):
         """Retry-wins is also exempt under `exhaustive` streaming: the committed output stands."""
@@ -4797,6 +4871,30 @@ class TestMultipleToolCalls:
             output = await result.get_output()
         assert output.value == 'committed'
         assert rounds == 1
+        assert result.all_messages()[-1] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='flaky_tool',
+                        content='not yet',
+                        tool_call_id=IsStr(),
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
+                    ),
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                ],
+                timestamp=IsNow(tz=datetime.UTC),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
+        )
 
     # NOTE: When changing tests in this class:
     # 1. Follow the existing order
