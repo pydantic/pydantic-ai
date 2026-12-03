@@ -293,7 +293,8 @@ agent --CDP over WebSocket--> relay --native messaging (stdio)--> extension --ch
   the relay to `~/.local/state/browser-agent/` (`%LOCALAPPDATA%\browser-agent` on Windows),
   writes a wrapper that runs the relay with a Python outside any virtual environment, and writes the manifest
   into each browser's `NativeMessagingHosts` directory, or its registry key on Windows. No admin rights are
-  needed. The manifest allows only this extension's id. `--browser-dir` registers with a browser the command does
+  needed. The manifest allows only this extension's id. `--browser chrome` registers with
+  that browser alone instead of every one found, `--browser-dir` with a browser the command does
   not know, or one started with `--user-data-dir`; `--python` chooses the Python that runs the relay. Run it again
   after an upgrade to update the relay, and `uninstall-relay` to remove what it wrote.
 - The browser starts the relay when the extension connects, and it runs until the browser quits. It uses only the

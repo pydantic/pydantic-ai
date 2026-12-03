@@ -16,7 +16,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from pydantic_ai_harness.cdp_browser._extension import ExtensionError, install, uninstall
+from pydantic_ai_harness.cdp_browser._extension import BROWSER_NAMES, ExtensionError, install, uninstall
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -26,6 +26,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description='Install or remove the relay the Pydantic AI Browser Control extension talks to.',
     )
     commands = parser.add_subparsers(dest='command', required=True)
+    browser_help = 'a browser to use instead of every browser found (repeatable)'
     browser_dir_help = (
         'a browser user data directory to use instead of the browsers found (repeatable): '
         'for a browser this does not know, or one started with --user-data-dir'
@@ -34,25 +35,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         'install-relay',
         help='install the relay and register it with every Chromium browser found',
     )
+    install_parser.add_argument('--browser', action='append', default=[], choices=BROWSER_NAMES, help=browser_help)
     install_parser.add_argument('--browser-dir', type=Path, action='append', default=[], help=browser_dir_help)
     install_parser.add_argument('--python', help='the Python 3.11 or later that runs the relay')
     uninstall_parser = commands.add_parser('uninstall-relay', help='remove what install-relay wrote')
+    uninstall_parser.add_argument('--browser', action='append', default=[], choices=BROWSER_NAMES, help=browser_help)
     uninstall_parser.add_argument('--browser-dir', type=Path, action='append', default=[], help=browser_dir_help)
     args = parser.parse_args(argv)
+    browsers: list[str] = args.browser
     browser_dirs: list[Path] = args.browser_dir
 
     if args.command == 'uninstall-relay':
-        removed = uninstall(browser_dirs)
+        try:
+            removed = uninstall(browser_dirs, browsers)
+        except ExtensionError as e:
+            print(f'Not uninstalled: {e}', file=sys.stderr)
+            return 1
         print(
             '\n'.join(['Relay uninstalled. Removed:', *(f'  {path}' for path in removed)])
             if removed
-            else 'No relay was installed.'
+            else 'Nothing to remove.'
         )
         print('Remove the extension itself at chrome://extensions.')
         return 0
     python: str | None = args.python
     try:
-        written = install(browser_dirs, python)
+        written = install(browser_dirs, python, browsers)
     except (ExtensionError, OSError) as e:
         # An `OSError` is a file or directory that could not be written.
         print(f'Not installed: {e}', file=sys.stderr)

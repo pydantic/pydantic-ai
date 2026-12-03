@@ -215,7 +215,7 @@ async def main() -> None:
             browser.terminate()
             browser.wait()
         assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
-        assert not (state / 'browser-agent' / 'cdp_relay.py').exists()
+        assert not (profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').exists()
     print('all extension smoke checks passed')
 
 

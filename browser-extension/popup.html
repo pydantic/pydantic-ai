@@ -8,12 +8,15 @@
       color-scheme: light dark;
       --muted: #6b6b76;
       --line: #e4e4e9;
+      --code: #f6f8fa;
+      --comment: #6e7781;
     }
     @media (prefers-color-scheme: dark) {
-      :root { --muted: #a0a0ab; --line: #34343c; }
+      :root { --muted: #a0a0ab; --line: #34343c; --code: #161b22; --comment: #8b949e; }
     }
     body {
-      width: 280px;
+      width: 600px;
+      box-sizing: border-box;
       margin: 0;
       padding: 14px 16px;
       font: 13px/1.4 system-ui, -apple-system, sans-serif;
@@ -26,6 +29,19 @@
     .connecting .dot { background: #e0a100; }
     .disconnected .dot { background: #d93a3a; }
     .detail { color: var(--muted); margin: 0 0 0 17px; overflow-wrap: anywhere; }
+    .command { position: relative; margin: 10px 0 0 17px; }
+    .command pre {
+      margin: 0; padding: 10px 12px; overflow-x: auto;
+      background: var(--code); border: 1px solid var(--line); border-radius: 6px;
+      font: 11px/1.6 ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+    }
+    .command .comment { color: var(--comment); }
+    .command button {
+      position: absolute; top: 6px; right: 6px; padding: 2px 8px;
+      font: inherit; font-size: 11px; color: inherit; cursor: pointer;
+      background: var(--code); border: 1px solid var(--line); border-radius: 6px;
+    }
+    .command button:hover { border-color: var(--muted); }
     footer {
       display: flex; justify-content: space-between; margin-top: 14px; padding-top: 10px;
       border-top: 1px solid var(--line); color: var(--muted); font-size: 12px;
@@ -38,6 +54,12 @@
   <header><img src="icons/icon-32.png" alt="">Pydantic AI Browser Control</header>
   <div id="status" class="status"><span class="dot"></span><span id="state">Checking…</span></div>
   <p id="detail" class="detail"></p>
+  <div id="command" class="command" hidden>
+    <pre><code id="uv"></code>
+<span class="comment"># or:</span>
+<code id="python"></code></pre>
+    <button id="copy" type="button">Copy</button>
+  </div>
   <footer><span id="version"></span><a id="docs" target="_blank" rel="noopener">Documentation</a></footer>
   <script src="popup.js"></script>
 </body>

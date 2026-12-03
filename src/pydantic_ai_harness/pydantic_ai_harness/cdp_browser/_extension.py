@@ -56,37 +56,40 @@ INSTALL_COMMAND = 'python -m pydantic_ai_harness.cdp_browser install-relay'
 RELAY_SOURCE = Path(__file__).parent / '_cdp_relay.py'
 
 MAC_BROWSERS = {
-    'Chrome': 'Google/Chrome',
-    'Chrome Beta': 'Google/Chrome Beta',
-    'Chrome Canary': 'Google/Chrome Canary',
-    'Chrome for Testing': 'Google/Chrome for Testing',
-    'Chromium': 'Chromium',
-    'Edge': 'Microsoft Edge',
-    'Brave': 'BraveSoftware/Brave-Browser',
-    'Arc': 'Arc/User Data',
-    'Vivaldi': 'Vivaldi',
+    'chrome': 'Google/Chrome',
+    'chrome-beta': 'Google/Chrome Beta',
+    'chrome-canary': 'Google/Chrome Canary',
+    'chrome-for-testing': 'Google/Chrome for Testing',
+    'chromium': 'Chromium',
+    'edge': 'Microsoft Edge',
+    'brave': 'BraveSoftware/Brave-Browser',
+    'arc': 'Arc/User Data',
+    'vivaldi': 'Vivaldi',
 }
 """Each browser's user data directory under `~/Library/Application Support`."""
 
 LINUX_BROWSERS = {
-    'Chrome': 'google-chrome',
-    'Chrome Beta': 'google-chrome-beta',
-    'Chrome Dev': 'google-chrome-unstable',
-    'Chromium': 'chromium',
-    'Edge': 'microsoft-edge',
-    'Brave': 'BraveSoftware/Brave-Browser',
-    'Vivaldi': 'vivaldi',
+    'chrome': 'google-chrome',
+    'chrome-beta': 'google-chrome-beta',
+    'chrome-dev': 'google-chrome-unstable',
+    'chromium': 'chromium',
+    'edge': 'microsoft-edge',
+    'brave': 'BraveSoftware/Brave-Browser',
+    'vivaldi': 'vivaldi',
 }
 """Each browser's user data directory under `~/.config`."""
 
 WINDOWS_BROWSERS = {
-    'Chrome': r'Software\Google\Chrome',
-    'Chromium': r'Software\Chromium',
-    'Edge': r'Software\Microsoft\Edge',
-    'Brave': r'Software\BraveSoftware\Brave-Browser',
-    'Vivaldi': r'Software\Vivaldi',
+    'chrome': r'Software\Google\Chrome',
+    'chromium': r'Software\Chromium',
+    'edge': r'Software\Microsoft\Edge',
+    'brave': r'Software\BraveSoftware\Brave-Browser',
+    'vivaldi': r'Software\Vivaldi',
 }
 """Each browser's registry key under `HKEY_CURRENT_USER`; Windows browsers read these rather than a directory."""
+
+BROWSER_NAMES = sorted({*MAC_BROWSERS, *LINUX_BROWSERS, *WINDOWS_BROWSERS})
+"""The names `--browser` takes; each platform knows some of them."""
 
 
 class ExtensionError(RuntimeError):
@@ -135,17 +138,19 @@ def relay_urls() -> list[str]:
     return [url for _, url in sorted(relays, reverse=True)]
 
 
-def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> list[str]:
+def install(browser_dirs: Sequence[Path] = (), python: str | None = None, browsers: Sequence[str] = ()) -> list[str]:
     """Install the relay, and register it with the browsers.
 
-    `browser_dirs` are browser user data directories to register with, instead of the browsers found: for a
-    browser this does not know, or one started with `--user-data-dir`. `python` runs the relay, instead of the
-    one `find_python` picks.
+    Without `browsers` or `browser_dirs` the relay is registered with every browser found. `browsers` names the
+    ones to register with instead, from `BROWSER_NAMES`. `browser_dirs` are browser user data directories to
+    register with: for a browser this does not know, or one started with `--user-data-dir`. `python` runs the
+    relay, instead of the one `find_python` picks.
 
     Returns what it wrote: the relay's files, then each browser's manifest, or its registry key on Windows.
     """
     if sys.platform == 'win32' and browser_dirs:  # pragma: no cover
         raise ExtensionError('--browser-dir is not available on Windows, where browsers read the registry.')
+    data_dirs = data_directories(browsers, browser_dirs)
     if python is None:
         python = find_python()
     elif (found := shutil.which(python)) or os.sep in python:
@@ -170,30 +175,35 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> lis
         'type': 'stdio',
         'allowed_origins': [f'chrome-extension://{EXTENSION_ID}/'],
     }
-    manifest_path = directory / f'{HOST}.json'
-    manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
-    written = [str(relay), str(wrapper), str(manifest_path)]
+    content = json.dumps(manifest, indent=2) + '\n'
+    written = [str(relay), str(wrapper)]
     if sys.platform == 'win32':  # pragma: no cover
-        return written + register_windows(manifest_path)
-    data_dirs = list(browser_dirs or found_browsers().values())
-    if not data_dirs:
-        raise ExtensionError('No Chromium browser found. Pass its user data directory with --browser-dir.')
+        # The registry names a file, so on Windows the manifest is in the state directory.
+        manifest_path = directory / f'{HOST}.json'
+        manifest_path.write_text(content)
+        return [*written, str(manifest_path), *register_windows(manifest_path, browsers)]
     for data_dir in data_dirs:
         hosts = data_dir / 'NativeMessagingHosts'
         hosts.mkdir(parents=True, exist_ok=True)
-        shutil.copy(manifest_path, hosts / manifest_path.name)
-        written.append(str(hosts / manifest_path.name))
+        (hosts / f'{HOST}.json').write_text(content)
+        written.append(str(hosts / f'{HOST}.json'))
     return written
 
 
-def uninstall(browser_dirs: Sequence[Path] = ()) -> list[str]:
-    """Remove what `install` wrote, and return what was there to remove."""
+def uninstall(browser_dirs: Sequence[Path] = (), browsers: Sequence[str] = ()) -> list[str]:
+    """Remove what `install` wrote, and return what was there to remove.
+
+    With `browsers` or `browser_dirs`, only those browsers' registrations are removed, and the relay is kept for
+    the others.
+    """
     removed: list[str] = []
-    paths = [state_dir() / name for name in ('cdp_relay.py', 'cdp-relay.sh', 'cdp-relay.bat', f'{HOST}.json')]
-    if sys.platform == 'win32' and not browser_dirs:  # pragma: no cover
-        removed += unregister_windows()
+    paths: list[Path] = []
+    if not browsers and not browser_dirs:
+        paths += [state_dir() / name for name in ('cdp_relay.py', 'cdp-relay.sh', 'cdp-relay.bat', f'{HOST}.json')]
+    if sys.platform == 'win32':  # pragma: no cover
+        removed += unregister_windows(browsers)
     else:
-        data_dirs = browser_dirs or found_browsers().values()
+        data_dirs = data_directories(browsers, browser_dirs, found_only=False)
         paths += [data_dir / 'NativeMessagingHosts' / f'{HOST}.json' for data_dir in data_dirs]
     for path in paths:
         if path.exists():
@@ -202,13 +212,32 @@ def uninstall(browser_dirs: Sequence[Path] = ()) -> list[str]:
     return removed
 
 
-def found_browsers() -> dict[str, Path]:
-    """The user data directories of the browsers installed, on macOS and Linux."""
+def data_directories(browsers: Sequence[str], browser_dirs: Sequence[Path], found_only: bool = True) -> list[Path]:
+    """The browser user data directories to register with, on macOS and Linux.
+
+    The ones named by `browsers` and `browser_dirs`, or without either, those of the browsers installed. With
+    `found_only`, none at all is an error.
+    """
+    known = known_browsers()
+    if unknown := [name for name in browsers if name not in known]:
+        raise ExtensionError(f'{", ".join(unknown)} is not known on this platform. Known: {", ".join(known)}.')
+    if browsers or browser_dirs:
+        return [*(known[name] for name in browsers), *browser_dirs]
+    found = [path for path in known.values() if path.is_dir()]
+    if found_only and not found:
+        raise ExtensionError('No Chromium browser found. Name one with --browser, or its directory with --browser-dir.')
+    return found
+
+
+def known_browsers() -> dict[str, Path]:
+    """Each browser's user data directory on this platform, by its `--browser` name. Empty on Windows."""
     if sys.platform == 'darwin':
         root, browsers = Path.home() / 'Library/Application Support', MAC_BROWSERS
+    elif sys.platform == 'win32':  # pragma: no cover
+        return {}
     else:
         root, browsers = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config'), LINUX_BROWSERS
-    return {name: root / path for name, path in browsers.items() if (root / path).is_dir()}
+    return {name: root / path for name, path in browsers.items()}
 
 
 def find_python() -> str:
@@ -240,26 +269,32 @@ def write_wrapper(directory: Path, python: str) -> Path:
     return wrapper
 
 
-def register_windows(manifest_path: Path) -> list[str]:  # pragma: no cover
+def windows_keys(browsers: Sequence[str]) -> list[str]:  # pragma: no cover
+    """The registry keys of the browsers named, or of every browser."""
+    if unknown := [name for name in browsers if name not in WINDOWS_BROWSERS]:
+        raise ExtensionError(f'{", ".join(unknown)} is not known on Windows. Known: {", ".join(WINDOWS_BROWSERS)}.')
+    return [rf'{WINDOWS_BROWSERS[name]}\NativeMessagingHosts\{HOST}' for name in browsers or WINDOWS_BROWSERS]
+
+
+def register_windows(manifest_path: Path, browsers: Sequence[str]) -> list[str]:  # pragma: no cover
     """Point each browser's registry key at the manifest."""
     assert sys.platform == 'win32'
     import winreg
 
-    keys = [rf'{key}\NativeMessagingHosts\{HOST}' for key in WINDOWS_BROWSERS.values()]
+    keys = windows_keys(browsers)
     for key in keys:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
             winreg.SetValue(k, '', winreg.REG_SZ, str(manifest_path))
     return [rf'HKEY_CURRENT_USER\{key}' for key in keys]
 
 
-def unregister_windows() -> list[str]:  # pragma: no cover
+def unregister_windows(browsers: Sequence[str]) -> list[str]:  # pragma: no cover
     """Delete the registry keys `register_windows` wrote, and return the ones that were there."""
     assert sys.platform == 'win32'
     import winreg
 
     removed: list[str] = []
-    for browser in WINDOWS_BROWSERS.values():
-        key = rf'{browser}\NativeMessagingHosts\{HOST}'
+    for key in windows_keys(browsers):
         try:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
         except FileNotFoundError:

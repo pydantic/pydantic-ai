@@ -98,7 +98,6 @@ class TestInstallRelay:
 Relay installed. Wrote:
   {state_dir / 'cdp_relay.py'}
   {wrapper}
-  {state_dir / 'dev.pydantic.browser_cdp.json'}
   {profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'}
 Install the Pydantic AI Browser Control extension in the browser if it is not there yet,
 then click the extension's toolbar button to check that it is connected.
@@ -114,18 +113,16 @@ then click the extension's toolbar button to check that it is connected.
         capsys.readouterr()
         assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
         assert not (profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').exists()
-        assert sorted(path.name for path in state_dir.iterdir()) == []
+        # Removing one browser's registration keeps the relay for the others.
+        assert sorted(path.name for path in state_dir.iterdir()) == ['cdp-relay.sh', 'cdp_relay.py']
         assert capsys.readouterr().out == snapshot(f"""\
 Relay uninstalled. Removed:
-  {state_dir / 'cdp_relay.py'}
-  {wrapper}
-  {state_dir / 'dev.pydantic.browser_cdp.json'}
   {profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'}
 Remove the extension itself at chrome://extensions.
 """)
         assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
         assert capsys.readouterr().out == snapshot("""\
-No relay was installed.
+Nothing to remove.
 Remove the extension itself at chrome://extensions.
 """)
 
@@ -147,7 +144,7 @@ Remove the extension itself at chrome://extensions.
         monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'cfg'))
         assert cli(['install-relay']) == 1
         assert capsys.readouterr().err == snapshot(
-            'Not installed: No Chromium browser found. Pass its user data directory with --browser-dir.\n'
+            'Not installed: No Chromium browser found. Name one with --browser, or its directory with --browser-dir.\n'
         )
         (tmp_path / browser).mkdir(parents=True)
         assert cli(['install-relay']) == 0
@@ -155,6 +152,34 @@ Remove the extension itself at chrome://extensions.
         assert registered.is_file()
         assert cli(['uninstall-relay']) == 0
         assert not registered.exists()
+        assert sorted(path.name for path in state_dir.iterdir()) == []
+
+    def test_registers_with_the_browser_named(
+        self,
+        state_dir: Path,
+        tmp_path: Path,
+        checks: Checks,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        monkeypatch.setattr(sys, 'platform', 'linux')
+        monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'cfg'))
+        (tmp_path / 'cfg' / 'chromium').mkdir(parents=True)
+        # Only the browser named, whether or not it has run yet, and not the one found.
+        assert cli(['install-relay', '--browser', 'brave']) == 0
+        registered = tmp_path / 'cfg/BraveSoftware/Brave-Browser/NativeMessagingHosts/dev.pydantic.browser_cdp.json'
+        assert registered.is_file()
+        assert not (tmp_path / 'cfg/chromium/NativeMessagingHosts').exists()
+        assert cli(['uninstall-relay', '--browser', 'brave']) == 0
+        assert not registered.exists()
+
+        capsys.readouterr()
+        assert cli(['install-relay', '--browser', 'arc']) == 1
+        assert cli(['uninstall-relay', '--browser', 'arc']) == 1
+        assert capsys.readouterr().err == snapshot("""\
+Not installed: arc is not known on this platform. Known: chrome, chrome-beta, chrome-dev, chromium, edge, brave, vivaldi.
+Not uninstalled: arc is not known on this platform. Known: chrome, chrome-beta, chrome-dev, chromium, edge, brave, vivaldi.
+""")
 
     @pytest.mark.parametrize('failure', ['check_status', 'wrapper_missing'])
     def test_a_python_that_cannot_run_the_relay(
