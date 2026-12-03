@@ -319,7 +319,7 @@ def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.Monkey
         pytest.param('gemini-3.1-flash-image', True, None, ('minimal', 'medium'), id='flash-image-google-cloud'),
     ],
 )
-def test_gemini_api_thinking_levels_follow_the_client_transport(
+def test_interactions_thinking_levels_match_google_model(
     model_name: str, google_cloud: bool, profile: GoogleModelProfile | None, expected: tuple[str, str]
 ):
     """Interactions sends the levels `GoogleModel` would: per transport for Flash Image, the same on both for Neon.
