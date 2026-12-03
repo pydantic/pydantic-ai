@@ -104,7 +104,7 @@ async def test_claude_codes_web_search_comes_back_as_native_tool_parts():
     assert (session.options.tools, session.options.allowed_tools) == (['WebSearch'], ['WebSearch'])
 
 
-@pytest.mark.parametrize('content', ['no links here', 'Links: [not json', 'Links: [1, {"title": "No URL"}]'])
+@pytest.mark.parametrize('content', ['no links here', 'Links: [not json]', 'Links: [1, {"title": "No URL"}]'])
 async def test_a_search_result_without_readable_links(content: str):
     model, fake = claude_agent(search_call(), FakeResponse([text('Nothing.')]))
     fake.external_results['WebSearch'] = [{'type': 'text', 'text': content}]
@@ -209,8 +209,7 @@ async def test_the_transport_refuses_web_search_limits_claude_code_cant_apply():
     agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=['pydantic.dev']))])
 
     with pytest.raises(ModelHTTPError) as exc_info:
-        async with agent.run_stream('Search.') as result:
-            await result.get_output()
+        await agent.run('Search.')
 
     assert exc_info.value.status_code == 400
     assert fake.sessions == []

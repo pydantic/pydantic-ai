@@ -1236,6 +1236,25 @@ async def test_an_image_url_tool_result_is_downloaded_and_continues_the_session(
     )
 
 
+async def test_an_image_url_tool_result_from_anthropic_model_starts_a_new_session():
+    """An `AnthropicModel` on the provider sends an image by URL, which MCP can't carry, so a new session replays it."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
+        FakeResponse([text('A kiwi.')]),
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-5-5', provider=model._provider))  # pyright: ignore[reportPrivateUsage]
+
+    @agent.tool_plain(name='snapshot')
+    def take_snapshot() -> ImageUrl:
+        return ImageUrl(url='https://example.com/kiwi.png')
+
+    result = await agent.run('Take a snapshot.')
+
+    assert result.output == 'A kiwi.'
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, second.tool_results) == ([], True, [])
+
+
 async def test_an_empty_tool_result_continues_the_session():
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'list_alerts', {})], stop_reason='tool_use'),

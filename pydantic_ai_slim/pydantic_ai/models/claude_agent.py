@@ -179,10 +179,12 @@ class ClaudeAgentModel(AnthropicModel):
             messages, model_settings, prepared, container, thinking, thinking_override
         )
         # A field Claude Code doesn't take would be dropped on the way to it, and with it what the request asked for.
-        extra_body = params['extra_body']
-        sent = {name for name, value in params.items() if name != 'extra_body' and not isinstance(value, Omit)}
-        if isinstance(extra_body, dict):
-            sent |= set(cast(dict[str, object], extra_body))
+        # `extra_body` is always empty here, as this model ignores that setting, so anything in it is such a field.
+        sent = {
+            name
+            for name, value in params.items()
+            if not isinstance(value, Omit) and not (name == 'extra_body' and value is None)
+        }
         if unserved := sorted(sent - SERVED_REQUEST_FIELDS):
             raise UserError(
                 f'Model {self.model_id!r} would send Claude Code the request field(s) {", ".join(map(repr, unserved))}, '
