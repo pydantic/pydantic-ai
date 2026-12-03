@@ -11,12 +11,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
 pytest.importorskip('absurd_sdk')
 
 from absurd_sdk import AsyncAbsurd, SuspendTask
+from psycopg import AsyncConnection
+from psycopg.rows import TupleRow
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
@@ -100,6 +103,43 @@ async def test_an_approval_resumes_the_task_without_asking_again(absurd: AsyncAb
     assert result.output == 'success: deleted a.txt'
     assert records.asked_about == [['call-1']]
     assert records.deleted == ['a.txt']
+
+
+@pytest.mark.parametrize('resolution', ['resolve', 'fail'])
+async def test_a_client_on_another_queue_resolves_the_token(
+    absurd: AsyncAbsurd, async_conn: AsyncConnection[TupleRow], resolution: str
+) -> None:
+    """The event goes to the queue the token names, whichever queue the resolving client is on."""
+    records = _Records()
+    agent = _agent(records)
+    task_id = await _suspend_on_the_wait(absurd, agent)
+
+    # Emitting needs no queue of its own, so none is created for this client.
+    elsewhere = AsyncAbsurd(async_conn, queue_name=f'other_{uuid4().hex[:8]}')
+    if resolution == 'resolve':
+        await resolve_external_event(elsewhere, records.tokens[0], {'approvals': {'call-1': True}})
+    else:
+        await fail_external_event(elsewhere, records.tokens[0], 'nobody is around')
+    async with wake_sleeping_task(absurd, task_id, datetime.now(UTC)):
+        result = await agent.run('delete a.txt')
+
+    assert result.output == (
+        'success: deleted a.txt'
+        if resolution == 'resolve'
+        else 'denied: No decision on this tool call arrived: nobody is around'
+    )
+
+
+async def test_a_payload_that_is_not_json_is_rejected_without_waking_the_task(absurd: AsyncAbsurd) -> None:
+    records = _Records()
+    agent = _agent(records)
+    await _suspend_on_the_wait(absurd, agent)
+
+    with pytest.raises(UserError, match='must be JSON-serializable'):
+        await resolve_external_event(absurd, records.tokens[0], object())
+
+    # No event was emitted, so the task still sleeps on the wait.
+    assert await absurd.claim_tasks(batch_size=1) == []
 
 
 async def test_a_failure_denies_the_call(absurd: AsyncAbsurd) -> None:
