@@ -4,7 +4,7 @@ description: "Write your own Pydantic AI capability by subclassing AbstractCapab
 
 # Building Custom Capabilities
 
-To build your own [capability](overview.md), subclass [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] and override the methods you need. There are two categories: **configuration methods** that are called at agent construction — and re-run at run setup on the replacement instance when [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] returns one (see [Per-run state isolation](#per-run-state-isolation)); [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] is always called per-run, and [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] per attempt at a model request — and **lifecycle hooks** that fire during each run.
+To build your own [capability](overview.md), subclass [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] and override the methods you need. There are two categories: **configuration methods** that are called at agent construction — and re-run at run setup on the replacement instance when [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] returns one (see [Per-run state isolation](#per-run-state-isolation)); [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] is called per-run (and, under [Temporal](../durable_execution/temporal.md#agent-names-and-toolset-ids) or [Prefect](../durable_execution/prefect.md#agent-requirements), once more at agent construction), and [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] per attempt at a model request — and **lifecycle hooks** that fire during each run.
 
 Custom capability classes can be plain classes or dataclasses. The shared metadata attributes — [`id`][pydantic_ai.capabilities.AbstractCapability.id], [`description`][pydantic_ai.capabilities.AbstractCapability.description], and [`defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading] — are optional declarations on the capability object for always-on capabilities. If `id` is omitted there, Pydantic AI derives a run-local id from the class name and disambiguates duplicates within the run. Deferred capabilities require an explicit stable `id`.
 
@@ -265,7 +265,7 @@ print(result.output)
 
 1. The date changes between runs of a conversation. With `on_change='append'`, a new date is added to the history instead of rewriting the instructions, so the provider can keep reusing the conversation it cached; see [Instructions that change during a conversation](#instructions-that-change-during-a-conversation). The capability needs an `id` for this. Text that changes on every request, such as the current time down to the second, belongs in the user prompt or a tool instead.
 
-`date.today()` reads the host's clock in its local time zone. Pydantic AI Harness's [Current Time](../harness/current-time.md) capability is a ready-made version that takes the date from the request's timestamp instead, in a time zone you pick, so it also works in [durable execution](../durable_execution/overview.md) workflow code.
+`date.today()` reads the host's clock in its local time zone. Pydantic AI Harness's [Announce Current Time](../harness/announce-current-time.md) capability is a ready-made version that takes the date from the request's timestamp instead, in a time zone you pick, so it also works in [durable execution](../durable_execution/overview.md) workflow code.
 
 Instructions can also use [template strings](../agent-spec.md#template-strings) ([`TemplateStr('Hello {{name}}')`][pydantic_ai.template.TemplateStr]) for Handlebars-style templates rendered against the agent's [dependencies](../dependencies.md). In Python code, a callable with [`RunContext`][pydantic_ai.tools.RunContext] is generally preferred for IDE autocomplete.
 
@@ -1299,7 +1299,7 @@ Error hooks use **raise-to-propagate, return-to-recover** semantics:
 |---|---|---|
 | [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] | The run body fails | Return [`AgentRunResult`][pydantic_ai.run.AgentRunResult] |
 | [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error] | Core graph-node execution fails | Return next node or [`End`][pydantic_graph.basenode.End] |
-| [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] | Core model call fails | Return [`ModelResponse`][pydantic_ai.messages.ModelResponse] |
+| [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] | Core model call fails | Return [`ModelResponse`][pydantic_ai.messages.ModelResponse]. Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError]. |
 | [`on_tool_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_validate_error] | Core tool validation fails | Return validated args `dict` |
 | [`on_tool_execute_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_execute_error] | Core tool execution fails | Return any tool result |
 | [`on_output_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_output_validate_error] | Core output validation fails | Return validated output |
@@ -1377,11 +1377,79 @@ class Summaries(AbstractCapability):
 agent = Agent(TestModel(), capabilities=[Summaries()])
 ```
 
-Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly.
+Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds.
 
 A [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] override may return a fresh instance — the operation dispatches on whichever instance the run is using, from `before_run` and from per-request hooks alike. The replacement has to keep the capability's `id`, since that is what dispatch and worker-side recovery resolve it by; Pydantic AI raises a `UserError` at the start of the run if a bound capability's ID is no longer present. Dispatch is established once `for_run()` has returned, so an operation called from inside `for_run()` itself runs directly rather than durably.
 
 An operation can also be called from a tool the capability contributes. Where the engine already runs the tool in its own activity, step, or task, as Temporal, Prefect, and AWS Lambda do, the operation runs directly inside it, under that unit's timeout, retry, and cache configuration rather than its own, since that unit records the result. Where the tool runs in workflow code, as function tools do under DBOS, the operation is its own unit. Either way the work is recorded once, so a capability whose tools do I/O can route that I/O through an operation and stay durable on every engine.
+
+An instruction function the capability registers with [`instructions`][pydantic_ai.capabilities.Capability.instructions] can be an operation too, so instructions can include data read from a database or an API. See [Instructions that read external data](../durable_execution/temporal.md#instructions-that-read-external-data) for a Temporal example.
+
+A capability's [wrapper toolset](#toolset-wrapping) can call its operations too, for example to authorize a tool call before it runs and record its outcome. A durability capability puts its durable toolset beneath every wrapper toolset, so the wrapper's `call_tool` runs in workflow or flow code, and each operation it calls is a durable unit of its own. The engine records them in the order `call_tool` makes them, around the tool call: here `authorize` before it, and `record` after it, with the tool's result:
+
+```python {title="durable_guard_toolset.py"}
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext, ToolsetTool
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
+
+ledger: list[str] = []
+
+
+class Guard(AbstractCapability[Any]):
+    id = 'guard'
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
+        return GuardedToolset(toolset, guard=self)
+
+    @durable_operation(name='authorize')
+    async def authorize(self, ctx: RunContext[Any], tool_name: str) -> bool:
+        ledger.append(f'authorize {tool_name}')
+        return tool_name != 'delete_account'
+
+    @durable_operation(name='record')
+    async def record(self, ctx: RunContext[Any], tool_name: str, outcome: str) -> None:
+        ledger.append(f'record {tool_name}: {outcome}')
+
+
+@dataclass
+class GuardedToolset(WrapperToolset[Any]):
+    guard: Guard
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]
+    ) -> Any:
+        if not await self.guard.authorize(ctx, name):
+            raise ToolFailed(f'Not allowed to call {name!r}.')
+        result = await super().call_tool(name, tool_args, ctx, tool)
+        await self.guard.record(ctx, name, str(result))
+        return result
+
+
+agent = Agent(TestModel(), capabilities=[Guard()])
+
+
+@agent.tool_plain
+def get_balance() -> int:
+    ledger.append('get_balance')
+    return 100
+
+
+agent.run_sync('What is my balance?')
+print(ledger)
+#> ['authorize get_balance', 'get_balance', 'record get_balance: 100']
+```
+
+Keep two things in mind:
+
+- Each operation runs at least once. If the worker stops after an operation's side effect and before the engine records its result, the engine runs the operation again, possibly on another worker. Make an operation with a side effect idempotent by checking a store every worker reads, keyed by [`ctx.run_id`][pydantic_ai.tools.RunContext.run_id], [`ctx.run_step`][pydantic_ai.tools.RunContext.run_step] and [`ctx.tool_call_id`][pydantic_ai.tools.RunContext.tool_call_id]. Some providers reuse tool call IDs across responses, and the run step keeps the key unique, as in [Tools with Side Effects](../durable_execution/dbos.md#tools-with-side-effects) on the DBOS page. A record kept in one worker's memory doesn't see the first attempt.
+- Deny a call by raising [`ToolFailed`][pydantic_ai.exceptions.ToolFailed], as above: the model sees the message as the tool's result, and the run goes on. `call_tool` runs in workflow code, so under [Temporal](../durable_execution/temporal.md), another exception, such as a `PermissionError`, fails the workflow task, and Temporal retries the task instead of ending the run.
+
+A `before_model_request` or `prepare_model_request` hook that runs as a durable operation can be given copies of the messages, as they may cross the durable boundary, but its [history changes](#steering-messages-and-reminders) are kept as in a plain run, on the first run and on replay: what it changes in place on the messages and parts it was given, and in `before_model_request`, what it appends to `request_context.messages`. The request it returns holds the history's own messages and parts wherever the hook kept them, so a request-only copy stays a copy, as [compaction](#request-only-changes-and-compaction) expects.
 
 A `prepare_model_request`, `after_model_request` or `on_model_request_error` hook that runs as a durable operation can still raise [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to ask for another attempt. The model to attempt has to be named by a string, such as a model registered with the durability capability's `models`, since a model instance can't cross the durable boundary.
 
@@ -1458,7 +1526,9 @@ print(counter.count)
 #> 0
 ```
 
-When `for_run` returns a new instance, the capability's configuration is re-extracted from that replacement at run setup: [`get_instructions`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [`get_toolset`][pydantic_ai.capabilities.AbstractCapability.get_toolset], [`get_native_tools`][pydantic_ai.capabilities.AbstractCapability.get_native_tools], and [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] are re-invoked on it, and [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset], [`get_description`][pydantic_ai.capabilities.AbstractCapability.get_description], and all lifecycle hooks always run on it. The exceptions are model and workspace selection: [`get_model()`][pydantic_ai.capabilities.AbstractCapability.get_model], bootstrap [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id], and [`get_workspace()`][pydantic_ai.capabilities.AbstractCapability.get_workspace] run *before* `for_run` on the original instance, so `for_run` can already use `ctx.workspace`. The bootstrap model selection is reused unless the replacement actually changes the model contribution — see [Model selection lifecycle and limitations](#model-selection-lifecycle-and-limitations). `for_run` can't change the workspace selected before it; to use a different one for a run, pass it as `workspace=`.
+When `for_run` returns a new instance, the capability's configuration is re-extracted from that replacement at run setup: [`get_instructions`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [`get_toolset`][pydantic_ai.capabilities.AbstractCapability.get_toolset], [`get_native_tools`][pydantic_ai.capabilities.AbstractCapability.get_native_tools], and [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] are re-invoked on it, and [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset], [`get_description`][pydantic_ai.capabilities.AbstractCapability.get_description], and all lifecycle hooks always run on it. The exceptions are model and workspace selection: [`get_model()`][pydantic_ai.capabilities.AbstractCapability.get_model], bootstrap [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id], and [`get_workspace()`][pydantic_ai.capabilities.AbstractCapability.get_workspace] run *before* `for_run` on the original instance (or on the capability a [capability function](#dynamically-building-a-capability) returns), so `for_run` can already use `ctx.workspace`. The bootstrap model selection is reused unless the replacement actually changes the model contribution — see [Model selection lifecycle and limitations](#model-selection-lifecycle-and-limitations). `for_run` can't change the workspace selected before it; to use a different one for a run, pass it as `workspace=`.
+
+Under [Temporal](../durable_execution/temporal.md#agent-names-and-toolset-ids) or [Prefect](../durable_execution/prefect.md#agent-requirements), the tools in a toolset `get_wrapper_toolset` adds under an `id` are the ones it added when the agent was constructed. A toolset it adds for a run must match that one, rebuilt with the same functions (or methods of the same object) and the same settings for a `FunctionToolset`, or the same instance otherwise, or the run raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
 Never mutate `self` inside `for_run` — return a new instance instead. When `for_run` returns the original unchanged, the configuration cached at agent construction is reused, so mutations to `self` would not be picked up.
 
@@ -1466,7 +1536,7 @@ Never mutate `self` inside `for_run` — return a new instance instead. When `fo
 
 Capabilities can be built dynamically ahead of each agent run using a function that takes the agent [`RunContext`][pydantic_ai.tools.RunContext] and returns a capability or `None`. This is useful when the capability — its instructions, model settings, hooks, or contributed toolset — depends on information specific to a run, like its [dependencies](../dependencies.md).
 
-To register a dynamic capability, pass a function that takes [`RunContext`][pydantic_ai.tools.RunContext] to the `capabilities` argument of the [`Agent`][pydantic_ai.Agent] constructor or `agent.run()`. Sync and async functions are both supported. The function is called once per run and the returned capability replaces it for the rest of the run, so its instructions, model settings, toolsets, native tools, and hooks all flow through normally.
+To register a dynamic capability, pass a function that takes [`RunContext`][pydantic_ai.tools.RunContext] to the `capabilities` argument of the [`Agent`][pydantic_ai.Agent] constructor or `agent.run()`. Sync and async functions are both supported. The function is called once per run and the returned capability replaces it for the rest of the run, so its instructions, model settings, toolsets, native tools, and hooks all flow through normally. When nothing else supplies the run's [workspace](../workspace-custom.md#supplying-a-workspace-from-a-capability), the function is called before any capability's [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so a workspace capability it returns is attached by the time `for_run` runs and every `for_run`, including that of the capability it returned, can read `ctx.workspace`.
 
 ```python {title="dynamic_capability.py"}
 from dataclasses import dataclass
@@ -1715,6 +1785,96 @@ print(f'Output: {result.output}')
 #> Output: Hello! How can I help you today?
 ```
 
+### Circuit breaker {#circuit-breaker}
+
+[`ModelFallback`](model-fallback.md) starts every request step from the first model in its chain, and with [`sticky=True`](model-fallback.md#staying-on-the-model-that-answered) every new conversation still does, so while a provider is down, each of them waits for a request to it to fail first. A circuit breaker skips the failing model for every request until it has had time to recover. This one records a cooldown in `on_model_request_error`, using the provider's [`retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] when it sent one. While the cooldown lasts, `prepare_model_request` raises [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] with the next model whose cooldown has passed, so the request goes straight to it (see [Retrying and falling back](#model-request-attempts)):
+
+```python {title="circuit_breaker.py"}
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelRequestContext,
+    ModelResponse,
+    RunContext,
+    TextPart,
+)
+from pydantic_ai.capabilities import TRANSIENT_MODEL_ERRORS, AbstractCapability
+from pydantic_ai.exceptions import ModelRateLimitError, RetryModelRequest
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+@dataclass
+class CircuitBreaker(AbstractCapability[Any]):
+    """Skip a model that failed with a transient error until its cooldown has passed."""
+
+    models: list[Model]
+    cooldown: float = 60
+    open_until: dict[str, float] = field(default_factory=dict[str, float])
+
+    def is_open(self, model: Model) -> bool:
+        return self.open_until.get(model.model_id, 0) > time.monotonic()
+
+    def next_closed(self, current: Model) -> Model | None:
+        return next(
+            (m for m in self.models if m.model_id != current.model_id and not self.is_open(m)),
+            None,
+        )
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        model = request_context.model
+        if self.is_open(model) and (other := self.next_closed(model)):
+            raise RetryModelRequest(other)
+        return request_context
+
+    async def on_model_request_error(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        if isinstance(error, TRANSIENT_MODEL_ERRORS):  # (1)!
+            model = request_context.model
+            self.open_until[model.model_id] = time.monotonic() + (error.retry_after or self.cooldown)
+            if other := self.next_closed(model):
+                raise RetryModelRequest(other)
+        raise error
+
+
+calls: list[str] = []
+
+
+def primary_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    calls.append('primary')
+    raise ModelRateLimitError('primary', 'Rate limit reached', retry_after=30)
+
+
+def backup_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    calls.append('backup')
+    return ModelResponse(parts=[TextPart('Paris')])
+
+
+# These deterministic models stand in for a primary model that's rate limited and a backup model.
+primary = FunctionModel(primary_response, model_name='primary')
+backup = FunctionModel(backup_response, model_name='backup')
+
+agent = Agent(primary, capabilities=[CircuitBreaker([primary, backup])])  # (2)!
+agent.run_sync('What is the capital of France?')
+agent.run_sync('What is the capital of France?')
+print(calls)
+#> ['primary', 'backup', 'backup']
+```
+
+1. [`TRANSIENT_MODEL_ERRORS`][pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS] are the errors waiting may fix: rate limits, an unavailable or overloaded model, server errors and connection errors. Any other error, like an invalid request, is raised as it would be without the capability.
+2. The cooldowns live on the capability instance, which every run of the agent shares, so the second run skips the primary model without calling it.
+
+When every model's cooldown is running, the request goes to the model selected for it; if that request fails, its error is raised. The cooldowns are kept in the process's memory, so each worker process keeps its own.
+
+This example is for agents without [durable execution](../durable_execution/overview.md). Under a durability capability, its hooks run in workflow or flow code, which has to be deterministic, and neither the clock nor cooldowns shared across runs are. Under Temporal, `time.monotonic()` fails the workflow task.
+
 
 ## Publishing capabilities
 
@@ -1747,7 +1907,16 @@ agent = Agent.from_spec(
 )
 ```
 
-Users register custom capability types via the `custom_capability_types` parameter on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file].
+Users register custom capability types via the `custom_capability_types` parameter on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file], or point a [`CapabilityNamespace`](../agent-spec.md#custom-capabilities-in-specs) at their `module:attribute` target, their module, or an entry point group that lists them.
+
+To let users load your capabilities by name without importing them, register each one in the `pydantic_ai.capabilities` [entry point](https://packaging.python.org/en/latest/specifications/entry-points/) group, under the name a spec uses for it:
+
+```toml {title="pyproject.toml"}
+[project.entry-points."pydantic_ai.capabilities"]
+RateLimit = "my_package.capabilities:RateLimit"
+```
+
+`CapabilityNamespace(entry_points='pydantic_ai.capabilities')` then resolves `- RateLimit: {rpm: 30}` in any spec, importing `my_package.capabilities` only when a spec uses it.
 
 Override [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] when the constructor takes types that can't be represented in YAML/JSON. The spec fields should mirror the dataclass fields, but with serializable types:
 

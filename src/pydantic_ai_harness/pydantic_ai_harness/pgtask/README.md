@@ -100,6 +100,15 @@ result and skips the call.
 - A tool that raises `ModelRetry` or `ToolFailed`, or a sub-agent run inside a tool that cancels
   itself or times out (`RunCancelled`), has that outcome saved too, so after a crash the model gets
   the same error and the tool doesn't run again.
+- A tool that raises an error a retry can't fix, such as `UserError` or `UsageLimitExceeded` (any of
+  `pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`), has that failure saved: the
+  task fails with the error, and each attempt of the retried task raises it again from the saved step
+  instead of running the tool. pgtask can't be told not to retry a task for one error, so the task still
+  uses its remaining attempts. A model request or any other step that raises one is saved the same way. Only
+  an error of one of those classes itself, which can be rebuilt from its message, is saved, so workflow code that
+  caught it the first time catches it again: a subclass such as `ContentFilterError`, and a
+  `FallbackExceptionGroup`, `PydanticUserError` or `WorkspaceOutputLimitError`, are not, and the step runs again
+  as before.
 - A tool that raises any other exception has nothing saved, so it runs again when pgtask retries the
   task.
 - An MCP server is only connected when a call needs it. If every call to it already has a saved
@@ -118,6 +127,7 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 | `{name}__model.compact_messages` | a request asking the model to shorten the message history |
 | `{name}__model.count_tokens` | a token count ahead of a model request, with `count_tokens_before_request` |
 | `{name}__model.cancel_suspended_response` | cancelling a response the model provider is still working on in the background |
+| `{name}__sleep` | a wait before checking again on a response the model provider is still working on, such as a batch |
 | `{name}__capability__{capability_id}.{operation}` | work added by another capability |
 | `{name}__function_toolset__{id}.validate_args` | checking a tool's arguments with its `args_validator` |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
@@ -167,10 +177,9 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   fine, and so is a `FunctionToolset` whose tools are all async and set `durable=False`.
 - Streaming inside a task isn't live: the whole model response is received and saved first, and
   then its events are sent to you.
-- Under [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution), submitting a request and each check on its batch are
-  saved steps, but the waits between checks are plain sleeps: the task has to keep running for as
-  long as the batch takes, within its timeout, and a recovered run sleeps again through the waits
-  it already did.
+- The waits between checks of a background response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are
+  pgtask sleeps: the task is suspended until a wait is over, so no worker holds it while a batch is
+  processed. When pgtask wakes the task, its run passes the waits it already did straight away.
 - A model request that fails with a model error that has a `retry_after` (read from a provider's
   `Retry-After` header, for example) is saved as a failed attempt. The task then sleeps that long
   with pgtask's durable `sleep_for` (the `{name}__model.request.retry_after` step), which suspends

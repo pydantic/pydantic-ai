@@ -55,6 +55,16 @@ You rarely write these tools yourself: [`Coder`](harness/coder.md), [`Shell`](ha
 [`FileSystem`](harness/filesystem.md) from the Pydantic AI Harness give the model file, search and shell
 tools that work in whatever workspace the run has.
 
+!!! warning "`LocalWorkspace(root)` does not confine commands to `root`"
+    With `capabilities=[LocalWorkspace(root), Coder()]`, only [`Coder`](harness/coder.md)'s file tools
+    (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass
+    `unrestricted_filesystem=True`). `LocalWorkspace(root)` only sets where commands start and where
+    relative paths resolve, so `Coder`'s `shell` tool and any other commands can reach paths outside
+    `root`. When you need confinement, use a [sandbox workspace](#supported-workspaces) for isolation,
+    add [`Permissions`](harness/permissions.md) to require approval or rules for `shell` calls, or
+    compose [`FileSystem`](harness/filesystem.md) without [`Shell`](harness/shell.md) to limit the agent
+    to file tools scoped to `root`.
+
 ## Run it in a sandbox
 
 <span id="move-it-into-a-sandbox"></span>
@@ -435,9 +445,14 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 - A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, keyed by the run,
   so a new worker continues in the same directory. It is removed when the run ends.
 - Commands in one run that change directory at the same time can overwrite each other's state.
-- A retried `start_command` reattaches to its job instead of starting a second process.
-- If a launch failed partway, the retry reports a pending launch. Once the process has stopped, remove its
-  files under `.pydantic-ai-harness/shell/`.
+- A retried `start_command` or `shell` call reattaches to its job instead of starting a second process.
+- If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call
+  with an error rather than asking the model to call the tool again. Temporal retries the activity under its
+  retry policy. Once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`.
+- On Temporal, a `shell` call whose attempt timed out or whose worker shut down leaves its command running
+  while the retry policy has an attempt left, and the retry reattaches to it. Cancelling the run stops the
+  command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal
+  reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
 
 ### Settings belong on the capability
 

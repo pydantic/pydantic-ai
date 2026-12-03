@@ -12,7 +12,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -122,19 +122,29 @@ from ...workspace_fakes import (
     RecordingWorkspaceBackend,
 )
 from ...wrapped_retry_toolsets import call_probe_once, snapshot_probe_toolset
+from ..durable_unsupported_capability import DurableUnsupportedCapability
 from ..span_utils import drop_fastmcp_client_spans
 
 try:
     from temporalio import activity, workflow
-    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+    from temporalio.activity import (
+        ActivityCancellationDetails,
+        _Definition as ActivityDefinition,  # pyright: ignore[reportPrivateUsage]
+    )
+    from temporalio.api.history.v1 import ActivityTaskScheduledEventAttributes
     from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.exceptions import ApplicationError, CancelledError as TemporalCancelledError
+    from temporalio.testing import ActivityEnvironment
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.workflow import ActivityCancellationType, ActivityConfig
 
-    from pydantic_ai.durable_exec._utils import StreamedActivityResult, StreamedModelRequestResult
+    from pydantic_ai.durable_exec._utils import (
+        ResolvedOutputModeResult,
+        StreamedActivityResult,
+        StreamedModelRequestResult,
+    )
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
         PydanticAIPlugin,
@@ -151,6 +161,9 @@ try:
     from pydantic_ai.durable_exec.temporal._function_toolset import (
         TemporalFunctionToolset,
     )
+    from pydantic_ai.durable_exec.temporal._keep_partial import (
+        _marked as _keeps_partial_mark,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.durable_exec.temporal._mcp_toolset import TemporalMCPToolset
     from pydantic_ai.durable_exec.temporal._model import TemporalModel
     from pydantic_ai.durable_exec.temporal._run_context import (
@@ -158,6 +171,7 @@ try:
         deserialize_run_context,
     )
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import _RequestParams
 
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -771,6 +785,296 @@ async def _replay_signal_cancellation(history: WorkflowHistory) -> None:
     ).replay_workflow(history)
 
 
+_partial_cancellation_activity_started: asyncio.Event | None = None
+
+
+async def _partial_cancellation_stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'The partial '
+    yield 'reply'
+    assert _partial_cancellation_activity_started is not None
+    _partial_cancellation_activity_started.set()
+    # Block until the run's cancellation cancels the model activity.
+    await asyncio.Event().wait()
+
+
+async def _partial_cancellation_event_stream_handler(
+    ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]
+) -> None:
+    async for _ in stream:
+        pass
+
+
+_partial_cancellation_agents: dict[bool, Agent[None, str]] = {
+    # Opted in to keeping what was streamed. A short heartbeat timeout delivers the cancellation to the activity quickly.
+    True: Agent(
+        FunctionModel(stream_function=_partial_cancellation_stream_model),
+        name='partial_cancellation_agent',
+        deps_type=type(None),
+        capabilities=[
+            TemporalDurability(
+                event_stream_handler=_partial_cancellation_event_stream_handler,
+                model_activity_config=ActivityConfig(
+                    heartbeat_timeout=timedelta(seconds=1),
+                    cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                ),
+            )
+        ],
+    ),
+    # The default config, with the default `heartbeat_timeout`, so waiting for the activity would show.
+    False: Agent(
+        FunctionModel(stream_function=_partial_cancellation_stream_model),
+        name='default_partial_cancellation_agent',
+        deps_type=type(None),
+        capabilities=[TemporalDurability(event_stream_handler=_partial_cancellation_event_stream_handler)],
+    ),
+}
+
+_partial_cancellation_messages: list[ModelMessage] = []
+"""What the cancelled run recorded, as a workflow cancelled by `handle.cancel()` can't return it."""
+
+_partial_cancellation_usage: list[RunUsage] = []
+"""The usage the cancelled run recorded."""
+
+_partial_cancellation_waits: list[timedelta] = []
+"""How long, on the workflow's clock, the run took to raise once the signal cancelled it."""
+
+
+@workflow.defn
+class PartialCancellationWorkflow:
+    def __init__(self) -> None:
+        self._token = CancellationToken()
+        self._cancelled_at: datetime | None = None
+
+    @workflow.run
+    async def run(self, prompt: str, opted_in: bool) -> str:
+        try:
+            await _partial_cancellation_agents[opted_in].run(prompt, cancellation_token=self._token)
+        except RunCancelled as exc:
+            assert self._cancelled_at is not None
+            _partial_cancellation_waits[:] = [workflow.now() - self._cancelled_at]
+            _partial_cancellation_messages[:] = exc.all_messages()
+            _partial_cancellation_usage[:] = [exc.usage]
+            return 'run cancelled'
+        except asyncio.CancelledError as exc:
+            run_cancelled = RunCancelled.from_cancellation(exc)
+            assert run_cancelled is not None
+            _partial_cancellation_messages[:] = run_cancelled.all_messages()
+            _partial_cancellation_usage[:] = [run_cancelled.usage]
+            raise
+        return 'completed'  # pragma: no cover
+
+    @workflow.signal
+    def cancel(self) -> None:
+        self._cancelled_at = workflow.now()
+        self._token.cancel()
+
+
+async def _run_partial_cancellation_workflow(
+    client: Client, *, by_signal: bool, opted_in: bool = True
+) -> tuple[list[ModelMessage], WorkflowHistory]:
+    global _partial_cancellation_activity_started
+
+    _partial_cancellation_activity_started = asyncio.Event()
+    _partial_cancellation_messages.clear()
+    _partial_cancellation_usage.clear()
+    _partial_cancellation_waits.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PartialCancellationWorkflow],
+        plugins=[AgentPlugin(agent) for agent in _partial_cancellation_agents.values()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            PartialCancellationWorkflow.run,
+            args=['Write a reply.', opted_in],
+            id=f'{PartialCancellationWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await _partial_cancellation_activity_started.wait()
+        if by_signal:
+            await handle.signal(PartialCancellationWorkflow.cancel)
+            assert await handle.result() == 'run cancelled'
+        else:
+            await handle.cancel()
+            with pytest.raises(WorkflowFailureError) as exc_info:
+                await handle.result()
+            assert isinstance(exc_info.value.__cause__, TemporalCancelledError)
+        return list(_partial_cancellation_messages), await handle.fetch_history()
+
+
+def _assert_streamed_partial_kept(messages: list[ModelMessage]) -> None:
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == [TextPart(content='The partial reply')]
+    assert response.state == 'interrupted'
+    # The partial's usage is billed once, as the one request the run made.
+    [usage] = _partial_cancellation_usage
+    assert usage.requests == 1
+    assert usage.output_tokens == response.usage.output_tokens > 0
+
+
+async def _replay_partial_cancellation(history: WorkflowHistory) -> None:
+    await Replayer(
+        workflows=[PartialCancellationWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin()],
+    ).replay_workflow(history)
+
+
+def _scheduled_model_activity(history: WorkflowHistory) -> ActivityTaskScheduledEventAttributes:
+    [scheduled] = [
+        event.activity_task_scheduled_event_attributes
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__model_request_stream')
+    ]
+    return scheduled
+
+
+def _has_patch_marker(history: WorkflowHistory) -> bool:
+    """Whether the run recorded the `pydantic_ai:stream_cancel_partial` patch marker."""
+    return any(
+        event.HasField('marker_recorded_event_attributes')
+        and b'pydantic_ai:stream_cancel_partial' in event.SerializeToString()
+        for event in history.events
+    )
+
+
+async def test_temporal_run_cancelled_by_signal_loses_streamed_partial_by_default(client: Client) -> None:
+    """By default, a run cancelled while its model activity streams stops at once and records an empty response.
+
+    The run issues exactly the commands it did before streamed partials could be kept: it never checks the patch
+    marker, so none is recorded, and it schedules the model activity with the same input (its parameters and deps)
+    and no header, so the activity fails on the cancellation as before rather than returning what it streamed. The
+    history can't show that last part: the workflow completes before the activity learns of the cancellation, from the
+    response to a heartbeat up to 24 seconds later, after which nothing is recorded. The `unmarked` case of
+    `test_temporal_marked_stream_activity_keeps_partial_only_for_a_requested_cancel` runs the activity without the
+    header and pins it.
+    """
+    messages, history = await _run_partial_cancellation_workflow(client, by_signal=True, opted_in=False)
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == []
+    assert response.state == 'interrupted'
+    # Waiting for the activity would take up to 24 seconds, with the default `heartbeat_timeout` of 30.
+    [wait] = _partial_cancellation_waits
+    assert wait < timedelta(seconds=5)
+    assert not _has_patch_marker(history)
+    scheduled = _scheduled_model_activity(history)
+    assert len(scheduled.input.payloads) == 2
+    assert dict(scheduled.header.fields) == {}
+    await _replay_partial_cancellation(history)
+
+
+async def test_temporal_run_cancelled_by_signal_keeps_streamed_partial_response(client: Client) -> None:
+    """Opted in, a run cancelled while its model activity streams keeps what was streamed, as `'interrupted'`."""
+    messages, history = await _run_partial_cancellation_workflow(client, by_signal=True)
+
+    _assert_streamed_partial_kept(messages)
+    assert _has_patch_marker(history)
+    # The same input, and a header that has the activity return what it streamed for the cancellation.
+    scheduled = _scheduled_model_activity(history)
+    assert len(scheduled.input.payloads) == 2
+    assert list(scheduled.header.fields) == ['pydantic-ai-keep-partial-on-cancel']
+    await _replay_partial_cancellation(history)
+
+
+async def test_temporal_workflow_cancel_keeps_streamed_partial_response(client: Client) -> None:
+    """Opted in, cancelling the workflow keeps what the run's model activity streamed; the workflow still ends cancelled."""
+    messages, history = await _run_partial_cancellation_workflow(client, by_signal=False)
+
+    _assert_streamed_partial_kept(messages)
+    await _replay_partial_cancellation(history)
+
+
+@pytest.mark.parametrize(
+    ('details', 'marked'),
+    [
+        pytest.param(ActivityCancellationDetails(cancel_requested=True, timed_out=True), True, id='heartbeat-timeout'),
+        pytest.param(
+            ActivityCancellationDetails(cancel_requested=True, worker_shutdown=True), True, id='worker-shutdown'
+        ),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True, paused=True), True, id='paused'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True, reset=True), True, id='reset'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True), True, id='cancel-requested'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True), False, id='unmarked'),
+    ],
+)
+async def test_temporal_marked_stream_activity_keeps_partial_only_for_a_requested_cancel(
+    details: ActivityCancellationDetails, marked: bool
+) -> None:
+    """A streamed model activity marked to keep its partial returns it only for a cancellation the workflow requested.
+
+    Ended by a heartbeat timeout, a worker shutting down, a pause or a reset, it still fails, so Temporal retries the
+    attempt, and the run records nothing the attempt streamed. Scheduled without the header, as a run that didn't opt
+    in schedules it, it fails even for a requested cancellation. The activity runs in an `ActivityEnvironment`, which
+    sets the cancellation details a real worker reports: reaching a heartbeat timeout or a worker shutdown through a
+    worker would take a stalled event loop or a second worker to retry on.
+    """
+    global _partial_cancellation_activity_started
+
+    durability = TemporalDurability.from_agent(_partial_cancellation_agents[True])
+    assert durability is not None
+    [registration] = [
+        registered
+        for registered in durability.temporal_activities
+        if (ActivityDefinition.must_from_callable(registered).name or '').endswith('__model_request_stream')  # pyright: ignore[reportUnknownMemberType]
+    ]
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='marked-stream-run')
+    params = _RequestParams(
+        messages=[ModelRequest(parts=[UserPromptPart('Write a reply.')])],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+
+    _partial_cancellation_activity_started = asyncio.Event()
+    env = ActivityEnvironment()
+    # The header the workflow schedules an opted-in stream's activity with, as the plugin's interceptor reads it.
+    token = _keeps_partial_mark.set(marked)
+    try:
+        run = asyncio.create_task(env.run(registration, params, None))
+    finally:
+        _keeps_partial_mark.reset(token)
+    await _partial_cancellation_activity_started.wait()
+    env.cancel(cancellation_details=details)
+
+    if not marked or details.timed_out or details.worker_shutdown or details.paused or details.reset:
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        response = await run
+        assert isinstance(response, ModelResponse)
+        assert response.parts == [TextPart(content='The partial reply')]
+        assert response.state == 'interrupted'
+
+
+async def test_temporal_stream_cancellation_replays_history_recorded_without_the_partial(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history an opted-in run recorded before a cancelled stream's activity handed over its partial replays.
+
+    Without the patch marker, the run waits for the activity (`WAIT_CANCELLATION_COMPLETED`) but discards its result,
+    so it records an empty interrupted response.
+    """
+    patched = workflow.patched
+
+    def without_stream_cancel_partial(patch_id: str) -> bool:
+        return False if patch_id == 'pydantic_ai:stream_cancel_partial' else patched(patch_id)
+
+    monkeypatch.setattr(workflow, 'patched', without_stream_cancel_partial)
+    messages, history = await _run_partial_cancellation_workflow(client, by_signal=True)
+    monkeypatch.undo()
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == []
+    assert response.state == 'interrupted'
+    await _replay_partial_cancellation(history)
+
+
 async def _migration_event_stream_handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in stream:
         pass
@@ -1311,7 +1615,7 @@ async def test_complex_agent_run_in_workflow(
                                             children=[
                                                 BasicSpan(content='ctx.run_step=3'),
                                                 BasicSpan(
-                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
+                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"tool_name": "final_result", "tool_call_id": null, "event_kind": "final_result"}'
@@ -1437,7 +1741,7 @@ async def test_complex_agent_run_in_workflow(
                                                     content='{"index": 0, "delta": {"tool_name_delta": null, "args_delta": "]}", "tool_call_id": null, "provider_name": null, "provider_details": null, "part_delta_kind": "tool_call"}, "event_kind": "part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
                                                 ),
                                             ],
                                         )
@@ -1453,7 +1757,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
+                                            content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
                                         ),
                                     ],
                                 )
@@ -1467,7 +1771,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
+                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -1605,7 +1909,9 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
             ),
             PartStartEvent(
                 index=0,
-                part=ToolCallPart(tool_name='final_result', args='', tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn'),
+                part=ToolCallPart(
+                    tool_name='final_result', args='', tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn', tool_kind='output'
+                ),
             ),
             FinalResultEvent(tool_name='final_result', tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn'),
             PartDeltaEvent(
@@ -1773,6 +2079,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='final_result',
                     args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                    tool_kind='output',
                 ),
             ),
             OutputToolCallEvent(
@@ -1780,6 +2087,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='final_result',
                     args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                    tool_kind='output',
                 ),
                 args_valid=True,
             ),
@@ -1788,6 +2096,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                    tool_kind='output',
                     timestamp=IsDatetime(),
                 )
             ),
@@ -2206,7 +2515,7 @@ async def test_temporal_agent_realtime_session_in_workflow():
     # A realtime session opens a long-lived, non-deterministic connection, so it can't run inside a
     # workflow; the guard trips before the model is ever connected.
     with patch.object(workflow, 'in_workflow', return_value=True):
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             async with simple_temporal_agent.realtime(cast('Any', object())).session():
                 pass  # pragma: no cover
 
@@ -2216,11 +2525,11 @@ async def test_temporal_agent_realtime_signaling_in_workflow():
     # helpers reach the agent through `_resolve_realtime_session`, which the wrapper guards too.
     with patch.object(workflow, 'in_workflow', return_value=True):
         realtime = simple_temporal_agent.realtime(cast('Any', object()))
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             await realtime.answer_webrtc_offer('v=0')
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             await realtime.create_client_secret()
-        with pytest.raises(UserError, match='cannot be used inside a Temporal workflow'):
+        with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
             await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
 
 
@@ -3177,6 +3486,36 @@ async def test_temporal_agent_rejects_a_workspace_inside_a_workflow(client: Clie
 async def test_temporal_agent_still_takes_a_workspace_outside_a_workflow() -> None:
     result = await temporal_agent_workspace_wrapper.run('Use the workspace probe.', workspace=FakeWorkspace('live'))
     assert result.output == '{"probe_workspace":"connected"}'
+
+
+@workflow.defn
+class TemporalAgentDurableUnsupportedCapabilityWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await simple_temporal_agent.run(prompt, capabilities=[DurableUnsupportedCapability()])
+        return result.output  # pragma: no cover
+
+
+async def test_temporal_agent_rejects_a_durable_unsupported_run_capability_inside_a_workflow(client: Client) -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalAgentDurableUnsupportedCapabilityWorkflow],
+        plugins=[AgentPlugin(simple_temporal_agent)],
+    ):
+        with workflow_raises(
+            UserError,
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `TemporalAgent` inside a Temporal workflow: it holds live state that a replay cannot '
+            'restore. Use it on an agent that runs outside the Temporal workflow.',
+        ):
+            await client.execute_workflow(
+                TemporalAgentDurableUnsupportedCapabilityWorkflow.run,
+                args=['Hello'],
+                id=f'{TemporalAgentDurableUnsupportedCapabilityWorkflow.__name__}-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )
 
 
 def test_temporal_run_context_context_window_used_is_none_without_messages():
@@ -4258,7 +4597,6 @@ def test_temporal_agent_retry_policy_non_retryable_errors():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -4299,7 +4637,6 @@ def test_temporal_agent_custom_retry_policy_keeps_non_retryable_errors():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -4855,25 +5192,32 @@ def test_temporal_durability_without_handler_does_not_wrap_event_stream() -> Non
     assert durability.has_wrap_run_event_stream is False
 
 
-async def test_stream_activity_payload_decodes_both_recorded_shapes() -> None:
-    """The stream-activity result union decodes both recorded wire shapes unambiguously.
+async def test_stream_activity_payload_decodes_every_recorded_shape() -> None:
+    """The stream-activity result union decodes every recorded wire shape unambiguously.
 
     `TemporalDurability` histories from v2.14 to v2.59 record a `StreamedActivityResult`; newer
-    ones, like legacy `TemporalAgent` histories, record the bare `ModelResponse`. Replay of any
-    in-flight workflow decodes the recorded payload through `StreamedModelRequestResult`.
+    ones, like legacy `TemporalAgent` histories, record the bare `ModelResponse`, or a
+    `ResolvedOutputModeResult` when the activity's model answers through others, like a
+    `FallbackModel`. Replay of any in-flight workflow decodes the recorded payload through
+    `StreamedModelRequestResult`.
     """
     response = {'parts': [{'content': 'streamed', 'part_kind': 'text'}], 'kind': 'response'}
     event = {'index': 0, 'part': {'content': 'streamed', 'part_kind': 'text'}, 'event_kind': 'part_start'}
-    payloads = await pydantic_data_converter.encode([{'response': response, 'events': [event]}, response])
+    payloads = await pydantic_data_converter.encode(
+        [{'response': response, 'events': [event]}, response, {'response': response, 'output_mode': 'tool'}]
+    )
 
-    hints = [StreamedModelRequestResult, StreamedModelRequestResult]
-    current_shape, legacy_shape = await pydantic_data_converter.decode(payloads, hints)  # pyright: ignore[reportArgumentType]
+    hints = [StreamedModelRequestResult, StreamedModelRequestResult, StreamedModelRequestResult]
+    events_shape, bare_shape, resolved_shape = await pydantic_data_converter.decode(payloads, hints)  # pyright: ignore[reportArgumentType]
 
-    assert isinstance(current_shape, StreamedActivityResult)
-    assert current_shape.response.parts == [TextPart(content='streamed')]
-    assert current_shape.events == [PartStartEvent(index=0, part=TextPart(content='streamed'))]
-    assert isinstance(legacy_shape, ModelResponse)
-    assert legacy_shape.parts == [TextPart(content='streamed')]
+    assert isinstance(events_shape, StreamedActivityResult)
+    assert events_shape.response.parts == [TextPart(content='streamed')]
+    assert events_shape.events == [PartStartEvent(index=0, part=TextPart(content='streamed'))]
+    assert isinstance(bare_shape, ModelResponse)
+    assert bare_shape.parts == [TextPart(content='streamed')]
+    assert isinstance(resolved_shape, ResolvedOutputModeResult)
+    assert resolved_shape.response.parts == [TextPart(content='streamed')]
+    assert resolved_shape.output_mode == 'tool'
 
 
 _buffered_stream_agent = Agent(
