@@ -30,6 +30,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
+    CompactionReceiptPart,
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -118,15 +119,26 @@ def _summaries(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
+def _has_receipt(messages: list[ModelMessage]) -> bool:
+    return any(
+        isinstance(part, CompactionReceiptPart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
 @workflow.defn
 class NestedCompactionWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__ = agents
 
     @workflow.run
-    async def run(self) -> list[list[str]]:
-        return [
-            _summaries((await agent.run('continue', message_history=_history())).all_messages()) for agent in agents
-        ]
+    async def run(self) -> list[tuple[list[str], bool]]:
+        results: list[tuple[list[str], bool]] = []
+        for agent in agents:
+            messages = (await agent.run('continue', message_history=_history())).all_messages()
+            results.append((_summaries(messages), _has_receipt(messages)))
+        return results
 
 
 async def test_nested_strategies_under_temporal() -> None:
@@ -148,7 +160,17 @@ async def test_nested_strategies_under_temporal() -> None:
             )
         history = await client.get_workflow_handle(workflow_id).fetch_history()
 
-    assert summaries == [['tier summary'], ['chain summary'], ['inner summary'], [], ['up summary'], []]
+    assert [summary for summary, _ in summaries] == [
+        ['tier summary'],
+        ['chain summary'],
+        ['inner summary'],
+        [],
+        ['up summary'],
+        [],
+    ]
+    # The receipts agent's sliding window wrote its receipt in workflow code, where `ctx.capabilities` is available;
+    # inside an activity it would have raised instead.
+    assert [receipt for _, receipt in summaries] == [False, False, False, True, False, False]
     assert summary_calls == ['tier', 'chain', 'inner', 'down', 'up', 'failing']
     activities = [
         event.activity_task_scheduled_event_attributes.activity_type.name
