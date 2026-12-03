@@ -50,8 +50,9 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.durable_exec._utils import (
-    ResolvedOutputModeResult,
+    mark_resolved_output_mode,
     mark_streamed_before_failing,
+    resolved_output_mode,
     streamed_before_failing,
 )
 from pydantic_ai.exceptions import (
@@ -66,6 +67,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
@@ -1913,28 +1915,24 @@ def test_task_failure_that_cannot_be_rebuilt_crosses_as_itself(message: str):
 
 
 @pytest.mark.parametrize(
-    'streamed',
-    [
-        pytest.param(ModelResponse(parts=[TextPart('partial')], model_name='backup'), id='response'),
-        pytest.param(
-            ResolvedOutputModeResult(
-                response=ModelResponse(parts=[TextPart('partial')], model_name='backup'), output_mode='tool'
-            ),
-            id='response-with-output-mode',
-        ),
-    ],
+    'output_mode',
+    [pytest.param(None, id='response'), pytest.param('tool', id='response-with-output-mode')],
 )
-def test_model_error_keeps_what_its_stream_produced(streamed: ModelResponse | ResolvedOutputModeResult):
+def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutputMode | None):
     """A streamed model request's failure crosses the task with what it produced, and its resolved output mode.
 
     A unit test: a `FallbackModel` stream that fails partway marks the error with the mode the answering model
-    resolved, and the run needs it back to replay the partial response; a bare response still loads.
+    resolved, and the run needs it back to replay the partial response; an error without one still loads.
     """
+    streamed = ModelResponse(parts=[TextPart('partial')], model_name='backup')
     error = ModelHTTPError(status_code=500, model_name='backup', body='boom')
     mark_streamed_before_failing(error, streamed)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
     rebuilt = _rebuild_error(TaskRunError(_model_error_message(error), 'NonRetryableError', '', None))
     assert rebuilt is not None
     assert streamed_before_failing(rebuilt) == streamed
+    assert resolved_output_mode(rebuilt) == output_mode
 
 
 def test_operation_unknown_to_this_version_has_no_summary_metadata():
