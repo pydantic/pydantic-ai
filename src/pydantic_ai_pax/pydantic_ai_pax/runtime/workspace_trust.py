@@ -223,26 +223,43 @@ class RepositoryFiles:
     """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
 
 
+def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str, ...], tuple[str, ...]]:
+    """Scan `directory` up to the repository root once, returning full `RepositoryFiles` and prompt labels."""
+    start = directory.resolve()
+    trusted: list[str] = []
+    approved: list[tuple[str, str]] = []
+    agents: list[str] = []
+    prompt_found: list[str] = []
+    prompt_separate: list[str] = []
+    for folder in repository_directories(start):
+        # Each folder contributes its first instruction file, as `repo_context` loads it.
+        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
+        if name is not None:
+            trusted.append(_label(folder / name, start))
+            prompt_found.append(name)
+        skills = _folders(folder, _SKILL_FOLDERS, start)
+        if skills:
+            prompt_found.append('skills')
+        found_agents = _folders(folder, _AGENT_FOLDERS, start)
+        trusted += [*skills, *found_agents]
+        agents += found_agents
+        for sub, how, label in _APPROVED_SEPARATELY:
+            if os.path.isfile(folder / sub):
+                approved.append((_label(folder / sub, start), how))
+                prompt_separate.append(label)
+    return (
+        RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents)),
+        tuple(dict.fromkeys(prompt_found)),
+        tuple(dict.fromkeys(prompt_separate)),
+    )
+
+
 def repository_files(directory: Path) -> RepositoryFiles:
     """The `RepositoryFiles` of the folders from `directory` up to the repository root, as `repo_context` reads them.
 
     Only names are checked, never contents.
     """
-    start = directory.resolve()
-    trusted: list[str] = []
-    approved: list[tuple[str, str]] = []
-    agents: list[str] = []
-    for folder in repository_directories(start):
-        # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
-        trusted += [] if name is None else [_label(folder / name, start)]
-        found = _folders(folder, _AGENT_FOLDERS, start)
-        trusted += [*_folders(folder, _SKILL_FOLDERS, start), *found]
-        agents += found
-        approved += [
-            (_label(folder / sub, start), how) for sub, how, _ in _APPROVED_SEPARATELY if os.path.isfile(folder / sub)
-        ]
-    return RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents))
+    return _scan_repository_files(directory)[0]
 
 
 def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
@@ -269,27 +286,10 @@ def _join_list(items: Sequence[str]) -> str:
 
 def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
     """One dim detail line for the trust prompt, naming what answering No leaves untrusted."""
-    start = directory.resolve()
-    files = repository_files(start)
-    agent_names = {folder.name for folder in _AGENT_FOLDERS}
-    found = list(
-        dict.fromkeys(
-            name for item in files.trusted if (name := Path(os.path.normpath(start / item)).name) not in agent_names
-        )
-    )
-    separately = list(
-        dict.fromkeys(
-            next(
-                label
-                for sub, _, label in _APPROVED_SEPARATELY
-                if Path(os.path.normpath(start / item)).parts[-len(sub.parts) :] == sub.parts
-            )
-            for item, _ in files.approved_separately
-        )
-    )
+    _, found, separately = _scan_repository_files(directory)
     parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
     if separately:
-        verb = 'needs' if separately == [PROJECT_FILE.as_posix()] else 'need'
+        verb = 'needs' if separately == (PROJECT_FILE.as_posix(),) else 'need'
         parts.append(f'{_join_list(separately)} still {verb} approval')
     if not trust.scope.remembered:
         parts.append('asked again next session')
@@ -353,4 +353,7 @@ def undecided_notice(trust: WorkspaceTrust | None) -> str | None:
     """For a session nobody is asked in, as with `pax -p` or `pax --web`: that its folder stays untrusted, or `None`."""
     if trust is None or trust.decided:
         return None
-    return f'{display_path(trust.scope.key)} is untrusted. Start Pax there or enter /trust yes to trust it.'
+    return (
+        f'{display_path(trust.scope.key)} is untrusted. '
+        'Start Pax there and answer Yes, or enter /trust yes, to trust it.'
+    )

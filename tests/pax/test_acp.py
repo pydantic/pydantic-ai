@@ -105,7 +105,9 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     assert 'Rules from launch.' not in instructions[0]
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert ('is untrusted. Start Pax there or enter /trust yes to trust it.' in captured.err) is not trusted
+    assert (
+        'is untrusted. Start Pax there and answer Yes, or enter /trust yes, to trust it.' in captured.err
+    ) is not trusted
     assert 'The MCP servers the client offered are not connected: docs.' in captured.err
 
 

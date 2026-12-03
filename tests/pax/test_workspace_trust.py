@@ -457,7 +457,7 @@ async def test_headless_run_uses_the_saved_decision_without_asking(
 
     assert await run() == 0
     assert capsys.readouterr().err == (
-        f'{tmp_path.resolve()} is untrusted. Start Pax there or enter /trust yes to trust it.\n'
+        f'{tmp_path.resolve()} is untrusted. Start Pax there and answer Yes, or enter /trust yes, to trust it.\n'
     )
     await anyio.to_thread.run_sync(lambda: store.set_workspace_trust(tmp_path.resolve(), trusted=True))
     assert await run() == 0
