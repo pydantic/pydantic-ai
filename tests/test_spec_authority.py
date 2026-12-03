@@ -3,6 +3,10 @@
 Below `'operator'`, the spec's instructions and its capabilities' instructions go out the way a lowered capability's do
 (see `test_lowered_instructions.py`): framed data at that authority, never in the application's voice. The default
 `'operator'` leaves every existing caller as it was.
+
+These tests run the agent against a `FunctionModel` and map the history through the message mappings offline: the claim
+is about which channel the text goes out on and the `authority` of the recorded `InstructionDeltaPart`, which a
+cassette's request matcher doesn't check.
 """
 
 from __future__ import annotations as _annotations
@@ -28,6 +32,7 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
@@ -233,7 +238,9 @@ class RootGuard(AbstractCapability[Any]):
 
     requests: int = 0
 
-    async def before_model_request(self, ctx: RunContext[Any], request_context: Any) -> Any:
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
         self.requests += 1
         return request_context
 
@@ -260,3 +267,56 @@ async def test_an_instructions_only_run_spec_keeps_the_agents_own_capabilities()
 
     assert guard.requests == 1
     assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'none')]
+
+
+async def test_a_run_spec_below_operator_keeps_the_instructions_of_an_agent_loaded_below_operator():
+    model, received = model_and_received()
+    agent = Agent.from_spec({'instructions': 'Agent spec text.'}, model=model, authority='none')
+
+    result = await agent.run('Hi', spec={'instructions': 'Run spec text.'}, spec_authority='user')
+
+    assert received.instructions == [None]
+    assert sorted((s.content, s.authority) for s in statements(result.all_messages())) == [
+        ('Agent spec text.', 'none'),
+        ('Run spec text.', 'user'),
+    ]
+
+
+async def test_an_override_spec_below_operator_keeps_the_instructions_of_an_agent_loaded_below_operator():
+    model, received = model_and_received()
+    agent = Agent.from_spec({'instructions': 'Agent spec text.'}, model=model, authority='none')
+
+    with agent.override(spec={'instructions': 'Override spec text.'}, spec_authority='user'):
+        result = await agent.run('Hi', spec={'instructions': 'Run spec text.'}, spec_authority='user')
+
+    # An instructions-only override adds to the agent's capabilities, and the run's spec is layered on top.
+    assert sorted((s.content, s.authority) for s in statements(result.all_messages())) == [
+        ('Agent spec text.', 'none'),
+        ('Override spec text.', 'user'),
+        ('Run spec text.', 'user'),
+    ]
+
+
+async def test_an_override_with_explicit_capabilities_keeps_the_spec_instructions():
+    model, received = model_and_received()
+    agent = Agent(model, instructions='Application instructions.')
+
+    with agent.override(capabilities=[], spec={'instructions': 'Spec text.'}, spec_authority='user'):
+        result = await agent.run('Hi')
+
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec text.', 'user')]
+    assert 'Spec text.' not in (received.instructions[0] or '')
+
+
+async def test_an_override_spec_with_capabilities_and_instructions_carries_both(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(CAPABILITY_TYPES, 'SpecNotes', SpecNotes)
+    model, _ = model_and_received()
+    agent = Agent(model)
+
+    with agent.override(spec=SPEC, spec_authority='none'):
+        result = await agent.run('Hi')
+
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [
+        ('Spec instructions.', 'none'),
+        ('Capability note.', 'none'),
+    ]
