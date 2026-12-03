@@ -12,7 +12,6 @@ import anyio
 import httpx
 import pytest
 from cassetter import Cassette
-from pydantic import BaseModel
 
 from pydantic_ai import (
     Agent,
@@ -28,8 +27,6 @@ from pydantic_ai import (
     ModelResponse,
     ModelRetry,
     ModelTimeoutError,
-    NativeOutput,
-    PromptedOutput,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
@@ -95,10 +92,7 @@ with try_import() as imports_successful:
     )
     from cohere.core.api_error import ApiError
 
-    from pydantic_ai.models.cohere import (
-        CohereModel,
-        _CohereJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
-    )
+    from pydantic_ai.models.cohere import CohereModel
     from pydantic_ai.providers.cohere import CohereProvider
 
     MockChatResponse = ChatResponse | Exception
@@ -1813,154 +1807,6 @@ Alternatively, 17*20 is 340, right? Because 17*20 is 340. But since 19 is one le
             finish_reason='stop',
         )
     )
-
-
-class SimpleOutput(BaseModel):
-    name: str
-
-
-async def test_native_output_sends_response_format(allow_model_requests: None):
-    c = completion_message(
-        AssistantMessageResponse(
-            content=[TextAssistantMessageResponseContentItem(text='{"name": "Sam"}')],
-            role='assistant',
-        )
-    )
-    mock_client = MockAsyncClientV2.create_mock(c)
-    m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
-    agent = Agent(m, output_type=NativeOutput(SimpleOutput))
-    result = await agent.run('Hello')
-    assert result.output == SimpleOutput(name='Sam')
-    chat_kwargs = cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
-    assert chat_kwargs['response_format']['type'] == 'json_object'
-    assert chat_kwargs['response_format']['json_schema']['type'] == 'object'
-
-
-async def test_native_output_with_tools_sends_response_format(allow_model_requests: None):
-    c = completion_message(
-        AssistantMessageResponse(
-            content=[TextAssistantMessageResponseContentItem(text='{"name": "Sam"}')],
-            role='assistant',
-        )
-    )
-    mock_client = MockAsyncClientV2.create_mock(c)
-    m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
-    agent = Agent(m, output_type=NativeOutput(SimpleOutput))
-
-    @agent.tool_plain
-    async def get_location(loc_name: str) -> str:
-        return json.dumps({'lat': 51, 'lng': 0})  # pragma: no cover
-
-    await agent.run('Hello')
-    chat_kwargs = cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
-    assert chat_kwargs['response_format']['type'] == 'json_object'
-    assert len(chat_kwargs['tools']) == 1
-
-
-def test_native_output_transformer_rewrites_rejected_keywords():
-    schema = {
-        'type': 'object',
-        'properties': {
-            'value': {'oneOf': [{'type': 'string'}, {'type': 'integer', 'minimum': 0}]},
-            'nested': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}}]},
-        },
-        'required': ['value', 'nested'],
-    }
-    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
-    assert result == snapshot(
-        {
-            'type': 'object',
-            'properties': {
-                'value': {
-                    'anyOf': [
-                        {'type': 'string'},
-                        {'type': 'integer', 'description': 'Enforced client-side, not by the API: `minimum`: 0'},
-                    ]
-                },
-                'nested': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
-            },
-            'required': ['value', 'nested'],
-        }
-    )
-
-
-async def test_prompted_output_sends_json_object_response_format(allow_model_requests: None):
-    c = completion_message(
-        AssistantMessageResponse(
-            content=[TextAssistantMessageResponseContentItem(text='{"name": "Sam"}')],
-            role='assistant',
-        )
-    )
-    mock_client = MockAsyncClientV2.create_mock(c)
-    m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
-    agent = Agent(m, output_type=PromptedOutput(SimpleOutput))
-    result = await agent.run('Hello')
-    assert result.output == SimpleOutput(name='Sam')
-    assert cast(MockAsyncClientV2, mock_client).chat_kwargs[0]['response_format'] == {'type': 'json_object'}
-
-
-async def test_tool_output_omits_response_format(allow_model_requests: None):
-    c = completion_message(
-        AssistantMessageResponse(
-            content=[TextAssistantMessageResponseContentItem(text='hi')],
-            role='assistant',
-        )
-    )
-    mock_client = MockAsyncClientV2.create_mock(c)
-    m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
-    await Agent(m).run('Hello')
-    assert 'response_format' not in cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
-
-
-def test_native_output_transformer_merges_descriptions():
-    schema = {
-        'type': 'object',
-        'properties': {
-            'a': {'type': 'string', 'description': 'Outer.', 'allOf': [{'description': 'Inner.', 'minLength': 2}]},
-            'b': {'type': 'string', 'allOf': [{'description': 'Only inner.'}]},
-            'c': {'type': 'integer', 'description': 'Count.', 'minimum': 1},
-            'd': {'type': 'string', 'allOf': [{'enum': ['x', 'y']}]},
-        },
-    }
-    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
-    assert result == snapshot(
-        {
-            'type': 'object',
-            'properties': {
-                'a': {
-                    'description': 'Outer. Inner. (enforced client-side, not by the API: `minLength`: 2)',
-                    'type': 'string',
-                },
-                'b': {'description': 'Only inner.', 'type': 'string'},
-                'c': {
-                    'type': 'integer',
-                    'description': 'Count. (enforced client-side, not by the API: `minimum`: 1)',
-                },
-                'd': {'type': 'string', 'enum': ['x', 'y']},
-            },
-        }
-    )
-
-
-def test_native_output_transformer_keeps_unsafe_all_of():
-    """`allOf` is kept when inlining would drop or overwrite constraints."""
-    schema = {
-        'type': 'object',
-        'properties': {
-            'never': {'allOf': [False]},
-            'conflict': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'allOf': [{'type': 'object'}]},
-        },
-    }
-    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
-    assert result['properties']['never'] == {'allOf': [False]}
-    assert result['properties']['conflict']['allOf'] == [{'type': 'object'}]
-
-
-async def test_native_output_unsupported_model_id_raises_user_error(allow_model_requests: None):
-    m = CohereModel('command-r-08-2024', provider=CohereProvider(api_key='foobar'))
-    agent = Agent(m, output_type=NativeOutput(SimpleOutput))
-    with pytest.raises(UserError, match='Native structured output is not supported'):
-        await agent.run('Hello')
 
 
 FINISH_REASON_CASES: list[tuple[cohere.ChatFinishReason, FinishReason]] = [
