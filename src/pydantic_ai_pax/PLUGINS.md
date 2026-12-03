@@ -593,7 +593,7 @@ NUL byte or one past the OS's length limit: it stops a `before_tool` call too,
 so the model cannot skip a guard that way. On Windows, a list command whose
 program is a `.bat` or `.cmd` file takes a filled value only when it holds
 ASCII letters, digits, spaces and `_-.:/\@+`; it refuses any other value the same
-way. Stdout is
+way. Such a hook can read the value from `args` in the JSON on stdin instead. Stdout is
 discarded. Each command runs in a process group of its own: a timeout or an
 interrupted turn stops the whole group, while anything a command that exits on
 its own leaves running in the background carries on. Every run is a
