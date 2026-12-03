@@ -269,7 +269,7 @@ print(sum(cost_by_model.values()) == result.usage.cost)  # (4)!
 ```
 
 1. Keep the delegate's messages each time the tool runs. A tool the model calls more than once adds each run's messages.
-2. `new_messages()` leaves out a `message_history` passed to the run, whose responses earlier runs paid for. Use `all_messages()` to count the whole conversation instead.
+2. `new_messages()` leaves out a `message_history` passed to the run, whose responses earlier runs paid for. Use `all_messages()` to count the whole conversation instead; the sum then no longer equals `result.usage.cost`, which covers this run only.
 3. `cost` is `None` for a response whose model or provider [genai-prices](https://github.com/pydantic/genai-prices) can't price.
 4. With `usage=ctx.usage`, the run's total includes the delegate's requests, so here the costs by model add up to it. A response a capability rejected, like one a [`ModelFallback`](capabilities/model-fallback.md) response handler rejected, counts toward the total but isn't in the messages: the response that answered lists it in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts].
 
