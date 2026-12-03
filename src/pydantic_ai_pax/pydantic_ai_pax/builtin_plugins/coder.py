@@ -50,6 +50,7 @@ from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
+from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -590,6 +591,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
             )
+        capabilities.extend(recall_capabilities(self.host))
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
