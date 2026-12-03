@@ -111,6 +111,7 @@ A reviewer of a PR that touches the area verifies:
 6. **Shared private state.** Nothing replaces a by-reference `RunContext` field or `GraphAgentState` container; `build_run_context()` stays the only constructor in the loop.
 7. **Durable replay.** Ordering stays deterministic, and any definition in `scripts/durable_exec_contract.json` that changed follows [durable_exec/AGENTS.md](../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md).
 8. **Docs.** User-visible changes update `docs/agent.md` or `docs/output.md` where the behavior is described, and this file when a rule above moves.
+9. **Related work.** A new public API or behavior names the open PRs, issues and features that touch the same concept, found by searching its API words, or says none were found and what was searched. Flag a proposal that duplicates or ignores one of them, such as a second way to count retries or to end a run.
 
 ## Needs a human or the expert
 
