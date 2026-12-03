@@ -2023,3 +2023,278 @@ async def test_tuple_tool_return_file_is_described_for_a_model_that_cannot_read_
     assert content == snapshot(
         '["-----BEGIN FILE id=\\"kiwi\\" type=\\"text/plain\\"-----\\nA kiwi on a plate.\\n-----END FILE id=\\"kiwi\\"-----","A kiwi fruit."]'
     )
+
+
+_FILELESS_TOOL_RETURNS: dict[str, object] = {
+    'list': ['a', 'b'],
+    'empty_list': [],
+    'two_item_tuple': ('a', 'b'),
+    'one_item_tuple': ('a',),
+    'empty_tuple': (),
+    'tuple_of_dicts': ({'x': 1}, {'y': 2}),
+}
+
+
+def _single_tool_return(content: object) -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart(content='check the status')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='status', args={}, tool_call_id='status1')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='status', content=content, tool_call_id='status1')]),
+    ]
+
+
+async def _tool_result_openai_chat(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
+    model = OpenAIChatModel('gpt-5-mini', provider=OpenAIProvider(api_key='test-key'))
+    mapped = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+    return mapped[-1]
+
+
+async def _tool_result_anthropic(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
+    _, mapped = await model._map_message(messages, ModelRequestParameters(), {})  # pyright: ignore[reportPrivateUsage]
+    return mapped[-1]
+
+
+async def _tool_result_bedrock(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
+    model = BedrockConverseModel(
+        'us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=request.getfixturevalue('bedrock_provider')
+    )
+    _, mapped = await model._map_messages(messages, ModelRequestParameters(), None)  # pyright: ignore[reportPrivateUsage]
+    return mapped[-1]
+
+
+async def _tool_result_google_interactions(messages: list[ModelMessage], request: pytest.FixtureRequest) -> object:
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test-key'))
+    _, steps = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+    return steps[-1]
+
+
+@dataclass(frozen=True)
+class FilelessToolReturnCase:
+    """How one provider renders each of `_FILELESS_TOOL_RETURNS` as a tool result."""
+
+    id: str
+    mapper: Callable[[list[ModelMessage], pytest.FixtureRequest], Awaitable[object]]
+    expected: dict[str, object]
+    marks: tuple[pytest.MarkDecorator, ...] = ()
+
+
+FILELESS_TOOL_RETURN_CASES: list[FilelessToolReturnCase] = [
+    FilelessToolReturnCase(
+        id='openai_chat',
+        mapper=_tool_result_openai_chat,
+        expected=snapshot(
+            {
+                'list': {'role': 'tool', 'tool_call_id': 'status1', 'content': '["a","b"]'},
+                'empty_list': {'role': 'tool', 'tool_call_id': 'status1', 'content': ''},
+                'two_item_tuple': {'role': 'tool', 'tool_call_id': 'status1', 'content': '["a","b"]'},
+                'one_item_tuple': {'role': 'tool', 'tool_call_id': 'status1', 'content': '["a"]'},
+                'empty_tuple': {'role': 'tool', 'tool_call_id': 'status1', 'content': '[]'},
+                'tuple_of_dicts': {'role': 'tool', 'tool_call_id': 'status1', 'content': '[{"x":1},{"y":2}]'},
+            }
+        ),
+        marks=(pytest.mark.skipif(not openai_available(), reason='openai not installed'),),
+    ),
+    FilelessToolReturnCase(
+        id='anthropic',
+        mapper=_tool_result_anthropic,
+        expected=snapshot(
+            {
+                'list': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'status1',
+                            'type': 'tool_result',
+                            'content': [{'text': 'a', 'type': 'text'}, {'text': 'b', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                'empty_list': {
+                    'role': 'user',
+                    'content': [{'tool_use_id': 'status1', 'type': 'tool_result', 'content': '', 'is_error': False}],
+                },
+                'two_item_tuple': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'status1',
+                            'type': 'tool_result',
+                            'content': [{'text': '["a","b"]', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                'one_item_tuple': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'status1',
+                            'type': 'tool_result',
+                            'content': [{'text': '["a"]', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                'empty_tuple': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'status1',
+                            'type': 'tool_result',
+                            'content': [{'text': '[]', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                'tuple_of_dicts': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'status1',
+                            'type': 'tool_result',
+                            'content': [{'text': '[{"x":1},{"y":2}]', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+            }
+        ),
+        marks=(pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed'),),
+    ),
+    FilelessToolReturnCase(
+        id='bedrock',
+        mapper=_tool_result_bedrock,
+        expected=snapshot(
+            {
+                'list': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'toolResult': {
+                                'toolUseId': 'status1',
+                                'content': [{'text': 'a'}, {'text': 'b'}],
+                                'status': 'success',
+                            }
+                        }
+                    ],
+                },
+                'empty_list': {
+                    'role': 'user',
+                    'content': [
+                        {'toolResult': {'toolUseId': 'status1', 'content': [{'text': '[]'}], 'status': 'success'}}
+                    ],
+                },
+                'two_item_tuple': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'toolResult': {
+                                'toolUseId': 'status1',
+                                'content': [{'text': '["a","b"]'}],
+                                'status': 'success',
+                            }
+                        }
+                    ],
+                },
+                'one_item_tuple': {
+                    'role': 'user',
+                    'content': [
+                        {'toolResult': {'toolUseId': 'status1', 'content': [{'text': '["a"]'}], 'status': 'success'}}
+                    ],
+                },
+                'empty_tuple': {
+                    'role': 'user',
+                    'content': [
+                        {'toolResult': {'toolUseId': 'status1', 'content': [{'text': '[]'}], 'status': 'success'}}
+                    ],
+                },
+                'tuple_of_dicts': {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'toolResult': {
+                                'toolUseId': 'status1',
+                                'content': [{'text': '[{"x":1},{"y":2}]'}],
+                                'status': 'success',
+                            }
+                        }
+                    ],
+                },
+            }
+        ),
+        marks=(pytest.mark.skipif(not bedrock_available(), reason='bedrock not installed'),),
+    ),
+    FilelessToolReturnCase(
+        id='google_interactions',
+        mapper=_tool_result_google_interactions,
+        expected=snapshot(
+            {
+                'list': {
+                    'type': 'function_result',
+                    'name': 'status',
+                    'call_id': 'status1',
+                    'is_error': False,
+                    'result': [{'type': 'text', 'text': 'a'}, {'type': 'text', 'text': 'b'}],
+                },
+                'empty_list': {
+                    'type': 'function_result',
+                    'name': 'status',
+                    'call_id': 'status1',
+                    'is_error': False,
+                    'result': [],
+                },
+                'two_item_tuple': {
+                    'type': 'function_result',
+                    'name': 'status',
+                    'call_id': 'status1',
+                    'is_error': False,
+                    'result': [{'type': 'text', 'text': '["a","b"]'}],
+                },
+                'one_item_tuple': {
+                    'type': 'function_result',
+                    'name': 'status',
+                    'call_id': 'status1',
+                    'is_error': False,
+                    'result': [{'type': 'text', 'text': '["a"]'}],
+                },
+                'empty_tuple': {
+                    'type': 'function_result',
+                    'name': 'status',
+                    'call_id': 'status1',
+                    'is_error': False,
+                    'result': [{'type': 'text', 'text': '[]'}],
+                },
+                'tuple_of_dicts': {
+                    'type': 'function_result',
+                    'name': 'status',
+                    'call_id': 'status1',
+                    'is_error': False,
+                    'result': [{'type': 'text', 'text': '[{"x":1},{"y":2}]'}],
+                },
+            }
+        ),
+        marks=(pytest.mark.skipif(not google_available(), reason='google not installed'),),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    'case', [pytest.param(case, id=case.id, marks=case.marks) for case in FILELESS_TOOL_RETURN_CASES]
+)
+async def test_tool_return_without_a_file_keeps_a_tuple_as_one_value(
+    case: FilelessToolReturnCase, request: pytest.FixtureRequest
+) -> None:
+    """A tuple a tool returns without a file is rendered as one value, the JSON array it serializes to.
+
+    Only a tuple that holds a file is split into items like a list, so its file can be sent as a file. Anthropic,
+    Bedrock and Google Interactions send a list item by item, so there the two shapes render differently.
+    Rendered rather than recorded: the cassette matchers ignore the request body, so a recording would not pin it.
+    """
+    rendered = {
+        name: await case.mapper(_single_tool_return(content), request)
+        for name, content in _FILELESS_TOOL_RETURNS.items()
+    }
+
+    assert rendered == case.expected

@@ -159,6 +159,27 @@ class TestConvertFiles:
         assert isinstance(sent, BinaryContent)
         assert sent.media_type == 'image/png'
 
+    @pytest.mark.parametrize('with_image', [True, False], ids=['supported_image', 'no_file'])
+    async def test_tool_result_tuple_with_nothing_to_convert_is_left_a_tuple(self, with_image: bool) -> None:
+        recorder = _Recorder(_profile('image/png'), call_tool='snapshot')
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+        returned = ('a snapshot', BinaryContent(_image('PNG'), media_type='image/png') if with_image else 'no image')
+
+        @agent.tool_plain
+        def snapshot() -> tuple[str, BinaryContent | str]:
+            return returned
+
+        await agent.run('Take a snapshot')
+
+        [tool_return] = [
+            part
+            for message in recorder.requests[1]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert tool_return.content == returned
+
     async def test_supported_image_is_passed_through_unchanged(self) -> None:
         recorder = _Recorder(_profile('image/png', 'image/jpeg'), call_tool='snapshot')
         png = BinaryContent(_image('PNG'), media_type='image/png')
