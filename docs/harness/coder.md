@@ -178,9 +178,19 @@ Then capabilities that shape the run without adding tools:
    with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
    included, so consecutive delegate failures do not abort the parent. Running out on argument validation
    (see item 8) still ends the run, and usage limits still bound a model that never changes course.
-10. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
+10. [`DetectLoops`](detect-loops.md)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
+   repeats the same calls with unchanged results or repeats text without progress (see
+   [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in `Coder().capabilities`.
+   Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
+11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
+   instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
+   `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
+   the parent to raise. Pass `wrap_up_at_limits=False` to leave it out (including when you bind a capability that
+   spends from the run's usage before a request, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it),
+   or your own `WrapUpAtLimits` to use it in its place.
+12. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
-11. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
+13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
 
 Every tool comes from `FileSystem`, `Shell`, or `SubAgents`; those pages document each one in full. Build the same
 agent from the pieces to change any setting, for example to keep content hashes, add `list_directory`,
@@ -358,6 +368,52 @@ agent = Agent(
 Provider-specific cache settings, such as `anthropic_cache`, take precedence over `cache` as usual.
 `Coder(caching=False)` leaves the default out.
 
+## Loops and usage limits
+
+`Coder` bundles two capabilities that keep a long autonomous run from failing badly. Neither makes a model call,
+and neither adds anything to a request or changes what the prompt cache sees until it acts, so a run that doesn't
+trigger them sends the same requests it would send without them.
+
+- [`DetectLoops`](detect-loops.md) notices when the agent repeats the same tool calls without changing results or
+  repeats text without making progress, and adds a reminder to the conversation asking the model to change its
+  approach. `Coder` sets `repeated_call_threshold=None` so edit-then-rerun test cycles don't false-positive while
+  `repeated_result` still catches stalled calls. A false positive costs one reminder, not the run.
+- [`WrapUpAtLimits`](wrap-up-at-limits.md) makes the run's last request a final answer when a `UsageLimits` limit,
+  or the run's `timeout=`, is about to stop the run. That request keeps the tool definitions but lets the model
+  call none of them, and asks it to answer with what it has and say what is left unfinished. Without it, the run
+  raises `UsageLimitExceeded` and its work is lost. `wrapped_up_by(result.new_messages())` names the limit that
+  ended a run early. Because `Coder`'s `delegate_task` child shares the parent's usage budget, reaching a limit
+  inside a delegation still raises `UsageLimitExceeded` on the parent once the child spends the last request.
+
+Pass your own instance to configure either, or `False` to leave it out. `WrapUpAtLimits` has a default `id`, so a
+second `WrapUpAtLimits()` listed after `Coder` [combines into one](wrap-up-at-limits.md#usage) at the later position
+(keeping the later custom `prompt` and the larger `timeout_margin`; pass `Coder(wrap_up_at_limits=...)` or
+`wrap_up_at_limits=False` to turn off timeout wrap-up with `timeout_margin=None`). When you bind a capability after
+`Coder` that spends from the run's usage before a request (such as `SummarizingCompaction`), list `WrapUpAtLimits()`
+after it (with `wrap_up_at_limits=False` or combined) so it decides after that request is counted:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness import DetectLoops, WrapUpAtLimits
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import SummarizingCompaction
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[
+        LocalWorkspace('.'),
+        Coder(detect_loops=DetectLoops(action='error'), wrap_up_at_limits=False),
+        SummarizingCompaction(max_fraction=0.8),
+        WrapUpAtLimits(),
+    ],
+)
+```
+
+[`ReportRemainingBudget`](report-remaining-budget.md) is not bundled: it adds the remaining budget to every
+request, which costs tokens on every step of a run that is nowhere near its limits. Bind it next to `Coder` if
+the model should plan around its budget.
+
 ## Durable execution
 
 `Coder` works under Temporal, DBOS, and Prefect: attach it next to the workspace and the durability capability, as the [workspace guide](../workspace.md#durable-execution) shows with what works on each engine. On Temporal, `delegate_task` delegates to `self` only; see [delegation on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
@@ -374,8 +430,9 @@ Recent releases changed these `Coder` defaults and harness-wide conventions. Rem
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which creates the sandbox before the model's first request.
 - **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
+- **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` next to `Coder`, move your instance into `Coder(detect_loops=...)` or pass `detect_loops=False` so both copies don't run and enqueue duplicate reminders. Two `WrapUpAtLimits` on one agent [combine into one](wrap-up-at-limits.md#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `wrap_up_at_limits=False` if you set `timeout_margin=None`, since combining with `Coder`'s default `0.0` keeps timeout wrap-up on.
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
-- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Let them finish or version the deployment first; see the workspace guide's [Durable execution](../workspace.md#durable-execution) section.
+- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](../workspace.md#durable-execution) section.
 
 ## Benchmarking
 

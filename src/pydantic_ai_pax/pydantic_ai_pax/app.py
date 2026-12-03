@@ -393,15 +393,17 @@ async def _start_session(
     restored = bool(resume)
     notice = ''
     if not browse and (resume is not None or session_id is not None):
-        notice = await shell.sessions.start(resume=resume, resume_from=resume_from, session_id=session_id, fork=fork)
+        notice = await shell.sessions.start(
+            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
+        )
     with shell.defer_identity() if browse else nullcontext():
         await shell.loader.load_all(fresh=fresh)
         _report_project_plugins(shell.loader, console)
         _report_own_plugins(shell.loader, console)
         await _serve_again(shell.loader, web, console=console)
+        # Now that observability has subscribed, renderers have loaded, and plugins can hear startup events.
+        await shell.sessions.finish_start()
         if restored:
-            # Now that observability has subscribed and renderers have loaded.
-            shell.session.record_resumed()
             await shell.sessions.show_resumed()
         if browse:
             notice = await shell.sessions.start(resume='', resume_from=resume_from, session_id=session_id, fork=fork)
