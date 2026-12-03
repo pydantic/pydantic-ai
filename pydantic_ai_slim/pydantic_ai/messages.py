@@ -848,7 +848,7 @@ class BinaryContent:
         _identifier: str | None = None,
     ) -> None: ...  # pragma: no cover
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
         # computes the new hash instead of keeping the old one.
         if self._identifier and self._identifier == _multi_modal_content_identifier(self.data):

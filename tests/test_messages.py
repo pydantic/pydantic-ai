@@ -1608,6 +1608,8 @@ def test_binary_content_from_path(tmp_path: Path):
     assert binary_content == snapshot(BinaryContent(data=b'[project]\nname = "test"', media_type='application/toml'))
 
 
+# The identifier tests below are unit tests: they cover dataclass construction, `replace()` and JSON round trips,
+# which send no model request a VCR test could record.
 @pytest.mark.parametrize(
     ('cls', 'media_type'),
     [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
@@ -1630,8 +1632,10 @@ def test_binary_content_identifier_loaded_from_json(cls: type[BinaryContent], me
     """A loaded identifier equal to the content hash is recomputed after `replace(data=...)`; a custom one is kept."""
     adapter = TypeAdapter(cls)
     computed = adapter.validate_json(adapter.dump_json(cls(data=b'abc', media_type=media_type)))
+    assert computed.identifier == snapshot('a9993e')
     assert replace(computed, data=b'xyz').identifier == snapshot('66b274')
     custom = adapter.validate_json(adapter.dump_json(cls(data=b'abc', media_type=media_type, identifier='custom')))
+    assert custom.identifier == 'custom'
     assert replace(custom, data=b'xyz').identifier == 'custom'
 
 
