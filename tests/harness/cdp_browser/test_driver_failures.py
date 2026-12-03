@@ -242,6 +242,36 @@ class TestDriveFailures:
         chrome.driver_op_handler = lambda op, element_id, value: {**base_snapshot(), 'readyState': 'loading'}
         assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
 
+    async def test_a_page_with_more_choices_than_a_decision_model_takes_is_trimmed(self, chrome: FakeChrome) -> None:
+        # A form of 8 selects with 30 options each, next to links: 250 choices, more than the 255 a decision model
+        # takes once the stop and scroll choices join them.
+        menus: list[dict[str, object]] = [
+            {
+                'id': i,
+                'role': 'combobox',
+                'label': f'Menu {i}',
+                'options': [{'value': f'{n}', 'label': f'Option {n}'} for n in range(30)],
+            }
+            for i in range(8)
+        ]
+        links: list[dict[str, object]] = [{'id': 100 + i, 'role': 'link', 'label': f'Link {i}'} for i in range(10)]
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            {**base_snapshot(elements=[*menus, *links]), 'canScrollDown': True} if op == 'snapshot' else {}
+        )
+        offered: list[list[str]] = []
+
+        def decide(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            schema = info.output_tools[0].parameters_json_schema
+            offered.append([option['const'] for option in schema['properties']['response']['anyOf']])
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'done'})])
+
+        assert 'status: done' in await _drive(CDPBrowser(driver=CDPDriver(FunctionModel(decide))))
+        [keys] = offered
+        assert len(keys) == 200
+        assert {'scroll_down', 'done', 'stuck'} <= set(keys)
+        assert 'select_0_0' in keys
+        assert 'click_109' not in keys
+
     async def test_long_page_text_is_truncated(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']), max_page_chars=4)))

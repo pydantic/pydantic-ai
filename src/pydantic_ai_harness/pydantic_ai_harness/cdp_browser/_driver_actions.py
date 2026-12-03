@@ -16,6 +16,8 @@ from pydantic_ai_harness._typeguards import is_str_keyed_dict
 TIEBREAK_MIN_PROB = 0.10
 TIEBREAK_MAX_CANDIDATES = 6
 SETTLE_QUIET_MS = 300.0
+MAX_CHOICES = 200
+"""The most choices offered at one step, well under the 255 options decision models such as TypeSafe's Jev take."""
 
 _PROBABILITIES = TypeAdapter(dict[str, float])
 
@@ -169,13 +171,20 @@ def describe_element(el: Element) -> str:
 
 
 def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, Action]]:
-    """The `Choices` descriptions offered to the decision model, and the action each key stands for."""
+    """The `Choices` descriptions offered to the decision model, and the action each key stands for.
+
+    At most `MAX_CHOICES` in all, under the 255 options decision models take: the stop, scroll and Enter choices are
+    always offered, and controls and `<select>` options fill the rest in snapshot order.
+    """
     descriptions: dict[str, str] = {}
     actions: dict[str, Action] = {}
+    room = MAX_CHOICES - 2 - snapshot.typing - snapshot.can_scroll_down - snapshot.can_scroll_up
 
     for el in snapshot.elements:
+        if len(actions) >= room:
+            break
         if el.options:
-            for idx, opt in enumerate(el.options):
+            for idx, opt in enumerate(el.options[: room - len(actions)]):
                 key = f'select_{el.id}_{idx}'
                 descriptions[key] = f'Select "{opt.label}" in {describe_element(el)}'
                 actions[key] = SelectAction(element=el, option=opt)
