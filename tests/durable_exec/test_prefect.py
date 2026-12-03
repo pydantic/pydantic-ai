@@ -172,7 +172,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
@@ -245,6 +244,7 @@ from ..rejected_response_utils import (
 from ..workspace_fakes import ref_workspace
 from ..wrapped_retry_toolsets import failing_toolset
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .preamble_text import RunAndStreamResult, plain_run_and_stream, preamble_text_agents, run_and_stream
@@ -559,41 +559,30 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         await run_agent()
 
 
-async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
-    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+def test_prefect_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='prefect_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        PrefectAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(PrefectDurability.engine_spec, wrapper='PrefectAgent')
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_prefect_agent_refuses_a_durable_unsupported_run_capability_inside_a_flow(case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
 
     @flow
     async def run_agent() -> None:
-        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+        if case == 'override':
+            with simple_prefect_agent.override(
+                capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await simple_prefect_agent.run('Hello')
+        else:
+            await simple_prefect_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
 
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
-        ),
-    ):
+    with pytest.raises(UserError) as exc_info:
         await run_agent()
-
-
-async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
-    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
-
-    @flow
-    async def run_agent() -> None:
-        await simple_prefect_agent.run('Hello')
-
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        with simple_prefect_agent.override(
-            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
-        ):
-            await run_agent()
+    assert str(exc_info.value) == durable_unsupported_message(PrefectDurability.engine_spec)
 
 
 async def test_prefect_agent_rejects_cancellation_token() -> None:

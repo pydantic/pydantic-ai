@@ -132,12 +132,12 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ..conftest import IsDatetime, IsNow, IsStr
 from ..realtime_connections import InferredConnection
 from ..schema_too_complex_utils import CompilingModel
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .span_utils import drop_fastmcp_client_spans
@@ -426,34 +426,28 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
 
 
-async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:
-    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
-    dbos_agent = DBOSAgent(Agent(TestModel(), name='dbos_agent_run_capability'))  # pyright: ignore[reportDeprecated]
-
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+def test_dbos_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='dbos_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec, wrapper='DBOSAgent')
 
 
-async def test_dbos_agent_rejects_a_durable_unsupported_override_capability_in_its_workflow(dbos: DBOS) -> None:
-    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
-    agent = Agent(TestModel(), name='dbos_agent_override_capability')
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_dbos_agent_refuses_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS, case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
+    agent = Agent(TestModel(), name=f'dbos_agent_run_unsupported_{case}')
     dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
 
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        with dbos_agent.override(capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]):
-            await dbos_agent.run('Hello')
+    with pytest.raises(UserError) as exc_info:
+        if case == 'override':
+            with dbos_agent.override(
+                capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await dbos_agent.run('Hello')
+        else:
+            await dbos_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec)
 
 
 class Deps(BaseModel):

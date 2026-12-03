@@ -1237,6 +1237,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def in_durable_context(self) -> bool:
         """Whether execution is currently inside this engine's durable container (workflow or flow)."""
 
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        return self.engine_spec if self.in_durable_context else None
+
     @property
     def in_durable_unit(self) -> bool:
         """Whether execution is currently inside a unit whose result this engine records, like a step or task.
