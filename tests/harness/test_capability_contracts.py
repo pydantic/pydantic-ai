@@ -700,7 +700,7 @@ def test_pending_streams_backfill() -> None:
     pending = sorted(
         name for name, exempt in DECLARES_STREAMS.exempt.items() if exempt.reason.startswith(PENDING_STREAMS)
     )
-    assert len(pending) == 129, pending
+    assert len(pending) == 130, pending
 
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
@@ -840,3 +840,39 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
     assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'missing')) == [
         'its `capability_parts` stream declares `missing`, which `__init__` does not take'
     ]
+
+
+KEYWORD_ONLY_AFTER_THE_SUBJECT = (
+    'ClampOversizedMessages',
+    'ClearToolResults',
+    'CodeMode',
+    'DeduplicateFileReads',
+    'ExaSearch',
+    'FileSystem',
+    'InputGuardrail',
+    'Macroscope',
+    'Memory',
+    'OutputGuardrail',
+    'Planning',
+    'RepoContext',
+    'ReportContextUsage',
+    'Shell',
+    'SlidingWindowCompaction',
+    'SpendLimits',
+    'StepPersistence',
+    'SubAgents',
+    'SummarizingCompaction',
+    'TieredCompaction',
+    'ToolGuardrail',
+    'ToolOutputLimits',
+    'WarnNearLimits',
+)
+"""The most-used capabilities whose constructors #12986 made keyword-only except for their subject."""
+
+
+@pytest.mark.parametrize('name', KEYWORD_ONLY_AFTER_THE_SUBJECT)
+def test_a_capability_takes_at_most_its_subject_positionally(name: str) -> None:
+    """Any more positional parameters would freeze the field order at 1.0, and a later field could shift onto them."""
+    parameters = inspect.signature(_shipped()[name]).parameters.values()
+    positional = [p.name for p in parameters if p.kind is not p.KEYWORD_ONLY]
+    assert len(positional) <= 1, positional
