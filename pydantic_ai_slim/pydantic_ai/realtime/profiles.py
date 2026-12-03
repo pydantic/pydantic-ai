@@ -122,7 +122,7 @@ class RealtimeModelProfile(TypedDict, total=False):
     """Whether the model supports reasoning/thinking configuration via the
     [`thinking`][pydantic_ai.realtime.RealtimeModelSettings.thinking] setting — OpenAI's `gpt-realtime-2*`
     reasoning models, the Gemini Live models except Vertex AI's `gemini-live-2.5-flash` and `gemini-3.8-live`
-    (its `gemini-3.8-live-extended-thinking` variant always thinks; so does `gemini-4-live`, at its higher levels), xAI's `grok-voice-latest` and
+    (its `gemini-3.8-live-extended-thinking` variant always thinks), xAI's `grok-voice-latest` and
     `grok-voice-think-*` models, and OpenAI GPT-Live, whose delegated backend does the reasoning. When
     `False` (the default), a `thinking` setting is silently ignored rather than sent to a model that
     would reject it."""
@@ -137,8 +137,8 @@ class RealtimeModelProfile(TypedDict, total=False):
     [`async_tool_calls`][pydantic_ai.realtime.RealtimeModelSettings.async_tool_calls] setting, and
     `'never'` and `'always'` models ignore that setting.
     OpenAI Realtime, Azure OpenAI, OpenAI GPT-Live, xAI Grok Voice, and
-    `gemini-3.8-live-extended-thinking` and `gemini-4-live` are `'always'`; the Gemini native-audio models and
-    `gemini-3.8-live` are `'optional'`; other Gemini Live models are `'never'`, since they accept an
+    `gemini-3.8-live-extended-thinking` are `'always'`; the Gemini native-audio models, `gemini-3.8-live` and
+    `gemini-4-live` are `'optional'`; other Gemini Live models are `'never'`, since they accept an
     async declaration and then wait for the result anyway."""
     supports_async_tool_calls: bool
     """Deprecated: use [`async_tool_call_mode`][pydantic_ai.realtime.RealtimeModelProfile.async_tool_call_mode] instead.

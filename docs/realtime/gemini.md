@@ -56,7 +56,7 @@ the gateway example below uses `gemini-live-2.5-flash` and therefore requires `g
 
 `gemini-4-live` is one model with two modes, chosen by its thinking level. Without one (or with `MINIMAL`) it
 answers fast, like `gemini-3.8-live`. With `LOW`, `MEDIUM`, or `HIGH` it reasons in the background like
-`gemini-3.8-live-extended-thinking`, which it replaces: it rejects `BLOCKING` function declarations and function
+`gemini-3.8-live-extended-thinking`: it rejects `BLOCKING` function declarations and function
 response scheduling, and its spoken filler doesn't end the turn (see [Extended thinking](#extended-thinking)).
 Its profile describes the fast mode:
 
