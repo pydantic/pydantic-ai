@@ -508,6 +508,27 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### SandBase {#sandbase}
+
+[SandBase](https://www.sandbase.ai) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://www.sandbase.ai/docs) at `https://api.sandbase.ai/v1`. Create an API key in the [SandBase console](https://www.sandbase.ai/console/keys), and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'sandbase',
+    base_url='https://api.sandbase.ai/v1',
+    api_key='your-sandbase-api-key',
+)
+model = OpenAIChatModel('openai/gpt-5.4-mini', provider=provider)
+agent = Agent(model)
+...
+```
+
+SandBase names models `<vendor>/<model>`, such as `openai/gpt-5.4-mini` or `anthropic/claude-sonnet-5`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. The [model list](https://www.sandbase.ai/models) shows the current model IDs, and `GET https://api.sandbase.ai/v1/models` returns them for an API key.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
