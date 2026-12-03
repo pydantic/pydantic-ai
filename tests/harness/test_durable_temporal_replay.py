@@ -1,8 +1,10 @@
 """Every capability case's calls, run in a Temporal workflow: `DURABLE_TEMPORAL`, half of D1.
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
-construction, and what can go wrong is around it: an id-less toolset, which Temporal refuses, and workflow code
-(hooks, instructions, workflow-side tools) that doesn't replay the way it ran. Each case in
+construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
+doesn't replay the way it ran. Every case's toolsets now carry an `id`, so an id-less toolset, which Temporal
+refuses when the agent is built, would fail the module-scoped fixture and so every case in this module, not just
+its own. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
