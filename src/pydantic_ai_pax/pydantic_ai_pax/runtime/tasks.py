@@ -40,6 +40,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE
 from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
@@ -52,6 +53,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
+from pydantic_ai_pax.runtime.background_commands import shell_finished_event
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -187,9 +189,17 @@ class TaskRouter:
     progress. Plugin events, wake-ups and lifecycle rows go only to the session holding the task's conversation.
     """
 
-    def __init__(self, *, directory: Path | None, step_store: StepStore | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        directory: Path | None,
+        step_store: StepStore | None = None,
+        on_shell_command: Callable[[str, Workspace | None, CommandFinishedEvent], object] | None = None,
+    ) -> None:
         """Save tasks in `directory`, and capture their steps in `step_store`; neither is kept without one."""
         self.views: list[Tasks] = []
+        self.on_shell_command = on_shell_command
+        """Receives descendant `CommandFinishedEvent`s tagged with their owning conversation ID and workspace."""
         self.started: dict[str, Tasks] = {}
         """The session each task last started or resumed in, whose plugins it runs with after that session moves on."""
         self.progress: dict[str, Status] = {}
@@ -263,6 +273,8 @@ class TaskRouter:
         self._observe_partial(record, event)
         if event is not None:
             progress.observe(event)
+        if self.on_shell_command is not None and (finished := shell_finished_event(event)) is not None:
+            self.on_shell_command(record.conversation_id, update.workspace, finished)
         view = self.view(record.conversation_id)
         # A child runs with its parent's plugins; a resumed task, with those of the session that resumed it.
         if record.parent_id is not None and (parent := self.started.get(record.parent_id)) is not None:

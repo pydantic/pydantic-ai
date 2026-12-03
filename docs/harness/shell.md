@@ -381,6 +381,16 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
+To observe whether a detached job is still running without parsing tool output
+or scanning the workspace, build a `CommandHandle` from the workspace and
+`CommandFinishedEvent` (`CommandHandle.from_event(workspace, event)`) and await
+`handle.status()`. It returns a `CommandStatus` with `state` in
+`('running', 'finished', 'lost', 'unknown')` and `exit_code` when finished.
+Liveness probes verify the recorded wrapper process identity (preventing PID
+reuse from reading as alive), re-read `status.json` to resolve completion races,
+and return `'unknown'` when a probe fails or times out. `handle.key` provides a
+stable deduplication key for replay and reattachment.
+
 ## Working directory
 
 By default each command runs in the workspace's working directory and `cd` has

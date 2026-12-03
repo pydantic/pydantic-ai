@@ -47,8 +47,8 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, CommandFinishedEvent
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -74,6 +74,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.runtime.background_commands import shell_finished_event
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
@@ -801,6 +802,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
         """Told when a guarded plugin capability rejected its configuration, before the failed turn's error propagates."""
+        self.on_shell_command: Callable[[Workspace, CommandFinishedEvent], None] | None = None
+        """Told when a shell tool stops waiting in an attached workspace, for background-command observation."""
 
     @property
     def running(self) -> bool:
@@ -1550,8 +1553,17 @@ class Session(Generic[DepsT, OutputT]):
                     self.on_usage(ctx.messages)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
+            self._observe_shell_command(ctx, event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
         self._accepting_steering = False
         self._run_context = None
+
+    def _observe_shell_command(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
+        if (
+            self.on_shell_command is not None
+            and ctx.workspace.attached
+            and (finished := shell_finished_event(event)) is not None
+        ):
+            self.on_shell_command(ctx.workspace, finished)

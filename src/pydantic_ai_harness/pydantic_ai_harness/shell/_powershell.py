@@ -214,3 +214,20 @@ if ($current -eq $started) {{
 }}
 if ([IO.File]::ReadAllText((Join-Path $dir 'status.json')) -match '"exit_code": null') {{ Publish {KILLED} $wrapper }}
 exit 0"""
+
+
+def alive_script(directory: str, *, pid: int, started: str = '') -> str:
+    """PowerShell printing `alive` while wrapper `pid` still matches its recorded start time, else `gone`."""
+    return f"""$dir = {literal(directory)}
+$started = {literal(started)}
+if (-not $started) {{
+  $path = Join-Path $dir 'wrapper.started'
+  if (Test-Path -LiteralPath $path -PathType Leaf) {{ $started = [IO.File]::ReadAllText($path).Trim() }}
+}}
+$proc = Get-Process -Id {pid} -ErrorAction SilentlyContinue
+if (-not $proc) {{ [Console]::Out.Write('gone'); exit 0 }}
+if ($started) {{
+  try {{ $current = "$($proc.StartTime.ToFileTimeUtc())" }} catch {{ [Console]::Out.Write('gone'); exit 0 }}
+  if ($current -ne $started) {{ [Console]::Out.Write('gone'); exit 0 }}
+}}
+[Console]::Out.Write('alive')"""

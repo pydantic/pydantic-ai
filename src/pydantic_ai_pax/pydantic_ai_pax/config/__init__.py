@@ -42,6 +42,7 @@ FooterField = Literal[
     'output',
     'cost',
     'activity',
+    'background_commands',
     'plugins',
     'updates',
     'live',
