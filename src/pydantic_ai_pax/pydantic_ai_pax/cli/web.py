@@ -1,7 +1,7 @@
 """`pax --web`: Pax with no terminal prompt, driven only from the web UI, logging the conversation as it goes."""
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from anyio import CancelScope, create_task_group, get_cancelled_exc_class, to_thread
@@ -43,6 +43,7 @@ async def run_web(
     port: int | None = None,
     token: str | None = None,
     restart: WebHandoff | None = None,
+    only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
 ) -> None:
     """Load the stock plugins and `web`, start the web UI, and run turns the browser enters until Ctrl+C.
@@ -52,6 +53,7 @@ async def run_web(
     `agent`, from `--agent`, replaces the stock agent in every session, which then loads no plugin but `web`,
     as `pax --agent` loads none.
     `resume`, `session_id`, and `fork_session` work as for `chat`, except that `resume` needs an ID.
+    `only_plugins` loads only those plugins, as for `chat`; name `web` among them.
 
     `project` is the launch directory's project file and `settings_for` the settings Pax starts with
     beside a project file. Each session runs in its own directory: `resume` starts there, `/resume ID`
@@ -80,6 +82,7 @@ async def run_web(
         workspace=workspace,
         agent=agent,
         store=store,
+        only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
     if (notice := undecided_notice(shell.session.trust)) is not None:
@@ -119,6 +122,7 @@ def _web_session(
     agent: AbstractAgent[None, object] | None,
     store: SettingsStore | None = None,
     process: ClaiProcess[None] | None = None,
+    only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
 ) -> SessionRuntime[None, object]:
     """A session of `pax --web` in `workspace`: over a new process with `store`, or joining `process`.
@@ -143,6 +147,7 @@ def _web_session(
         # Ctrl+C reaches the session Pax started with, which ends Pax; the others are interrupted from the browser.
         signals=process is None,
         settings_for=settings_for,
+        only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
     # The browser reaches the session through `web`, so it loads even where every other plugin is off.
@@ -180,7 +185,11 @@ async def _serve_web(
             notice = ''
             if resume is not None or session_id is not None:
                 notice = await shell.sessions.start(
-                    resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                    resume=resume,
+                    resume_from=resume_from,
+                    session_id=session_id,
+                    fork=fork_session,
+                    defer_notify=True,
                 )
             await shell.loader.load_all()
             if _loaded_web(shell.loader) is None:
@@ -189,8 +198,8 @@ async def _serve_web(
             assert web is not None, 'a failed load raises'
             # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
             web.own_agent = own_agent
-            if resume is not None:
-                shell.session.record_resumed()
+            # Now that observability has subscribed and plugins have loaded.
+            await shell.sessions.finish_start()
             if notice:
                 console.print(notice, markup=False)
             # Before the page is reachable, so a browser opening a session at once finds Pax serving them.

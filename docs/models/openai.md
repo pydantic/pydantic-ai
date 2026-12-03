@@ -4,6 +4,8 @@ description: "Use OpenAI GPT models with Pydantic AI via the Responses, Chat Com
 
 # OpenAI
 
+To choose between OpenAI's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=openai). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use OpenAI models or OpenAI-compatible APIs, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openai` optional group:
