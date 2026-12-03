@@ -328,6 +328,7 @@ jobs:
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
           .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_release_path_caches.py
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
@@ -2037,7 +2038,7 @@ jobs:
     uses: ./.github/workflows/clai2-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
-      npm-cache: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
+      use-caches: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
 
   # The workspace locks FastMCP 4 / MCP SDK v2; `[mcp]` still allows FastMCP 3 (MCP SDK v1), so the
   # tests whose behavior depends on the generation run here on its floor and on its newest release.
@@ -2921,13 +2922,14 @@ jobs:
   # `pypi-publish` against the already-built artifacts.
   release-build:
     name: build release artifacts
-    needs: [check]
+    needs: [check, test-clai2-web]
     if: ${{ !cancelled() && github.repository == 'pydantic/pydantic-ai' && github.ref_type == 'tag' && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
 
     outputs:
       package-version: ${{ steps.inspect_package.outputs.version }}
       harness-version: ${{ steps.inspect_package.outputs.harness-version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2946,7 +2948,8 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: clai2-web-static
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.test-clai2-web.outputs.artifact-id || 'none' }}
           path: src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - run: uv build --all-packages --no-sources
@@ -2973,6 +2976,7 @@ jobs:
           echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
 
       - name: Upload distribution artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
@@ -2998,7 +3002,8 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.release-build.outputs.artifact-id || 'none' }}
           path: dist/
 
       - name: Publish to PyPI
@@ -3021,6 +3026,7 @@ jobs:
     outputs:
       lock-blob: ${{ steps.lock.outputs.blob }}
       lock-sha256: ${{ steps.lock.outputs.sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     # The workflow-level `GIT_CONFIG_*` would otherwise carry the token here. Nothing here installs
     # from git.
     env:
@@ -3059,7 +3065,8 @@ jobs:
             echo "sha256=$(sha256sum "$lock" | cut -d ' ' -f 1)"
           } >> "$GITHUB_OUTPUT"
 
-      - if: steps.lock.outputs.blob != ''
+      - id: upload
+        if: steps.lock.outputs.blob != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gh-aw-engine-lock
@@ -3121,7 +3128,8 @@ jobs:
       - if: steps.guard.outputs.bump == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: gh-aw-engine-lock
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.gh-aw-engine-pin.outputs.artifact-id || 'none' }}
           path: ${{ runner.temp }}/gh-aw-engine-lock
 
       - name: Open the pin bump pull request
