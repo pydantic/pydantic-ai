@@ -15386,13 +15386,19 @@ async def test_server_message_history_ignores_an_approval_responded_beside_its_o
         agent, SubmitMessage(id='chat', messages=[delete, _responded(('del-1', 'a.txt'))]), stored, sdk_version=6
     )
     deleted.clear()
+    # The `tool-<name>` part family, where the other test uses `dynamic-tool`.
     answered = UIMessage(
         id='a1',
         role='assistant',
         parts=[
-            *_responded(('del-1', 'a.txt')).parts,
-            DynamicToolOutputAvailablePart(
-                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            ToolApprovalRespondedPart(
+                type='tool-delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-del-1', approved=True),
+            ),
+            ToolOutputAvailablePart(
+                type='tool-delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
             ),
             TextUIPart(text='ok'),
         ],

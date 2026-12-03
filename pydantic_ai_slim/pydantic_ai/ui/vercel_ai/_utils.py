@@ -407,16 +407,6 @@ _APPROVAL_RESPONDED_TYPES = (
 )
 
 
-_OUTPUT_TYPES = (
-    ToolOutputAvailablePart,
-    ToolOutputErrorPart,
-    ToolOutputDeniedPart,
-    DynamicToolOutputAvailablePart,
-    DynamicToolOutputErrorPart,
-    DynamicToolOutputDeniedPart,
-)
-
-
 def without_superseded_approvals(parts: list[UIMessagePart]) -> list[UIMessagePart]:
     """The parts of an assistant message, less each `approval-responded` part whose call also has an output part in it.
 
@@ -424,7 +414,15 @@ def without_superseded_approvals(parts: list[UIMessagePart]) -> list[UIMessagePa
     restored from a snapshot taken while an approved call ran can hold both parts for the same `toolCallId`: the output
     part is the call's current state, and the approval it answered is spent.
     """
-    has_output = {part.tool_call_id for part in parts if isinstance(part, _OUTPUT_TYPES)}
+    output_types = (
+        ToolOutputAvailablePart,
+        ToolOutputErrorPart,
+        ToolOutputDeniedPart,
+        DynamicToolOutputAvailablePart,
+        DynamicToolOutputErrorPart,
+        DynamicToolOutputDeniedPart,
+    )
+    has_output = {part.tool_call_id for part in parts if isinstance(part, output_types)}
     return [
         part for part in parts if not (isinstance(part, _APPROVAL_RESPONDED_TYPES) and part.tool_call_id in has_output)
     ]
